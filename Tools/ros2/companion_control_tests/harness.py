@@ -1,0 +1,1002 @@
+#!/usr/bin/env python3
+# AP_FLAKE8_CLEAN
+"""End to end test harness for the DDS companion control interface.
+
+Each flight starts four things and wires them together the way a real
+vehicle is wired:
+
+  SITL          the ArduPilot firmware flying a simulated vehicle
+  Agent         the Micro XRCE-DDS agent the firmware talks to
+  Pilot         a simulated RC transmitter (raw receiver input, not an override)
+  GroundStation a MAVLink ground station on the telemetry port
+  Companion     a ROS 2 node playing the companion computer over DDS
+
+The companion commands the vehicle over DDS only.  The ground station is
+used to watch what the vehicle really does, so the checks do not depend on
+the interface being tested.
+"""
+
+import csv
+import math
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+import rclpy
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+from ardupilot_msgs.msg import AttitudeSetpoint, CompanionHeartbeat, ControlStatus, TrajectorySetpoint
+from ardupilot_msgs.srv import ArmMotors, ControlAuthority, ModeSwitch, Takeoff, VehicleCommand
+from geometry_msgs.msg import TwistStamped
+from pymavlink import mavutil
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
+from sensor_msgs.msg import Joy
+
+NAN = float("nan")
+
+# ControlStatus constants, by name, for readable failures
+AUTHORITY = {0: "RELEASED", 1: "ACTIVE", 2: "HOLD"}
+REASON = {
+    0: "NONE",
+    1: "GRANTED",
+    2: "RELEASED_BY_COMPANION",
+    3: "PILOT_MODE_CHANGE",
+    4: "GCS_MODE_CHANGE",
+    5: "FAILSAFE_MODE_CHANGE",
+    6: "RC_CUTOFF",
+    7: "GCS_OVERRIDE",
+    8: "SETPOINT_TIMEOUT",
+    9: "SETPOINT_RESUMED",
+    10: "HEARTBEAT_TIMEOUT",
+}
+RESULT = {0: "ACCEPTED", 1: "NO_AUTHORITY", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
+
+
+class CheckFailed(AssertionError):
+    """A scenario check did not hold."""
+
+
+def check(condition, message):
+    if not condition:
+        raise CheckFailed(message)
+
+
+def wait_until(predicate, timeout, description, period=0.05):
+    """Wait for predicate() to be true, return how long it took."""
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        if predicate():
+            return time.monotonic() - start
+        time.sleep(period)
+    raise CheckFailed(f"timed out after {timeout:.1f}s waiting for: {description}")
+
+
+def stays_true(predicate, duration, description, period=0.05):
+    """Check predicate() is true for the whole duration."""
+    start = time.monotonic()
+    while time.monotonic() - start < duration:
+        check(predicate(), f"did not stay true for {duration:.1f}s: {description}")
+        time.sleep(period)
+
+
+# ---------------------------------------------------------------------------
+# processes
+# ---------------------------------------------------------------------------
+
+
+class Process:
+    """A child process whose output goes to a log file."""
+
+    def __init__(self, name, cmd, log_dir, cwd=None, env=None):
+        self.name = name
+        self.cmd = cmd
+        self.log_path = os.path.join(log_dir, f"{name}.log")
+        self.cwd = cwd
+        self.env = env
+        self.proc = None
+        self.log = None
+
+    def start(self):
+        self.log = open(self.log_path, "ab")
+        self.proc = subprocess.Popen(
+            self.cmd, stdout=self.log, stderr=subprocess.STDOUT, cwd=self.cwd, env=self.env, preexec_fn=os.setsid
+        )
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self, sig=signal.SIGTERM):
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), sig)
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                self.proc.wait(timeout=5)
+        self.proc = None
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+
+
+class Agent(Process):
+    """The Micro XRCE-DDS agent, listening on UDP or on a serial device."""
+
+    def __init__(self, log_dir, port=2019, serial_device=None, baud=115200):
+        if serial_device is None:
+            transport = ["udp4", "-p", str(port)]
+        else:
+            transport = ["serial", "-b", str(baud), "-D", serial_device]
+        super().__init__("agent", ["ros2", "run", "micro_ros_agent", "micro_ros_agent"] + transport, log_dir)
+
+
+class VirtualSerial(Process):
+    """Two connected pseudo terminals standing in for a serial cable."""
+
+    def __init__(self, log_dir):
+        self.autopilot_end = os.path.join(log_dir, "tty_autopilot")
+        self.companion_end = os.path.join(log_dir, "tty_companion")
+        cmd = [
+            "socat",
+            f"pty,raw,echo=0,link={self.autopilot_end}",
+            f"pty,raw,echo=0,link={self.companion_end}",
+        ]
+        super().__init__("socat", cmd, log_dir)
+
+    def start(self):
+        super().start()
+        wait_until(
+            lambda: os.path.exists(self.autopilot_end) and os.path.exists(self.companion_end),
+            10,
+            "the virtual serial cable",
+        )
+
+
+class SerialCable(threading.Thread):
+    """The serial cable between pppd and the autopilot, which can be unplugged.
+
+    pppd connects here instead of straight to the simulator's serial port.
+    While the cable is unplugged the bytes going each way are thrown away,
+    which is what a pulled connector does: neither end is told anything.
+    """
+
+    def __init__(self, listen_port, autopilot_port):
+        super().__init__(daemon=True)
+        self.autopilot_port = autopilot_port
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", listen_port))
+        self.server.listen(1)
+        self.plugged = True
+        self.running = True
+        self.companion_end = None
+        self.autopilot_end = None
+
+    def unplug(self):
+        self.plugged = False
+
+    def plug(self):
+        self.plugged = True
+
+    def _disconnect(self):
+        for end in (self.companion_end, self.autopilot_end):
+            if end is not None:
+                try:
+                    end.close()
+                except OSError:
+                    pass
+        self.companion_end = None
+        self.autopilot_end = None
+
+    def _connect(self):
+        """pppd has opened its end; open the autopilot's."""
+        self._disconnect()
+        companion_end, _ = self.server.accept()
+        try:
+            autopilot_end = socket.create_connection(("127.0.0.1", self.autopilot_port), timeout=2)
+        except OSError:
+            # the autopilot is not listening yet; pppd will try again
+            companion_end.close()
+            return
+        autopilot_end.settimeout(None)
+        self.companion_end, self.autopilot_end = companion_end, autopilot_end
+
+    def run(self):
+        while self.running:
+            ends = [end for end in (self.companion_end, self.autopilot_end) if end is not None]
+            try:
+                readable, _, _ = select.select([self.server] + ends, [], [], 0.2)
+            except (OSError, ValueError):
+                self._disconnect()
+                continue
+            for end in readable:
+                if end is self.server:
+                    self._connect()
+                    break
+                other = self.autopilot_end if end is self.companion_end else self.companion_end
+                try:
+                    data = end.recv(65536)
+                    if not data:
+                        raise OSError("closed")
+                    if self.plugged and other is not None:
+                        other.sendall(data)
+                except OSError:
+                    self._disconnect()
+                    break
+
+    def stop(self):
+        self.running = False
+        if self.is_alive():
+            self.join(timeout=2)
+        self._disconnect()
+        self.server.close()
+
+
+class PppLink(Process):
+    """pppd on the companion end of a PPP link to a serial port of the autopilot.
+
+    The simulator offers its serial ports as TCP servers, so pppd is pointed
+    at a socket instead of a tty.  Everything else is as on a real
+    companion: pppd runs with the options setup_companion.sh installs, the
+    kernel brings up a ppp interface, and the DDS agent and MAVLink use it
+    like any other network.
+    """
+
+    OPTIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "companion_setup", "ppp-options")
+
+    def __init__(self, log_dir, tcp_port, companion_ip, autopilot_ip):
+        self.companion_ip = companion_ip
+        self.autopilot_ip = autopilot_ip
+        cmd = [
+            "pppd",
+            "socket",
+            f"127.0.0.1:{tcp_port}",
+            f"{companion_ip}:{autopilot_ip}",
+            "debug",
+            "file",
+            os.path.normpath(self.OPTIONS),
+        ]
+        super().__init__("pppd", cmd, log_dir)
+
+    def up(self):
+        """True while the companion's address is on a ppp interface."""
+        return self._address_assigned()
+
+    def wait_up(self, timeout):
+        """Wait for pppd to bring the link up by itself; returns how long it took."""
+        return wait_until(self._address_assigned, timeout, "pppd to bring the PPP link up", period=0.1)
+
+    def _address_assigned(self):
+        # the companion's address can only be bound while the ppp interface is up
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.bind((self.companion_ip, 0))
+            return True
+        except OSError:
+            return False
+        finally:
+            probe.close()
+
+    def start(self, timeout=60):
+        """Bring the link up; returns how long the negotiation took."""
+        began = time.monotonic()
+        while time.monotonic() - began < timeout:
+            super().start()
+            while self.running() and time.monotonic() - began < timeout:
+                if self._address_assigned():
+                    return time.monotonic() - began
+                time.sleep(0.1)
+            # pppd gave up, usually because the autopilot was not listening yet
+            super().stop()
+            time.sleep(1)
+        raise CheckFailed(f"PPP link did not come up within {timeout}s, see {self.log_path}")
+
+    def kill(self):
+        """pppd dies without saying goodbye to the autopilot."""
+        self.stop(signal.SIGKILL)
+        wait_until(lambda: not self._address_assigned(), 10, "the ppp interface to go away")
+
+
+class Sitl(Process):
+    """The firmware flying a simulated vehicle."""
+
+    def __init__(
+        self,
+        ardupilot_dir,
+        vehicle,
+        model,
+        defaults,
+        extra_params,
+        log_dir,
+        home="-35.363261,149.165230,584,0",
+        build_dir=None,
+        extra_args=(),
+    ):
+        run_dir = os.path.join(log_dir, "sitl")
+        os.makedirs(run_dir, exist_ok=True)
+        param_file = os.path.join(run_dir, "e2e.parm")
+        with open(param_file, "w") as fh:
+            for name, value in extra_params.items():
+                fh.write(f"{name} {value}\n")
+        if build_dir is None:
+            build_dir = os.path.join(ardupilot_dir, "build")
+        binary = os.path.join(build_dir, "sitl", "bin", vehicle)
+        defaults_path = os.path.join(ardupilot_dir, "Tools", "autotest", "default_params", defaults)
+        cmd = [
+            binary,
+            "--wipe",
+            "--model",
+            model,
+            "--speedup",
+            "1",
+            "--home",
+            home,
+            "--defaults",
+            f"{defaults_path},{param_file}",
+            "-I0",
+        ]
+        cmd.extend(extra_args)
+        super().__init__("sitl", cmd, log_dir, cwd=run_dir)
+        self.run_dir = run_dir
+
+
+class Pilot(threading.Thread):
+    """A simulated RC transmitter feeding the receiver input of SITL."""
+
+    def __init__(self, port=5501):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addr = ("127.0.0.1", port)
+        self.pwm = [1500] * 16
+        self.pwm[2] = 1000  # throttle low
+        self.lock = threading.Lock()
+        self.running = True
+
+    def set(self, channel, pwm):
+        """Set an RC channel, numbered from 1."""
+        with self.lock:
+            self.pwm[channel - 1] = pwm
+
+    def run(self):
+        while self.running:
+            with self.lock:
+                packet = struct.pack("<16H", *self.pwm)
+            try:
+                self.sock.sendto(packet, self.addr)
+            except OSError:
+                pass
+            time.sleep(0.04)
+
+    def stop(self):
+        self.running = False
+
+
+class GroundStation(threading.Thread):
+    """A MAVLink ground station.  Used to observe the vehicle and to act as the operator."""
+
+    def __init__(self, url="tcp:127.0.0.1:5760", record_path=None):
+        super().__init__(daemon=True)
+        self.url = url
+        self.mav = None
+        self.latest = {}
+        self.texts = []
+        self.lock = threading.Lock()
+        self.running = True
+        self.record_path = record_path
+        self.record_rows = []
+        self.annotation = ""
+
+    def connect(self, timeout=60):
+        start = time.monotonic()
+        last_error = None
+        while time.monotonic() - start < timeout:
+            try:
+                self.mav = mavutil.mavlink_connection(self.url, source_system=255, source_component=190)
+                self.mav.wait_heartbeat(timeout=20)
+                break
+            except Exception as error:  # the simulator is still starting
+                last_error = error
+                self.mav = None
+                time.sleep(1)
+        check(self.mav is not None, f"ground station could not connect: {last_error}")
+        self.mav.mav.request_data_stream_send(
+            self.mav.target_system, self.mav.target_component, mavutil.mavlink.MAV_DATA_STREAM_ALL, 10, 1
+        )
+        self.start()
+
+    def run(self):
+        last_request = time.monotonic()
+        while self.running:
+            try:
+                msg = self.mav.recv_match(blocking=True, timeout=0.5)
+            except Exception:
+                continue
+            now = time.monotonic()
+            if now - last_request > 5:
+                last_request = now
+                try:
+                    self.mav.mav.request_data_stream_send(
+                        self.mav.target_system, self.mav.target_component, mavutil.mavlink.MAV_DATA_STREAM_ALL, 10, 1
+                    )
+                except Exception:
+                    pass
+            if msg is None:
+                continue
+            kind = msg.get_type()
+            with self.lock:
+                self.latest[kind] = (now, msg)
+                if kind == "STATUSTEXT":
+                    self.texts.append((now, msg.text))
+                if kind == "LOCAL_POSITION_NED" and self.record_path is not None:
+                    hb = self.latest.get("HEARTBEAT")
+                    att = self.latest.get("ATTITUDE")
+                    self.record_rows.append(
+                        [
+                            f"{now:.3f}",
+                            f"{msg.x:.3f}",
+                            f"{msg.y:.3f}",
+                            f"{msg.z:.3f}",
+                            f"{msg.vx:.3f}",
+                            f"{msg.vy:.3f}",
+                            f"{msg.vz:.3f}",
+                            f"{att[1].roll:.4f}" if att else "",
+                            f"{att[1].pitch:.4f}" if att else "",
+                            f"{att[1].yaw:.4f}" if att else "",
+                            hb[1].custom_mode if hb else "",
+                            int(bool(hb[1].base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)) if hb else "",
+                            self.annotation,
+                        ]
+                    )
+
+    def stop(self):
+        self.running = False
+        if self.is_alive():
+            self.join(timeout=3)
+        if self.record_path is not None:
+            # everything the vehicle told the operator, for the record
+            with open(os.path.join(os.path.dirname(self.record_path), "statustext.log"), "w") as fh:
+                for t, text in self.texts:
+                    print(f"{t:.3f} {text}", file=fh)
+            with open(self.record_path, "w", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(
+                    [
+                        "t",
+                        "north",
+                        "east",
+                        "down",
+                        "vn",
+                        "ve",
+                        "vd",
+                        "roll",
+                        "pitch",
+                        "yaw",
+                        "mode",
+                        "armed",
+                        "scenario",
+                    ]
+                )
+                writer.writerows(self.record_rows)
+
+    def get(self, kind, max_age=2.0):
+        with self.lock:
+            entry = self.latest.get(kind)
+        if entry is None or time.monotonic() - entry[0] > max_age:
+            return None
+        return entry[1]
+
+    def mode(self):
+        hb = self.get("HEARTBEAT", max_age=5.0)
+        return None if hb is None else hb.custom_mode
+
+    def armed(self):
+        hb = self.get("HEARTBEAT", max_age=5.0)
+        return False if hb is None else bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+
+    def local(self):
+        """Latest local position and velocity (north, east, down), or None."""
+        return self.get("LOCAL_POSITION_NED")
+
+    def speed(self):
+        pos = self.local()
+        return None if pos is None else math.sqrt(pos.vx ** 2 + pos.vy ** 2 + pos.vz ** 2)
+
+    def ground_speed(self):
+        pos = self.local()
+        return None if pos is None else math.hypot(pos.vx, pos.vy)
+
+    def yaw(self):
+        att = self.get("ATTITUDE")
+        return None if att is None else att.yaw
+
+    def saw_text(self, fragment, since):
+        with self.lock:
+            return any(fragment in text for t, text in self.texts if t >= since)
+
+    def count_text(self, fragment, since):
+        """How many messages to the operator since a moment contain a fragment."""
+        with self.lock:
+            return sum(1 for t, text in self.texts if t >= since and fragment in text)
+
+    def param_set(self, name, value, timeout=10):
+        """Set a parameter and wait for the vehicle to confirm it."""
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            self.mav.mav.param_set_send(
+                self.mav.target_system,
+                self.mav.target_component,
+                name.encode(),
+                float(value),
+                mavutil.mavlink.MAV_PARAM_TYPE_REAL32,
+            )
+            time.sleep(0.3)
+            msg = self.get("PARAM_VALUE", max_age=1.0)
+            if msg is not None and msg.param_id == name and abs(msg.param_value - float(value)) < 1e-4:
+                return
+        raise CheckFailed(f"parameter {name} was not set to {value}")
+
+    def send_guided_velocity(self, vn, ve, vd):
+        """Operator sends a guided velocity target, as a ground station would."""
+        type_mask = 0b0000_1101_1100_0111  # velocity only
+        self.mav.mav.set_position_target_local_ned_send(
+            0,
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+            type_mask,
+            0,
+            0,
+            0,
+            vn,
+            ve,
+            vd,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+
+    def send_fly_to_here(self):
+        """Operator uses "fly to here" at the vehicle's present position, sent as a guided mission item."""
+        position = self.get("GLOBAL_POSITION_INT")
+        check(position is not None, "no global position from the vehicle")
+        self.mav.mav.mission_item_int_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            0,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+            2,  # current = 2 marks a guided mode target
+            1,
+            0,
+            0,
+            0,
+            0,
+            position.lat,
+            position.lon,
+            position.relative_alt / 1000.0,
+        )
+
+    def send_condition_yaw(self, heading_deg):
+        """Operator turns the vehicle to a heading in guided mode."""
+        self.mav.mav.command_long_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_CONDITION_YAW,
+            0,
+            heading_deg,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+        )
+
+    def fence_enable(self, enable):
+        """Operator switches the fences on or off."""
+        self.mav.mav.command_long_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE,
+            0,
+            1 if enable else 0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+
+    def fence_enabled(self):
+        """True if the vehicle reports its fences as enabled, None if unknown."""
+        message = self.get("SYS_STATUS")
+        if message is None:
+            return None
+        return bool(message.onboard_control_sensors_enabled & mavutil.mavlink.MAV_SYS_STATUS_GEOFENCE)
+
+    def rc(self, channel):
+        """Receiver input the vehicle is using for a channel, overrides included; None if unknown."""
+        message = self.get("RC_CHANNELS")
+        return None if message is None else getattr(message, f"chan{channel}_raw")
+
+    def set_mode(self, mode):
+        self.mav.set_mode(mode)
+
+
+# ---------------------------------------------------------------------------
+# the companion computer
+# ---------------------------------------------------------------------------
+
+
+class Companion(Node):
+    """A companion computer talking to the autopilot over DDS."""
+
+    def __init__(self):
+        super().__init__("companion_e2e")
+        latched = QoSProfile(
+            depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL
+        )
+
+        self.status = None
+        self.status_time = 0.0
+        self.status_count = 0
+        self.create_subscription(ControlStatus, "/ap/control_status", self._on_status, latched)
+
+        self.pub_heartbeat = self.create_publisher(CompanionHeartbeat, "/ap/companion_heartbeat", 10)
+        self.pub_traj = self.create_publisher(TrajectorySetpoint, "/ap/cmd_traj", 10)
+        self.pub_attitude = self.create_publisher(AttitudeSetpoint, "/ap/cmd_attitude", 10)
+        self.pub_cmd_vel = self.create_publisher(TwistStamped, "/ap/cmd_vel", 10)
+        self.pub_joy = self.create_publisher(Joy, "/ap/joy", 10)
+
+        self.cli_authority = self.create_client(ControlAuthority, "/ap/control_authority")
+        self.cli_command = self.create_client(VehicleCommand, "/ap/vehicle_command")
+        self.cli_arm = self.create_client(ArmMotors, "/ap/arm_motors")
+        self.cli_mode = self.create_client(ModeSwitch, "/ap/mode_switch")
+        self.cli_takeoff = self.create_client(Takeoff, "/ap/experimental/takeoff")
+        self.cli_params = self.create_client(SetParameters, "/ap/set_parameters")
+
+        self.heartbeat_enabled = False
+        self.heartbeat_counter = 0
+        self.create_timer(0.1, self._heartbeat_tick)
+
+        self.stream_message = None
+        self.stream_publisher = None
+        self.stream_lock = threading.Lock()
+        self.create_timer(0.05, self._stream_tick)
+
+    # -- subscriptions and timers -------------------------------------------
+
+    def _on_status(self, msg):
+        self.status = msg
+        self.status_time = time.monotonic()
+        self.status_count += 1
+
+    def _heartbeat_tick(self):
+        if self.heartbeat_enabled:
+            self.heartbeat_counter += 1
+            self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter))
+
+    def _stream_tick(self):
+        with self.stream_lock:
+            if self.stream_message is not None:
+                self.stream_publisher.publish(self.stream_message)
+
+    # -- status helpers ------------------------------------------------------
+
+    def fresh_status(self, max_age=1.5):
+        if self.status is None or time.monotonic() - self.status_time > max_age:
+            return None
+        return self.status
+
+    def authority(self):
+        status = self.fresh_status()
+        return None if status is None else status.authority
+
+    def describe(self):
+        status = self.fresh_status(max_age=60)
+        if status is None:
+            return "no control status received"
+        return (
+            f"authority={AUTHORITY.get(status.authority)} reason={REASON.get(status.reason)} "
+            f"last_result={RESULT.get(status.last_result)} accepted={status.accepted_count} "
+            f"rejected={status.rejected_count}"
+        )
+
+    def wait_authority(self, authority, timeout, reason=None):
+        def matches():
+            status = self.fresh_status()
+            return status is not None and status.authority == authority and (reason is None or status.reason == reason)
+
+        try:
+            return wait_until(matches, timeout, f"authority {AUTHORITY[authority]}")
+        except CheckFailed as error:
+            raise CheckFailed(f"{error}; {self.describe()}") from None
+
+    # -- services ------------------------------------------------------------
+
+    def _call(self, client, request, timeout=5.0):
+        check(client.wait_for_service(timeout_sec=timeout), f"service {client.srv_name} is not available")
+        future = client.call_async(request)
+        start = time.monotonic()
+        while not future.done():
+            check(time.monotonic() - start < timeout, f"service {client.srv_name} did not answer")
+            time.sleep(0.01)
+        return future.result()
+
+    def request_authority(self):
+        return self._call(self.cli_authority, ControlAuthority.Request(acquire=True))
+
+    def release_authority(self):
+        return self._call(self.cli_authority, ControlAuthority.Request(acquire=False))
+
+    def command(self, command, param1=0.0, param2=0.0, latitude=0.0, longitude=0.0, altitude=0.0):
+        request = VehicleCommand.Request(
+            command=command,
+            param1=float(param1),
+            param2=float(param2),
+            latitude=latitude,
+            longitude=longitude,
+            altitude=altitude,
+        )
+        return self._call(self.cli_command, request)
+
+    def arm(self, arm=True):
+        return self._call(self.cli_arm, ArmMotors.Request(arm=arm)).result
+
+    def set_mode(self, mode):
+        return self._call(self.cli_mode, ModeSwitch.Request(mode=mode)).status
+
+    def takeoff(self, alt):
+        return self._call(self.cli_takeoff, Takeoff.Request(alt=float(alt))).status
+
+    def set_param(self, name, value):
+        param = Parameter(
+            name=name, value=ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=float(value))
+        )
+        response = self._call(self.cli_params, SetParameters.Request(parameters=[param]))
+        return response.results[0]
+
+    # -- setpoints -----------------------------------------------------------
+
+    def stream(self, publisher, message):
+        """Publish a setpoint continuously at 20 Hz until stop_stream()."""
+        with self.stream_lock:
+            self.stream_publisher = publisher
+            self.stream_message = message
+
+    def stop_stream(self):
+        with self.stream_lock:
+            self.stream_message = None
+
+    @staticmethod
+    def trajectory(frame, position=None, velocity=None, acceleration=None, yaw=NAN, yaw_rate=NAN):
+        msg = TrajectorySetpoint()
+        msg.frame = frame
+        for field, value in (("position", position), ("velocity", velocity), ("acceleration", acceleration)):
+            vector = getattr(msg, field)
+            vector.x, vector.y, vector.z = (NAN, NAN, NAN) if value is None else [float(v) for v in value]
+        msg.yaw = float(yaw)
+        msg.yaw_rate = float(yaw_rate)
+        return msg
+
+    @staticmethod
+    def attitude(
+        frame,
+        quaternion_wxyz=(1.0, 0.0, 0.0, 0.0),
+        body_rates=(0.0, 0.0, 0.0),
+        use_body_rates=False,
+        use_thrust=False,
+        thrust=0.0,
+        climb_rate=0.0,
+    ):
+        msg = AttitudeSetpoint()
+        msg.frame = frame
+        msg.orientation.w, msg.orientation.x, msg.orientation.y, msg.orientation.z = [float(v) for v in quaternion_wxyz]
+        msg.body_rates.x, msg.body_rates.y, msg.body_rates.z = [float(v) for v in body_rates]
+        msg.use_body_rates = use_body_rates
+        msg.use_thrust = use_thrust
+        msg.thrust = float(thrust)
+        msg.climb_rate = float(climb_rate)
+        return msg
+
+    @staticmethod
+    def joy(axes):
+        """RC override: one value from -1 to 1 per RC channel, NaN to leave a channel alone."""
+        msg = Joy()
+        msg.axes = [float(value) for value in axes]
+        return msg
+
+    @staticmethod
+    def twist(frame_id, linear, angular_z=0.0):
+        msg = TwistStamped()
+        msg.header.frame_id = frame_id
+        msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z = [float(v) for v in linear]
+        msg.twist.angular.z = float(angular_z)
+        return msg
+
+
+def quaternion_from_euler(roll, pitch, yaw):
+    """Quaternion (w, x, y, z) for a ZYX rotation."""
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    return (
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    )
+
+
+# ---------------------------------------------------------------------------
+# a flight
+# ---------------------------------------------------------------------------
+
+
+class Flight:
+    """One simulated vehicle with everything connected to it."""
+
+    # addresses on the PPP link, as set up by setup_companion.sh; the autopilot takes the one pppd gives it
+    PPP_COMPANION_IP = "192.168.144.15"
+    PPP_AUTOPILOT_IP = "192.168.144.14"
+    # MAVLink is sent to this UDP port of the companion over the PPP link
+    PPP_MAVLINK_PORT = 14550
+    # serial port of the autopilot the PPP link runs on, and its TCP port in the simulator
+    PPP_SERIAL = 2
+    PPP_SERIAL_TCP_PORT = 5763
+    # where pppd connects: the companion's end of the cable
+    PPP_CABLE_TCP_PORT = 5773
+
+    def __init__(self, name, ardupilot_dir, vehicle, model, defaults, params, out_dir, link="udp", build_dir=None):
+        """link is how DDS reaches the companion: "udp", "serial" or "ppp"."""
+        self.name = name
+        self.link = link
+        self.log_dir = os.path.join(out_dir, name)
+        os.makedirs(self.log_dir, exist_ok=True)
+        base_params = {"DDS_ENABLE": 1, "DDS_UDP_PORT": 2019, "SIM_SPEEDUP": 1}
+        sitl_args = []
+        self.cable = None
+        self.ppp = None
+        self.ppp_cable = None
+        if link == "udp":
+            self.agent = Agent(self.log_dir)
+        elif link == "serial":
+            self.cable = VirtualSerial(self.log_dir)
+            base_params.update({"SERIAL1_PROTOCOL": 45, "SERIAL1_BAUD": 921})
+            sitl_args = ["--serial1", f"uart:{self.cable.autopilot_end}:921600"]
+            self.agent = Agent(self.log_dir, serial_device=self.cable.companion_end, baud=921600)
+        elif link == "ppp":
+            self.ppp_cable = SerialCable(self.PPP_CABLE_TCP_PORT, self.PPP_SERIAL_TCP_PORT)
+            self.ppp = PppLink(self.log_dir, self.PPP_CABLE_TCP_PORT, self.PPP_COMPANION_IP, self.PPP_AUTOPILOT_IP)
+            base_params.update(
+                {
+                    "NET_ENABLE": 1,
+                    f"SERIAL{self.PPP_SERIAL}_PROTOCOL": 48,
+                    f"SERIAL{self.PPP_SERIAL}_BAUD": 921,
+                    # MAVLink shares the link: the autopilot sends it to the companion over UDP
+                    "NET_P1_TYPE": 1,
+                    "NET_P1_PROTOCOL": 2,
+                    "NET_P1_PORT": self.PPP_MAVLINK_PORT,
+                }
+            )
+            for index, octet in enumerate(self.PPP_COMPANION_IP.split(".")):
+                base_params[f"DDS_IP{index}"] = octet
+                base_params[f"NET_P1_IP{index}"] = octet
+            self.agent = Agent(self.log_dir)
+        else:
+            raise ValueError(f"unknown link {link}")
+        base_params.update(params)
+        self.sitl = Sitl(
+            ardupilot_dir,
+            vehicle,
+            model,
+            defaults,
+            base_params,
+            self.log_dir,
+            build_dir=build_dir,
+            extra_args=sitl_args,
+        )
+        self.pilot = Pilot()
+        self.gcs = GroundStation(record_path=os.path.join(self.log_dir, "flight.csv"))
+        self.companion = None
+        self.executor = None
+        self.spin_thread = None
+        self.results = []
+
+    def start(self):
+        if self.cable is not None:
+            self.cable.start()
+        self.agent.start()
+        self.sitl.start()
+        self.pilot.start()
+        self.gcs.connect()
+        if self.ppp is not None:
+            self.ppp_cable.start()
+            took = self.ppp.start()
+            print(f"  PPP link up after {took:.1f}s", flush=True)
+        self.companion = Companion()
+        self.executor = MultiThreadedExecutor(num_threads=4)
+        self.executor.add_node(self.companion)
+        self.spin_thread = threading.Thread(target=self.executor.spin, daemon=True)
+        self.spin_thread.start()
+        # the vehicle is ready for the companion once it publishes its control status
+        wait_until(lambda: self.companion.fresh_status() is not None, 90, "control status from the vehicle over DDS")
+        # Let the vehicle read the pilot's switches for the first time.  The
+        # first read of the mode switch is a pilot mode change like any other,
+        # and would rightly take authority away from a companion that got in first.
+        wait_until(lambda: getattr(self.gcs.get("RC_CHANNELS"), "chancount", 0) >= 8, 60, "RC input on the vehicle")
+        time.sleep(3)
+
+    def stop(self):
+        if self.executor is not None:
+            self.executor.shutdown(timeout_sec=2)
+        if self.companion is not None:
+            self.companion.destroy_node()
+        self.gcs.stop()
+        self.pilot.stop()
+        if self.ppp is not None:
+            self.ppp.stop()
+            self.ppp_cable.stop()
+        self.sitl.stop()
+        self.agent.stop()
+        if self.cable is not None:
+            self.cable.stop()
+
+    def run(self, scenarios, stop_on_failure=True):
+        """Run scenario functions in order, recording the outcome of each."""
+        skip = False
+        for scenario in scenarios:
+            label = scenario.__name__
+            if skip:
+                self.results.append((label, "SKIPPED", "an earlier scenario this one depends on failed"))
+                print(f"  [SKIPPED] {label}", flush=True)
+                continue
+            self.gcs.annotation = label
+            start = time.monotonic()
+            try:
+                note = scenario(self) or ""
+                outcome = "PASS"
+            except CheckFailed as error:
+                outcome, note = "FAIL", str(error)
+            except Exception as error:  # a harness problem is still a failed scenario
+                outcome, note = "ERROR", f"{type(error).__name__}: {error}"
+            elapsed = time.monotonic() - start
+            self.results.append((label, outcome, note))
+            print(f"  [{outcome}] {label} ({elapsed:.1f}s) {note}", flush=True)
+            if outcome != "PASS" and stop_on_failure and getattr(scenario, "critical", False):
+                skip = True
+        # keep recording for a moment so that the record shows how the flight ended
+        time.sleep(2.5)
+        return self.results
+
+
+def critical(scenario):
+    """Mark a scenario that later scenarios depend on."""
+    scenario.critical = True
+    return scenario
+
+
+def init_ros():
+    if not rclpy.ok():
+        rclpy.init()
+
+
+def shutdown_ros():
+    if rclpy.ok():
+        rclpy.shutdown()
