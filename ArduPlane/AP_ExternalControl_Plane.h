@@ -22,6 +22,33 @@ public:
     */
     bool set_airspeed(const float airspeed) override WARN_IF_UNUSED;
 
+    /*
+        Trajectory setpoint.  Plane only supports a position target, which
+        becomes the guided loiter point (or hover point for a QuadPlane in
+        VTOL flight).
+    */
+    bool set_trajectory(const TrajectorySetpoint &sp) override WARN_IF_UNUSED;
+
+    /*
+        Loiter (or hover) at the current location, staying in guided mode.
+    */
+    bool hold() override WARN_IF_UNUSED;
+
+    /*
+        Land at the current position.  Only available on QuadPlanes.
+    */
+    bool land(ModeReason reason) override WARN_IF_UNUSED;
+
+    /*
+        Return to launch.
+    */
+    bool return_to_launch(bool smart, ModeReason reason) override WARN_IF_UNUSED;
+
+    /*
+        Return true if Plane is in guided mode.
+    */
+    bool in_external_control_mode() const override WARN_IF_UNUSED;
+
 };
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED
