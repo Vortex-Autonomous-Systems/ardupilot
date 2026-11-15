@@ -58,6 +58,33 @@
 #include <AP_Mission/AP_Mission.h>
 #include <AP_OpenDroneID/AP_OpenDroneID.h>
 #include <AP_OSD/AP_OSD.h>
+#include <AP_ExternalControl/AP_ExternalControl_config.h>
+
+// a guided target from the ground station takes control away from a companion computer
+#ifndef GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
+#define GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED (AP_EXTERNAL_CONTROL_ENABLED && !defined(HAL_BUILD_AP_PERIPH))
+#endif
+#if GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
+#include <AP_ExternalControl/AP_ExternalControl.h>
+
+// return true for the commands a ground station uses to direct a vehicle in guided mode
+static bool command_is_guided_target(const uint16_t command)
+{
+    switch (command) {
+    case MAV_CMD_DO_REPOSITION:
+    case MAV_CMD_NAV_TAKEOFF:
+    case MAV_CMD_NAV_VTOL_TAKEOFF:
+    case MAV_CMD_CONDITION_YAW:
+    case MAV_CMD_DO_PAUSE_CONTINUE:
+    case MAV_CMD_GUIDED_CHANGE_SPEED:
+    case MAV_CMD_GUIDED_CHANGE_ALTITUDE:
+    case MAV_CMD_GUIDED_CHANGE_HEADING:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
 #include <AP_RCTelemetry/AP_CRSF_Telem.h>
 #include <AP_RPM/AP_RPM.h>
 #include <AP_AIS/AP_AIS.h>
@@ -1918,6 +1945,45 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
         // e.g. enforce-sysid says we shouldn't look at this packet
         return;
     }
+#if GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
+    // the ground station outranks a companion computer: a guided mode
+    // target from the ground station takes control away from the companion
+    if (gcs().sysid_is_gcs(msg.sysid)) {
+        bool guided_target = false;
+        switch (msg.msgid) {
+        case MAVLINK_MSG_ID_SET_POSITION_TARGET_LOCAL_NED:
+        case MAVLINK_MSG_ID_SET_POSITION_TARGET_GLOBAL_INT:
+        case MAVLINK_MSG_ID_SET_ATTITUDE_TARGET:
+            guided_target = true;
+            break;
+        case MAVLINK_MSG_ID_COMMAND_INT:
+            guided_target = command_is_guided_target(mavlink_msg_command_int_get_command(&msg));
+            break;
+        case MAVLINK_MSG_ID_COMMAND_LONG:
+            guided_target = command_is_guided_target(mavlink_msg_command_long_get_command(&msg));
+            break;
+        case MAVLINK_MSG_ID_MISSION_ITEM: {
+            // "fly to" and "change altitude" requests in guided mode
+            const uint8_t current = mavlink_msg_mission_item_get_current(&msg);
+            guided_target = current == 2 || current == 3;
+            break;
+        }
+        case MAVLINK_MSG_ID_MISSION_ITEM_INT: {
+            const uint8_t current = mavlink_msg_mission_item_int_get_current(&msg);
+            guided_target = current == 2 || current == 3;
+            break;
+        }
+        default:
+            break;
+        }
+        if (guided_target) {
+            AP_ExternalControl *external_control = AP::externalcontrol();
+            if (external_control != nullptr) {
+                external_control->gcs_override();
+            }
+        }
+    }
+#endif // GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
     handle_message(msg);
 }
 
