@@ -57,6 +57,9 @@ enum class TopicIndex: uint8_t {
 #if AP_DDS_STATUS_PUB_ENABLED
     STATUS_PUB,
 #endif // AP_DDS_STATUS_PUB_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    CONTROL_STATUS_PUB,
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 #if AP_DDS_JOY_SUB_ENABLED
     JOY_SUB,
 #endif // AP_DDS_JOY_SUB_ENABLED
@@ -69,6 +72,11 @@ enum class TopicIndex: uint8_t {
 #if AP_DDS_GLOBAL_POS_CTRL_ENABLED
     GLOBAL_POSITION_SUB,
 #endif // AP_DDS_GLOBAL_POS_CTRL_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    COMPANION_HEARTBEAT_SUB,
+    TRAJECTORY_SUB,
+    ATTITUDE_SUB,
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 };
 
 static inline constexpr uint8_t to_underlying(const TopicIndex index)
@@ -331,6 +339,24 @@ constexpr struct AP_DDS_Client::Topic_table AP_DDS_Client::topics[] = {
         },
     },
 #endif // AP_DDS_STATUS_PUB_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    {
+        .topic_id = to_underlying(TopicIndex::CONTROL_STATUS_PUB),
+        .pub_id = to_underlying(TopicIndex::CONTROL_STATUS_PUB),
+        .sub_id = to_underlying(TopicIndex::CONTROL_STATUS_PUB),
+        .dw_id = uxrObjectId{.id=to_underlying(TopicIndex::CONTROL_STATUS_PUB), .type=UXR_DATAWRITER_ID},
+        .dr_id = uxrObjectId{.id=to_underlying(TopicIndex::CONTROL_STATUS_PUB), .type=UXR_DATAREADER_ID},
+        .topic_rw = Topic_rw::DataWriter,
+        .topic_name = "rt/ap/control_status",
+        .type_name = "ardupilot_msgs::msg::dds_::ControlStatus_",
+        .qos = {
+            .durability = UXR_DURABILITY_TRANSIENT_LOCAL,
+            .reliability = UXR_RELIABILITY_RELIABLE,
+            .history = UXR_HISTORY_KEEP_LAST,
+            .depth = 1,
+        },
+    },
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 #if AP_DDS_JOY_SUB_ENABLED
     {
         .topic_id = to_underlying(TopicIndex::JOY_SUB),
@@ -403,4 +429,58 @@ constexpr struct AP_DDS_Client::Topic_table AP_DDS_Client::topics[] = {
         },
     },
 #endif // AP_DDS_GLOBAL_POS_CTRL_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    {
+        .topic_id = to_underlying(TopicIndex::COMPANION_HEARTBEAT_SUB),
+        .pub_id = to_underlying(TopicIndex::COMPANION_HEARTBEAT_SUB),
+        .sub_id = to_underlying(TopicIndex::COMPANION_HEARTBEAT_SUB),
+        .dw_id = uxrObjectId{.id=to_underlying(TopicIndex::COMPANION_HEARTBEAT_SUB), .type=UXR_DATAWRITER_ID},
+        .dr_id = uxrObjectId{.id=to_underlying(TopicIndex::COMPANION_HEARTBEAT_SUB), .type=UXR_DATAREADER_ID},
+        .topic_rw = Topic_rw::DataReader,
+        .topic_name = "rt/ap/companion_heartbeat",
+        .type_name = "ardupilot_msgs::msg::dds_::CompanionHeartbeat_",
+        .qos = {
+            .durability = UXR_DURABILITY_VOLATILE,
+            .reliability = UXR_RELIABILITY_BEST_EFFORT,
+            .history = UXR_HISTORY_KEEP_LAST,
+            .depth = 5,
+        },
+    },
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    {
+        .topic_id = to_underlying(TopicIndex::TRAJECTORY_SUB),
+        .pub_id = to_underlying(TopicIndex::TRAJECTORY_SUB),
+        .sub_id = to_underlying(TopicIndex::TRAJECTORY_SUB),
+        .dw_id = uxrObjectId{.id=to_underlying(TopicIndex::TRAJECTORY_SUB), .type=UXR_DATAWRITER_ID},
+        .dr_id = uxrObjectId{.id=to_underlying(TopicIndex::TRAJECTORY_SUB), .type=UXR_DATAREADER_ID},
+        .topic_rw = Topic_rw::DataReader,
+        .topic_name = "rt/ap/cmd_traj",
+        .type_name = "ardupilot_msgs::msg::dds_::TrajectorySetpoint_",
+        .qos = {
+            .durability = UXR_DURABILITY_VOLATILE,
+            .reliability = UXR_RELIABILITY_BEST_EFFORT,
+            .history = UXR_HISTORY_KEEP_LAST,
+            .depth = 5,
+        },
+    },
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    {
+        .topic_id = to_underlying(TopicIndex::ATTITUDE_SUB),
+        .pub_id = to_underlying(TopicIndex::ATTITUDE_SUB),
+        .sub_id = to_underlying(TopicIndex::ATTITUDE_SUB),
+        .dw_id = uxrObjectId{.id=to_underlying(TopicIndex::ATTITUDE_SUB), .type=UXR_DATAWRITER_ID},
+        .dr_id = uxrObjectId{.id=to_underlying(TopicIndex::ATTITUDE_SUB), .type=UXR_DATAREADER_ID},
+        .topic_rw = Topic_rw::DataReader,
+        .topic_name = "rt/ap/cmd_attitude",
+        .type_name = "ardupilot_msgs::msg::dds_::AttitudeSetpoint_",
+        .qos = {
+            .durability = UXR_DURABILITY_VOLATILE,
+            .reliability = UXR_RELIABILITY_BEST_EFFORT,
+            .history = UXR_HISTORY_KEEP_LAST,
+            .depth = 5,
+        },
+    },
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 };

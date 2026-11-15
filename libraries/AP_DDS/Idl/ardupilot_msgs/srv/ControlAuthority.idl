@@ -1,0 +1,16 @@
+// generated from rosidl_adapter/resource/srv.idl.em
+// with input from ardupilot_msgs/srv/ControlAuthority.srv
+// generated code does not contain a copyright notice
+
+module ardupilot_msgs {
+  module srv {
+    struct ControlAuthority_Request {
+      boolean acquire;
+    };
+    struct ControlAuthority_Response {
+      boolean granted;
+      uint8 authority;
+      uint8 reason;
+    };
+  };
+};
