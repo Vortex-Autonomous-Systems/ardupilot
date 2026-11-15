@@ -1,3 +1,7 @@
 DDS_ENABLE 1
 SERIAL1_BAUD 115
 SERIAL1_PROTOCOL 45
+# The ardupilot_dds_tests examples predate the control authority handshake.
+# Bit 0 lets their first command take authority, see libraries/AP_DDS/COMPANION_CONTROL.md.
+# Leave DDS_OPTIONS at 0 on a real vehicle.
+DDS_OPTIONS 3
