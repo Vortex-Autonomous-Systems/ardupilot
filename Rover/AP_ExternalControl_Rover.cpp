@@ -35,6 +35,80 @@ bool AP_ExternalControl_Rover::set_global_position(const Location& loc)
     return rover.set_target_location(loc);
 }
 
+/*
+  Trajectory setpoint.  Only the horizontal components are used.
+*/
+bool AP_ExternalControl_Rover::set_trajectory(const TrajectorySetpoint &sp)
+{
+    if (sp.use_acceleration) {
+        return false;
+    }
+
+    if (sp.use_position) {
+        if (sp.use_velocity) {
+            return false;
+        }
+        // without an origin the offset would be taken from latitude and longitude zero
+        Location origin;
+        if (!AP::ahrs().get_origin(origin)) {
+            return false;
+        }
+        const Location loc = Location::from_ekf_offset_NED_m(sp.position_ned_m, Location::AltFrame::ABOVE_ORIGIN);
+        // set_target_location checks that rover is in guided mode
+        return rover.set_target_location(loc);
+    }
+
+    if (!sp.use_velocity || !ready_for_external_control()) {
+        return false;
+    }
+
+    if (sp.use_yaw_rate) {
+        // turn rate with the speed along the vehicle's forward axis
+        const Vector3f velocity_body = AP::ahrs().earth_to_body(sp.velocity_ned_ms);
+        rover.mode_guided.set_desired_turn_rate_and_speed(degrees(sp.yaw_rate_rads) * 100, velocity_body.x);
+        return true;
+    }
+
+    const float speed_ms = sp.velocity_ned_ms.xy().length();
+    if (sp.use_yaw) {
+        rover.mode_guided.set_desired_heading_and_speed(wrap_360_cd(degrees(sp.yaw_rad) * 100), speed_ms);
+        return true;
+    }
+
+    if (speed_ms < 0.05) {
+        // too slow to take a heading from the velocity, stop without turning
+        rover.mode_guided.set_desired_turn_rate_and_speed(0, 0);
+        return true;
+    }
+
+    // head along the velocity vector
+    const float heading_rad = atan2f(sp.velocity_ned_ms.y, sp.velocity_ned_ms.x);
+    rover.mode_guided.set_desired_heading_and_speed(wrap_360_cd(degrees(heading_rad) * 100), speed_ms);
+    return true;
+}
+
+bool AP_ExternalControl_Rover::hold()
+{
+    if (!rover.control_mode->in_guided_mode()) {
+        return false;
+    }
+    rover.mode_guided.start_stop();
+    return true;
+}
+
+bool AP_ExternalControl_Rover::return_to_launch(bool smart, ModeReason reason)
+{
+    if (smart && rover.set_mode(rover.mode_smartrtl, reason)) {
+        return true;
+    }
+    return rover.set_mode(rover.mode_rtl, reason);
+}
+
+bool AP_ExternalControl_Rover::in_external_control_mode() const
+{
+    return rover.control_mode->in_guided_mode();
+}
+
 bool AP_ExternalControl_Rover::ready_for_external_control()
 {
     return rover.control_mode->in_guided_mode() && rover.arming.is_armed();
