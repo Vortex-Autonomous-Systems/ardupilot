@@ -38,4 +38,81 @@ bool AP_ExternalControl_Plane::set_airspeed(const float airspeed)
 #endif
 }
 
+/*
+  Trajectory setpoint.  Only a position target is supported.
+*/
+bool AP_ExternalControl_Plane::set_trajectory(const TrajectorySetpoint &sp)
+{
+    if (!sp.use_position || sp.use_velocity || sp.use_acceleration) {
+        return false;
+    }
+    // without an origin the offset would be taken from latitude and longitude zero
+    Location origin;
+    if (!AP::ahrs().get_origin(origin)) {
+        return false;
+    }
+    const Location loc = Location::from_ekf_offset_NED_m(sp.position_ned_m, Location::AltFrame::ABOVE_ORIGIN);
+
+    // set_target_location checks that plane is in guided mode
+    return plane.set_target_location(loc);
+}
+
+/*
+  Loiter (or hover) at the current location, staying in guided mode.
+*/
+bool AP_ExternalControl_Plane::hold()
+{
+    if (plane.control_mode != &plane.mode_guided) {
+        return false;
+    }
+#if HAL_QUADPLANE_ENABLED
+    // A QuadPlane that is hovering has to stay hovering.  A guided target
+    // on its own flies it as a fixed wing unless Q_GUIDED_MODE is set, and
+    // a transition to forward flight is no way to stop.
+    const bool hovering = plane.quadplane.available() && plane.quadplane.in_vtol_mode();
+#endif
+    if (!plane.set_target_location(plane.current_loc)) {
+        return false;
+    }
+#if HAL_QUADPLANE_ENABLED
+    if (hovering) {
+        plane.auto_state.vtol_loiter = true;
+        plane.quadplane.guided_start();
+    }
+#endif
+    return true;
+}
+
+/*
+  Land at the current position.  A fixed wing landing needs a planned
+  approach so this is only available on QuadPlanes.
+*/
+bool AP_ExternalControl_Plane::land(ModeReason reason)
+{
+#if HAL_QUADPLANE_ENABLED
+    if (plane.quadplane.available()) {
+        return plane.set_mode(plane.mode_qland, reason);
+    }
+#endif
+    return false;
+}
+
+/*
+  Return to launch.  A QuadPlane in VTOL flight returns as a VTOL.
+*/
+bool AP_ExternalControl_Plane::return_to_launch(bool smart, ModeReason reason)
+{
+#if HAL_QUADPLANE_ENABLED
+    if (plane.quadplane.available() && plane.quadplane.in_vtol_mode()) {
+        return plane.set_mode(plane.mode_qrtl, reason);
+    }
+#endif
+    return plane.set_mode(plane.mode_rtl, reason);
+}
+
+bool AP_ExternalControl_Plane::in_external_control_mode() const
+{
+    return plane.control_mode == &plane.mode_guided;
+}
+
 #endif // AP_EXTERNAL_CONTROL_ENABLED
