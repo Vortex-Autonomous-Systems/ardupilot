@@ -32,6 +32,12 @@
 #if AP_DDS_JOY_SUB_ENABLED
 #include "sensor_msgs/msg/Joy.h"
 #endif // AP_DDS_JOY_SUB_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+#include "ardupilot_msgs/msg/AttitudeSetpoint.h"
+#include "ardupilot_msgs/msg/CompanionHeartbeat.h"
+#include "ardupilot_msgs/msg/ControlStatus.h"
+#include "ardupilot_msgs/msg/TrajectorySetpoint.h"
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 #if AP_DDS_LOCAL_POSE_PUB_ENABLED
 #include "geometry_msgs/msg/PoseStamped.h"
 #endif // AP_DDS_LOCAL_POSE_PUB_ENABLED
@@ -221,6 +227,24 @@ private:
     void write_status_topic();
 #endif // AP_DDS_STATUS_PUB_ENABLED
 
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    ardupilot_msgs_msg_ControlStatus control_status_topic;
+    // fill the control status, returns true if it should be published now
+    bool update_topic(ardupilot_msgs_msg_ControlStatus& msg);
+    // The last ms timestamp AP_DDS wrote a control status message
+    uint64_t last_control_status_time_ms;
+    // The last ms timestamp AP_DDS looked at the control status for a change
+    uint64_t last_control_status_check_time_ms;
+    // authority change counter at the time of the last published control status
+    uint16_t last_control_status_change_count;
+    bool control_status_published;
+    //! @brief Serialize the control status and publish to the IO stream(s)
+    void write_control_status_topic();
+
+    // return true if the companion is never allowed to change this parameter
+    static bool parameter_is_protected(const char *name);
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+
 #if AP_DDS_STATIC_TF_PUB_ENABLED
     // outgoing transforms
     tf2_msgs_msg_TFMessage tx_static_transforms_topic;
@@ -245,6 +269,14 @@ private:
     // incoming transforms
     static tf2_msgs_msg_TFMessage rx_dynamic_transforms_topic;
 #endif // AP_DDS_DYNAMIC_TF_SUB_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    // incoming companion heartbeat
+    static ardupilot_msgs_msg_CompanionHeartbeat rx_companion_heartbeat_topic;
+    // incoming trajectory setpoint
+    static ardupilot_msgs_msg_TrajectorySetpoint rx_trajectory_topic;
+    // incoming attitude setpoint
+    static ardupilot_msgs_msg_AttitudeSetpoint rx_attitude_topic;
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
     HAL_Semaphore csem;
 
 #if AP_DDS_PARAMETER_SERVER_ENABLED
@@ -266,6 +298,23 @@ private:
     // service replier callback function
     static void on_request_trampoline(uxrSession* session, uxrObjectId object_id, uint16_t request_id, SampleIdentity* sample_id, ucdrBuffer* ub, uint16_t length, void* args);
     void on_request(uxrSession* session, uxrObjectId object_id, uint16_t request_id, SampleIdentity* sample_id, ucdrBuffer* ub, uint16_t length);
+
+    // Telemetry and service replies share one output stream.  A reply that
+    // finds the stream full of telemetry waiting to be acknowledged is kept
+    // here and sent as soon as there is room, instead of being lost.
+    struct PendingReply {
+        bool waiting;
+        uxrObjectId replier_id;
+        SampleIdentity sample_id;
+        uint16_t length;
+        uint32_t queued_ms;
+        uint8_t data[64];
+    };
+    PendingReply pending_replies[4];
+    //! @brief Send a service reply, keeping it for later if the output stream is full
+    void send_reply(uxrSession* uxr_session, uxrObjectId replier_id, SampleIdentity* sample_id, uint8_t* buffer, size_t length);
+    //! @brief Send the service replies that were waiting for room in the output stream
+    void send_pending_replies();
 
     // delivery control parameters
     uxrDeliveryControl delivery_control {
@@ -332,6 +381,13 @@ public:
     //! @brief Update the internally stored DDS messages with latest data
     void update();
 
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    //! @brief Pass the watchdog parameters to external control, so that
+    //! changes take effect without a reboot.  Called from the main thread,
+    //! which keeps it working when the DDS link is down.
+    void update_control_config();
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+
     //! @brief GCS message prefix
     static constexpr const char* msg_prefix = "DDS:";
 
@@ -346,6 +402,30 @@ public:
 
     //! @brief Maximum number of attempts to ping the XRCE agent before exiting
     AP_Int8 ping_max_retry;
+
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    //! @brief Option bits
+    enum class Option : uint32_t {
+        IMPLICIT_AUTHORITY = (1U << 0),
+        ALLOW_PARAMETER_SET = (1U << 1),
+    };
+    AP_Int32 options;
+
+    //! @brief Time without a streaming setpoint before the vehicle holds
+    AP_Int16 setpoint_timeout_ms;
+
+    //! @brief Time without a companion heartbeat before the loss action is taken
+    AP_Int16 heartbeat_timeout_ms;
+
+    //! @brief Action taken when the companion heartbeat is lost
+    AP_Int8 loss_action;
+
+    //! @brief RC channel which locks the companion out when high
+    AP_Int8 rc_cutoff_channel;
+
+    //! @brief Bitmask of output channels the companion may drive
+    AP_Int32 servo_mask;
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
     //! @brief Enum used to mark a topic as a data reader or writer
     enum class Topic_rw : uint8_t {

@@ -2,6 +2,7 @@
 
 #include "AP_DDS_config.h"
 #if AP_DDS_ENABLED
+#include <ctype.h>
 #include <uxr/client/util/ping.h>
 
 #if AP_DDS_NEEDS_GPS
@@ -37,6 +38,11 @@
 #if AP_DDS_RC_PUB_ENABLED
 #include "AP_RSSI/AP_RSSI.h"
 #endif // AP_DDS_RC_PUB_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+#include "ardupilot_msgs/srv/ControlAuthority.h"
+#include "ardupilot_msgs/srv/VehicleCommand.h"
+#include <AP_ExternalControl/AP_ExternalControl.h>
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_EXTERNAL_CONTROL_ENABLED
 #include "AP_DDS_ExternalControl.h"
@@ -89,6 +95,11 @@ static constexpr uint16_t DELAY_PING_MS = 500;
 #if AP_DDS_STATUS_PUB_ENABLED
 static constexpr uint16_t DELAY_STATUS_TOPIC_MS = AP_DDS_DELAY_STATUS_TOPIC_MS;
 #endif // AP_DDS_STATUS_PUB_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+static constexpr uint16_t DELAY_CONTROL_STATUS_TOPIC_MS = AP_DDS_DELAY_CONTROL_STATUS_TOPIC_MS;
+// how often the control status is looked at for a change that has to be published at once
+static constexpr uint16_t DELAY_CONTROL_STATUS_CHECK_MS = 20;
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 // Define the subscriber data members, which are static class scope.
 // If these are created on the stack in the subscriber,
@@ -105,6 +116,11 @@ geometry_msgs_msg_TwistStamped AP_DDS_Client::rx_velocity_control_topic {};
 #if AP_DDS_GLOBAL_POS_CTRL_ENABLED
 ardupilot_msgs_msg_GlobalPosition AP_DDS_Client::rx_global_position_control_topic {};
 #endif // AP_DDS_GLOBAL_POS_CTRL_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+ardupilot_msgs_msg_CompanionHeartbeat AP_DDS_Client::rx_companion_heartbeat_topic {};
+ardupilot_msgs_msg_TrajectorySetpoint AP_DDS_Client::rx_trajectory_topic {};
+ardupilot_msgs_msg_AttitudeSetpoint AP_DDS_Client::rx_attitude_topic {};
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 // Define the parameter server data members, which are static class scope.
 // If these are created on the stack, then the AP_DDS_Client::on_request
@@ -168,6 +184,57 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
     // @Increment: 1
     // @User: Standard
     AP_GROUPINFO("_MAX_RETRY", 6, AP_DDS_Client, ping_max_retry, 10),
+
+    // index 7 is used by _USE_NS in later releases
+
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    // @Param: _OPTIONS
+    // @DisplayName: DDS options
+    // @Description: Options for the DDS companion interface. With Implicit authority set, a command from the companion takes control authority without the control_authority service being called, and the companion heartbeat is only enforced once one has been received. With Allow parameter changes set, a companion holding authority may change parameters, apart from those which limit the companion or belong to the pilot's controls, the failsafes, the fence, arming and the links.
+    // @Bitmask: 0:Implicit authority,1:Allow parameter changes
+    // @User: Advanced
+    AP_GROUPINFO("_OPTIONS", 10, AP_DDS_Client, options, 0),
+
+    // @Param: _SP_TIMEOUT
+    // @DisplayName: DDS setpoint timeout
+    // @Description: If the companion is streaming a velocity, acceleration, attitude or rate setpoint and stops for longer than this, the vehicle stops and holds position. The companion keeps control authority and resumes by sending setpoints again. Set to 0 to disable.
+    // @Units: ms
+    // @Range: 0 10000
+    // @Increment: 50
+    // @User: Standard
+    AP_GROUPINFO("_SP_TIMEOUT", 11, AP_DDS_Client, setpoint_timeout_ms, 500),
+
+    // @Param: _HB_TIMEOUT
+    // @DisplayName: DDS companion heartbeat timeout
+    // @Description: If the companion holds control authority and its heartbeat stops for longer than this, authority is taken away and the action selected by DDS_LOSS_ACT is carried out. Set to 0 to disable.
+    // @Units: ms
+    // @Range: 0 30000
+    // @Increment: 100
+    // @User: Standard
+    AP_GROUPINFO("_HB_TIMEOUT", 12, AP_DDS_Client, heartbeat_timeout_ms, 5000),
+
+    // @Param: _LOSS_ACT
+    // @DisplayName: DDS companion loss action
+    // @Description: Action taken when the companion heartbeat is lost while the companion is controlling an armed vehicle in guided mode. Hold stops the vehicle and waits for the pilot. RTL falls back to Land and then Hold if it cannot be started.
+    // @Values: 0:Hold,1:RTL,2:Land
+    // @User: Standard
+    AP_GROUPINFO("_LOSS_ACT", 13, AP_DDS_Client, loss_action, 0),
+
+    // @Param: _RC_CUT_CH
+    // @DisplayName: DDS companion RC cut-off channel
+    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (above 1700) control authority is taken away from the companion and all of its commands are refused. Set to 0 to disable.
+    // @Range: 0 16
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO("_RC_CUT_CH", 14, AP_DDS_Client, rc_cutoff_channel, 0),
+
+    // @Param: _SERVO_MASK
+    // @DisplayName: DDS companion servo mask
+    // @Description: Bitmask of servo output channels the companion may drive with the set servo command. Channels assigned to a flight control function are always refused.
+    // @Bitmask: 0:Channel1,1:Channel2,2:Channel3,3:Channel4,4:Channel5,5:Channel6,6:Channel7,7:Channel8,8:Channel9,9:Channel10,10:Channel11,11:Channel12,12:Channel13,13:Channel14,14:Channel15,15:Channel16
+    // @User: Standard
+    AP_GROUPINFO("_SERVO_MASK", 15, AP_DDS_Client, servo_mask, 0),
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
     AP_GROUPEND
 };
@@ -713,7 +780,12 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_Status& msg)
     msg.armed = hal.util->get_soft_armed();
     msg.mode = vehicle->get_mode();
     msg.flying = vehicle->get_likely_flying();
-    msg.external_control = true; // Always true for now. To be filled after PR#28429.
+#if AP_EXTERNAL_CONTROL_ENABLED
+    const auto *external_control = AP::externalcontrol();
+    msg.external_control = external_control != nullptr && external_control->has_authority();
+#else
+    msg.external_control = false;
+#endif // AP_EXTERNAL_CONTROL_ENABLED
     uint8_t fs_iter = 0;
     msg.failsafe_size = 0;
     if (rc().in_rc_failsafe()) {
@@ -811,10 +883,39 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
             break;
         }
 
+        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+
+#if AP_EXTERNAL_CONTROL_ENABLED
+        // RC overrides replace the pilot's sticks so they need control
+        // authority.  They are a stream, not a deliberate request.
+        if (!AP_DDS_External_Control::command_allowed(false)) {
+            break;
+        }
+#endif // AP_EXTERNAL_CONTROL_ENABLED
+
         if (rx_joy_topic.axes_size >= 4) {
             const uint32_t t_now = AP_HAL::millis();
 
+#if AP_EXTERNAL_CONTROL_ENABLED
+            // the overrides are removed again when authority is lost
+            AP::externalcontrol()->note_rc_override();
+#endif // AP_EXTERNAL_CONTROL_ENABLED
+
             for (uint8_t i = 0; i < MIN(8U, rx_joy_topic.axes_size); i++) {
+                // never override the channels the pilot uses to take control
+                // back: the flight mode switch, the cut-off switch and any
+                // channel with a switch function assigned to it
+                if (i + 1 == rc().flight_mode_channel_number()) {
+                    continue;
+                }
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+                if (i + 1 == rc_cutoff_channel) {
+                    continue;
+                }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+                if (rc().channel(i)->option.get() != 0) {
+                    continue;
+                }
                 // Ignore channel override if NaN.
                 if (std::isnan(rx_joy_topic.axes[i])) {
                     // Setting the RC override to 0U releases the channel back to the RC.
@@ -880,6 +981,34 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
         break;
     }
 #endif // AP_DDS_GLOBAL_POS_CTRL_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    case topics[to_underlying(TopicIndex::COMPANION_HEARTBEAT_SUB)].dr_id.id: {
+        const bool success = ardupilot_msgs_msg_CompanionHeartbeat_deserialize_topic(ub, &rx_companion_heartbeat_topic);
+        if (success == false) {
+            break;
+        }
+        AP_DDS_External_Control::handle_heartbeat();
+        break;
+    }
+    case topics[to_underlying(TopicIndex::TRAJECTORY_SUB)].dr_id.id: {
+        const bool success = ardupilot_msgs_msg_TrajectorySetpoint_deserialize_topic(ub, &rx_trajectory_topic);
+        if (success == false) {
+            break;
+        }
+        // refusals are counted and reported in the control status topic
+        UNUSED_RESULT(AP_DDS_External_Control::handle_trajectory(rx_trajectory_topic));
+        break;
+    }
+    case topics[to_underlying(TopicIndex::ATTITUDE_SUB)].dr_id.id: {
+        const bool success = ardupilot_msgs_msg_AttitudeSetpoint_deserialize_topic(ub, &rx_attitude_topic);
+        if (success == false) {
+            break;
+        }
+        // refusals are counted and reported in the control status topic
+        UNUSED_RESULT(AP_DDS_External_Control::handle_attitude(rx_attitude_topic));
+        break;
+    }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
     }
 
 }
@@ -891,6 +1020,50 @@ void AP_DDS_Client::on_request_trampoline(uxrSession* uxr_session, uxrObjectId o
 {
     AP_DDS_Client *dds = (AP_DDS_Client *)args;
     dds->on_request(uxr_session, object_id, request_id, sample_id, ub, length);
+}
+
+// how long a service reply is kept while the output stream has no room for it
+static constexpr uint32_t REPLY_RETRY_TIMEOUT_MS = 2000;
+
+void AP_DDS_Client::send_reply(uxrSession* uxr_session, uxrObjectId replier_id, SampleIdentity* sample_id, uint8_t* buffer, size_t length)
+{
+    if (uxr_buffer_reply(uxr_session, reliable_out, replier_id, sample_id, buffer, length) != UXR_INVALID_REQUEST_ID) {
+        return;
+    }
+
+    // no room in the output stream: keep the reply and send it from update()
+    if (length <= sizeof(pending_replies[0].data)) {
+        for (auto &pending : pending_replies) {
+            if (pending.waiting) {
+                continue;
+            }
+            pending.waiting = true;
+            pending.replier_id = replier_id;
+            pending.sample_id = *sample_id;
+            pending.length = length;
+            pending.queued_ms = AP_HAL::millis();
+            memcpy(pending.data, buffer, length);
+            GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "%s service reply delayed", msg_prefix);
+            return;
+        }
+    }
+    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s service reply dropped", msg_prefix);
+}
+
+void AP_DDS_Client::send_pending_replies()
+{
+    const uint32_t now_ms = AP_HAL::millis();
+    for (auto &pending : pending_replies) {
+        if (!pending.waiting) {
+            continue;
+        }
+        if (uxr_buffer_reply(&session, reliable_out, pending.replier_id, &pending.sample_id, pending.data, pending.length) != UXR_INVALID_REQUEST_ID) {
+            pending.waiting = false;
+        } else if (now_ms - pending.queued_ms > REPLY_RETRY_TIMEOUT_MS) {
+            pending.waiting = false;
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s service reply dropped", msg_prefix);
+        }
+    }
 }
 
 void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, uint16_t request_id, SampleIdentity* sample_id, ucdrBuffer* ub, uint16_t length)
@@ -930,7 +1103,7 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        uxr_buffer_reply(uxr_session, reliable_out, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
+        send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Arming/Disarming : %s", msg_prefix, arm_motors_response.result ? "SUCCESS" : "FAIL");
         break;
     }
@@ -943,7 +1116,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         if (deserialize_success == false) {
             break;
         }
+#if AP_EXTERNAL_CONTROL_ENABLED
+        mode_switch_response.status = AP_DDS_External_Control::set_mode(mode_switch_request.mode);
+#else
         mode_switch_response.status = AP::vehicle()->set_mode(mode_switch_request.mode, ModeReason::DDS_COMMAND);
+#endif // AP_EXTERNAL_CONTROL_ENABLED
         mode_switch_response.curr_mode = AP::vehicle()->get_mode();
 
         const uxrObjectId replier_id = {
@@ -960,7 +1137,7 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        uxr_buffer_reply(uxr_session, reliable_out, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
+        send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Mode Switch : %s", msg_prefix, mode_switch_response.status ? "SUCCESS" : "FAIL");
         break;
     }
@@ -973,7 +1150,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         if (deserialize_success == false) {
             break;
         }
+#if AP_EXTERNAL_CONTROL_ENABLED
+        takeoff_response.status = AP_DDS_External_Control::start_takeoff(takeoff_request.alt);
+#else
         takeoff_response.status = AP::vehicle()->start_takeoff(takeoff_request.alt);
+#endif // AP_EXTERNAL_CONTROL_ENABLED
 
         const uxrObjectId replier_id = {
             .id = services[to_underlying(ServiceIndex::TAKEOFF)].rep_id,
@@ -989,7 +1170,7 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        uxr_buffer_reply(uxr_session, reliable_out, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
+        send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Takeoff : %s", msg_prefix, takeoff_response.status ? "SUCCESS" : "FAIL");
         break;
     }
@@ -1019,10 +1200,66 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        uxr_buffer_reply(uxr_session, reliable_out, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
+        send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
         break;
     }
 #endif //AP_DDS_ARM_CHECK_SERVER_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    case services[to_underlying(ServiceIndex::CONTROL_AUTHORITY)].rep_id: {
+        ardupilot_msgs_srv_ControlAuthority_Request authority_request;
+        ardupilot_msgs_srv_ControlAuthority_Response authority_response;
+        const bool deserialize_success = ardupilot_msgs_srv_ControlAuthority_Request_deserialize_topic(ub, &authority_request);
+        if (deserialize_success == false) {
+            break;
+        }
+        AP_DDS_External_Control::handle_control_authority(authority_request, authority_response);
+
+        const uxrObjectId replier_id = {
+            .id = services[to_underlying(ServiceIndex::CONTROL_AUTHORITY)].rep_id,
+            .type = UXR_REPLIER_ID
+        };
+
+        uint8_t reply_buffer[8] {};
+        ucdrBuffer reply_ub;
+
+        ucdr_init_buffer(&reply_ub, reply_buffer, sizeof(reply_buffer));
+        const bool serialize_success = ardupilot_msgs_srv_ControlAuthority_Response_serialize_topic(&reply_ub, &authority_response);
+        if (serialize_success == false) {
+            break;
+        }
+
+        send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Control authority %s : %s", msg_prefix, authority_request.acquire ? "request" : "release", authority_response.granted ? "HELD" : "NOT HELD");
+        break;
+    }
+    case services[to_underlying(ServiceIndex::VEHICLE_COMMAND)].rep_id: {
+        ardupilot_msgs_srv_VehicleCommand_Request command_request;
+        ardupilot_msgs_srv_VehicleCommand_Response command_response;
+        const bool deserialize_success = ardupilot_msgs_srv_VehicleCommand_Request_deserialize_topic(ub, &command_request);
+        if (deserialize_success == false) {
+            break;
+        }
+        AP_DDS_External_Control::handle_vehicle_command(command_request, command_response, uint32_t(servo_mask.get()));
+
+        const uxrObjectId replier_id = {
+            .id = services[to_underlying(ServiceIndex::VEHICLE_COMMAND)].rep_id,
+            .type = UXR_REPLIER_ID
+        };
+
+        uint8_t reply_buffer[8] {};
+        ucdrBuffer reply_ub;
+
+        ucdr_init_buffer(&reply_ub, reply_buffer, sizeof(reply_buffer));
+        const bool serialize_success = ardupilot_msgs_srv_VehicleCommand_Response_serialize_topic(&reply_ub, &command_response);
+        if (serialize_success == false) {
+            break;
+        }
+
+        send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Command %u : %s (%u)", msg_prefix, unsigned(command_request.command), command_response.accepted ? "ACCEPTED" : "REFUSED", unsigned(command_response.result));
+        break;
+    }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 #if AP_DDS_PARAMETER_SERVER_ENABLED
     case services[to_underlying(ServiceIndex::SET_PARAMETERS)].rep_id: {
         const bool deserialize_success = rcl_interfaces_srv_SetParameters_Request_deserialize_topic(ub, &set_parameter_request);
@@ -1035,10 +1272,30 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
+        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+        // The operator decides whether the companion may change parameters
+        // at all.  Changing them changes how the vehicle flies, so it also
+        // needs control authority.
+        const bool set_enabled = (uint32_t(options.get()) & uint32_t(Option::ALLOW_PARAMETER_SET)) != 0;
+        const bool set_allowed = set_enabled && AP_DDS_External_Control::command_allowed();
+        const char *refusal = set_enabled ? "No control authority" : "Not enabled, see DDS_OPTIONS";
+#else
+        const bool set_allowed = true;
+        const char *refusal = "";
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+
         // Set parameters and responses for each one requested
         set_parameter_response.results_size = set_parameter_request.parameters_size;
         for (size_t i = 0; i < set_parameter_request.parameters_size; i++) {
             param = set_parameter_request.parameters[i];
+
+            if (!set_allowed) {
+                set_parameter_response.results[i].successful = false;
+                strncpy(set_parameter_response.results[i].reason, refusal, sizeof(set_parameter_response.results[i].reason));
+                continue;
+            }
 
             enum ap_var_type var_type;
 
@@ -1071,6 +1328,17 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
                 break;
             }
             }
+
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+            // Some parameters decide what the companion is allowed to do
+            // and how the pilot takes the vehicle back, so the companion
+            // may not change them itself.
+            if (parameter_is_protected(param_key)) {
+                set_parameter_response.results[i].successful = false;
+                strncpy(set_parameter_response.results[i].reason, "Parameter is protected", sizeof(set_parameter_response.results[i].reason));
+                continue;
+            }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
             // find existing param to get the old value
             uint16_t parameter_flags = 0;
@@ -1123,7 +1391,7 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        uxr_buffer_reply(uxr_session, reliable_out, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
+        send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
         bool successful_params = true;
         for (size_t i = 0; i < set_parameter_response.results_size; i++) {
             // Check that all the parameters were set successfully
@@ -1209,7 +1477,7 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        uxr_buffer_reply(uxr_session, reliable_out, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
+        send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
 
         GCS_SEND_TEXT(successful_read ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Get Parameters Request : %s", msg_prefix, successful_read ? "SUCCESSFUL" : "ONE OR MORE PARAM NOT FOUND");
         break;
@@ -1224,6 +1492,9 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 void AP_DDS_Client::main_loop(void)
 {
     GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s initializing...", msg_prefix);
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    update_control_config();
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
     if (!init_transport()) {
         return;
     }
@@ -1262,8 +1533,13 @@ void AP_DDS_Client::main_loop(void)
 
         // create session
         if (!init_session() || !create()) {
-            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Creation Requests failed", msg_prefix);
-            return;
+            // A timeout while creating the entities must not end DDS for
+            // the rest of the flight.  Drop the half open session and
+            // start the connection sequence again.
+            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Creation Requests failed, retrying", msg_prefix);
+            uxr_delete_session(&session);
+            hal.scheduler->delay(1000);
+            continue;
         }
         connected = true;
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Initialization passed", msg_prefix);
@@ -1350,6 +1626,11 @@ bool AP_DDS_Client::init_session()
     // init session
     uxr_init_session(&session, comm, key);
 
+    // replies kept from an earlier session have nobody left to go to
+    for (auto &pending : pending_replies) {
+        pending.waiting = false;
+    }
+
     // Register topic callbacks
     uxr_set_topic_callback(&session, AP_DDS_Client::on_topic_trampoline, this);
 
@@ -1361,9 +1642,14 @@ bool AP_DDS_Client::init_session()
         hal.scheduler->delay(1000);
     }
 
-    // setup reliable stream buffers
-    input_reliable_stream = NEW_NOTHROW uint8_t[DDS_BUFFER_SIZE];
-    output_reliable_stream = NEW_NOTHROW uint8_t[DDS_BUFFER_SIZE];
+    // setup reliable stream buffers.  init_session() runs again on every
+    // reconnection so the buffers are allocated once and then reused.
+    if (input_reliable_stream == nullptr) {
+        input_reliable_stream = NEW_NOTHROW uint8_t[DDS_BUFFER_SIZE];
+    }
+    if (output_reliable_stream == nullptr) {
+        output_reliable_stream = NEW_NOTHROW uint8_t[DDS_BUFFER_SIZE];
+    }
     if (input_reliable_stream == nullptr || output_reliable_stream == nullptr) {
         GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Allocation failed", msg_prefix);
         return false;
@@ -1769,10 +2055,142 @@ void AP_DDS_Client::write_status_topic()
 }
 #endif // AP_DDS_STATUS_PUB_ENABLED
 
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_ControlStatus& msg)
+{
+    const auto *external_control = AP::externalcontrol();
+    if (external_control == nullptr) {
+        return false;
+    }
+
+    AP_ExternalControl::Status status;
+    external_control->get_status(status);
+
+    update_topic(msg.header.stamp);
+    msg.authority = uint8_t(status.state);
+    msg.reason = uint8_t(status.reason);
+    msg.setpoint_type = uint8_t(status.setpoint_type);
+    msg.last_result = uint8_t(status.last_result);
+    msg.rc_cutoff = status.rc_cutoff;
+    msg.heartbeat_seen = status.heartbeat_seen;
+    msg.setpoint_age_ms = status.setpoint_age_ms;
+    msg.heartbeat_age_ms = status.heartbeat_age_ms;
+    msg.accepted_count = status.accepted_count;
+    msg.rejected_count = status.rejected_count;
+    msg.change_count = status.change_count;
+    msg.setpoint_timeout_ms = uint16_t(MAX(setpoint_timeout_ms.get(), 0));
+    msg.heartbeat_timeout_ms = uint16_t(MAX(heartbeat_timeout_ms.get(), 0));
+    msg.loss_action = uint8_t(loss_action.get());
+
+    // publish straight away when the authority state changes
+    const auto cur_time_ms = AP_HAL::millis64();
+    const bool changed = !control_status_published || status.change_count != last_control_status_change_count;
+    if (!changed && cur_time_ms - last_control_status_time_ms < DELAY_CONTROL_STATUS_TOPIC_MS) {
+        return false;
+    }
+    last_control_status_time_ms = cur_time_ms;
+    last_control_status_change_count = status.change_count;
+    control_status_published = true;
+    return true;
+}
+
+void AP_DDS_Client::write_control_status_topic()
+{
+    WITH_SEMAPHORE(csem);
+    if (connected) {
+        ucdrBuffer ub {};
+        const uint32_t topic_size = ardupilot_msgs_msg_ControlStatus_size_of_topic(&control_status_topic, 0);
+        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::CONTROL_STATUS_PUB)].dw_id, &ub, topic_size);
+        const bool success = ardupilot_msgs_msg_ControlStatus_serialize_topic(&ub, &control_status_topic);
+        if (!success) {
+            // the output stream is full, the status is sent again on the next cycle
+            control_status_published = false;
+        }
+    }
+}
+
+/*
+  return true if the companion is never allowed to change this parameter.
+  Protected are the parameters that limit the companion (DDS_), the pilot's
+  controls (RC, flight mode switch), the failsafes, the fence, arming and
+  the links the pilot and the ground station depend on.  Parameter names
+  are not case sensitive, so neither is this.
+ */
+bool AP_DDS_Client::parameter_is_protected(const char *name)
+{
+    static const char *const prefixes[] {
+        "DDS_", "RC", "FLTMODE", "MODE_CH", "FS_", "FENCE_", "ARMING_", "BRD_SAFE", "SERIAL", "NET_", "MAV",
+    };
+    for (const char *prefix : prefixes) {
+        if (strncasecmp(name, prefix, strlen(prefix)) == 0) {
+            return true;
+        }
+    }
+    // failsafe settings of other subsystems, such as BATT_FS_LOW_ACT and THR_FAILSAFE
+    static const char *const fragments[] { "_FS_", "FAILSAFE" };
+    char upper[AP_MAX_NAME_SIZE + 1] {};
+    for (uint8_t i = 0; i < AP_MAX_NAME_SIZE && name[i] != 0; i++) {
+        upper[i] = toupper(name[i]);
+    }
+    for (const char *fragment : fragments) {
+        if (strstr(upper, fragment) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+  pass the watchdog parameters to external control so that parameter
+  changes take effect without a reboot
+ */
+void AP_DDS_Client::update_control_config()
+{
+    auto *external_control = AP::externalcontrol();
+    if (external_control == nullptr) {
+        return;
+    }
+
+    AP_ExternalControl::LossAction action;
+    switch (loss_action.get()) {
+    case 1:
+        action = AP_ExternalControl::LossAction::RTL;
+        break;
+    case 2:
+        action = AP_ExternalControl::LossAction::LAND;
+        break;
+    default:
+        action = AP_ExternalControl::LossAction::HOLD;
+        break;
+    }
+
+    const AP_ExternalControl::Config config {
+        .setpoint_timeout_ms = uint16_t(constrain_int16(setpoint_timeout_ms.get(), 0, 10000)),
+        .heartbeat_timeout_ms = uint16_t(constrain_int16(heartbeat_timeout_ms.get(), 0, 30000)),
+        .loss_action = action,
+        .implicit_authority = (uint32_t(options.get()) & uint32_t(Option::IMPLICIT_AUTHORITY)) != 0,
+        .rc_cutoff_channel = uint8_t(constrain_int16(rc_cutoff_channel.get(), 0, 16)),
+    };
+    external_control->set_config(config);
+}
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+
 void AP_DDS_Client::update()
 {
     WITH_SEMAPHORE(csem);
     const auto cur_time_ms = AP_HAL::millis64();
+
+    // replies that were waiting for room go out before this cycle's telemetry can fill the stream again
+    send_pending_replies();
+
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    if (cur_time_ms - last_control_status_check_time_ms >= DELAY_CONTROL_STATUS_CHECK_MS) {
+        last_control_status_check_time_ms = cur_time_ms;
+        if (update_topic(control_status_topic)) {
+            write_control_status_topic();
+        }
+    }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_DDS_TIME_PUB_ENABLED
     if (cur_time_ms - last_time_time_ms > DELAY_TIME_TOPIC_MS) {

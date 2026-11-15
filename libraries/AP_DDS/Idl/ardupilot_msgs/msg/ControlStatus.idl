@@ -1,0 +1,59 @@
+// generated from rosidl_adapter/resource/msg.idl.em
+// with input from ardupilot_msgs/msg/ControlStatus.msg
+// generated code does not contain a copyright notice
+
+#include "std_msgs/msg/Header.idl"
+
+module ardupilot_msgs {
+  module msg {
+    module ControlStatus_Constants {
+      const uint8 AUTHORITY_RELEASED = 0;
+      const uint8 AUTHORITY_ACTIVE = 1;
+      const uint8 AUTHORITY_HOLD = 2;
+      const uint8 REASON_NONE = 0;
+      const uint8 REASON_GRANTED = 1;
+      const uint8 REASON_RELEASED_BY_COMPANION = 2;
+      const uint8 REASON_PILOT_MODE_CHANGE = 3;
+      const uint8 REASON_GCS_MODE_CHANGE = 4;
+      const uint8 REASON_FAILSAFE_MODE_CHANGE = 5;
+      const uint8 REASON_RC_CUTOFF = 6;
+      const uint8 REASON_GCS_OVERRIDE = 7;
+      const uint8 REASON_SETPOINT_TIMEOUT = 8;
+      const uint8 REASON_SETPOINT_RESUMED = 9;
+      const uint8 REASON_HEARTBEAT_TIMEOUT = 10;
+      const uint8 SETPOINT_NONE = 0;
+      const uint8 SETPOINT_VELOCITY = 1;
+      const uint8 SETPOINT_GLOBAL_POSITION = 2;
+      const uint8 SETPOINT_LOCAL_POSITION = 3;
+      const uint8 SETPOINT_TRAJECTORY = 4;
+      const uint8 SETPOINT_ACCELERATION = 5;
+      const uint8 SETPOINT_ATTITUDE = 6;
+      const uint8 SETPOINT_BODY_RATE = 7;
+      const uint8 SETPOINT_AIRSPEED = 8;
+      const uint8 RESULT_ACCEPTED = 0;
+      const uint8 RESULT_NO_AUTHORITY = 1;
+      const uint8 RESULT_NOT_READY = 2;
+      const uint8 RESULT_INVALID = 3;
+      const uint8 RESULT_UNSUPPORTED = 4;
+      const uint8 RESULT_DENIED = 5;
+      const uint32 AGE_NONE = 4294967295;
+    };
+    struct ControlStatus {
+      std_msgs::msg::Header header;
+      uint8 authority;
+      uint8 reason;
+      uint8 setpoint_type;
+      uint8 last_result;
+      boolean rc_cutoff;
+      boolean heartbeat_seen;
+      uint32 setpoint_age_ms;
+      uint32 heartbeat_age_ms;
+      uint32 accepted_count;
+      uint32 rejected_count;
+      uint16 change_count;
+      uint16 setpoint_timeout_ms;
+      uint16 heartbeat_timeout_ms;
+      uint8 loss_action;
+    };
+  };
+};

@@ -6,6 +6,7 @@
 #include <AP_VisualOdom/AP_VisualOdom_config.h>
 #include <RC_Channel/RC_Channel_config.h>
 #include <AP_RSSI/AP_RSSI_config.h>
+#include <AP_ExternalControl/AP_ExternalControl_config.h>
 
 #ifndef AP_DDS_ENABLED
 #define AP_DDS_ENABLED 1
@@ -163,6 +164,16 @@
 
 #ifndef AP_DDS_ARM_CHECK_SERVER_ENABLED
 #define AP_DDS_ARM_CHECK_SERVER_ENABLED 1
+#endif
+
+// Companion control: control authority handshake, companion heartbeat,
+// trajectory and attitude setpoints, control status and vehicle commands
+#ifndef AP_DDS_COMPANION_CONTROL_ENABLED
+#define AP_DDS_COMPANION_CONTROL_ENABLED AP_EXTERNAL_CONTROL_ENABLED
+#endif
+
+#ifndef AP_DDS_DELAY_CONTROL_STATUS_TOPIC_MS
+#define AP_DDS_DELAY_CONTROL_STATUS_TOPIC_MS 200
 #endif
 
 // Whether to include Twist support
