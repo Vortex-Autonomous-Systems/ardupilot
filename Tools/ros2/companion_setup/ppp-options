@@ -1,0 +1,24 @@
+# pppd options for the link to the autopilot.
+#
+# Installed by setup_companion.sh and used unchanged by the simulated flights
+# in ../companion_control_tests, so what is tested is what is installed.
+
+# the autopilot does not authenticate
+noauth
+# a three wire or five wire serial link has no modem control lines
+local
+nodetach
+
+# Keep trying for ever.  The autopilot may start after the companion, and the
+# link has to come back by itself after a brown-out or a loose connector.
+persist
+maxfail 0
+holdoff 1
+
+# notice a dead link within a few seconds instead of waiting for traffic to fail
+lcp-echo-interval 1
+lcp-echo-failure 5
+
+# this link only reaches the autopilot
+nodefaultroute
+noipv6

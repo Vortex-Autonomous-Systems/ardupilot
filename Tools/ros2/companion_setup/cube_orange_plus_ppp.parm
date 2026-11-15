@@ -1,0 +1,44 @@
+# Autopilot parameters for one serial cable carrying DDS and MAVLink over PPP.
+# Cube Orange+, TELEM2 (SERIAL2) wired to the companion computer.
+#
+# The firmware has to be built with DDS:
+#   ./waf configure --board CubeOrangePlus --enable-DDS
+#
+# The addresses match the defaults of setup_companion.sh: the companion is
+# 192.168.144.15 and gives the autopilot 192.168.144.14.
+# Reboot the autopilot after loading these.
+
+# PPP on TELEM2
+SERIAL2_PROTOCOL 48
+SERIAL2_BAUD 921
+# 1 when RTS and CTS are wired and enabled on the companion, 0 when they are not
+BRD_SER2_RTSCTS 1
+NET_ENABLE 1
+
+# DDS to the agent on the companion
+DDS_ENABLE 1
+DDS_UDP_PORT 2019
+DDS_IP0 192
+DDS_IP1 168
+DDS_IP2 144
+DDS_IP3 15
+
+# MAVLink 2 to UDP port 14550 on the companion
+NET_P1_TYPE 1
+NET_P1_PROTOCOL 2
+NET_P1_PORT 14550
+NET_P1_IP0 192
+NET_P1_IP1 168
+NET_P1_IP2 144
+NET_P1_IP3 15
+
+# Companion control.  See libraries/AP_DDS/COMPANION_CONTROL.md.
+# Keep DDS_OPTIONS at 0 unless the companion has to change parameters (2).
+DDS_OPTIONS 0
+DDS_SP_TIMEOUT 500
+DDS_HB_TIMEOUT 5000
+DDS_LOSS_ACT 0
+# RC channel of the pilot's cut-off switch.  Set this: it is the one switch
+# the companion can never get past.
+DDS_RC_CUT_CH 0
+DDS_SERVO_MASK 0
