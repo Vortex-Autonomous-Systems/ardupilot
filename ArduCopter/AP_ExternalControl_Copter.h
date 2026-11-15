@@ -21,6 +21,37 @@ public:
       Sets the target global position for a loiter point.
     */
     bool set_global_position(const Location& loc) override WARN_IF_UNUSED;
+
+    /*
+      Trajectory setpoint: any combination of position, velocity and acceleration, NED.
+    */
+    bool set_trajectory(const TrajectorySetpoint &sp) override WARN_IF_UNUSED;
+
+    /*
+      Attitude or body-rate setpoint with thrust or climb rate.
+    */
+    bool set_attitude(const AttitudeSetpoint &sp) override WARN_IF_UNUSED;
+
+    /*
+      Stop and hold position, staying in guided mode.
+    */
+    bool hold() override WARN_IF_UNUSED;
+
+    /*
+      Land at the current position.
+    */
+    bool land(ModeReason reason) override WARN_IF_UNUSED;
+
+    /*
+      Return to launch, optionally retracing the path flown.
+    */
+    bool return_to_launch(bool smart, ModeReason reason) override WARN_IF_UNUSED;
+
+    /*
+      Return true if Copter is in guided mode or guided within auto.
+    */
+    bool in_external_control_mode() const override WARN_IF_UNUSED;
+
 private:
     /*
       Return true if Copter is ready to handle external control data.
