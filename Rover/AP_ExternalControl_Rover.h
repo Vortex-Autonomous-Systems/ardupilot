@@ -22,6 +22,27 @@ public:
     */
     bool set_global_position(const Location& loc) override WARN_IF_UNUSED;
 
+    /*
+      Trajectory setpoint.  Rover supports a position target, or a
+      horizontal velocity with optional heading or turn rate.
+    */
+    bool set_trajectory(const TrajectorySetpoint &sp) override WARN_IF_UNUSED;
+
+    /*
+      Stop, staying in guided mode.
+    */
+    bool hold() override WARN_IF_UNUSED;
+
+    /*
+      Return to launch, optionally retracing the path driven.
+    */
+    bool return_to_launch(bool smart, ModeReason reason) override WARN_IF_UNUSED;
+
+    /*
+      Return true if Rover is in guided mode or guided within auto.
+    */
+    bool in_external_control_mode() const override WARN_IF_UNUSED;
+
 private:
     /*
       Return true if Rover is ready to handle external control data.
