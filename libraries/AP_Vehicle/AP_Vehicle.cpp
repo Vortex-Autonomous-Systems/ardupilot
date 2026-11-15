@@ -22,6 +22,7 @@
 #include <AP_HAL_ChibiOS/hwdef/common/stm32_util.h>
 #endif
 #include <AP_DDS/AP_DDS_Client.h>
+#include <AP_ExternalControl/AP_ExternalControl.h>
 #if HAL_WITH_IO_MCU
 #include <AP_IOMCU/AP_IOMCU.h>
 extern AP_IOMCU iomcu;
@@ -677,6 +678,9 @@ const AP_Scheduler::Task AP_Vehicle::scheduler_tasks[] = {
 #if AP_FENCE_ENABLED
     SCHED_TASK_CLASS(AC_Fence,     &vehicle.fence,          update,                   10, 100, 248),
 #endif
+#if AP_EXTERNAL_CONTROL_ENABLED
+    SCHED_TASK(update_external_control,                                              20, 100, 248),
+#endif
 #if AP_AIS_ENABLED
     SCHED_TASK_CLASS(AP_AIS,       &vehicle.ais,            update,                    5, 100, 249),
 #endif
@@ -1072,6 +1076,23 @@ void AP_Vehicle::update_arming()
 /*
   one Hz checks common to all vehicles
  */
+#if AP_EXTERNAL_CONTROL_ENABLED
+// run the external control authority watchdog
+void AP_Vehicle::update_external_control()
+{
+#if AP_DDS_ENABLED && AP_DDS_COMPANION_CONTROL_ENABLED
+    // the watchdog follows the DDS parameters, whether the DDS link is up or not
+    if (dds_client != nullptr) {
+        dds_client->update_control_config();
+    }
+#endif
+    AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr) {
+        external_control->update();
+    }
+}
+#endif // AP_EXTERNAL_CONTROL_ENABLED
+
 void AP_Vehicle::one_Hz_update(void)
 {
     one_Hz_counter++;
