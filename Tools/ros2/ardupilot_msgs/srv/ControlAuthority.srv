@@ -1,0 +1,10 @@
+# Request or give up control authority for the companion computer.
+#
+# The companion must hold authority before the autopilot accepts its commands
+# and setpoints. Authority is refused while the RC cut-off switch is on.
+
+bool acquire # true to request authority, false to release it
+---
+bool granted # true if the companion holds authority after this call
+uint8 authority # see ControlStatus AUTHORITY_*
+uint8 reason # see ControlStatus REASON_*

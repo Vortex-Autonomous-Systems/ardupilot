@@ -1,0 +1,18 @@
+# Send a command to the vehicle. The companion must hold control authority.
+
+uint8 CMD_HOLD = 1 # stop and hold position in guided mode
+uint8 CMD_LAND = 2 # land at the current position
+uint8 CMD_RTL = 3 # return to launch. param1: 1 to retrace the path where supported
+uint8 CMD_SET_HOME = 4 # param1: 1 to use the current location, else latitude/longitude/altitude
+uint8 CMD_FENCE_ENABLE = 5 # param1: 1 to enable the configured fences. Disabling them is refused
+uint8 CMD_SET_SERVO = 6 # param1: output channel from 1, param2: PWM [us]. See DDS_SERVO_MASK
+uint8 command
+
+float32 param1
+float32 param2
+float64 latitude # [deg]
+float64 longitude # [deg]
+float32 altitude # [m] above mean sea level
+---
+bool accepted
+uint8 result # see ControlStatus RESULT_*
