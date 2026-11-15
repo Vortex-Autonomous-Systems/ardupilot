@@ -17,9 +17,15 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Rc.msg"
   "msg/Status.msg"
   "msg/Airspeed.msg"
+  "msg/AttitudeSetpoint.msg"
+  "msg/CompanionHeartbeat.msg"
+  "msg/ControlStatus.msg"
+  "msg/TrajectorySetpoint.msg"
   "srv/ArmMotors.srv"
+  "srv/ControlAuthority.srv"
   "srv/ModeSwitch.srv"
   "srv/Takeoff.srv"
+  "srv/VehicleCommand.srv"
   DEPENDENCIES geometry_msgs std_msgs
   ADD_LINTER_TESTS
 )
