@@ -223,6 +223,7 @@ public:
     int8_t get_buzz_pin() const  { return _buzzer_pin; }
     uint8_t get_buzz_level() const  { return _buzzer_level; }
     uint8_t get_buzz_volume() const  { return _buzzer_volume; }
+    int8_t get_boot_tune() const  { return _boot_tune; }
     uint8_t get_led_len() const { return _led_len; }
     uint32_t get_led_type() const { return _led_type; }
     int8_t get_rgb_led_brightness_percent() const;
@@ -251,6 +252,7 @@ private:
     AP_Int8 _buzzer_level;
     AP_Int8 _buzzer_volume;
     AP_Int8 _led_len;
+    AP_Int8 _boot_tune;
 
     char _send_text[NOTIFY_TEXT_BUFFER_SIZE];
     uint32_t _send_text_updated_millis; // last time text changed

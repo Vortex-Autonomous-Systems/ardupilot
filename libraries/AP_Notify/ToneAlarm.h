@@ -48,6 +48,12 @@ private:
     // timer task - runs at 1khz
     void _timer_task();
 
+    // play the boot tune selected by NTF_BOOT_TUNE
+    void play_boot_tune();
+
+    // play the first line of the boot tune file; false if there is none
+    bool play_boot_tune_file();
+
     /// tonealarm_type - bitmask of states we track
     struct tonealarm_type {
         uint16_t armed                 : 1;    // 0 = disarmed, 1 = armed

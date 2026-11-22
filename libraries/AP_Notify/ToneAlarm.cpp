@@ -98,7 +98,14 @@ const AP_ToneAlarm::Tone AP_ToneAlarm::_tones[] {
     { "MNBGG", false },
 #define AP_NOTIFY_TONE_EKF_ALERT 31
     { "MBNT255>A#8A#8A#8A#8P8A#8A#8A#8A#8P8A#8A#8A#8A#8P8A#8A#8A#8A#8", true },
+// Vortex Autonomous Systems boot tune: a spiral up three octaves at ~25 %
+// volume, ending on a held G6 (NTF_BOOT_TUNE 1, the default).
+#define AP_NOTIFY_TONE_STARTUP_VORTEX 32
+    { "MFMLT200L32V60O4CEG>CEG>CEG8", false },
 };
+
+// NTF_BOOT_TUNE 2: one line of MML in this file, read at boot.
+#define AP_NOTIFY_BOOT_TUNE_FILE HAL_BOARD_STORAGE_DIRECTORY "/boot_tune.txt"
 
 bool AP_ToneAlarm::init()
 {
@@ -133,9 +140,62 @@ bool AP_ToneAlarm::init()
 #endif
 
 #ifndef HAL_BUILD_AP_PERIPH
-    play_tone(AP_NOTIFY_TONE_STARTUP);
+    play_boot_tune();
 #endif
     return true;
+}
+
+// play the boot tune selected by NTF_BOOT_TUNE:
+//  -1 silent, 0 ArduPilot startup tune, 1 Vortex tune (default),
+//   2 the first line of APM/boot_tune.txt (falls back to the Vortex tune)
+void AP_ToneAlarm::play_boot_tune()
+{
+    switch (pNotify->get_boot_tune()) {
+    case -1:
+        return;
+    case 0:
+        play_tone(AP_NOTIFY_TONE_STARTUP);
+        return;
+    case 2:
+        if (play_boot_tune_file()) {
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+    play_tone(AP_NOTIFY_TONE_STARTUP_VORTEX);
+}
+
+bool AP_ToneAlarm::play_boot_tune_file()
+{
+#if AP_FILESYSTEM_FILE_READING_ENABLED
+    const int fd = AP::FS().open(AP_NOTIFY_BOOT_TUNE_FILE, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    char buf[AP_NOTIFY_TONEALARM_TONE_BUF_SIZE];
+    const int32_t n = AP::FS().read(fd, buf, sizeof(buf) - 1);
+    AP::FS().close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    buf[n] = 0;
+    // one line: stop at the first line end
+    for (int32_t i = 0; i < n; i++) {
+        if (buf[i] == '\r' || buf[i] == '\n') {
+            buf[i] = 0;
+            break;
+        }
+    }
+    if (buf[0] == 0) {
+        return false;
+    }
+    play_tune(buf);
+    return true;
+#else
+    return false;
+#endif
 }
 
 // play_tune - play one of the pre-defined tunes
