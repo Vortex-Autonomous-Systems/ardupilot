@@ -30,6 +30,22 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
 - A Lua error does not stop the script: it refuses arming while
   `VDCA_ENABLE` is 1 and carries on.
 
+## What it never blocks
+
+- With `VDCA_ENABLE` 0 every arming method works exactly as without the
+  script: GCS (MAVLink) arm, DDS arm from the companion, stick (rudder) arm
+  and switch arm.
+- At boot the script clears `VDCA_ENABLE` to 0: a cloud session never
+  survives a reboot, so a lock left on by a power loss cannot keep the pilot
+  from arming. A cloud launch after a reboot needs the station to apply the
+  session again; until then its 3001 is refused and the launch fails safe.
+- Everything that can fail at start-up happens before the script takes its
+  auxiliary authorisation id, and it marks the id passed straight away. A
+  script that fails to start leaves arming untouched.
+- It only takes part in the arming checks. Disarming, failsafes, the fence,
+  mode changes, RC control and all MAVLink and DDS traffic are not affected,
+  and nothing changes once the vehicle is armed.
+
 ## Requirements and limits
 
 - It must be the only script that reads MAVLink (`mavlink:receive_chan`):
