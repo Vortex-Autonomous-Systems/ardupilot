@@ -16663,6 +16663,8 @@ return update, 1000
             Test(self.DataFlashErase, attempts=8),
             self.Callisto,
             self.PerfInfo,
+            self.VortexCloudArmAuth,
+            self.VortexCloudArmAuthChecksum,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,
             self.FETtecESC,

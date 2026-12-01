@@ -8084,6 +8084,8 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.ForcedDCM,
             self.DCMFallback,
             self.MAVFTP,
+            self.VortexCloudArmAuth,
+            self.VortexCloudArmAuthChecksum,
             self.AUTOTUNE,
             self.AutotuneFiltering,
             self.MegaSquirt,
