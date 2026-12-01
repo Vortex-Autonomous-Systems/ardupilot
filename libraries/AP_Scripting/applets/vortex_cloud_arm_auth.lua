@@ -52,13 +52,26 @@ end
 --]]
 local VDCA_ENABLE = bind_add_param("ENABLE", 1, 0)
 
-local auth_id = arming:get_aux_auth_id()
-assert(auth_id, "VDCA: could not get an aux auth id")
+-- a cloud session never survives a reboot: start unlocked, so that a lock
+-- left on by a power loss cannot keep the pilot from arming. The station
+-- applies the session again before a cloud launch; until it does, 3001 is
+-- refused and the launch fails safe.
+if VDCA_ENABLE:get() ~= 0 then
+    VDCA_ENABLE:set_and_save(0)
+    gcs:send_text(MAV_SEVERITY_INFO, "Cloud arming lock cleared at boot")
+end
 
+-- everything that can fail comes before taking the aux auth id: if this
+-- script stops here, arming is not affected at all
 -- the core has no 3001 handler and would answer UNSUPPORTED
 assert(mavlink:block_command(MAV_CMD_ARM_AUTHORIZATION_REQUEST), "VDCA: could not block 3001")
 mavlink:init(4, 1)
 assert(mavlink:register_rx_msgid(COMMAND_LONG_ID), "VDCA: could not register COMMAND_LONG")
+
+-- an aux auth id that has no answer blocks every arm, so answer at once
+local auth_id = arming:get_aux_auth_id()
+assert(auth_id, "VDCA: could not get an aux auth id")
+arming:set_aux_auth_passed(auth_id)
 
 local window_start_ms = nil   -- set while an authorisation window is open
 local was_armed = arming:is_armed()
