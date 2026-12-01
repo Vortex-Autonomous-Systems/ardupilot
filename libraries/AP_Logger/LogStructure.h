@@ -1320,7 +1320,9 @@ LOG_STRUCTURE_FROM_AIS \
     { LOG_SCRIPTING_MSG, sizeof(log_Scripting), \
       "SCR",   "QNIii", "TimeUS,Name,Runtime,Total_mem,Run_mem", "s#sbb", "F-F--", true }, \
     { LOG_VER_MSG, sizeof(log_VER), \
-      "VER",   "QBHBBBBIZHBBII", "TimeUS,BT,BST,Maj,Min,Pat,FWT,GH,FWS,APJ,BU,FV,IMI,ICI", "s-------------", "F-------------", false },     { LOG_VBLD_MSG, sizeof(log_VBLD),       "VBLD",  "QBBIZZ", "TimeUS,Dirty,HSt,Size,Src,Img", "s-----", "F-----", false }, \
+      "VER",   "QBHBBBBIZHBBII", "TimeUS,BT,BST,Maj,Min,Pat,FWT,GH,FWS,APJ,BU,FV,IMI,ICI", "s-------------", "F-------------", false }, \
+    { LOG_VBLD_MSG, sizeof(log_VBLD), \
+      "VBLD",  "QBBIZZ", "TimeUS,Dirty,HSt,Size,Src,Img", "s-----", "F-----", false }, \
     { LOG_MOTBATT_MSG, sizeof(log_MotBatt), \
       "MOTB", "QfffffB",  "TimeUS,LiftMax,BatVolt,ThLimit,ThrAvMx,ThrOut,FailFlags", "s------", "F------" , true }, \
     { LOG_SPOL_MSG, sizeof(log_SPOL), \
