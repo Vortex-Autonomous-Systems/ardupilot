@@ -42,10 +42,15 @@ def ensure_control(flight, guided_mode):
     companion.heartbeat_enabled = True
     response = companion.request_authority()
     check(response.granted, f"authority not granted: reason {response.reason}")
-    # the grant is in the service reply; the control status saying so arrives
+    # The grant is in the service reply; the control status saying so arrives
     # a moment later, and a scenario reading it straight away must not see
-    # the status from before the grant
-    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2)
+    # the RELEASED status from before the grant. Held authority is ACTIVE, or
+    # HOLD when the companion already had it and its last stream went stale.
+    held = (ControlStatus.AUTHORITY_ACTIVE, ControlStatus.AUTHORITY_HOLD)
+    try:
+        wait_until(lambda: getattr(companion.fresh_status(), "authority", None) in held, 2, "authority held")
+    except CheckFailed as error:
+        raise CheckFailed(f"{error}; {companion.describe()}") from None
     # ask for the mode even if the last heartbeat said guided: it can be up to
     # a second old, from before a failsafe changed the mode
     check(companion.set_mode(guided_mode), "could not switch to guided")
