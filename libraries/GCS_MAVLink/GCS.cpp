@@ -77,7 +77,7 @@ const AP_Param::GroupInfo GCS::var_info[] {
 #if AP_MAVLINK_SIGNING_ENABLED
     // @Param: _CC_PORT
     // @DisplayName: Companion computer port, signing exempt
-    // @Description: The port the companion computer's MAVLink link uses. With a signing key provisioned, only this port and MAV_ADSB_PORT may have their MAVLink channel accept unsigned messages (MAVn_OPTIONS bit 0); any other channel doing so fails the pre-arm checks. Naming the port, not the MAVLink channel, catches a channel renumbering after a SERIALx_PROTOCOL or NET_Px_PROTOCOL change. Channel 0 always accepts unsigned messages and is not checked.
+    // @Description: The port the companion computer's MAVLink link uses. With a signing key provisioned, only this port and MAV_ADSB_PORT may have their MAVLink channel accept unsigned messages (MAVn_OPTIONS bit 0); any other channel doing so fails the pre-arm checks. Naming the port, not the MAVLink channel, catches a channel renumbering after a SERIALx_PROTOCOL or NET_Px_PROTOCOL change. The check only gates arming; it never acts while armed. To clear the failure, connect over channel 0 and set this parameter (or MAV_ADSB_PORT) to the right port, clear the misplaced bit 0, or remove the signing key. Channel 0 always accepts unsigned messages and is not checked: on a flight controller it is USB, so physical access gives unsigned control; on a board where SERIAL0 is not USB it is an unchecked unsigned link.
     // @Values: -1:None,1:SERIAL1,2:SERIAL2,3:SERIAL3,4:SERIAL4,5:SERIAL5,6:SERIAL6,7:SERIAL7,8:SERIAL8,9:SERIAL9,21:NET_P1,22:NET_P2,23:NET_P3,24:NET_P4
     // @User: Advanced
     AP_GROUPINFO("_CC_PORT",    9,      GCS, mav_cc_port, -1),

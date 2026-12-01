@@ -71,6 +71,15 @@ Release signing is deferred and will be added to this process later.
   `MAVn_OPTIONS` bit 14.
 - Build identity: a SHA-256 of the flash image, worked out at low priority
   and only while disarmed (`libraries/AP_BuildIdentity/README.md`).
+- MAVLink signing exemptions only on declared ports: with a signing key
+  provisioned, a channel that accepts unsigned messages (`MAVn_OPTIONS` bit
+  0) must be on the companion's port (`MAV_CC_PORT`) or a MAVLink 1 ADS-B
+  receiver's (`MAV_ADSB_PORT`), or arming is refused, forced arming
+  included. The check only gates arming. To clear it, connect over channel
+  0 (USB) and fix the port parameter or bit 0, or remove the key. Channel 0
+  always accepts unsigned messages, as upstream: physical USB access means
+  unsigned control, and on a board whose SERIAL0 is not USB, channel 0 is an
+  unchecked unsigned link.
 - Cloud arming lock script, `vortex_cloud_arm_auth.lua`
   (`libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md`). It is off
   until `VDCA_ENABLE` is set. The pilot's physical sticks and switches always
