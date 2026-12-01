@@ -448,6 +448,7 @@ class GroundStation(threading.Thread):
                     self.record_rows.append(
                         [
                             f"{now:.3f}",
+                            msg.time_boot_ms,
                             f"{msg.x:.3f}",
                             f"{msg.y:.3f}",
                             f"{msg.z:.3f}",
@@ -477,6 +478,7 @@ class GroundStation(threading.Thread):
                 writer.writerow(
                     [
                         "t",
+                        "boot_ms",
                         "north",
                         "east",
                         "down",
@@ -509,15 +511,25 @@ class GroundStation(threading.Thread):
         return False if hb is None else bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
 
     def local(self):
-        """Latest local position and velocity (north, east, down), or None."""
-        return self.get("LOCAL_POSITION_NED")
+        """Latest local position and velocity (north, east, down).
+
+        Fails the scenario, saying so, if the vehicle has sent none for 2 s:
+        the MAVLink stream has stalled, and the scenario cannot tell where the
+        vehicle is."""
+        pos = self.get("LOCAL_POSITION_NED")
+        if pos is None:
+            with self.lock:
+                entry = self.latest.get("LOCAL_POSITION_NED")
+            age = "never received" if entry is None else f"last one {time.monotonic() - entry[0]:.1f}s ago"
+            raise CheckFailed(f"no LOCAL_POSITION_NED from the vehicle ({age}): the MAVLink stream stalled")
+        return pos
 
     def speed(self):
-        pos = self.local()
+        pos = self.get("LOCAL_POSITION_NED")
         return None if pos is None else math.sqrt(pos.vx ** 2 + pos.vy ** 2 + pos.vz ** 2)
 
     def ground_speed(self):
-        pos = self.local()
+        pos = self.get("LOCAL_POSITION_NED")
         return None if pos is None else math.hypot(pos.vx, pos.vy)
 
     def yaw(self):

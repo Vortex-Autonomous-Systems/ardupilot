@@ -600,71 +600,84 @@ def rc_cutoff_switch_locks_the_companion_out(flight):
     companion = flight.companion
     flight.pilot.set(CUTOFF_CHANNEL, 1100)
     flight.gcs.param_set("DDS_RC_CUT_CH", CUTOFF_CHANNEL)
-    _ensure_control(flight)
-    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(-2, 0, 0)))
-    wait_until(lambda: flight.gcs.local().vx < -1.5, 10, "vehicle under companion control")
+    try:
+        _ensure_control(flight)
+        companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(-2, 0, 0)))
+        wait_until(lambda: flight.gcs.local().vx < -1.5, 10, "vehicle under companion control")
 
-    flight.pilot.set(CUTOFF_CHANNEL, 1900)
-    took = companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_RC_CUTOFF)
-    check(_status(flight).rc_cutoff, "cut-off not reported in the control status")
-    _wait_stopped(flight)
-    check(flight.gcs.mode() == GUIDED, "mode changed")
+        flight.pilot.set(CUTOFF_CHANNEL, 1900)
+        took = companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_RC_CUTOFF)
+        check(_status(flight).rc_cutoff, "cut-off not reported in the control status")
+        _wait_stopped(flight)
+        check(flight.gcs.mode() == GUIDED, "mode changed")
 
-    response = companion.request_authority()
-    check(not response.granted, "authority granted while the cut-off switch was on")
-    check(response.reason == ControlStatus.REASON_RC_CUTOFF, f"refusal reason was {response.reason}")
-    check(not companion.set_mode(LOITER), "mode change accepted while cut off")
-    check(not companion.arm(False), "disarm accepted while cut off")
-    response = companion.command(VehicleCommand.Request.CMD_LAND)
-    check(not response.accepted, "command accepted while cut off")
-    stays_true(
-        lambda: (flight.gcs.speed() or 0) < 0.6 and flight.gcs.mode() == GUIDED, 2, "vehicle ignores the companion"
-    )
-    companion.stop_stream()
+        response = companion.request_authority()
+        check(not response.granted, "authority granted while the cut-off switch was on")
+        check(response.reason == ControlStatus.REASON_RC_CUTOFF, f"refusal reason was {response.reason}")
+        check(not companion.set_mode(LOITER), "mode change accepted while cut off")
+        check(not companion.arm(False), "disarm accepted while cut off")
+        response = companion.command(VehicleCommand.Request.CMD_LAND)
+        check(not response.accepted, "command accepted while cut off")
+        stays_true(
+            lambda: (flight.gcs.speed() or 0) < 0.6 and flight.gcs.mode() == GUIDED, 2, "vehicle ignores the companion"
+        )
+        companion.stop_stream()
 
-    # switching the cut-off back off does not return control by itself
-    flight.pilot.set(CUTOFF_CHANNEL, 1100)
-    wait_until(lambda: not _status(flight).rc_cutoff, 2, "cut-off to clear")
-    check(_status(flight).authority == ControlStatus.AUTHORITY_RELEASED, "authority came back without a request")
-    response = companion.request_authority()
-    check(response.granted, "authority not granted after the cut-off was cleared")
-    return f"authority released {took:.2f}s after the switch"
+        # switching the cut-off back off does not return control by itself
+        flight.pilot.set(CUTOFF_CHANNEL, 1100)
+        wait_until(lambda: not _status(flight).rc_cutoff, 2, "cut-off to clear")
+        check(_status(flight).authority == ControlStatus.AUTHORITY_RELEASED, "authority came back without a request")
+        response = companion.request_authority()
+        check(response.granted, "authority not granted after the cut-off was cleared")
+        return f"authority released {took:.2f}s after the switch"
+    finally:
+        companion.stop_stream()
+        flight.pilot.set(CUTOFF_CHANNEL, 1100)
 
 
 def losing_control_stops_a_position_target(flight):
     """A vehicle on its way to the companion's position target stops when the companion loses or gives up control."""
     companion = flight.companion
     flight.gcs.param_set("DDS_RC_CUT_CH", CUTOFF_CHANNEL)
-    _ensure_control(flight)
-    start = flight.gcs.local()
-    far = companion.trajectory(NED, position=(start.x + 200, start.y, start.z))
-    for _ in range(3):
-        companion.pub_traj.publish(far)
-        time.sleep(0.05)
-    wait_until(lambda: flight.gcs.local().vx > 3.0, 15, "vehicle on its way to a far target")
+    try:
+        _ensure_control(flight)
+        start = flight.gcs.local()
+        far = companion.trajectory(NED, position=(start.x + 200, start.y, start.z))
+        for _ in range(3):
+            companion.pub_traj.publish(far)
+            time.sleep(0.05)
+        wait_until(lambda: flight.gcs.local().vx > 3.0, 15, "vehicle on its way to a far target")
 
-    flight.pilot.set(CUTOFF_CHANNEL, 1900)
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_RC_CUTOFF)
-    stopped = _wait_stopped(flight)
-    travelled = flight.gcs.local().x - start.x
-    check(travelled < 120, f"vehicle carried on for {travelled:.0f} m toward the companion's target after the cut-off")
-    stays_true(lambda: (flight.gcs.speed() or 0) < 0.6, 3, "vehicle stays where the pilot stopped it")
-    flight.pilot.set(CUTOFF_CHANNEL, 1100)
-    wait_until(lambda: not _status(flight).rc_cutoff, 2, "cut-off to clear")
+        flight.pilot.set(CUTOFF_CHANNEL, 1900)
+        companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_RC_CUTOFF)
+        stopped = _wait_stopped(flight)
+        travelled = flight.gcs.local().x - start.x
+        check(
+            travelled < 120,
+            f"vehicle carried on for {travelled:.0f} m toward the companion's target after the cut-off",
+        )
+        stays_true(lambda: (flight.gcs.speed() or 0) < 0.6, 3, "vehicle stays where the pilot stopped it")
+        flight.pilot.set(CUTOFF_CHANNEL, 1100)
+        wait_until(lambda: not _status(flight).rc_cutoff, 2, "cut-off to clear")
 
-    # the same when the companion gives the vehicle up by itself
-    _ensure_control(flight)
-    back = companion.trajectory(NED, position=(start.x - 200, start.y, start.z))
-    for _ in range(3):
-        companion.pub_traj.publish(back)
-        time.sleep(0.05)
-    wait_until(lambda: flight.gcs.local().vx < -3.0, 15, "vehicle on its way to another far target")
-    response = companion.release_authority()
-    check(not response.granted, "authority still held after release")
-    _wait_stopped(flight)
-    check(flight.gcs.local().x - start.x > -150, "vehicle carried on to the target after the companion gave up control")
-    stays_true(lambda: (flight.gcs.speed() or 0) < 0.6, 2, "vehicle holds after the companion gave up control")
-    return f"stopped {stopped:.1f}s after the cut-off, {travelled:.0f} m from where it set off"
+        # the same when the companion gives the vehicle up by itself
+        _ensure_control(flight)
+        back = companion.trajectory(NED, position=(start.x - 200, start.y, start.z))
+        for _ in range(3):
+            companion.pub_traj.publish(back)
+            time.sleep(0.05)
+        wait_until(lambda: flight.gcs.local().vx < -3.0, 15, "vehicle on its way to another far target")
+        response = companion.release_authority()
+        check(not response.granted, "authority still held after release")
+        _wait_stopped(flight)
+        check(
+            flight.gcs.local().x - start.x > -150,
+            "vehicle carried on to the target after the companion gave up control",
+        )
+        stays_true(lambda: (flight.gcs.speed() or 0) < 0.6, 2, "vehicle holds after the companion gave up control")
+        return f"stopped {stopped:.1f}s after the cut-off, {travelled:.0f} m from where it set off"
+    finally:
+        flight.pilot.set(CUTOFF_CHANNEL, 1100)
 
 
 def hold_stops_a_commanded_turn(flight):

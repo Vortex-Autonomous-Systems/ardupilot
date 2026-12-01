@@ -13,6 +13,7 @@ import argparse
 import importlib
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -57,6 +58,13 @@ def main():
         "--ppp-build",
         help="waf output directory of a SITL build configured with --enable-DDS --enable-PPP, for the *_ppp flights",
     )
+    parser.add_argument(
+        "--same-process",
+        action="store_true",
+        help="fly every vehicle in this process and ROS 2 domain (by default each gets its own)",
+    )
+    # internal: where a per-vehicle child process writes its results
+    parser.add_argument("--results-file", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if any(VEHICLES[name].get("link") == "ppp" for name in args.vehicles):
         if args.ppp_build is None:
@@ -65,6 +73,45 @@ def main():
             parser.error("the PPP flights start pppd and have to run as root")
 
     os.makedirs(args.out, exist_ok=True)
+    if len(args.vehicles) > 1 and not args.same_process:
+        return run_isolated(args)
+    return run_flights(args)
+
+
+def run_isolated(args):
+    """Fly each vehicle in a child process with its own ROS 2 domain.
+
+    Nothing then carries over from one vehicle to the next: not the DDS
+    discovery state of the agent the previous flight killed (whose services a
+    client could still match until the lease runs out), nor threads, sockets
+    or rclpy state in this process.
+    """
+    base_domain = int(os.environ.get("ROS_DOMAIN_ID", "0"))
+    summary = {}
+    failed = False
+    for index, name in enumerate(args.vehicles):
+        results_file = os.path.join(args.out, f"results_{name}.json")
+        cmd = [sys.executable, os.path.abspath(__file__), name, "--ardupilot", args.ardupilot, "--out", args.out]
+        cmd += ["--results-file", results_file]
+        if args.only:
+            cmd += ["--only"] + args.only
+        if args.ppp_build:
+            cmd += ["--ppp-build", args.ppp_build]
+        env = dict(os.environ, ROS_DOMAIN_ID=str((base_domain + 1 + index) % 100))
+        rc = subprocess.call(cmd, env=env)
+        try:
+            with open(results_file) as fh:
+                summary.update(json.load(fh))
+        except (OSError, ValueError):
+            crashed = dict(scenario="startup", outcome="ERROR", note=f"flight process exited {rc}")
+            summary[name] = {"passed": 0, "total": 1, "results": [crashed]}
+        failed = failed or rc != 0
+    with open(os.path.join(args.out, "results.json"), "w") as fh:
+        json.dump(summary, fh, indent=2)
+    return 1 if failed else 0
+
+
+def run_flights(args):
     init_ros()
     summary = {}
     failed = False
@@ -112,7 +159,7 @@ def main():
     finally:
         shutdown_ros()
 
-    with open(os.path.join(args.out, "results.json"), "w") as fh:
+    with open(args.results_file or os.path.join(args.out, "results.json"), "w") as fh:
         json.dump(summary, fh, indent=2)
     return 1 if failed else 0
 

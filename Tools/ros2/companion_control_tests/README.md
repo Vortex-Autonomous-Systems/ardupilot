@@ -79,13 +79,17 @@ For each flight, in `<out>/<flight>/`:
 
 | File | Contents |
 |---|---|
-| `flight.csv` | Position, velocity, attitude, mode and armed state at 10 Hz, with the scenario running at the time |
+| `flight.csv` | Position, velocity, attitude, mode and armed state at 10 Hz, with the scenario running at the time. `t` is the harness's wall clock and `boot_ms` the vehicle's, so a stall shows whether the simulator or the harness stopped |
 | `statustext.log` | Every message the vehicle sent to the operator |
 | `sitl.log`, `agent.log`, `pppd.log` | Output of the firmware, the DDS agent and `pppd` |
 | `sitl/logs/` | The onboard dataflash log |
 
 `<out>/results.json` holds the outcome of every scenario. `run.py` exits with
 a non-zero status if any scenario did not pass.
+
+Each vehicle flies in its own process and ROS 2 domain (`ROS_DOMAIN_ID` + 1,
++ 2, ...), so a flight never inherits DDS discovery, sockets or threads from
+the one before it. `--same-process` flies them all in one process, as before.
 
 ## MATLAB
 
