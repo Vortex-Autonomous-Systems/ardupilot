@@ -643,6 +643,12 @@ class Board:
         bld.ap_version_append_str('GIT_VERSION', bld.git_head_hash(short=True), "abcdef")
         bld.ap_version_append_str('GIT_VERSION_EXTENDED', git_hash_ext, "0123456789abcdef")
         bld.ap_version_append_int('GIT_VERSION_INT', int("0x" + bld.git_head_hash(short=True), base=16), 15)
+        # full commit and whether the work tree differs from it, for
+        # AP_BuildIdentity. A consistent build carries a placeholder commit,
+        # so it reports itself dirty and can never pass as a clean release.
+        bld.ap_version_append_str('GIT_VERSION_FULL', bld.git_head_hash(short=False),
+                                  "0123456789abcdef0123456789abcdef01234567")
+        bld.ap_version_append_int('GIT_VERSION_DIRTY', 1 if bld.git_tree_dirty() else 0, 1)
         # this build root is mostly used as a temporary directory by SIM_JSBSim and probably needs to go
         bld.ap_version_append_str('AP_BUILD_ROOT', bld.srcnode.abspath(), "/tmp")
 
