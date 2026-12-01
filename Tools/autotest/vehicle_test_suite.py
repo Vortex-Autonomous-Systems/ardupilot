@@ -15126,6 +15126,7 @@ switch value'''
             self.context_collect("STATUSTEXT")
             self.set_parameter("VDCA_ENABLE", 1)
             self.wait_statustext("Cloud: arming lock on", check_context=True, timeout=5)
+            self.assert_parameter_value("VDCA_STATE", 1)
             self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
 
             self.progress("VDCA_ENABLE 1: the pilot's sticks still arm, and disarm always works")
@@ -15170,6 +15171,7 @@ switch value'''
             self.progress("VDCA_ENABLE 0 (take-back) is confirmed and restores normal arming")
             self.set_parameter("VDCA_ENABLE", 0)
             self.wait_statustext("Cloud: arming lock off", check_context=True, timeout=5)
+            self.assert_parameter_value("VDCA_STATE", 0)
             self.wait_ready_to_arm()
             self.arm_vehicle()
             self.disarm_vehicle()

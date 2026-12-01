@@ -41,12 +41,20 @@ local NOT_AUTHORISED = "Cloud: launch not authorised"
   // @Description: 1 refuses arming until the ground station authorises it with MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on a signed link; arming with the sticks or an RC switch is never refused. Written by the ground station when it applies a cloud session, cleared at take-back and at every boot. 0 leaves arming unaffected.
   // @Values: 0:Off,1:Enforce
   // @User: Standard
+
+  // @Param: VDCA_STATE
+  // @DisplayName: Cloud arming lock state
+  // @Description: Written by the script, not by people: 1 once the lock VDCA_ENABLE asks for is in force (arming refused without a 3001), 0 once it is off. The ground station reads it back to confirm a lock it applied, as STATUSTEXT can be lost.
+  // @Values: 0:Off,1:Enforcing
+  // @ReadOnly: True
+  // @User: Advanced
 --]]
 
 local mavlink_msgs
 local COMMAND_LONG_ID
 local msg_map = {}
 local VDCA_ENABLE
+local VDCA_STATE
 local auth_id
 
 --[[
@@ -62,13 +70,18 @@ local function setup()
     COMMAND_LONG_ID = mavlink_msgs.get_msgid("COMMAND_LONG")
     msg_map[COMMAND_LONG_ID] = "COMMAND_LONG"
 
-    if not param:add_table(PARAM_TABLE_KEY, PARAM_TABLE_PREFIX, 1) then
+    if not param:add_table(PARAM_TABLE_KEY, PARAM_TABLE_PREFIX, 2) then
         error("could not add param table")
     end
     if not param:add_param(PARAM_TABLE_KEY, 1, "ENABLE", 0) then
         error("could not add VDCA_ENABLE")
     end
+    if not param:add_param(PARAM_TABLE_KEY, 2, "STATE", 0) then
+        error("could not add VDCA_STATE")
+    end
     VDCA_ENABLE = Parameter(PARAM_TABLE_PREFIX .. "ENABLE")
+    VDCA_STATE = Parameter(PARAM_TABLE_PREFIX .. "STATE")
+    VDCA_STATE:set(0)
 
     -- a cloud session never survives a reboot: start unlocked, so that a
     -- lock left on by a power loss cannot keep anyone from arming. The
@@ -209,9 +222,15 @@ local function update_authorisation()
         arming:set_aux_auth_failed(auth_id, NOT_AUTHORISED)
     end
 
-    -- the station waits for these before it treats a session as locked or
-    -- unlocked: each is sent only after the new state is in force
+    -- the station confirms a lock or unlock with VDCA_STATE (re-readable)
+    -- and the text below; both change only after the new aux auth state
+    -- above is in force, in the same tick. VDCA_STATE is put back if
+    -- anything else writes it.
     local now_enforcing = enforcing()
+    local state = now_enforcing and 1 or 0
+    if VDCA_STATE:get() ~= state then
+        VDCA_STATE:set(state)
+    end
     if now_enforcing ~= was_enforcing then
         was_enforcing = now_enforcing
         gcs:send_text(MAV_SEVERITY_INFO, now_enforcing and "Cloud: arming lock on" or "Cloud: arming lock off")
@@ -235,8 +254,10 @@ local function protected_update()
         pcall(function()
             if VDCA_ENABLE:get() ~= 0 then
                 arming:set_aux_auth_failed(auth_id, NOT_AUTHORISED)
+                VDCA_STATE:set(1)
             else
                 arming:set_aux_auth_passed(auth_id)
+                VDCA_STATE:set(0)
             end
         end)
     end

@@ -13,6 +13,8 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   launch not authorised") until the station authorises it. The station writes
   1 when it applies a cloud session and 0 at take-back. Any other non-zero
   value also enforces.
+- `VDCA_STATE` (written by the script): 1 once the lock is in force, 0 once
+  it is off. The station reads it back to confirm a lock it applied.
 
 ## How it works
 
@@ -30,10 +32,11 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   `result_param2` = 5 (the window in seconds), otherwise DENIED. The station
   arms only on ACCEPTED, so the answer also shows the script is running.
 - The window closes at the first arm or after 5 seconds.
-- When `VDCA_ENABLE` changes, the script sends "Cloud: arming lock on" or
-  "Cloud: arming lock off" once, after the new state is in force. The
-  station waits for "on" (and the parameter echo) before it treats a
-  session as locked or sends a 3001.
+- When `VDCA_ENABLE` changes, the script sets `VDCA_STATE` and sends
+  "Cloud: arming lock on" or "Cloud: arming lock off" once, in the same tick
+  and after the aux auth state for it is set. The station confirms the lock
+  with `VDCA_STATE` 1 (it can read it again; a STATUSTEXT can be lost)
+  before it treats a session as locked or sends a 3001.
 - A Lua error does not stop the script: it refuses arming while
   `VDCA_ENABLE` is not 0, allows it again once `VDCA_ENABLE` is 0, and
   carries on.
