@@ -769,7 +769,8 @@ def rc_loss_failsafe_while_the_companion_flies(flight):
         companion.stop_stream()
         flight.gcs.param_set("SIM_RC_FAIL", 0)
         flight.gcs.param_set("FS_THR_ENABLE", 0)
-    wait_until(lambda: abs((flight.gcs.rc(3) or 0) - 1000) < 50, 5, "receiver input back")
+    throttle = flight.pilot.pwm[2]
+    wait_until(lambda: abs((flight.gcs.rc(3) or 0) - throttle) < 50, 5, "receiver input back")
     return f"failsafe {took:.2f}s after the receiver went quiet (mode {flight.gcs.mode()})"
 
 

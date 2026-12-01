@@ -17,7 +17,6 @@ the interface being tested.
 """
 
 import csv
-import faulthandler
 import math
 import os
 import select
@@ -25,11 +24,13 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
+import traceback
 
 import rclpy
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
@@ -360,13 +361,12 @@ class StallWatch(threading.Thread):
     """Records every time this process stops running Python code.
 
     The F-2 run showed the whole harness freezing for seconds at a time (its
-    MAVLink reader and its heartbeat timer at once, on an idle host), which
-    is what something holding the GIL in a C call looks like. faulthandler's
-    watchdog runs in a C thread that needs no GIL: if this thread has not
-    re-armed it within `limit` seconds, it writes the stack of every thread
-    to stalls.log, so the call that froze the process is named. When Python
-    runs again this thread adds how long the stall lasted, on the same clock
-    as the t column of flight.csv.
+    MAVLink reader and its heartbeat timer at once, on an idle host). This
+    thread sleeps for `period`; if it wakes more than `limit` seconds late,
+    Python was not running it, and it writes the stall's length, on the
+    clock of the t column of flight.csv, and the stack of every thread as it
+    found them on waking. (Not faulthandler's watchdog: reading other threads'
+    stacks without the GIL crashed the harness.)
     """
 
     def __init__(self, log_dir, limit=1.5, period=0.25):
@@ -375,26 +375,25 @@ class StallWatch(threading.Thread):
         self.limit = limit
         self.period = period
         self.running = True
-        self.file = None
 
     def run(self):
-        self.file = open(self.path, "a")
-        while self.running:
-            faulthandler.dump_traceback_later(self.limit, repeat=False, file=self.file, exit=False)
-            began = time.monotonic()
-            time.sleep(self.period)
-            took = time.monotonic() - began
-            if took > self.limit:
-                self.file.write(f"{time.monotonic():.3f} python stalled for {took:.2f}s\n")
-                self.file.flush()
-        faulthandler.cancel_dump_traceback_later()
+        with open(self.path, "a") as fh:
+            while self.running:
+                began = time.monotonic()
+                time.sleep(self.period)
+                took = time.monotonic() - began
+                if took > self.limit:
+                    fh.write(f"{time.monotonic():.3f} python stalled for {took:.2f}s\n")
+                    names = {thread.ident: thread.name for thread in threading.enumerate()}
+                    for ident, frame in sys._current_frames().items():
+                        if ident != threading.get_ident():
+                            fh.write(f"  thread {names.get(ident, ident)}:\n")
+                            fh.writelines("    " + line for line in traceback.format_stack(frame, limit=8))
+                    fh.flush()
 
     def stop(self):
         self.running = False
         self.join(timeout=2)
-        if self.file is not None:
-            self.file.close()
-            self.file = None
 
 
 class Pilot(threading.Thread):
@@ -575,8 +574,11 @@ class GroundStation(threading.Thread):
         return None if pos is None else math.hypot(pos.vx, pos.vy)
 
     def yaw(self):
+        """Latest heading; fails the scenario if the vehicle has sent none for 2 s."""
         att = self.get("ATTITUDE")
-        return None if att is None else att.yaw
+        if att is None:
+            raise CheckFailed("no ATTITUDE from the vehicle for 2 s: the MAVLink stream stalled")
+        return att.yaw
 
     def saw_text(self, fragment, since):
         with self.lock:
@@ -925,7 +927,13 @@ class Flight:
         self.link = link
         self.log_dir = os.path.join(out_dir, name)
         os.makedirs(self.log_dir, exist_ok=True)
-        base_params = {"DDS_ENABLE": 1, "DDS_UDP_PORT": 2019, "SIM_SPEEDUP": 1}
+        base_params = {
+            "DDS_ENABLE": 1,
+            "DDS_UDP_PORT": 2019,
+            "SIM_SPEEDUP": 1,
+            # the vehicle joins the ROS 2 domain this harness is in
+            "DDS_DOMAIN_ID": int(os.environ.get("ROS_DOMAIN_ID", "0")),
+        }
         sitl_args = []
         self.cable = None
         self.ppp = None
@@ -989,7 +997,12 @@ class Flight:
             took = self.ppp.start()
             print(f"  PPP link up after {took:.1f}s", flush=True)
         self.companion = Companion()
-        self.executor = MultiThreadedExecutor(num_threads=4)
+        # One thread is enough for these short callbacks. A
+        # MultiThreadedExecutor keeps waking for callbacks of the node's
+        # mutually exclusive group that a worker is already running, spins in
+        # _wait_for_ready_callbacks holding the GIL, and froze the harness
+        # (companion heartbeats included) for seconds at a time on AWS.
+        self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.companion)
         self.spin_thread = threading.Thread(target=self.executor.spin, daemon=True)
         self.spin_thread.start()
@@ -1035,6 +1048,10 @@ class Flight:
                 outcome, note = "FAIL", str(error)
             except Exception as error:  # a harness problem is still a failed scenario
                 outcome, note = "ERROR", f"{type(error).__name__}: {error}"
+            finally:
+                # a scenario that failed mid-stream must not keep feeding the
+                # vehicle setpoints during the next one
+                self.companion.stop_stream()
             elapsed = time.monotonic() - start
             self.results.append((label, outcome, note))
             print(f"  [{outcome}] {label} ({elapsed:.1f}s) {note}", flush=True)

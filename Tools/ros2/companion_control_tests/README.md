@@ -83,14 +83,14 @@ For each flight, in `<out>/<flight>/`:
 | `statustext.log` | Every message the vehicle sent to the operator |
 | `sitl.log`, `agent.log`, `pppd.log` | Output of the firmware, the DDS agent and `pppd` |
 | `sitl/logs/` | The onboard dataflash log |
-| `stalls.log` | Every time the harness itself stopped running for more than 1.5 s, with the stack of each thread at that moment (empty when it never stalled) |
+| `stalls.log` | Every time the harness itself stopped running for more than 1.5 s, with each thread's stack as found when it ran again (empty when it never stalled) |
 
 `<out>/results.json` holds the outcome of every scenario. `run.py` exits with
 a non-zero status if any scenario did not pass.
 
 Each vehicle flies in its own process and ROS 2 domain (`ROS_DOMAIN_ID` + 1,
-+ 2, ...), so a flight never inherits DDS discovery, sockets or threads from
-the one before it. `--same-process` flies them all in one process, as before.
++ 2, ...; the vehicle is given the same `DDS_DOMAIN_ID`), so a flight never
+inherits DDS discovery, sockets or threads from the one before it. `--same-process` flies them all in one process, as before.
 
 ## MATLAB
 
