@@ -1,0 +1,63 @@
+# Vortex Autonomous Systems fork of ArduPilot
+
+This repository is ArduPilot with the changes the Vortex fleet needs. This
+file describes how the branches are laid out and how a firmware build gets
+from here onto a drone.
+
+## Branches
+
+| Branch | What it is | How it moves |
+|---|---|---|
+| `vortex/fleet-4.7` (default) | The firmware for every Vortex drone (SENTINEL, Ranger and later models): ArduPilot `Copter-4.7.3` plus the Vortex commits | Topic branches merge into it after CI passes, by fast-forward or merge commit. It is never rebased, squashed or force-pushed |
+| `vortex/model/<name>` | Only for a specialised model that needs firmware changes (features added or removed). Branched from fleet | Takes fleet's changes by merging, never by rebasing |
+| `vortex/<topic>` | Work in progress | Merged into fleet, then deleted. An `archive/<topic>` tag keeps any history that matters |
+| `ArduPilot-4.7` | Unmodified upstream ArduPilot stable 4.7, kept for comparison and fallback | Fast-forwarded from upstream `ArduPilot-4.7` only |
+| `master` | Unmodified upstream ArduPilot `master` | Reset to upstream `master` only |
+
+The two upstream branches never take Vortex commits.
+
+Most models fly the fleet build. Per-model setup (parameters, behaviours, RC
+switches, scripts) is applied to the drone, not compiled into the firmware.
+
+## Tags
+
+- `flown/<drone>-<sha>`: a commit that has flown on a named aircraft.
+- `vortex-fleet-<ardupilot version>-r<n>`: a fleet release, tagged on the
+  commit that passed bench and flight tests.
+- `archive/<topic>`: the head of a branch that has been deleted because its
+  work was superseded or merged.
+
+## From build to drone
+
+The firmware does not decide whether it is trusted; Vortex staff do, in the
+Vortex staff console:
+
+1. Build the firmware for the drone model (fleet, or the model's branch).
+2. Set the drone up: parameters, behaviours, RC switches and scripts.
+3. Record what the cloud needs to recognise the build: the build identity
+   (`@SYS/build.json`, see `libraries/AP_BuildIdentity/README.md`), script
+   checksums (for example the CRC of `vortex_cloud_arm_auth.lua`), keys, and
+   the drone's identity.
+4. Admit the firmware for that model in the staff console.
+
+Release signing is deferred and will be added to this process later.
+
+## What the Vortex commits change
+
+- Companion computer control over DDS, with explicit authority rules
+  (`libraries/AP_DDS/COMPANION_CONTROL.md`). The companion flies only through
+  position and velocity setpoints and guided commands. It is never RC input:
+  `/ap/joy` is not built, and MAVLink RC overrides and manual control are
+  refused from onboard-computer component ids and from links marked with
+  `MAVn_OPTIONS` bit 14.
+- Build identity: a SHA-256 of the flash image, worked out at low priority
+  and only while disarmed (`libraries/AP_BuildIdentity/README.md`).
+- Cloud arming lock script, `vortex_cloud_arm_auth.lua`
+  (`libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md`). It is off
+  until `VDCA_ENABLE` is set. The pilot's physical sticks and switches always
+  bypass the lock.
+- End-to-end companion flight tests
+  (`Tools/ros2/companion_control_tests/README.md`), plus the SITL autotests
+  named `Vortex*`.
+
+For the full list, run `git log Copter-4.7.3..vortex/fleet-4.7`.
