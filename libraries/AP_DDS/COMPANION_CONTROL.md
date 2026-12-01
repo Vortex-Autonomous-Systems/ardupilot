@@ -262,9 +262,13 @@ flying.
 ## Tests
 
 - `libraries/AP_ExternalControl/tests/test_authority.cpp`: the authority state
-  machine and watchdog, with a fake vehicle and a controlled clock.
+  machine and watchdog, with a fake vehicle and a clock the test drives
+  (through `AP_ExternalControl::now_ms()`, so it runs the same on every
+  board). The fake vehicle is a temporary exception: it goes once these cases
+  run as real-SITL scenarios in CI.
 - `libraries/AP_DDS/tests/test_ap_dds_frames.cpp`: ROS to ArduPilot axis
-  conversions.
+  conversions, both directions, from `AP_DDS_Frames.h`. It does not need DDS,
+  so it is built and run on every board, DDS enabled or not.
 - `Tools/ros2/companion_control_tests`: simulated flights of Copter, Rover and
   QuadPlane driven over DDS, including every way control is taken away, every
   watchdog stage, and each kind of link.
