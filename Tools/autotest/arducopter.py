@@ -13578,8 +13578,13 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         # the log carries the same identity once the hash has finished
         self.set_parameter("LOG_DISARMED", 1)
+        self.context_push()
+        self.context_collect("STATUSTEXT")
         self.reboot_sitl()
-        self.delay_sim_time(10)
+        # the hash takes wall-clock time, which at autotest speed-ups is a lot of sim time
+        self.wait_statustext(r"Build [0-9a-f]{12}( dirty)? img [0-9a-f]{12}", regex=True, check_context=True, timeout=600)
+        self.context_pop()
+        self.delay_sim_time(5)  # let the logger write it out
         dfreader = self.dfreader_for_current_onboard_log()
         finished = None
         while True:

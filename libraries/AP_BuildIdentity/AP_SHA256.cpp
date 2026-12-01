@@ -13,6 +13,9 @@
    along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+// the SITL image is tens of MB and autotest builds are -O0
+#pragma GCC optimize("O2")
+
 #include "AP_SHA256.h"
 
 #include <string.h>
