@@ -171,6 +171,13 @@ SECTIONS
         . = ALIGN(4);
     } > ram0 AT > flash
 
+    /* The image in flash: the .bin made from this elf (objcopy -O binary)
+       covers exactly these bytes, as .ram0_init is the last section loaded
+       from flash. AP_BuildIdentity hashes them; the build checks that their
+       length equals the size of the .bin. */
+    __flash_image_start__ = ORIGIN(flash);
+    __flash_image_end__ = LOADADDR(.ram0_init) + SIZEOF(.ram0_init);
+
     .ram0 (NOLOAD) : ALIGN(4)
     {
         . = ALIGN(4);

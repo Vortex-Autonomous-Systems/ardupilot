@@ -176,7 +176,35 @@ class generate_bin(Task.Task):
             # mismatch when loading via GDB vs bootloader/DroneCAN
             cmd = [self.env.get_flat('OBJCOPY'), '-O', 'binary', '--gap-fill', '0xFF',
                    self.inputs[0].relpath(), self.outputs[0].relpath()]
-            self.exec_command(cmd)
+            ret = self.exec_command(cmd)
+            if ret:
+                return ret
+            return self.check_image_bounds()
+
+    def check_image_bounds(self):
+        '''AP_BuildIdentity hashes the flash between __flash_image_start__
+        and __flash_image_end__ (common.ld) and reports it as the SHA-256 of
+        the .bin. Fail the build if those bytes are not exactly the .bin.'''
+        nm = self.env.get_flat('NM')
+        if not nm:
+            return 0
+        out = self.generator.bld.cmd_and_log([nm, self.inputs[0].abspath()], quiet=Context.BOTH)
+        symbols = {}
+        for line in out.splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[2] in ('__flash_image_start__', '__flash_image_end__'):
+                symbols[fields[2]] = int(fields[0], 16)
+        if len(symbols) != 2:
+            # linker script without the symbols: nothing to check
+            return 0
+        image_len = symbols['__flash_image_end__'] - symbols['__flash_image_start__']
+        bin_len = os.path.getsize(self.outputs[0].abspath())
+        if image_len != bin_len:
+            Logs.error("%s: flash image is %u bytes by __flash_image_start__/__flash_image_end__ but the .bin is %u bytes" %
+                       (self.outputs[0].relpath(), image_len, bin_len))
+            return 1
+        Logs.info("Flash image bounds match the .bin (%u bytes)" % bin_len)
+        return 0
 
     '''list sections and split into two binaries based on section's location in internal, external or in ram'''
     def split_sections(self):
