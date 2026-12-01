@@ -1,5 +1,6 @@
 #pragma once
 
+#include <AP_BuildIdentity/AP_BuildIdentity_config.h>
 #include "AP_Logger_Backend.h"
 #include <AP_Rally/AP_Rally.h>
 #include <AP_RTC/AP_RTC_config.h>
@@ -34,6 +35,9 @@ private:
         FIRMWARE_STRING = 0,
         GIT_VERSIONS,
         VER,  // i.e. the "VER" message
+#if AP_BUILD_IDENTITY_ENABLED
+        BUILD_IDENTITY,  // the "VBLD" message
+#endif
         SYSTEM_ID,
         PARAM_SPACE_USED,
         RC_PROTOCOL,

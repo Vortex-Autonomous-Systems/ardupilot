@@ -21,6 +21,8 @@
 #include "ap_version.h"
 #undef FORCE_VERSION_H_INCLUDE
 
+#include <AP_BuildIdentity/AP_BuildIdentity.h>
+
 // the message writers are mainly called at the end of periodic_fullrate() with a budget of 300us
 // until they are finished calls to Write() will fail so we want to take up as much of
 // the budget as possible in order that logging can begin in earnest as early as possible
@@ -316,6 +318,20 @@ void LoggerMessageWriter_WriteSysInfo::process() {
         if (!_logger_backend->Write_VER()) {
             return;
         }
+#if AP_BUILD_IDENTITY_ENABLED
+        stage = Stage::BUILD_IDENTITY;
+        FALLTHROUGH;
+    }
+    case Stage::BUILD_IDENTITY: {
+        const AP_BuildIdentity *build_identity = AP::build_identity();
+        if (build_identity != nullptr) {
+            struct log_VBLD pkt;
+            build_identity->fill_log(pkt);
+            if (!_logger_backend->WriteCriticalBlock(&pkt, sizeof(pkt))) {
+                return; // call me again
+            }
+        }
+#endif
         stage = Stage::SYSTEM_ID;
         FALLTHROUGH;
     }
