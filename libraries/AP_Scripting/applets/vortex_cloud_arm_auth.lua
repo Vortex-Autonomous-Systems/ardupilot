@@ -112,6 +112,8 @@ end
 
 local window_start_ms = nil   -- set while an authorisation window is open
 local was_armed = arming:is_armed()
+-- the lock state last announced; the boot clear leaves it off
+local was_enforcing = false
 
 -- any value but 0 enforces, so an odd value fails closed
 local function enforcing()
@@ -205,6 +207,14 @@ local function update_authorisation()
     else
         window_start_ms = nil
         arming:set_aux_auth_failed(auth_id, NOT_AUTHORISED)
+    end
+
+    -- the station waits for these before it treats a session as locked or
+    -- unlocked: each is sent only after the new state is in force
+    local now_enforcing = enforcing()
+    if now_enforcing ~= was_enforcing then
+        was_enforcing = now_enforcing
+        gcs:send_text(MAV_SEVERITY_INFO, now_enforcing and "Cloud: arming lock on" or "Cloud: arming lock off")
     end
 end
 

@@ -30,6 +30,10 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   `result_param2` = 5 (the window in seconds), otherwise DENIED. The station
   arms only on ACCEPTED, so the answer also shows the script is running.
 - The window closes at the first arm or after 5 seconds.
+- When `VDCA_ENABLE` changes, the script sends "Cloud: arming lock on" or
+  "Cloud: arming lock off" once, after the new state is in force. The
+  station waits for "on" (and the parameter echo) before it treats a
+  session as locked or sends a 3001.
 - A Lua error does not stop the script: it refuses arming while
   `VDCA_ENABLE` is not 0, allows it again once `VDCA_ENABLE` is 0, and
   carries on.
@@ -80,8 +84,8 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   `VDCA_ENABLE` 0. Both are recorded residual risks.
 - The script sees an arm by polling every 100 ms. An arm and disarm both
   inside one poll could leave the window open for a second arm within its
-  5 s, and an arm within 100 ms of `VDCA_ENABLE` going 0 to 1 is not yet
-  refused. Recorded residual risks.
+  5 s, and an arm within 100 ms of `VDCA_ENABLE` going 0 to 1 (before
+  "Cloud: arming lock on") is not yet refused. Recorded residual risks.
 - If scripting is stopped (`MAV_CMD_SCRIPTING` stop), the last answer stays
   until scripting restarts or the vehicle reboots: a refusal keeps GCS and
   DDS arming refused even if `VDCA_ENABLE` is then written 0. Sticks still
