@@ -7,6 +7,8 @@ AP_FLAKE8_CLEAN
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
 import os
 import shutil
@@ -15,6 +17,7 @@ import time
 import numpy
 import pathlib
 import re
+import subprocess
 
 from pymavlink import quaternion
 from pymavlink import mavutil
@@ -13528,6 +13531,75 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.FETtecESC_btw_mask_checks()
         self.FETtecESC_flight()
 
+    def BuildIdentity(self):
+        '''@SYS/build.json and the VBLD log message report the commit and the binary's SHA-256'''
+        # what the vehicle must report, worked out here independently
+        with open(self.binary, "rb") as f:
+            binary = f.read()
+        expected_sha256 = hashlib.sha256(binary).hexdigest()
+        expected_size = len(binary)
+        expected_commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=util.topdir(), text=True).strip()
+        self.progress("binary %s: %u bytes, sha256 %s, commit %s" %
+                      (self.binary, expected_size, expected_sha256, expected_commit))
+
+        # the image is hashed in the background after boot
+        identity = None
+        tstart = self.get_sim_time()
+        while True:
+            if self.get_sim_time() - tstart > 60:
+                raise NotAchievedException("image hash did not finish: %s" % str(identity))
+            identity = json.loads(self.fetch_file_via_ftp("@SYS/build.json"))
+            self.progress("build.json: %s" % str(identity))
+            if identity["image_hash_state"] != "pending":
+                break
+            self.delay_sim_time(1)
+
+        want = {
+            "schema": "vortex.build-identity/1",
+            "image_hash_state": "done",
+            "image_sha256": expected_sha256,
+            "image_size": expected_size,
+            "source_sha": expected_commit,
+            "board": "SITL",
+            "board_id": None,
+            "vehicle": "ArduCopter",
+            "vendor_line": "vortex",
+        }
+        for key, value in want.items():
+            if identity.get(key) != value:
+                raise NotAchievedException("build.json %s is %s, want %s" % (key, identity.get(key), value))
+        if not isinstance(identity.get("dirty"), bool):
+            raise NotAchievedException("build.json dirty is not a boolean: %s" % str(identity.get("dirty")))
+        if re.match(r"^\d+\.\d+\.\d+$", identity.get("version", "")) is None:
+            raise NotAchievedException("build.json version is %s" % str(identity.get("version")))
+        if not identity.get("fw_string", "").startswith("ArduCopter V"):
+            raise NotAchievedException("build.json fw_string is %s" % str(identity.get("fw_string")))
+
+        # the log carries the same identity once the hash has finished
+        self.set_parameter("LOG_DISARMED", 1)
+        self.reboot_sitl()
+        self.delay_sim_time(10)
+        dfreader = self.dfreader_for_current_onboard_log()
+        finished = None
+        while True:
+            m = dfreader.recv_match(type="VBLD")
+            if m is None:
+                break
+            self.progress("VBLD: %s" % str(m))
+            if m.HSt == 1:
+                finished = m
+        if finished is None:
+            raise NotAchievedException("no VBLD message with a finished hash in the log")
+        if finished.Img != expected_sha256:
+            raise NotAchievedException("VBLD Img is %s, want %s" % (finished.Img, expected_sha256))
+        if finished.Src != expected_commit:
+            raise NotAchievedException("VBLD Src is %s, want %s" % (finished.Src, expected_commit))
+        if finished.Size != expected_size:
+            raise NotAchievedException("VBLD Size is %u, want %u" % (finished.Size, expected_size))
+        if finished.Dirty != (1 if identity["dirty"] else 0):
+            raise NotAchievedException("VBLD Dirty is %u but build.json dirty is %s" % (finished.Dirty, identity["dirty"]))
+
     def PerfInfo(self):
         '''Test Scheduler PerfInfo output'''
         self.set_parameter('SCHED_OPTIONS', 1)  # enable gathering
@@ -16836,6 +16908,7 @@ return update, 1000
             Test(self.DataFlashErase, attempts=8),
             self.Callisto,
             self.PerfInfo,
+            self.BuildIdentity,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,
             self.FETtecESC,
