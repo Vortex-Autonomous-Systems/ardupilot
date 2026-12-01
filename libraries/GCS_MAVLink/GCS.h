@@ -1190,6 +1190,16 @@ public:
     virtual const GCS_MAVLINK *chan(const uint8_t ofs) const = 0;
     // return the number of valid GCS objects
     uint8_t num_gcs() const { return _num_gcs; };
+
+#if AP_MAVLINK_SIGNING_ENABLED
+    // Vortex: true if MAVLink channel chan_num drops unsigned messages,
+    // i.e. a signing key is loaded for it. Channel 0 accepts unsigned
+    // messages whatever this says.
+    bool channel_signing_active(uint8_t chan_num) const {
+        const GCS_MAVLINK *c = chan(chan_num);
+        return c != nullptr && c->signing_enabled();
+    }
+#endif
     void send_message(enum ap_message id);
     void send_mission_item_reached_message(uint16_t mission_index);
     void send_named_float(const char *name, float value) const;

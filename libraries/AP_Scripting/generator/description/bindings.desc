@@ -92,6 +92,7 @@ singleton AP_Arming method get_aux_auth_id boolean uint8_t'Null
 singleton AP_Arming method set_aux_auth_passed void uint8_t'skip_check
 singleton AP_Arming method set_aux_auth_failed void uint8_t'skip_check string
 singleton AP_Arming method set_aux_auth_pilot_exempt void uint8_t'skip_check
+singleton AP_Arming method get_aux_auth_id_if_free boolean uint8_t'Null
 
 include AP_BattMonitor/AP_BattMonitor.h
 
@@ -332,6 +333,8 @@ singleton GCS manual run_command_int lua_GCS_command_int 2 1
 -- GCS methods to enable/disable setting of parameters via the GCS
 --   PARAM_SET handling and the MAVFTP param-file-upload method:
 singleton GCS method get_allow_param_set boolean
+singleton GCS method channel_signing_active boolean uint8_t'skip_check
+singleton GCS method channel_signing_active depends AP_MAVLINK_SIGNING_ENABLED == 1
 singleton GCS method set_allow_param_set void boolean
 
 include AP_ONVIF/AP_ONVIF.h depends ENABLE_ONVIF == 1

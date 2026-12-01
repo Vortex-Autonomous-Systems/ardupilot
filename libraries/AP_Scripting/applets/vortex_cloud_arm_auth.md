@@ -11,7 +11,8 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
 
 - `VDCA_ENABLE`: 0 leaves arming unaffected. 1 refuses arming ("Cloud:
   launch not authorised") until the station authorises it. The station writes
-  1 when it applies a cloud session and 0 at take-back.
+  1 when it applies a cloud session and 0 at take-back. Any other non-zero
+  value also enforces.
 
 ## How it works
 
@@ -19,16 +20,21 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   core's handling of `MAV_CMD_ARM_AUTHORIZATION_REQUEST` (3001), and listens
   for `COMMAND_LONG`.
 - A 3001 authorises one arm within 5 seconds when all of these hold:
-  `VDCA_ENABLE` is 1; it arrived on a channel that is not 0 (USB) and whose
-  `MAV<n>_OPTIONS` bit 0 is clear (signing enforced); the sender is
-  `MAV_GCS_SYSID`; `target_system` and `param1` are this vehicle's
-  `MAV_SYSID`.
+  `VDCA_ENABLE` is not 0; it arrived on a channel that is not 0 (USB) and
+  that enforces signing, i.e. a signing key is loaded for it
+  (`gcs:channel_signing_active()`, Vortex fork). Without a key, or with
+  `MAV<n>_OPTIONS` bit 0 set at boot, the channel accepts unsigned messages
+  and its 3001 is refused. The sender is `MAV_GCS_SYSID`; `target_system`
+  and `param1` are this vehicle's `MAV_SYSID`.
 - The script answers every 3001 with a `COMMAND_ACK`: ACCEPTED with
   `result_param2` = 5 (the window in seconds), otherwise DENIED. The station
   arms only on ACCEPTED, so the answer also shows the script is running.
 - The window closes at the first arm or after 5 seconds.
 - A Lua error does not stop the script: it refuses arming while
-  `VDCA_ENABLE` is 1 and carries on.
+  `VDCA_ENABLE` is not 0, allows it again once `VDCA_ENABLE` is 0, and
+  carries on.
+- Messages other scripts registered for on the shared receive buffer are
+  skipped without decoding.
 
 ## What it never blocks
 
@@ -41,12 +47,20 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   session again; until then its 3001 is refused and the launch fails safe.
 - Everything that can fail at start-up happens before the script takes its
   auxiliary authorisation id, and it marks the id passed straight away. A
-  script that fails to start leaves arming untouched.
+  script that fails to start leaves arming untouched. If all three aux auth
+  ids are taken, it does not start (`arming:get_aux_auth_id_if_free()`)
+  instead of refusing every arm with "Too many auxiliary authorisers".
 - The pilot outranks the cloud: arming with the sticks or an RC switch skips
   this script's authorisation even while `VDCA_ENABLE` is 1 (the script
   calls the Vortex fork's `arming:set_aux_auth_pilot_exempt()` on its id).
   Every other pre-arm check still applies, including other scripts'
   auxiliary authorisations, such as `arming-checks.lua`.
+- "The pilot" is the physical receiver only (`AP_Arming::pilot_arming_in_progress`):
+  the arm runs in the main thread, no RC override is active
+  (`RC_CHANNELS_OVERRIDE`, `MANUAL_CONTROL` and the DDS joystick drive the
+  same channels), and a switch arm came from a physical RC switch.
+  `MAV_CMD_DO_AUX_FUNCTION`, `rc:run_aux_function()` and buttons use the
+  same arming method but still need the authorisation.
 - It only takes part in the arming checks. Disarming, the motor emergency
   stop, flight termination, the parachute, failsafes, the fence, mode
   changes, RC control and all MAVLink and DDS traffic are not affected, and
@@ -57,9 +71,18 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
 - It must be the only script that reads MAVLink (`mavlink:receive_chan`):
   received messages go to one buffer that all scripts share.
 - Parameter table key 75 (`VDCA_`). Airframe scripts must not use it.
-- Pin `SCR_LD_CHECKSUM` and `SCR_RUN_CHECKSUM` to the airframe's script set
-  (this script plus its SD-card scripts), so an added or changed script, or
-  scripting stopping, fails the pre-arm checks.
+- Pin `SCR_LD_CHECKSUM` to the airframe's script set (this script plus its
+  SD-card scripts), so an added or changed script fails the pre-arm checks.
+  `SCR_RUN_CHECKSUM` stays -1 (vortex-contracts `scripting_checksums.json`
+  and the per-airframe pins).
 - A MAVLink force-arm skips every pre-arm check, this one included; MAVLink
   signing is the guard. The signing-exempt companion channel can also write
   `VDCA_ENABLE` 0. Both are recorded residual risks.
+- The script sees an arm by polling every 100 ms. An arm and disarm both
+  inside one poll could leave the window open for a second arm within its
+  5 s, and an arm within 100 ms of `VDCA_ENABLE` going 0 to 1 is not yet
+  refused. Recorded residual risks.
+- If scripting is stopped (`MAV_CMD_SCRIPTING` stop), the last answer stays
+  until scripting restarts or the vehicle reboots: a refusal keeps GCS and
+  DDS arming refused even if `VDCA_ENABLE` is then written 0. Sticks still
+  arm. Restart scripting or reboot to clear it.

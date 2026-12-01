@@ -1490,6 +1490,15 @@ bool AP_Arming::get_aux_auth_id(uint8_t& auth_id)
     return true;
 }
 
+bool AP_Arming::get_aux_auth_id_if_free(uint8_t& auth_id)
+{
+    WITH_SEMAPHORE(aux_auth_sem);
+    if (aux_auth_count >= aux_auth_count_max) {
+        return false;
+    }
+    return get_aux_auth_id(auth_id);
+}
+
 // set auxiliary authorisation passed
 void AP_Arming::set_aux_auth_passed(uint8_t auth_id)
 {
@@ -1578,12 +1587,35 @@ void AP_Arming::reset_all_aux_auths()
   the auxiliary authorisers marked with set_aux_auth_pilot_exempt; every
   other check and every other authoriser still applies, and every other way
   of arming still needs every authorisation.
+
+  "The pilot" means the physical receiver, so all of these must hold:
+  - the arm runs in the main thread (never a script's thread);
+  - no RC override is active: RC_CHANNELS_OVERRIDE, MANUAL_CONTROL and the
+    DDS joystick all drive the same channels as the sticks and switches;
+  - a switch arm was triggered by a physical RC switch, not by
+    MAV_CMD_DO_AUX_FUNCTION, rc:run_aux_function() or a button, which use
+    the same Method::AUXSWITCH.
  */
 bool AP_Arming::pilot_arming_in_progress() const
 {
-    return running_arming_checks &&
-           (arming_method_in_progress == Method::RUDDER ||
-            arming_method_in_progress == Method::AUXSWITCH);
+    if (!running_arming_checks || !hal.scheduler->in_main_thread()) {
+        return false;
+    }
+#if AP_RC_CHANNEL_ENABLED
+    if (RC_Channels::has_active_overrides()) {
+        return false;
+    }
+    switch (arming_method_in_progress) {
+    case Method::RUDDER:
+        return true;
+    case Method::AUXSWITCH:
+        return physical_switch_arming;
+    default:
+        return false;
+    }
+#else
+    return false;
+#endif
 }
 
 bool AP_Arming::aux_auth_skipped_for_pilot(uint8_t auth_id) const

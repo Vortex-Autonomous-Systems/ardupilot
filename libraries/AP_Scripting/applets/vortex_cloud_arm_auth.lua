@@ -88,7 +88,9 @@ local function setup()
         error("could not register COMMAND_LONG")
     end
 
-    local id = arming:get_aux_auth_id()
+    -- if every aux auth id is taken, get_aux_auth_id would refuse every
+    -- arm ("Too many auxiliary authorisers"); this one just gives up
+    local id = arming:get_aux_auth_id_if_free()
     if id == nil then
         error("no aux auth id free")
     end
@@ -111,8 +113,9 @@ end
 local window_start_ms = nil   -- set while an authorisation window is open
 local was_armed = arming:is_armed()
 
+-- any value but 0 enforces, so an odd value fails closed
 local function enforcing()
-    return VDCA_ENABLE:get() == 1
+    return VDCA_ENABLE:get() ~= 0
 end
 
 local function window_open()
@@ -136,13 +139,13 @@ local function authorisation_valid(cmd, chan)
         -- no cloud session applied: nothing to authorise
         return false
     end
-    -- channel 0 (USB) never checks signatures, and a channel with
-    -- MAV<n>_OPTIONS bit 0 set has signing disabled
+    -- channel 0 (USB) accepts unsigned messages, and any other channel
+    -- only drops them while a signing key is loaded for it: no key, or
+    -- MAV<n>_OPTIONS bit 0 set at boot, means an unsigned link
     if chan == 0 then
         return false
     end
-    local options = param:get(string.format("MAV%d_OPTIONS", chan + 1))
-    if options == nil or (math.floor(options) & 1) ~= 0 then
+    if not gcs:channel_signing_active(chan) then
         return false
     end
     local my_sysid = param:get("MAV_SYSID")
@@ -165,8 +168,14 @@ end
 local function handle_mavlink()
     local msg, chan = mavlink:receive_chan()
     while msg ~= nil do
-        local cmd = mavlink_msgs.decode(msg, msg_map)
-        if cmd ~= nil and cmd.msgid == COMMAND_LONG_ID and cmd.command == MAV_CMD_ARM_AUTHORIZATION_REQUEST then
+        -- the receive buffer is shared by every script: anything another
+        -- script registered for is skipped before decoding (decode errors
+        -- on message ids it has no name for)
+        local cmd = nil
+        if mavlink_msgs.decode_header(msg).msgid == COMMAND_LONG_ID then
+            cmd = mavlink_msgs.decode(msg, msg_map)
+        end
+        if cmd ~= nil and cmd.command == MAV_CMD_ARM_AUTHORIZATION_REQUEST then
             if authorisation_valid(cmd, chan) then
                 window_start_ms = millis()
                 arming:set_aux_auth_passed(auth_id)
@@ -211,9 +220,13 @@ local function protected_update()
     if not ok then
         gcs:send_text(MAV_SEVERITY_ERROR, "VDCA: " .. tostring(err))
         window_start_ms = nil
+        -- fail closed while enforcing, and unlock again once the station
+        -- writes VDCA_ENABLE 0, even if the errors carry on
         pcall(function()
             if VDCA_ENABLE:get() ~= 0 then
                 arming:set_aux_auth_failed(auth_id, NOT_AUTHORISED)
+            else
+                arming:set_aux_auth_passed(auth_id)
             end
         end)
     end

@@ -142,10 +142,16 @@ public:
 #if AP_ARMING_AUX_AUTH_ENABLED
     // auxiliary authorisation methods
     bool get_aux_auth_id(uint8_t& auth_id);
+    // Vortex: as get_aux_auth_id, but if no id is free it only returns false,
+    // instead of refusing every arm with "Too many auxiliary authorisers"
+    bool get_aux_auth_id_if_free(uint8_t& auth_id);
     void set_aux_auth_passed(uint8_t auth_id);
     void set_aux_auth_failed(uint8_t auth_id, const char* fail_msg);
     // Vortex: arming with the sticks or an RC switch skips this authoriser
     void set_aux_auth_pilot_exempt(uint8_t auth_id);
+    // Vortex: RC_Channel sets this around an aux-switch arm that a physical
+    // RC switch triggered (not MAVLink, a script or a button)
+    void set_physical_switch_arming(bool physical) { physical_switch_arming = physical; }
     void reset_all_aux_auths();
 #endif
 
@@ -329,6 +335,7 @@ private:
     } aux_auth_state[aux_auth_count_max] = {};  // state of each auxiliary authorisation
     uint8_t aux_auth_count;     // number of auxiliary authorisers
     uint8_t aux_auth_pilot_exempt_mask; // Vortex: bit per auth_id that stick/RC switch arming skips
+    bool physical_switch_arming;        // Vortex: see set_physical_switch_arming()
     uint8_t aux_auth_fail_msg_source;   // authorisation id who set aux_auth_fail_msg
     char* aux_auth_fail_msg;    // buffer for holding failure messages
     bool aux_auth_error;        // true if too many auxiliary authorisers

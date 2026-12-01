@@ -15040,22 +15040,55 @@ switch value'''
             except Exception:  # noqa: BLE001
                 self.delay_sim_time(1)
 
+    VORTEX_SIGNING_KEY = bytes(range(1, 33))
+
+    def vortex_signing_timestamp(self):
+        """MAVLink signing timestamp: 10 us units since 2015-01-01"""
+        return int((time.time() - 1420070400) * 100000)
+
+    def vortex_set_signing_key(self, key):
+        """install (or, with 32 zero bytes, remove) the vehicle's signing key
+        over channel 0, which always accepts unsigned messages"""
+        timestamp = self.vortex_signing_timestamp() if any(key) else 0
+        self.mav.mav.setup_signing_send(self.sysid_thismav(), 1, key, timestamp)
+        self.delay_sim_time(1)
+
     def vortex_arm_auth_request(self, conn, param1, expected_result, expected_param2=0, timeout=10):
         """send MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on conn and check the
-        script's COMMAND_ACK"""
+        script's COMMAND_ACK. expected_result None: no answer must come (the
+        vehicle dropped the message)"""
         conn.mav.command_long_send(self.sysid_thismav(), 1, 3001, 0, param1, 0, 0, 0, 0, 0, 0)
+        if expected_result is None:
+            timeout = 3
         tstart = time.time()
         while time.time() - tstart < timeout:
             m = conn.recv_match(type="COMMAND_ACK", blocking=True, timeout=1)
             if m is None or m.command != 3001:
                 continue
             self.progress("3001 answered: %s" % str(m))
+            if expected_result is None:
+                raise NotAchievedException("3001 answered, but it should have been dropped")
             if m.result != expected_result:
                 raise NotAchievedException("3001 result %u, want %u" % (m.result, expected_result))
             if m.result_param2 != expected_param2:
                 raise NotAchievedException("3001 result_param2 %d, want %d" % (m.result_param2, expected_param2))
             return
+        if expected_result is None:
+            self.progress("3001 dropped, as expected")
+            return
         raise NotAchievedException("no COMMAND_ACK for 3001")
+
+    def vortex_station_link(self, signed):
+        """channel 1 (SERIAL1, MAV2_OPTIONS): the station's radio link"""
+        conn = mavutil.mavlink_connection(
+            "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+            source_system=250,
+            source_component=190,
+            dialect="all",
+        )
+        if signed:
+            conn.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
+        return conn
 
     def VortexCloudArmAuth(self):
         """vortex_cloud_arm_auth.lua: a cloud launch arms only after a valid 3001 from a signed link"""
@@ -15076,14 +15109,9 @@ switch value'''
             vehicle_sysid = int(self.get_parameter("MAV_SYSID"))
 
             # SERIAL1 is MAVLink channel 1 (MAV2_OPTIONS): it stands for the
-            # station's signed radio link. The autotest's own connection is
-            # channel 0, which never checks signatures.
-            conn = mavutil.mavlink_connection(
-                "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
-                source_system=250,
-                source_component=190,
-                dialect="all",
-            )
+            # station's radio link. The autotest's own connection is channel
+            # 0, which always accepts unsigned messages.
+            conn = self.vortex_station_link(signed=False)
 
             self.progress("VDCA_ENABLE 0: GCS (MAVLink) and stick arming are unaffected, 3001 is refused")
             self.wait_ready_to_arm()
@@ -15104,6 +15132,17 @@ switch value'''
             self.disarm_vehicle()
             self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
 
+            self.progress("no signing key: channel 1 accepts unsigned messages, so its 3001 is refused")
+            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
+
+            self.progress("signing key installed: channel 1 now drops unsigned messages")
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            conn.close()
+            conn = self.vortex_station_link(signed=True)
+            conn.mav.signing.sign_outgoing = False
+            self.vortex_arm_auth_request(conn, vehicle_sysid, None)
+            conn.mav.signing.sign_outgoing = True
+
             self.progress("3001 on channel 0 (USB) is refused")
             self.vortex_arm_auth_request(self.mav, vehicle_sysid, DENIED)
             self.progress("3001 naming another vehicle is refused")
@@ -15112,17 +15151,14 @@ switch value'''
             conn.mav.srcSystem = 99
             self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
             conn.mav.srcSystem = 250
-            self.progress("3001 on a signing-exempt channel (MAV2_OPTIONS bit 0) is refused")
-            self.set_parameter("MAV2_OPTIONS", 1)
-            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
-            self.set_parameter("MAV2_OPTIONS", 0)
             self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
 
-            self.progress("a valid 3001 allows one arm")
+            self.progress("a valid signed 3001 allows one arm")
             self.vortex_arm_auth_request(conn, vehicle_sysid, ACCEPTED, expected_param2=5)
             self.arm_vehicle()
             self.disarm_vehicle()
-            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
+            self.progress("the arm used the authorisation up, well inside its 5 seconds")
+            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False, timeout=2)
 
             self.progress("the authorisation expires after 5 seconds")
             self.vortex_arm_auth_request(conn, vehicle_sysid, ACCEPTED, expected_param2=5)
@@ -15135,8 +15171,18 @@ switch value'''
             self.arm_vehicle()
             self.disarm_vehicle()
 
-            self.progress("a lock left on by a power loss is cleared at boot: the pilot can arm")
+            self.progress("a channel exempted from signing (MAV2_OPTIONS bit 0, read at boot) is refused")
+            self.set_parameter("MAV2_OPTIONS", 1)
+            conn.close()
+            conn = None
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+            conn = self.vortex_station_link(signed=False)
             self.set_parameter("VDCA_ENABLE", 1)
+            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
+            self.set_parameter("MAV2_OPTIONS", 0)
+
+            self.progress("a lock left on by a power loss is cleared at boot: the pilot can arm")
             conn.close()
             conn = None
             self.reboot_sitl()
@@ -15149,6 +15195,89 @@ switch value'''
         finally:
             if conn is not None:
                 conn.close()
+            # remove the signing key: it is kept across reboots
+            self.vortex_set_signing_key(bytes(32))
+            self.context_pop()
+            self.reboot_sitl()
+
+    def vortex_override_rc(self, channels):
+        """send RC_CHANNELS_OVERRIDE: channels maps channel number to PWM;
+        the rest are left alone (UINT16_MAX)"""
+        values = [65535] * 18
+        for chan, pwm in channels.items():
+            values[chan - 1] = pwm
+        self.mav.mav.rc_channels_override_send(self.sysid_thismav(), 1, *values)
+
+    def vortex_try_override_stick_arm(self, seconds=6):
+        """hold the sticks in the arming position through RC overrides (as a
+        GCS joystick or the DDS joystick would); return whether it armed"""
+        arming_channel = self.get_stick_arming_channel()
+        tstart = self.get_sim_time()
+        armed = False
+        while self.get_sim_time_cached() - tstart < seconds:
+            self.vortex_override_rc({3: 1000, arming_channel: 2000})
+            self.delay_sim_time(0.1)
+            if self.armed():
+                armed = True
+                break
+        # back to centre, then release every override (0 releases 1..8)
+        self.vortex_override_rc({3: 1000, arming_channel: 1500})
+        self.mav.mav.rc_channels_override_send(self.sysid_thismav(), 1, *([0] * 8 + [65535] * 10))
+        self.delay_sim_time(4)  # longer than RC_OVERRIDE_TIME
+        return armed
+
+    def vortex_try_aux_function_arm(self, function):
+        """MAV_CMD_DO_AUX_FUNCTION with the switch HIGH; return whether it armed"""
+        self.send_cmd(mavutil.mavlink.MAV_CMD_DO_AUX_FUNCTION, p1=function, p2=2)
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < 3:
+            if self.armed():
+                return True
+            self.delay_sim_time(0.2)
+        return False
+
+    def VortexCloudArmAuthPilotOnly(self):
+        """only the physical receiver outranks the cloud arming lock: DO_AUX_FUNCTION and RC overrides do not"""
+        NOT_AUTHORISED = "Cloud: launch not authorised"
+        ARMDISARM = 153
+        ARM_EMERGENCY_STOP = 165
+        self.context_push()
+        try:
+            self.set_parameters({
+                "SCR_ENABLE": 1,
+                "MAV_GCS_SYSID": 250,   # RC overrides are only taken from the GCS
+            })
+            self.vortex_install_cloud_arm_auth()
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+
+            self.progress("VDCA_ENABLE 0 (positive control): each of these paths arms")
+            for function in (ARMDISARM, ARM_EMERGENCY_STOP):
+                self.wait_ready_to_arm()
+                if not self.vortex_try_aux_function_arm(function):
+                    raise NotAchievedException("DO_AUX_FUNCTION %u did not arm with the lock off" % function)
+                self.disarm_vehicle()
+            self.wait_ready_to_arm()
+            if not self.vortex_try_override_stick_arm():
+                raise NotAchievedException("RC-override stick arming did not arm with the lock off")
+            self.disarm_vehicle()
+
+            self.progress("VDCA_ENABLE 1: none of them gets past the lock")
+            self.set_parameter("VDCA_ENABLE", 1)
+            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
+            for function in (ARMDISARM, ARM_EMERGENCY_STOP):
+                if self.vortex_try_aux_function_arm(function):
+                    self.disarm_vehicle(force=True)
+                    raise NotAchievedException("DO_AUX_FUNCTION %u armed past the cloud lock" % function)
+            if self.vortex_try_override_stick_arm():
+                self.disarm_vehicle(force=True)
+                raise NotAchievedException("RC-override stick arming armed past the cloud lock")
+
+            self.progress("the physical sticks still arm, and disarm always works")
+            self.wait_ready_to_arm(check_prearm_bit=False)
+            self.arm_motors_with_rc_input()
+            self.disarm_vehicle()
+        finally:
             self.context_pop()
             self.reboot_sitl()
 

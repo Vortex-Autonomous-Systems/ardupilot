@@ -1442,6 +1442,27 @@ void RC_Channel::do_aux_function_retract_mount(const AuxSwitchPos ch_flag, const
 }
 #endif  // HAL_MOUNT_ENABLED
 
+#if AP_ARMING_ENABLED && AP_ARMING_AUX_AUTH_ENABLED
+/*
+  Vortex: tells AP_Arming, for the length of an aux-switch arm, whether a
+  physical RC switch asked for it. Only then does the arm count as the
+  pilot's for the cloud arming lock (AP_Arming::pilot_arming_in_progress).
+ */
+class PhysicalSwitchArming
+{
+public:
+    explicit PhysicalSwitchArming(RC_Channel::AuxFuncTrigger::Source source)
+    {
+        AP::arming().set_physical_switch_arming(source == RC_Channel::AuxFuncTrigger::Source::RC);
+    }
+    ~PhysicalSwitchArming()
+    {
+        AP::arming().set_physical_switch_arming(false);
+    }
+    CLASS_NO_COPY(PhysicalSwitchArming);
+};
+#endif
+
 bool RC_Channel::run_aux_function(AUX_FUNC ch_option, AuxSwitchPos pos, AuxFuncTrigger::Source source, uint16_t source_index)
 {
 #if AP_SCRIPTING_ENABLED
@@ -1455,6 +1476,11 @@ bool RC_Channel::run_aux_function(AUX_FUNC ch_option, AuxSwitchPos pos, AuxFuncT
         source_index: source_index,
     };
 
+#if AP_ARMING_ENABLED && AP_ARMING_AUX_AUTH_ENABLED
+    // covers every function that arms (ARMDISARM, ARM_EMERGENCY_STOP and the
+    // vehicles' ARMDISARM_AIRMODE), including the vehicle-specific handlers
+    const PhysicalSwitchArming physical_switch{source};
+#endif
     const bool ret = do_aux_function(trigger);
 
 #if HAL_LOGGING_ENABLED

@@ -8093,6 +8093,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.VortexCloudArmAuthChecksum,
             self.VortexCloudArmAuthFailOpen,
             self.VortexCloudArmAuthPilotScope,
+            self.VortexCloudArmAuthPilotOnly,
             self.AUTOTUNE,
             self.AutotuneFiltering,
             self.MegaSquirt,
