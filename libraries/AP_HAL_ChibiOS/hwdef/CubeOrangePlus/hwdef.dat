@@ -101,3 +101,12 @@ env BUILD_ABIN True
 define HAL_INS_HIGHRES_SAMPLE 6
 
 define AP_NETWORKING_BACKEND_PPP 1
+
+# Vortex: cloud arming authorisation (vortex-contracts cloud-gcs-c2-relay
+# 8.6.3), embedded so that it is part of the build identity. It runs when
+# SCR_ENABLE is 1 and leaves arming unaffected while VDCA_ENABLE is 0.
+# Airframe-specific scripts stay on the SD card (APM/scripts).
+ROMFS scripts/vortex_cloud_arm_auth.lua libraries/AP_Scripting/applets/vortex_cloud_arm_auth.lua
+ROMFS scripts/modules/MAVLink/mavlink_msgs.lua libraries/AP_Scripting/modules/MAVLink/mavlink_msgs.lua
+ROMFS scripts/modules/MAVLink/mavlink_msg_COMMAND_LONG.lua libraries/AP_Scripting/modules/MAVLink/mavlink_msg_COMMAND_LONG.lua
+ROMFS scripts/modules/MAVLink/mavlink_msg_COMMAND_ACK.lua libraries/AP_Scripting/modules/MAVLink/mavlink_msg_COMMAND_ACK.lua
