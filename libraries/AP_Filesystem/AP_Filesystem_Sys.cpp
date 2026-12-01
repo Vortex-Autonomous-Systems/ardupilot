@@ -26,6 +26,7 @@
 #include <AP_CANManager/AP_CANManager.h>
 #include <AP_Scheduler/AP_Scheduler.h>
 #include <AP_Common/ExpandingString.h>
+#include <AP_BuildIdentity/AP_BuildIdentity.h>
 
 extern const AP_HAL::HAL& hal;
 
@@ -51,6 +52,9 @@ static const SysFileList sysfs_file_list[] = {
     {"storage.bin"},
 #if AP_FILESYSTEM_SYS_FLASH_ENABLED
     {"flash.bin"},
+#endif
+#if AP_BUILD_IDENTITY_ENABLED
+    {"build.json"},
 #endif
 };
 
@@ -127,6 +131,14 @@ int AP_Filesystem_Sys::open(const char *fname, int flags, bool allow_absolute_pa
     if (can_stats_num != -1 && can_stats_num < HAL_NUM_CAN_IFACES) {
         if (hal.can[can_stats_num] != nullptr) {
             hal.can[can_stats_num]->get_stats(*r.str);
+        }
+    }
+#endif
+#if AP_BUILD_IDENTITY_ENABLED
+    if (strcmp(fname, "build.json") == 0) {
+        const AP_BuildIdentity *build_identity = AP::build_identity();
+        if (build_identity != nullptr) {
+            build_identity->write_json(*r.str);
         }
     }
 #endif
