@@ -487,6 +487,11 @@ void AP_Vehicle::setup()
 
     send_watchdog_reset_statustext();
 
+#if AP_BUILD_IDENTITY_ENABLED
+    // measure the firmware image in the background
+    build_identity.init();
+#endif
+
 #if AP_OPENDRONEID_ENABLED
     opendroneid.init();
 #endif
