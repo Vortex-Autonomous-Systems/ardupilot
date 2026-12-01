@@ -13357,6 +13357,30 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.FETtecESC_btw_mask_checks()
         self.FETtecESC_flight()
 
+    def VortexCloudArmAuthRestartInFlight(self):
+        """restarting vortex_cloud_arm_auth.lua in flight clears VDCA_ENABLE and leaves the flight alone"""
+        self.context_push()
+        try:
+            self.set_parameter("SCR_ENABLE", 1)
+            self.vortex_install_cloud_arm_auth()
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+            self.takeoff(10, mode="GUIDED")
+            # a cloud session applied while flying
+            self.set_parameter("VDCA_ENABLE", 1)
+            self.scripting_restart()
+            self.wait_parameter_value("VDCA_ENABLE", 0, timeout=30)
+            # only the next arm is affected: the flight carries on as it was
+            self.wait_mode("GUIDED")
+            if not self.armed():
+                raise NotAchievedException("disarmed by a scripting restart")
+            self.wait_altitude(8, 12, relative=True, minimum_duration=10)
+            self.change_mode("LAND")
+            self.wait_disarmed()
+        finally:
+            self.context_pop()
+            self.reboot_sitl()
+
     def PerfInfo(self):
         '''Test Scheduler PerfInfo output'''
         self.set_parameter('SCHED_OPTIONS', 1)  # enable gathering
@@ -16665,6 +16689,8 @@ return update, 1000
             self.PerfInfo,
             self.VortexCloudArmAuth,
             self.VortexCloudArmAuthChecksum,
+            self.VortexCloudArmAuthFailOpen,
+            self.VortexCloudArmAuthRestartInFlight,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,
             self.FETtecESC,

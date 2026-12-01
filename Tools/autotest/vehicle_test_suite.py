@@ -15164,6 +15164,27 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    def VortexCloudArmAuthFailOpen(self):
+        """if vortex_cloud_arm_auth.lua cannot start, it says so and arming is unaffected"""
+        self.context_push()
+        try:
+            self.set_parameter("SCR_ENABLE", 1)
+            # without the MAVLink modules it needs, the script cannot start
+            self.install_applet_script_context("vortex_cloud_arm_auth.lua")
+            self.context_collect('STATUSTEXT')
+            self.reboot_sitl()
+            self.wait_statustext("VDCA not started", check_context=True)
+            # no scripting error is left behind to fail the pre-arm checks
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+            self.wait_ready_to_arm()
+            self.arm_motors_with_rc_input()
+            self.disarm_vehicle()
+        finally:
+            self.context_pop()
+            self.reboot_sitl()
+
     def MAVFTP(self):
         '''ensure MAVProxy can do MAVFTP to ardupilot'''
         mavproxy = self.start_mavproxy()
