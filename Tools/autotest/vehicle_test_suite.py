@@ -20,6 +20,7 @@ import shutil
 import signal
 import sys
 import time
+import zlib
 import traceback
 from datetime import datetime
 from typing import List
@@ -15016,6 +15017,155 @@ switch value'''
             raise ex
 
         return tmpfile.read()
+
+    def vortex_install_cloud_arm_auth(self):
+        """install vortex_cloud_arm_auth.lua and the MAVLink modules it uses,
+        as the Cube Orange+ build embeds them in ROMFS"""
+        self.install_applet_script_context("vortex_cloud_arm_auth.lua")
+        dest = os.path.join("scripts", "modules", "MAVLink")
+        os.makedirs(dest, exist_ok=True)
+        for name in ("mavlink_msgs.lua", "mavlink_msg_COMMAND_LONG.lua", "mavlink_msg_COMMAND_ACK.lua"):
+            shutil.copy(self.script_modules_source_path(os.path.join("MAVLink", name)), dest)
+        self.context_get().installed_modules.append("MAVLink")
+
+    def vortex_wait_cloud_arm_auth_loaded(self, timeout=60):
+        """the script adds VDCA_ENABLE when it starts"""
+        tstart = self.get_sim_time()
+        while True:
+            if self.get_sim_time_cached() - tstart > timeout:
+                raise NotAchievedException("vortex_cloud_arm_auth.lua did not start (no VDCA_ENABLE)")
+            try:
+                self.get_parameter("VDCA_ENABLE", timeout=2, verbose=False)
+                return
+            except Exception:  # noqa: BLE001
+                self.delay_sim_time(1)
+
+    def vortex_arm_auth_request(self, conn, param1, expected_result, expected_param2=0, timeout=10):
+        """send MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on conn and check the
+        script's COMMAND_ACK"""
+        conn.mav.command_long_send(self.sysid_thismav(), 1, 3001, 0, param1, 0, 0, 0, 0, 0, 0)
+        tstart = time.time()
+        while time.time() - tstart < timeout:
+            m = conn.recv_match(type="COMMAND_ACK", blocking=True, timeout=1)
+            if m is None or m.command != 3001:
+                continue
+            self.progress("3001 answered: %s" % str(m))
+            if m.result != expected_result:
+                raise NotAchievedException("3001 result %u, want %u" % (m.result, expected_result))
+            if m.result_param2 != expected_param2:
+                raise NotAchievedException("3001 result_param2 %d, want %d" % (m.result_param2, expected_param2))
+            return
+        raise NotAchievedException("no COMMAND_ACK for 3001")
+
+    def VortexCloudArmAuth(self):
+        """vortex_cloud_arm_auth.lua: a cloud launch arms only after a valid 3001 from a signed link"""
+        ACCEPTED = mavutil.mavlink.MAV_RESULT_ACCEPTED
+        DENIED = mavutil.mavlink.MAV_RESULT_DENIED
+        NOT_AUTHORISED = "Cloud: launch not authorised"
+
+        self.context_push()
+        conn = None
+        try:
+            self.set_parameters({
+                "SCR_ENABLE": 1,
+                "MAV_GCS_SYSID": 250,   # the autotest's own system id
+            })
+            self.vortex_install_cloud_arm_auth()
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+            vehicle_sysid = int(self.get_parameter("MAV_SYSID"))
+
+            # SERIAL1 is MAVLink channel 1 (MAV2_OPTIONS): it stands for the
+            # station's signed radio link. The autotest's own connection is
+            # channel 0, which never checks signatures.
+            conn = mavutil.mavlink_connection(
+                "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+                source_system=250,
+                source_component=190,
+                dialect="all",
+            )
+
+            self.progress("VDCA_ENABLE 0: arming is unaffected and 3001 is refused")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
+
+            self.progress("VDCA_ENABLE 1: arming is refused")
+            self.set_parameter("VDCA_ENABLE", 1)
+            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
+
+            self.progress("3001 on channel 0 (USB) is refused")
+            self.vortex_arm_auth_request(self.mav, vehicle_sysid, DENIED)
+            self.progress("3001 naming another vehicle is refused")
+            self.vortex_arm_auth_request(conn, vehicle_sysid + 1, DENIED)
+            self.progress("3001 from a system other than MAV_GCS_SYSID is refused")
+            conn.mav.srcSystem = 99
+            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
+            conn.mav.srcSystem = 250
+            self.progress("3001 on a signing-exempt channel (MAV2_OPTIONS bit 0) is refused")
+            self.set_parameter("MAV2_OPTIONS", 1)
+            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
+            self.set_parameter("MAV2_OPTIONS", 0)
+            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
+
+            self.progress("a valid 3001 allows one arm")
+            self.vortex_arm_auth_request(conn, vehicle_sysid, ACCEPTED, expected_param2=5)
+            self.arm_vehicle()
+            self.disarm_vehicle()
+            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
+
+            self.progress("the authorisation expires after 5 seconds")
+            self.vortex_arm_auth_request(conn, vehicle_sysid, ACCEPTED, expected_param2=5)
+            self.delay_sim_time(6)
+            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
+
+            self.progress("VDCA_ENABLE 0 (take-back) restores normal arming")
+            self.set_parameter("VDCA_ENABLE", 0)
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+        finally:
+            if conn is not None:
+                conn.close()
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexCloudArmAuthChecksum(self):
+        """with SCR_LD/RUN_CHECKSUM pinned, an extra SD script that passes every aux auth fails the pre-arm"""
+        # the pinned value, worked out here with the recipe in the spec:
+        # ArduPilot crc_crc32 (initial value 0, no final xor), XOR over the
+        # script set, masked with 0x007FFFFF
+        with open(self.script_applet_source_path("vortex_cloud_arm_auth.lua"), "rb") as f:
+            script = f.read()
+        crc = (zlib.crc32(script, 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0x007FFFFF
+        self.progress("pinned script checksum 0x%06x" % crc)
+
+        self.context_push()
+        try:
+            self.set_parameters({
+                "SCR_ENABLE": 1,
+                "SCR_LD_CHECKSUM": crc,
+                "SCR_RUN_CHECKSUM": crc,
+            })
+            self.vortex_install_cloud_arm_auth()
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+
+            self.progress("the expected script set passes the checksum checks")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+
+            self.progress("an extra script that passes every aux auth id is caught")
+            self.install_test_script_context("vdca_rogue_aux_auth.lua")
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+            self.set_parameter("VDCA_ENABLE", 1)
+            self.assert_prearm_failure("Scripting: loaded CRC incorrect", other_prearm_failures_fatal=False)
+        finally:
+            self.context_pop()
+            self.reboot_sitl()
 
     def MAVFTP(self):
         '''ensure MAVProxy can do MAVFTP to ardupilot'''

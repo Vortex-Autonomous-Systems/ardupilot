@@ -3174,6 +3174,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             self.AirMode,
             self.TestMotorMask,
             self.PilotYaw,
+            self.VortexCloudArmAuth,
             self.ParameterChecks,
             self.QAUTOTUNE,
             self.TestLogDownload,

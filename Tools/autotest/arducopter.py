@@ -16909,6 +16909,8 @@ return update, 1000
             self.Callisto,
             self.PerfInfo,
             self.BuildIdentity,
+            self.VortexCloudArmAuth,
+            self.VortexCloudArmAuthChecksum,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,
             self.FETtecESC,
