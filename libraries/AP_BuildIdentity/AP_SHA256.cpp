@@ -13,7 +13,9 @@
    along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-// the SITL image is tens of MB and autotest builds are -O0
+// hashing the image is the one heavy computation here: -O2 makes it about
+// twice as fast on the flight controller (whose default is -Os) and keeps
+// it cheap in -O0 SITL builds
 #pragma GCC optimize("O2")
 
 #include "AP_SHA256.h"
@@ -37,6 +39,17 @@ static inline uint32_t rotr(uint32_t x, uint8_t n)
     return (x >> n) | (x << (32 - n));
 }
 
+// big-endian 32 bit load from any alignment (one LDR + REV on Cortex-M7)
+static inline uint32_t load_be32(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
+}
+
 void AP_SHA256::reset()
 {
     // FIPS 180-4 section 5.3.3
@@ -52,21 +65,25 @@ void AP_SHA256::reset()
     buffer_len = 0;
 }
 
+/*
+  FIPS 180-4 section 6.2.2. The message schedule is kept as a 16 word
+  ring (64 bytes of stack instead of 256) and the rounds are unrolled by
+  eight with the working variables renamed instead of shifted, so a
+  block costs roughly 25 to 30 cycles per byte on a Cortex-M7.
+ */
+#define SHA_S0(x) (rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22))
+#define SHA_S1(x) (rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25))
+#define SHA_s0(x) (rotr(x, 7) ^ rotr(x, 18) ^ ((x) >> 3))
+#define SHA_s1(x) (rotr(x, 17) ^ rotr(x, 19) ^ ((x) >> 10))
+#define SHA_CH(x, y, z) ((z) ^ ((x) & ((y) ^ (z))))
+#define SHA_MAJ(x, y, z) (((x) & (y)) | ((z) & ((x) | (y))))
+// schedule word i (i >= 16) in place in the ring
+#define SHA_W(i) (w[(i) & 15] += SHA_s1(w[((i) - 2) & 15]) + w[((i) - 7) & 15] + SHA_s0(w[((i) - 15) & 15]))
+#define SHA_ROUND(a, b, c, d, e, f, g, h, i, wi) do {                            const uint32_t t1 = h + SHA_S1(e) + SHA_CH(e, f, g) + K[i] + (wi);         d += t1;                                                                h = t1 + SHA_S0(a) + SHA_MAJ(a, b, c);                              } while (0)
+
 void AP_SHA256::transform(const uint8_t block[64])
 {
-    uint32_t w[64];
-    for (uint8_t i = 0; i < 16; i++) {
-        w[i] = (uint32_t(block[4*i]) << 24) |
-               (uint32_t(block[4*i+1]) << 16) |
-               (uint32_t(block[4*i+2]) << 8) |
-               uint32_t(block[4*i+3]);
-    }
-    for (uint8_t i = 16; i < 64; i++) {
-        const uint32_t s0 = rotr(w[i-15], 7) ^ rotr(w[i-15], 18) ^ (w[i-15] >> 3);
-        const uint32_t s1 = rotr(w[i-2], 17) ^ rotr(w[i-2], 19) ^ (w[i-2] >> 10);
-        w[i] = w[i-16] + s0 + w[i-7] + s1;
-    }
-
+    uint32_t w[16];
     uint32_t a = state[0];
     uint32_t b = state[1];
     uint32_t c = state[2];
@@ -76,21 +93,28 @@ void AP_SHA256::transform(const uint8_t block[64])
     uint32_t g = state[6];
     uint32_t h = state[7];
 
-    for (uint8_t i = 0; i < 64; i++) {
-        const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        const uint32_t ch = (e & f) ^ (~e & g);
-        const uint32_t t1 = h + S1 + ch + K[i] + w[i];
-        const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t t2 = S0 + maj;
-        h = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 + t2;
+    for (uint8_t i = 0; i < 16; i += 8) {
+        for (uint8_t j = 0; j < 8; j++) {
+            w[i + j] = load_be32(&block[4 * (i + j)]);
+        }
+        SHA_ROUND(a, b, c, d, e, f, g, h, i + 0, w[i + 0]);
+        SHA_ROUND(h, a, b, c, d, e, f, g, i + 1, w[i + 1]);
+        SHA_ROUND(g, h, a, b, c, d, e, f, i + 2, w[i + 2]);
+        SHA_ROUND(f, g, h, a, b, c, d, e, i + 3, w[i + 3]);
+        SHA_ROUND(e, f, g, h, a, b, c, d, i + 4, w[i + 4]);
+        SHA_ROUND(d, e, f, g, h, a, b, c, i + 5, w[i + 5]);
+        SHA_ROUND(c, d, e, f, g, h, a, b, i + 6, w[i + 6]);
+        SHA_ROUND(b, c, d, e, f, g, h, a, i + 7, w[i + 7]);
+    }
+    for (uint8_t i = 16; i < 64; i += 8) {
+        SHA_ROUND(a, b, c, d, e, f, g, h, i + 0, SHA_W(i + 0));
+        SHA_ROUND(h, a, b, c, d, e, f, g, i + 1, SHA_W(i + 1));
+        SHA_ROUND(g, h, a, b, c, d, e, f, i + 2, SHA_W(i + 2));
+        SHA_ROUND(f, g, h, a, b, c, d, e, i + 3, SHA_W(i + 3));
+        SHA_ROUND(e, f, g, h, a, b, c, d, i + 4, SHA_W(i + 4));
+        SHA_ROUND(d, e, f, g, h, a, b, c, i + 5, SHA_W(i + 5));
+        SHA_ROUND(c, d, e, f, g, h, a, b, i + 6, SHA_W(i + 6));
+        SHA_ROUND(b, c, d, e, f, g, h, a, i + 7, SHA_W(i + 7));
     }
 
     state[0] += a;
@@ -102,6 +126,15 @@ void AP_SHA256::transform(const uint8_t block[64])
     state[6] += g;
     state[7] += h;
 }
+
+#undef SHA_S0
+#undef SHA_S1
+#undef SHA_s0
+#undef SHA_s1
+#undef SHA_CH
+#undef SHA_MAJ
+#undef SHA_W
+#undef SHA_ROUND
 
 void AP_SHA256::update(const uint8_t *data, size_t len)
 {

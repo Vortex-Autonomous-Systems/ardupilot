@@ -29,6 +29,24 @@ The image is:
 It is enabled on SITL and on ChibiOS boards with more than 1 MB of flash
 and no external flash (`AP_BUILD_IDENTITY_ENABLED`).
 
+## Cost on the flight controller
+
+- One SHA-256 pass over the image per boot, nothing after that. About 2 MB
+  on a Cube Orange+: roughly 0.1 s of CPU at 480 MHz (the SHA-256 is
+  unrolled and built at `-O2`, about 25 to 30 cycles per byte on a
+  Cortex-M7).
+- It runs at the lowest thread priority (the scripting priority), in 4 KB
+  slices (about 0.15 ms each) with a 1 ms sleep between them, so it only
+  uses time no other thread wants and finishes in about a second.
+- It hashes straight from flash, with no copy and no heap buffer.
+- It waits while the vehicle is armed: it never runs in flight, even after
+  an in-flight reboot, and finishes after landing.
+- The thread only hashes (1280 byte stack; ChibiOS does not return it
+  after the thread ends). The STATUSTEXT and log message are sent from the
+  main thread's 1 Hz update once the result is known.
+- `@SYS/build.json` and `VBLD` copy out the stored result; nothing is
+  recomputed when they are read.
+
 ## Where it is reported
 
 ### `@SYS/build.json` (MAVLink FTP)
@@ -68,7 +86,8 @@ Written at the start of every log, and again when the hash finishes:
 
 ### STATUSTEXT
 
-Once, when the hash finishes: `Build <12 hex>[ dirty] img <12 hex>`. For
+Once, within a second of the hash finishing (the `VBLD` is written then
+too, if a log is open): `Build <12 hex>[ dirty] img <12 hex>`. For
 people reading the messages only; never match on it.
 
 ## Release pipeline

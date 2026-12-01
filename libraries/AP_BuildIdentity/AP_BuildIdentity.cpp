@@ -52,7 +52,27 @@ extern const uint8_t __flash_image_end__[] __attribute__((weak));
 #endif
 
 // bytes hashed between pauses, so that the IO thread keeps running
-static constexpr uint32_t HASH_CHUNK = 16384;
+/*
+  Cost on the flight controller: one pass of SHA-256 over the image
+  (about 2 MB on a Cube Orange+, roughly 0.1 s of CPU at 480 MHz), done
+  once per boot in small slices by a lowest-priority thread, so it only
+  ever uses time nothing else wants. It waits while the vehicle is armed,
+  so it costs nothing in flight even after an in-flight reboot.
+ */
+// bytes hashed between yields on the flight controller (~0.15 ms at 480 MHz)
+static constexpr uint32_t FLASH_SLICE = 4096;
+// SITL reads its executable file in blocks of this size
+static constexpr uint32_t FILE_CHUNK = 16384;
+// the hash thread only hashes; reporting is done by update() in the main thread
+static constexpr uint32_t HASH_THREAD_STACK = 1280;  // the smallest stack ArduPilot already uses (OSD)
+
+// sleep while the vehicle is armed: the image is measured on the ground
+static void wait_until_disarmed()
+{
+    while (hal.util->get_soft_armed()) {
+        hal.scheduler->delay(100);
+    }
+}
 
 AP_BuildIdentity *AP_BuildIdentity::_singleton;
 
@@ -61,18 +81,32 @@ AP_BuildIdentity::AP_BuildIdentity()
     _singleton = this;
     image_hex[0] = 0;
     image_size = 0;
+    reported = false;
 }
 
 void AP_BuildIdentity::init()
 {
     if (hal.scheduler->thread_create(FUNCTOR_BIND_MEMBER(&AP_BuildIdentity::hash_thread, void),
-                                     "buildid", 4096, AP_HAL::Scheduler::PRIORITY_IO, 0)) {
+                                     "buildid", HASH_THREAD_STACK, AP_HAL::Scheduler::PRIORITY_SCRIPTING, 0)) {
+        return;
+    }
+    WITH_SEMAPHORE(sem);
+    state = HashState::FAILED;
+}
+
+// report the result once it is known.  Main thread, called at 1 Hz.
+void AP_BuildIdentity::update()
+{
+    if (reported) {
         return;
     }
     {
         WITH_SEMAPHORE(sem);
-        state = HashState::FAILED;
+        if (state == HashState::PENDING) {
+            return;
+        }
     }
+    reported = true;
     report();
 }
 
@@ -102,15 +136,14 @@ AP_BuildIdentity::HashState AP_BuildIdentity::get_image(char digest_hex[2*AP_SHA
 // runs once, in its own thread
 void AP_BuildIdentity::hash_thread()
 {
-    AP_SHA256 sha;
     uint32_t size = 0;
-    const bool ok = hash_image(sha, size);
+    const bool ok = hash_image(size);
 
     {
         WITH_SEMAPHORE(sem);
         if (ok) {
             uint8_t digest[AP_SHA256::DIGEST_LEN];
-            sha.finish(digest);
+            hasher.finish(digest);
             AP_SHA256::to_hex(digest, image_hex);
             image_size = size;
             state = HashState::DONE;
@@ -118,10 +151,9 @@ void AP_BuildIdentity::hash_thread()
             state = HashState::FAILED;
         }
     }
-    report();
 }
 
-bool AP_BuildIdentity::hash_image(AP_SHA256 &sha, uint32_t &size)
+bool AP_BuildIdentity::hash_image(uint32_t &size)
 {
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS
     const uintptr_t start = uintptr_t(__flash_image_start__);
@@ -133,8 +165,10 @@ bool AP_BuildIdentity::hash_image(AP_SHA256 &sha, uint32_t &size)
     size = end - start;
     uint32_t remaining = size;
     while (remaining > 0) {
-        const uint32_t n = MIN(remaining, HASH_CHUNK);
-        sha.update(p, n);
+        wait_until_disarmed();
+        const uint32_t n = MIN(remaining, FLASH_SLICE);
+        // straight from flash: no copy
+        hasher.update(p, n);
         p += n;
         remaining -= n;
         hal.scheduler->delay(1);
@@ -145,7 +179,7 @@ bool AP_BuildIdentity::hash_image(AP_SHA256 &sha, uint32_t &size)
     if (fd < 0) {
         return false;
     }
-    uint8_t *buf = NEW_NOTHROW uint8_t[HASH_CHUNK];
+    uint8_t *buf = NEW_NOTHROW uint8_t[FILE_CHUNK];
     if (buf == nullptr) {
         ::close(fd);
         return false;
@@ -153,7 +187,8 @@ bool AP_BuildIdentity::hash_image(AP_SHA256 &sha, uint32_t &size)
     bool ok = true;
     size = 0;
     while (true) {
-        const ssize_t n = ::read(fd, buf, HASH_CHUNK);
+        wait_until_disarmed();
+        const ssize_t n = ::read(fd, buf, FILE_CHUNK);
         if (n < 0) {
             ok = false;
             break;
@@ -161,7 +196,7 @@ bool AP_BuildIdentity::hash_image(AP_SHA256 &sha, uint32_t &size)
         if (n == 0) {
             break;
         }
-        sha.update(buf, n);
+        hasher.update(buf, n);
         size += n;
     }
     delete[] buf;
@@ -186,9 +221,14 @@ void AP_BuildIdentity::report() const
                       source_sha(), dirty() ? " dirty" : "");
     }
 #if HAL_LOGGING_ENABLED
-    struct log_VBLD pkt;
-    fill_log(pkt);
-    AP::logger().WriteCriticalBlock(&pkt, sizeof(pkt));
+    // only into a log that is already open: every new log gets a VBLD at
+    // its start anyway, and this must not open a log file of its own
+    AP_Logger &logger = AP::logger();
+    if (logger.logging_started()) {
+        struct log_VBLD pkt;
+        fill_log(pkt);
+        logger.WriteCriticalBlock(&pkt, sizeof(pkt));
+    }
 #endif
 }
 

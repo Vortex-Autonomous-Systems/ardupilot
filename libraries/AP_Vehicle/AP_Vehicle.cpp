@@ -1102,6 +1102,10 @@ void AP_Vehicle::one_Hz_update(void)
 {
     one_Hz_counter++;
 
+#if AP_BUILD_IDENTITY_ENABLED
+    build_identity.update();
+#endif
+
     /*
       every 10s check if using a 2M firmware on a 1M board
      */

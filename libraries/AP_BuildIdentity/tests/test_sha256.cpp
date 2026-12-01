@@ -126,4 +126,29 @@ TEST(AP_SHA256, reset_starts_again)
     EXPECT_STREQ(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
+// input that does not start on a word boundary, as flash slices and file
+// reads need not
+TEST(AP_SHA256, unaligned_input)
+{
+    uint8_t data[300];
+    for (uint16_t i = 0; i < sizeof(data); i++) {
+        data[i] = uint8_t(i * 7 + 3);
+    }
+    uint8_t want[AP_SHA256::DIGEST_LEN];
+    {
+        AP_SHA256 sha;
+        sha.update(data, sizeof(data) - 3);
+        sha.finish(want);
+    }
+    for (uint8_t offset = 1; offset < 4; offset++) {
+        uint8_t shifted[sizeof(data) + 4];
+        memcpy(&shifted[offset], data, sizeof(data) - 3);
+        AP_SHA256 sha;
+        sha.update(&shifted[offset], sizeof(data) - 3);
+        uint8_t got[AP_SHA256::DIGEST_LEN];
+        sha.finish(got);
+        EXPECT_EQ(0, memcmp(want, got, sizeof(got)));
+    }
+}
+
 AP_GTEST_MAIN()

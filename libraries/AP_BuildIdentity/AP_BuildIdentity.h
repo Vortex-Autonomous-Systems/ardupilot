@@ -58,6 +58,9 @@ public:
     // start measuring the image in a low priority thread
     void init();
 
+    // report the result once it is known; main thread, 1 Hz
+    void update();
+
     // the full source commit, 40 lowercase hex characters
     static const char *source_sha();
 
@@ -77,8 +80,11 @@ private:
     static AP_BuildIdentity *_singleton;
 
     void hash_thread();
-    bool hash_image(AP_SHA256 &sha, uint32_t &size);
+    bool hash_image(uint32_t &size);
     void report() const;
+
+    AP_SHA256 hasher;       // only used by the hash thread
+    bool reported;          // only used by the main thread
 
     mutable HAL_Semaphore sem;
     HashState state = HashState::PENDING;
