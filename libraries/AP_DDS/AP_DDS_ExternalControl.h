@@ -58,13 +58,6 @@ public:
                                        uint32_t servo_mask);
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
-    // Convert an attitude from ROS axes (earth frame ENU, body frame FLU)
-    // to ArduPilot axes (earth frame NED, body frame FRD)
-    static Quaternion attitude_enu_flu_to_ned_frd(const Quaternion& attitude_enu_flu);
-
-    // Convert a heading measured counter-clockwise from east to one measured clockwise from north
-    static float yaw_enu_to_ned(float yaw_enu_rad);
-
 private:
     static bool convert_alt_frame(const uint8_t frame_in,  Location::AltFrame& frame_out);
 };

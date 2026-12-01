@@ -2,6 +2,12 @@
 
 def build(bld):
     if not bld.env.OPTIONS.get('enable_DDS', False):
+        # the frame conversions do not depend on DDS, so their test is
+        # built and run on every board
+        bld.ap_find_tests(
+            use='ap',
+            incl='test_ap_dds_frames.cpp',
+        )
         return
 
     bld.ap_find_tests(

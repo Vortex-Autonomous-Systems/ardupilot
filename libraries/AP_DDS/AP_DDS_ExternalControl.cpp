@@ -284,23 +284,6 @@ bool AP_DDS_External_Control::start_takeoff(float alt_m)
     return true;
 }
 
-Quaternion AP_DDS_External_Control::attitude_enu_flu_to_ned_frd(const Quaternion& attitude_enu_flu)
-{
-    // v_ned = T * v_enu where T swaps x and y and negates z, which is a
-    // rotation of 180 degrees about the (1,1,0) axis.
-    // v_flu = S * v_frd where S negates y and z, which is a rotation of
-    // 180 degrees about the x axis.
-    // So R_ned_frd = T * R_enu_flu * S.
-    const Quaternion enu_to_ned { 0, M_SQRT1_2, M_SQRT1_2, 0 };
-    const Quaternion frd_to_flu { 0, 1, 0, 0 };
-    return enu_to_ned * attitude_enu_flu * frd_to_flu;
-}
-
-float AP_DDS_External_Control::yaw_enu_to_ned(float yaw_enu_rad)
-{
-    return wrap_PI(M_PI_2 - yaw_enu_rad);
-}
-
 #if AP_DDS_COMPANION_CONTROL_ENABLED
 bool AP_DDS_External_Control::handle_trajectory(const ardupilot_msgs_msg_TrajectorySetpoint& msg)
 {
@@ -356,7 +339,7 @@ bool AP_DDS_External_Control::handle_trajectory(const ardupilot_msgs_msg_Traject
             sp.acceleration_ned_mss = Vector3f(msg.acceleration.y, msg.acceleration.x, -msg.acceleration.z);
         }
         if (sp.use_yaw) {
-            sp.yaw_rad = yaw_enu_to_ned(msg.yaw);
+            sp.yaw_rad = AP_DDS_Frames::yaw_enu_to_ned(msg.yaw);
         }
         if (sp.use_yaw_rate) {
             sp.yaw_rate_rads = -msg.yaw_rate;
@@ -445,7 +428,7 @@ bool AP_DDS_External_Control::handle_attitude(const ardupilot_msgs_msg_AttitudeS
             return false;
         }
         attitude.normalize();
-        sp.attitude = flu ? attitude_enu_flu_to_ned_frd(attitude) : attitude;
+        sp.attitude = flu ? AP_DDS_Frames::attitude_enu_flu_to_ned_frd(attitude) : attitude;
     }
 
     if (sp.use_thrust) {
