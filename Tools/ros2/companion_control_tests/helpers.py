@@ -4,6 +4,7 @@
 
 import time
 
+from ardupilot_msgs.msg import ControlStatus
 from harness import CheckFailed, check, wait_until
 
 
@@ -41,9 +42,14 @@ def ensure_control(flight, guided_mode):
     companion.heartbeat_enabled = True
     response = companion.request_authority()
     check(response.granted, f"authority not granted: reason {response.reason}")
-    if flight.gcs.mode() != guided_mode:
-        check(companion.set_mode(guided_mode), "could not switch to guided")
-        wait_until(lambda: flight.gcs.mode() == guided_mode, 5, "guided mode")
+    # the grant is in the service reply; the control status saying so arrives
+    # a moment later, and a scenario reading it straight away must not see
+    # the status from before the grant
+    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2)
+    # ask for the mode even if the last heartbeat said guided: it can be up to
+    # a second old, from before a failsafe changed the mode
+    check(companion.set_mode(guided_mode), "could not switch to guided")
+    wait_until(lambda: flight.gcs.mode() == guided_mode, 5, "guided mode")
 
 
 def wait_stopped(flight, timeout=12, limit=0.5, horizontal=False):

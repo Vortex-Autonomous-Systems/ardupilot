@@ -851,9 +851,11 @@ def heartbeat_loss_returns_home(flight):
 def companion_takes_the_vehicle_back_from_rtl(flight):
     """A healthy companion can take the vehicle back by asking and changing mode."""
     _ensure_control(flight)
-    check(flight.gcs.mode() == GUIDED, "vehicle did not return to guided")
+    wait_until(lambda: flight.gcs.mode() == GUIDED, 5, "vehicle back in guided")
     _wait_stopped(flight, timeout=15)
-    check(_status(flight).authority == ControlStatus.AUTHORITY_ACTIVE, "companion does not hold authority")
+    stays_true(
+        lambda: _status(flight).authority == ControlStatus.AUTHORITY_ACTIVE, 2, "companion keeps authority after RTL"
+    )
 
 
 def heartbeat_loss_lands(flight):
