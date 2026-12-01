@@ -30,17 +30,24 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CCT=$(cd "$HERE/.." && pwd)
 
 mkdir -p "$RESULTS"
-exec > >(tee -a "$RESULTS/job.log") 2>&1
+# Output goes to stdout/stderr for the runner's wrapper to capture (it tees
+# everything to wrapper.log). Any exit is also recorded in job.err with the
+# command that ran last, so a failure at start-up is never silent.
+# (inside a trap, BASH_COMMAND is the command that was running when it fired)
+trap 'echo "exit $? after: $BASH_COMMAND at $(date -u +%FT%TZ)" >> "$RESULTS/job.err"' EXIT
 
 phase_rc() {  # name rc
     echo "$2" > "$RESULTS/$1.exit_code"
     echo "=== phase $1 finished with $2 at $(date -u +%FT%TZ)"
 }
 
+# the ROS 2 setup scripts use unset variables, so not under nounset
+set +u
 # shellcheck disable=SC1091
 source /opt/ros/jazzy/setup.bash
 # shellcheck disable=SC1091
 source "$WS/install/setup.bash"
+set -u
 
 {
     echo "date: $(date -u +%FT%TZ)"
@@ -82,8 +89,10 @@ run_joy() {  # label workspace
     pkg="$ws/src/ardupilot/Tools/ros2/ardupilot_dds_tests"
     mkdir -p "$out"
     (
+        set +u
         # shellcheck disable=SC1091
         source "$ws/install/setup.bash"
+        set -u
         for i in $(seq 1 "$JOY_RUNS"); do
             d="$out/run_$(printf %02d "$i")"
             mkdir -p "$d"
@@ -110,7 +119,8 @@ run_joy() {  # label workspace
             echo "joy $label run $i: test-result exit $rc"
         done
     )
-    python3 "$HERE/analyse_joy.py" "$out" | tee "$out/summary.txt"
+    python3 "$HERE/analyse_joy.py" "$out" > "$out/summary.txt" 2>&1
+    cat "$out/summary.txt"
 }
 
 if has_phase joy_fleet; then
