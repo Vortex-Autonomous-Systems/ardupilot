@@ -212,7 +212,10 @@ local function update_authorisation()
     end
     was_armed = armed
 
-    if not enforcing() then
+    -- VDCA_ENABLE is read once per tick: the main thread can write it at any
+    -- moment, and VDCA_STATE must describe the aux auth state set here
+    local now_enforcing = enforcing()
+    if not now_enforcing then
         window_start_ms = nil
         arming:set_aux_auth_passed(auth_id)
     elseif window_open() then
@@ -226,7 +229,6 @@ local function update_authorisation()
     -- and the text below; both change only after the new aux auth state
     -- above is in force, in the same tick. VDCA_STATE is put back if
     -- anything else writes it.
-    local now_enforcing = enforcing()
     local state = now_enforcing and 1 or 0
     if VDCA_STATE:get() ~= state then
         VDCA_STATE:set(state)
