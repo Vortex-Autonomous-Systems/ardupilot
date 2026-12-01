@@ -299,6 +299,10 @@ protected:
     // remove all RC overrides
     virtual void clear_rc_overrides();
 
+    // system time in milliseconds; every authority and watchdog timestamp
+    // is taken from here
+    virtual uint32_t now_ms() const;
+
 private:
     static AP_ExternalControl *singleton;
 

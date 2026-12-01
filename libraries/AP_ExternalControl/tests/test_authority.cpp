@@ -133,6 +133,15 @@ protected:
     {
         rc_override_clears++;
     }
+    // the test drives time itself: the HAL clock can only be stopped and
+    // stepped on some boards (on Linux only in Replay builds)
+    uint32_t now_ms() const override
+    {
+        return uint32_t(time_us / 1000ULL);
+    }
+
+public:
+    uint64_t time_us = 0;
 };
 
 class Authority : public ::testing::Test
@@ -151,7 +160,7 @@ protected:
 
     void SetUp() override
     {
-        hal.scheduler->stop_clock(now_us);
+        vehicle.time_us = now_us;
         hal.util->set_soft_armed(true);
         vehicle.set_config(config);
         // let the watchdog see the starting mode
@@ -169,7 +178,7 @@ protected:
         while (ms > 0) {
             const uint32_t step = MIN(ms, step_ms);
             now_us += step * 1000ULL;
-            hal.scheduler->stop_clock(now_us);
+            vehicle.time_us = now_us;
             vehicle.update();
             ms -= step;
         }
@@ -181,7 +190,7 @@ protected:
         while (ms > 0) {
             const uint32_t step = MIN(ms, step_ms);
             now_us += step * 1000ULL;
-            hal.scheduler->stop_clock(now_us);
+            vehicle.time_us = now_us;
             vehicle.heartbeat();
             vehicle.update();
             ms -= step;
@@ -1327,7 +1336,7 @@ TEST_F(Authority, SurvivesMillisecondCounterWrap)
 {
     // start just before the 32 bit millisecond counter wraps (about 49.7 days)
     now_us = (uint64_t(UINT32_MAX) - 300) * 1000ULL;
-    hal.scheduler->stop_clock(now_us);
+    vehicle.time_us = now_us;
     vehicle.update();
 
     grant();

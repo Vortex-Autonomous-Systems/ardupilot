@@ -165,6 +165,11 @@ void AP_ExternalControl::clear_rc_overrides()
 #endif
 }
 
+uint32_t AP_ExternalControl::now_ms() const
+{
+    return AP_HAL::millis();
+}
+
 // change the authority state, must be called with the semaphore held
 void AP_ExternalControl::set_state(AuthorityState new_state, AuthorityReason new_reason)
 {
@@ -191,7 +196,7 @@ void AP_ExternalControl::grant()
     auth.setpoint_type = SetpointType::NONE;
     auth.heartbeat_seen = false;
     // the heartbeat watchdog runs from the moment authority is granted
-    auth.last_heartbeat_ms = AP_HAL::millis();
+    auth.last_heartbeat_ms = now_ms();
 }
 
 // remember the current flight mode as the one authority applies to
@@ -328,7 +333,7 @@ void AP_ExternalControl::release_authority(AuthorityReason reason)
 void AP_ExternalControl::heartbeat()
 {
     WITH_SEMAPHORE(sem);
-    auth.last_heartbeat_ms = AP_HAL::millis();
+    auth.last_heartbeat_ms = now_ms();
     auth.heartbeat_seen = true;
 }
 
@@ -379,7 +384,7 @@ void AP_ExternalControl::note_setpoint(SetpointType type, bool streaming)
     if (auth.state == AuthorityState::RELEASED) {
         return;
     }
-    auth.last_setpoint_ms = AP_HAL::millis();
+    auth.last_setpoint_ms = now_ms();
     auth.have_setpoint = true;
     auth.following = true;
     auth.setpoint_type = type;
@@ -470,7 +475,7 @@ void AP_ExternalControl::update()
         WITH_SEMAPHORE(sem);
         // the time must be sampled with the semaphore held so that it can
         // never be older than a timestamp written by another thread
-        const uint32_t now_ms = AP_HAL::millis();
+        const uint32_t time_ms = now_ms();
         loss_action = config.loss_action;
 
         if (!under_control) {
@@ -484,12 +489,12 @@ void AP_ExternalControl::update()
         // companion has shown that it sends one
         const bool heartbeat_required = !config.implicit_authority || auth.heartbeat_seen;
         if (config.heartbeat_timeout_ms != 0 && heartbeat_required &&
-            now_ms - auth.last_heartbeat_ms > config.heartbeat_timeout_ms) {
+            time_ms - auth.last_heartbeat_ms > config.heartbeat_timeout_ms) {
             heartbeat_lost = true;
         } else if (config.setpoint_timeout_ms != 0 &&
                    auth.state == AuthorityState::ACTIVE &&
                    auth.streaming && under_control &&
-                   now_ms - auth.last_setpoint_ms > config.setpoint_timeout_ms) {
+                   time_ms - auth.last_setpoint_ms > config.setpoint_timeout_ms) {
             setpoint_stale = true;
             set_state(AuthorityState::HOLD, AuthorityReason::SETPOINT_TIMEOUT);
             auth.streaming = false;
@@ -535,15 +540,15 @@ void AP_ExternalControl::get_status(Status &status) const
     const bool cutoff = rc_cutoff_active();
 
     WITH_SEMAPHORE(sem);
-    const uint32_t now_ms = AP_HAL::millis();
+    const uint32_t time_ms = now_ms();
     status.state = auth.state;
     status.reason = auth.reason;
     status.setpoint_type = auth.setpoint_type;
     status.last_result = auth.last_result;
     status.rc_cutoff = cutoff;
     status.heartbeat_seen = auth.heartbeat_seen;
-    status.setpoint_age_ms = auth.have_setpoint ? now_ms - auth.last_setpoint_ms : UINT32_MAX;
-    status.heartbeat_age_ms = auth.heartbeat_seen ? now_ms - auth.last_heartbeat_ms : UINT32_MAX;
+    status.setpoint_age_ms = auth.have_setpoint ? time_ms - auth.last_setpoint_ms : UINT32_MAX;
+    status.heartbeat_age_ms = auth.heartbeat_seen ? time_ms - auth.last_heartbeat_ms : UINT32_MAX;
     status.accepted_count = auth.accepted_count;
     status.rejected_count = auth.rejected_count;
     status.change_count = auth.change_count;
