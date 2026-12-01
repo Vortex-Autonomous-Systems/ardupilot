@@ -59,10 +59,13 @@ extern const uint8_t __flash_image_end__[] __attribute__((weak));
   ever uses time nothing else wants. It waits while the vehicle is armed,
   so it costs nothing in flight even after an in-flight reboot.
  */
+#if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS
 // bytes hashed between yields on the flight controller (~0.15 ms at 480 MHz)
 static constexpr uint32_t FLASH_SLICE = 4096;
+#elif CONFIG_HAL_BOARD == HAL_BOARD_SITL
 // SITL reads its executable file in blocks of this size
 static constexpr uint32_t FILE_CHUNK = 16384;
+#endif
 // the hash thread only hashes; reporting is done by update() in the main thread
 static constexpr uint32_t HASH_THREAD_STACK = 1280;  // the smallest stack ArduPilot already uses (OSD)
 
