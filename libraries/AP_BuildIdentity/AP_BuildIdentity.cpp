@@ -32,6 +32,9 @@
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #endif
 
 #ifndef GIT_VERSION_FULL
@@ -182,6 +185,12 @@ bool AP_BuildIdentity::hash_image(uint32_t &size)
     if (fd < 0) {
         return false;
     }
+#if defined(__linux__)
+    // the SITL image is tens of MB: hash it only with CPU time nothing else
+    // wants, so it never slows the simulation or the test harness. On Linux
+    // a nice value applies to the calling thread only.
+    UNUSED_RESULT(setpriority(PRIO_PROCESS, 0, 19));
+#endif
     uint8_t *buf = NEW_NOTHROW uint8_t[FILE_CHUNK];
     if (buf == nullptr) {
         ::close(fd);
