@@ -1553,6 +1553,19 @@ void AP_Arming::reset_all_aux_auths()
     }
 }
 
+/*
+  Vortex: the pilot outranks an auxiliary arming authorisation (the cloud
+  arming lock, vortex_cloud_arm_auth.lua). Arming with the sticks or an RC
+  switch skips the auxiliary authorisation checks; every other check still
+  applies, and every other way of arming still needs the authorisation.
+ */
+bool AP_Arming::pilot_arming_in_progress() const
+{
+    return running_arming_checks &&
+           (arming_method_in_progress == Method::RUDDER ||
+            arming_method_in_progress == Method::AUXSWITCH);
+}
+
 bool AP_Arming::aux_auth_checks(bool display_failure)
 {
     // handle error cases
@@ -1742,7 +1755,7 @@ bool AP_Arming::pre_arm_checks(bool report)
         &  visodom_checks(report)
 #endif
 #if AP_ARMING_AUX_AUTH_ENABLED
-        &  aux_auth_checks(report)
+        &  (pilot_arming_in_progress() || aux_auth_checks(report))
 #endif
 #if AP_RC_CHANNEL_ENABLED
         &  disarm_switch_checks(report)
@@ -1881,6 +1894,7 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
     }
 
     running_arming_checks = true;  // so we show Arm: rather than Disarm: in messages
+    arming_method_in_progress = method;
 
     if ((!do_arming_checks && mandatory_checks(true)) || (pre_arm_checks(true) && arm_checks(method))) {
         armed = true;
@@ -1900,6 +1914,7 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
     }
 
     running_arming_checks = false;
+    arming_method_in_progress = Method::UNKNOWN;
 
     if (armed && do_arming_checks && should_skip_all_checks()) {
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Warning: Arming Checks Disabled");
