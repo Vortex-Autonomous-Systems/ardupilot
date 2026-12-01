@@ -32,7 +32,7 @@ and no external flash (`AP_BUILD_IDENTITY_ENABLED`).
 ## Cost on the flight controller
 
 - One SHA-256 pass over the image per boot, nothing after that. About 2 MB
-  on a Cube Orange+: roughly 0.1 s of CPU at 480 MHz (the SHA-256 is
+  on a Cube Orange+: estimated (not yet measured) at roughly 0.1 s of CPU at 480 MHz (the SHA-256 is
   unrolled and built at `-O2`, about 25 to 30 cycles per byte on a
   Cortex-M7).
 - It runs at the lowest thread priority (the scripting priority), in 4 KB
@@ -104,6 +104,13 @@ people reading the messages only; never match on it.
 
 - `tests/test_sha256.cpp`: the SHA-256 against FIPS 180-2 vectors and
   independently computed digests, including every split of the input.
+- `tests/test_sha256_differential.cpp`: the optimised SHA-256 against a
+  plain textbook reference over every length 0..1024 at eight alignments,
+  random splits, and multi-MB inputs (random content in random and 4 KB
+  slices, and erased flash). Runs with the unit tests on every CI run.
+- Not yet measured on hardware: the CPU figures above are estimates until
+  the first props-off bench run records `@SYS/threads.txt` and the
+  boot-to-hash-done time from `VBLD` on a Cube.
 - `Tools/autotest/arducopter.py` `BuildIdentity`: reads `@SYS/build.json`
   over MAVLink FTP from SITL and compares it with the SHA-256 and size of the
   binary under test, `git rev-parse HEAD`, and the `VBLD` log message.
