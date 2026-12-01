@@ -18,8 +18,6 @@
   received messages go to one buffer shared by every script.
 --]]
 
-local mavlink_msgs = require("MAVLink/mavlink_msgs")
-
 local PARAM_TABLE_KEY = 75
 local PARAM_TABLE_PREFIX = "VDCA_"
 
@@ -27,6 +25,7 @@ local MAV_CMD_ARM_AUTHORIZATION_REQUEST = 3001
 local MAV_RESULT_ACCEPTED = 0
 local MAV_RESULT_DENIED = 2
 local MAV_SEVERITY_ERROR = 3
+local MAV_SEVERITY_WARNING = 4
 local MAV_SEVERITY_INFO = 6
 
 local WINDOW_MS = 5000
@@ -34,46 +33,76 @@ local WINDOW_S = 5
 local PERIOD_MS = 100
 local NOT_AUTHORISED = "Cloud: launch not authorised"
 
-local COMMAND_LONG_ID = mavlink_msgs.get_msgid("COMMAND_LONG")
-local msg_map = {}
-msg_map[COMMAND_LONG_ID] = "COMMAND_LONG"
-
-assert(param:add_table(PARAM_TABLE_KEY, PARAM_TABLE_PREFIX, 1), "VDCA: could not add param table")
-
-local function bind_add_param(name, idx, default_value)
-    assert(param:add_param(PARAM_TABLE_KEY, idx, name, default_value), string.format("VDCA: could not add param %s", name))
-    return Parameter(PARAM_TABLE_PREFIX .. name)
-end
-
 --[[
   // @Param: VDCA_ENABLE
   // @DisplayName: Cloud arming authorisation
-  // @Description: 1 refuses arming until the ground station authorises it with MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on a signed link. Written by the ground station when it applies a cloud session and cleared at take-back. 0 leaves arming unaffected.
+  // @Description: 1 refuses arming until the ground station authorises it with MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on a signed link; arming with the sticks or an RC switch is never refused. Written by the ground station when it applies a cloud session, cleared at take-back and at every boot. 0 leaves arming unaffected.
   // @Values: 0:Off,1:Enforce
   // @User: Standard
 --]]
-local VDCA_ENABLE = bind_add_param("ENABLE", 1, 0)
 
--- a cloud session never survives a reboot: start unlocked, so that a lock
--- left on by a power loss cannot keep the pilot from arming. The station
--- applies the session again before a cloud launch; until it does, 3001 is
--- refused and the launch fails safe.
-if VDCA_ENABLE:get() ~= 0 then
-    VDCA_ENABLE:set_and_save(0)
-    gcs:send_text(MAV_SEVERITY_INFO, "Cloud arming lock cleared at boot")
+local mavlink_msgs
+local COMMAND_LONG_ID
+local msg_map = {}
+local VDCA_ENABLE
+local auth_id
+
+--[[
+  Start-up. Any failure here must not block arming: an uncaught Lua error
+  makes the scripting pre-arm check refuse every arm, and an aux auth id
+  without an answer does the same. So every step that can fail is caught,
+  and the aux auth id is taken last and answered at once. A script that
+  did not start leaves arming untouched; a cloud launch still fails safe,
+  because nobody answers its 3001 with ACCEPTED.
+--]]
+local function setup()
+    mavlink_msgs = require("MAVLink/mavlink_msgs")
+    COMMAND_LONG_ID = mavlink_msgs.get_msgid("COMMAND_LONG")
+    msg_map[COMMAND_LONG_ID] = "COMMAND_LONG"
+
+    if not param:add_table(PARAM_TABLE_KEY, PARAM_TABLE_PREFIX, 1) then
+        error("could not add param table")
+    end
+    if not param:add_param(PARAM_TABLE_KEY, 1, "ENABLE", 0) then
+        error("could not add VDCA_ENABLE")
+    end
+    VDCA_ENABLE = Parameter(PARAM_TABLE_PREFIX .. "ENABLE")
+
+    -- a cloud session never survives a reboot: start unlocked, so that a
+    -- lock left on by a power loss cannot keep anyone from arming. The
+    -- station applies the session again before a cloud launch; until it
+    -- does, 3001 is refused and the launch fails safe.
+    if VDCA_ENABLE:get() ~= 0 then
+        VDCA_ENABLE:set_and_save(0)
+        gcs:send_text(MAV_SEVERITY_INFO, "Cloud arming lock cleared at boot")
+    end
+
+    -- the core has no 3001 handler and would answer UNSUPPORTED
+    if not mavlink:block_command(MAV_CMD_ARM_AUTHORIZATION_REQUEST) then
+        error("could not block 3001")
+    end
+    mavlink:init(4, 1)
+    if not mavlink:register_rx_msgid(COMMAND_LONG_ID) then
+        error("could not register COMMAND_LONG")
+    end
+
+    local id = arming:get_aux_auth_id()
+    if id == nil then
+        error("no aux auth id free")
+    end
+    auth_id = id
+    arming:set_aux_auth_passed(auth_id)
 end
 
--- everything that can fail comes before taking the aux auth id: if this
--- script stops here, arming is not affected at all
--- the core has no 3001 handler and would answer UNSUPPORTED
-assert(mavlink:block_command(MAV_CMD_ARM_AUTHORIZATION_REQUEST), "VDCA: could not block 3001")
-mavlink:init(4, 1)
-assert(mavlink:register_rx_msgid(COMMAND_LONG_ID), "VDCA: could not register COMMAND_LONG")
-
--- an aux auth id that has no answer blocks every arm, so answer at once
-local auth_id = arming:get_aux_auth_id()
-assert(auth_id, "VDCA: could not get an aux auth id")
-arming:set_aux_auth_passed(auth_id)
+local setup_ok, setup_err = pcall(setup)
+if not setup_ok then
+    gcs:send_text(MAV_SEVERITY_WARNING, "VDCA not started: " .. tostring(setup_err))
+    gcs:send_text(MAV_SEVERITY_WARNING, "VDCA: arming unaffected, cloud launch refused")
+    local function idle()
+        return idle, 10000
+    end
+    return idle, 10000
+end
 
 local window_start_ms = nil   -- set while an authorisation window is open
 local was_armed = arming:is_armed()
@@ -187,7 +216,6 @@ local function protected_update()
     return protected_update, PERIOD_MS
 end
 
-update_authorisation()
 gcs:send_text(MAV_SEVERITY_INFO, "Cloud arming authorisation loaded")
 
-return protected_update, PERIOD_MS
+return protected_update()
