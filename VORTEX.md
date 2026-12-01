@@ -16,6 +16,25 @@ from here onto a drone.
 
 The two upstream branches never take Vortex commits.
 
+## Keeping fleet stable
+
+Fleet is what flies, so it changes only like this:
+
+- Every change starts on a topic branch (`vortex/<topic>`) and merges into
+  fleet only after it has been reviewed and the full GitHub CI is green.
+- A change that touches flight code (anything outside `Tools/`, docs and
+  tests) also needs a passing end-to-end run on the vortex-sim AWS account
+  (`Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh`: companion, PPP
+  and arming-lock phases) before it merges.
+- Merges fast-forward fleet or add a merge commit. Fleet is never rebased,
+  squashed or force-pushed, and it is protected against force pushes.
+- Fleet is pushed to GitHub and GitLab together, so both always show the
+  same commit.
+- Work for one drone model only goes on `vortex/model/<name>`, never on
+  fleet.
+- Before a branch is deleted, any commit cited as evidence (a test run, a
+  flight, an admission) gets an `archive/` or `flown/` tag.
+
 Most models fly the fleet build. Per-model setup (parameters, behaviours, RC
 switches, scripts) is applied to the drone, not compiled into the firmware.
 
