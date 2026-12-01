@@ -6,7 +6,9 @@
   session), arming is refused until the station sends
   MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on a link that enforces MAVLink
   signing. A valid 3001 opens a 5 second window for one arm. While
-  VDCA_ENABLE is 0, arming is unaffected.
+  VDCA_ENABLE is 0, arming is unaffected. The pilot outranks the cloud:
+  arming with the sticks or an RC switch skips this check (AP_Arming).
+  Disarming and emergency stops never pass through it.
 
   The script answers every 3001 itself with a COMMAND_ACK: ACCEPTED with
   result_param2 = 5 (the window in seconds), or DENIED. The station arms only
