@@ -1,0 +1,178 @@
+--[[
+  vortex_cloud_arm_auth.lua: arming authorisation for cloud flights
+
+  vortex-contracts cloud-gcs-c2-relay section 8.6.3 (FW-G12). While
+  VDCA_ENABLE is 1 (written by the ground station when it applies a cloud
+  session), arming is refused until the station sends
+  MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on a link that enforces MAVLink
+  signing. A valid 3001 opens a 5 second window for one arm. While
+  VDCA_ENABLE is 0, arming is unaffected.
+
+  The script answers every 3001 itself with a COMMAND_ACK: ACCEPTED with
+  result_param2 = 5 (the window in seconds), or DENIED. The station arms only
+  on ACCEPTED, so the ACK is the evidence that the script is running.
+
+  It must be the only script that reads MAVLink (mavlink:receive_chan):
+  received messages go to one buffer shared by every script.
+--]]
+
+local mavlink_msgs = require("MAVLink/mavlink_msgs")
+
+local PARAM_TABLE_KEY = 75
+local PARAM_TABLE_PREFIX = "VDCA_"
+
+local MAV_CMD_ARM_AUTHORIZATION_REQUEST = 3001
+local MAV_RESULT_ACCEPTED = 0
+local MAV_RESULT_DENIED = 2
+local MAV_SEVERITY_ERROR = 3
+local MAV_SEVERITY_INFO = 6
+
+local WINDOW_MS = 5000
+local WINDOW_S = 5
+local PERIOD_MS = 100
+local NOT_AUTHORISED = "Cloud: launch not authorised"
+
+local COMMAND_LONG_ID = mavlink_msgs.get_msgid("COMMAND_LONG")
+local msg_map = {}
+msg_map[COMMAND_LONG_ID] = "COMMAND_LONG"
+
+assert(param:add_table(PARAM_TABLE_KEY, PARAM_TABLE_PREFIX, 1), "VDCA: could not add param table")
+
+local function bind_add_param(name, idx, default_value)
+    assert(param:add_param(PARAM_TABLE_KEY, idx, name, default_value), string.format("VDCA: could not add param %s", name))
+    return Parameter(PARAM_TABLE_PREFIX .. name)
+end
+
+--[[
+  // @Param: VDCA_ENABLE
+  // @DisplayName: Cloud arming authorisation
+  // @Description: 1 refuses arming until the ground station authorises it with MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on a signed link. Written by the ground station when it applies a cloud session and cleared at take-back. 0 leaves arming unaffected.
+  // @Values: 0:Off,1:Enforce
+  // @User: Standard
+--]]
+local VDCA_ENABLE = bind_add_param("ENABLE", 1, 0)
+
+local auth_id = arming:get_aux_auth_id()
+assert(auth_id, "VDCA: could not get an aux auth id")
+
+-- the core has no 3001 handler and would answer UNSUPPORTED
+assert(mavlink:block_command(MAV_CMD_ARM_AUTHORIZATION_REQUEST), "VDCA: could not block 3001")
+mavlink:init(4, 1)
+assert(mavlink:register_rx_msgid(COMMAND_LONG_ID), "VDCA: could not register COMMAND_LONG")
+
+local window_start_ms = nil   -- set while an authorisation window is open
+local was_armed = arming:is_armed()
+
+local function enforcing()
+    return VDCA_ENABLE:get() == 1
+end
+
+local function window_open()
+    return window_start_ms ~= nil and (millis() - window_start_ms) < WINDOW_MS
+end
+
+local function send_ack(chan, cmd, result, result_param2)
+    local ack = {}
+    ack.command = cmd.command
+    ack.result = result
+    ack.progress = 0
+    ack.result_param2 = result_param2
+    ack.target_system = cmd.sysid
+    ack.target_component = cmd.compid
+    mavlink:send_chan(chan, mavlink_msgs.encode("COMMAND_ACK", ack))
+end
+
+-- true if a 3001 received on chan may authorise an arm
+local function authorisation_valid(cmd, chan)
+    if not enforcing() then
+        -- no cloud session applied: nothing to authorise
+        return false
+    end
+    -- channel 0 (USB) never checks signatures, and a channel with
+    -- MAV<n>_OPTIONS bit 0 set has signing disabled
+    if chan == 0 then
+        return false
+    end
+    local options = param:get(string.format("MAV%d_OPTIONS", chan + 1))
+    if options == nil or (math.floor(options) & 1) ~= 0 then
+        return false
+    end
+    local my_sysid = param:get("MAV_SYSID")
+    local gcs_sysid = param:get("MAV_GCS_SYSID")
+    if my_sysid == nil or gcs_sysid == nil then
+        return false
+    end
+    if cmd.sysid ~= math.floor(gcs_sysid) then
+        return false
+    end
+    if cmd.target_system ~= math.floor(my_sysid) then
+        return false
+    end
+    if math.floor(cmd.param1 + 0.5) ~= math.floor(my_sysid) then
+        return false
+    end
+    return true
+end
+
+local function handle_mavlink()
+    local msg, chan = mavlink:receive_chan()
+    while msg ~= nil do
+        local cmd = mavlink_msgs.decode(msg, msg_map)
+        if cmd ~= nil and cmd.msgid == COMMAND_LONG_ID and cmd.command == MAV_CMD_ARM_AUTHORIZATION_REQUEST then
+            if authorisation_valid(cmd, chan) then
+                window_start_ms = millis()
+                arming:set_aux_auth_passed(auth_id)
+                send_ack(chan, cmd, MAV_RESULT_ACCEPTED, WINDOW_S)
+                gcs:send_text(MAV_SEVERITY_INFO, "Cloud: launch authorised")
+            else
+                send_ack(chan, cmd, MAV_RESULT_DENIED, 0)
+            end
+        end
+        msg, chan = mavlink:receive_chan()
+    end
+end
+
+local function update_authorisation()
+    local armed = arming:is_armed()
+    if armed and not was_armed then
+        -- one arm per authorisation
+        window_start_ms = nil
+    end
+    was_armed = armed
+
+    if not enforcing() then
+        window_start_ms = nil
+        arming:set_aux_auth_passed(auth_id)
+    elseif window_open() then
+        arming:set_aux_auth_passed(auth_id)
+    else
+        window_start_ms = nil
+        arming:set_aux_auth_failed(auth_id, NOT_AUTHORISED)
+    end
+end
+
+local function update()
+    handle_mavlink()
+    update_authorisation()
+end
+
+-- a Lua error must never stop the script: arming would stay in whatever
+-- state it was last set to. Fail closed and carry on.
+local function protected_update()
+    local ok, err = pcall(update)
+    if not ok then
+        gcs:send_text(MAV_SEVERITY_ERROR, "VDCA: " .. tostring(err))
+        window_start_ms = nil
+        pcall(function()
+            if VDCA_ENABLE:get() ~= 0 then
+                arming:set_aux_auth_failed(auth_id, NOT_AUTHORISED)
+            end
+        end)
+    end
+    return protected_update, PERIOD_MS
+end
+
+update_authorisation()
+gcs:send_text(MAV_SEVERITY_INFO, "Cloud arming authorisation loaded")
+
+return protected_update, PERIOD_MS
