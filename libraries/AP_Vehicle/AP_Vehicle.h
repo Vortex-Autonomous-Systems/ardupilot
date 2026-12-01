@@ -35,6 +35,7 @@
 #include <AP_Compass/AP_Compass.h>
 #include <AP_EFI/AP_EFI.h>
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
+#include <AP_BuildIdentity/AP_BuildIdentity.h>
 #include <AP_GPS/AP_GPS.h>
 #include <AP_Generator/AP_Generator.h>
 #include <AP_Logger/AP_Logger.h>
@@ -425,6 +426,10 @@ protected:
 
 #if AP_OPENDRONEID_ENABLED
     AP_OpenDroneID opendroneid;
+#endif
+
+#if AP_BUILD_IDENTITY_ENABLED
+    AP_BuildIdentity build_identity;
 #endif
 
 #if HAL_MSP_ENABLED
