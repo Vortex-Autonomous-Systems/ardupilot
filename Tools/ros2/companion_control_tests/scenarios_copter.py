@@ -130,6 +130,15 @@ def safety_parameters_are_protected(flight):
         ("FENCE_ENABLE", 0),
         ("ARMING_CHECK", 0),
         ("SERIAL2_PROTOCOL", 2),
+        # battery thresholds, motor outputs, scripts, the cloud arming lock,
+        # the estimator, board options and the auto-disarm delay
+        ("BATT_LOW_VOLT", 0),
+        ("SERVO1_FUNCTION", 0),
+        ("SCR_ENABLE", 0),
+        ("VDCA_ENABLE", 0),
+        ("EK3_SRC1_POSXY", 0),
+        ("BRD_OPTIONS", 0),
+        ("DISARM_DELAY", 0),
     ):
         result = companion.set_param(name, value)
         check(not result.successful, f"{name} could be changed over DDS")

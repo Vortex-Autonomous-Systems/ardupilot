@@ -177,6 +177,8 @@ public:
         SETPOINT_TIMEOUT      = 8,
         SETPOINT_RESUMED      = 9,
         HEARTBEAT_TIMEOUT     = 10,
+        PILOT_DISARM          = 11,
+        GCS_DISARM            = 12,
     };
 
     // action taken when the companion heartbeat is lost while it is flying the vehicle
@@ -303,6 +305,9 @@ protected:
     // is taken from here
     virtual uint32_t now_ms() const;
 
+    // how the vehicle was last disarmed, false if that is not known
+    virtual bool get_last_disarm_method(AP_Arming::Method &method) const;
+
 private:
     static AP_ExternalControl *singleton;
 
@@ -317,6 +322,10 @@ private:
 
     // remember the current flight mode as the one authority applies to
     void sync_mode();
+
+    // take authority away after a disarm by the pilot or the ground station
+    void check_disarm();
+    bool was_armed = false;     // main thread only
 
     // take authority away if somebody other than the companion has changed
     // the flight mode since the last look.  Returns false if there is no vehicle.

@@ -564,7 +564,9 @@ void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_Ve
                 if (option) {
                     result = vehicle->set_home_to_current_location(false) ? Result::ACCEPTED : Result::DENIED;
                 } else if (!isfinite(request.latitude) || !isfinite(request.longitude) || !isfinite(request.altitude) ||
-                           fabs(request.latitude) > 90 || fabs(request.longitude) > 180) {
+                           fabs(request.latitude) > 90 || fabs(request.longitude) > 180 ||
+                           fabs(request.altitude) > SETPOINT_MAX_POSITION_M) {
+                    // the range check also keeps the altitude in cm within an int32
                     result = Result::INVALID;
                 } else {
                     const Location loc(request.latitude * 1E7, request.longitude * 1E7, request.altitude * 100, Location::AltFrame::ABSOLUTE);

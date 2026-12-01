@@ -21,6 +21,8 @@ module ardupilot_msgs {
       const uint8 REASON_SETPOINT_TIMEOUT = 8;
       const uint8 REASON_SETPOINT_RESUMED = 9;
       const uint8 REASON_HEARTBEAT_TIMEOUT = 10;
+      const uint8 REASON_PILOT_DISARM = 11;
+      const uint8 REASON_GCS_DISARM = 12;
       const uint8 SETPOINT_NONE = 0;
       const uint8 SETPOINT_VELOCITY = 1;
       const uint8 SETPOINT_GLOBAL_POSITION = 2;

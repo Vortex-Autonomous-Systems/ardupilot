@@ -14,7 +14,7 @@
 */
 bool AP_ExternalControl_Copter::set_linear_velocity_and_yaw_rate(const Vector3f &linear_velocity_ned_ms, float yaw_rate_rads)
 {
-    if (!ready_for_external_control()) {
+    if (!ready_for_external_control() || !in_position_control_mode()) {
         return false;
     }
     const float checked_yaw_rate_rad = isnan(yaw_rate_rads)? 0: yaw_rate_rads;
@@ -27,7 +27,7 @@ bool AP_ExternalControl_Copter::set_linear_velocity_and_yaw_rate(const Vector3f 
 bool AP_ExternalControl_Copter::set_global_position(const Location& loc)
 {
     // Check if copter is ready for external control and returns false if it is not.
-    if (!ready_for_external_control()) {
+    if (!ready_for_external_control() || !in_position_control_mode()) {
         return false;
     }
     return copter.set_target_location(loc);
@@ -35,7 +35,7 @@ bool AP_ExternalControl_Copter::set_global_position(const Location& loc)
 
 bool AP_ExternalControl_Copter::set_trajectory(const TrajectorySetpoint &sp)
 {
-    if (!ready_for_external_control()) {
+    if (!ready_for_external_control() || !in_position_control_mode()) {
         return false;
     }
 
@@ -82,9 +82,20 @@ bool AP_ExternalControl_Copter::set_attitude(const AttitudeSetpoint &sp)
 
 bool AP_ExternalControl_Copter::hold()
 {
-    if (!copter.flightmode->in_guided_mode()) {
+    if (!in_external_control_mode()) {
         return false;
     }
+#if MODE_GUIDED_NOGPS_ENABLED
+    if (copter.flightmode == &copter.mode_guided_nogps) {
+        // GuidedNoGPS only flies attitude targets: level at the current
+        // heading, no rotation, no climb
+        Quaternion level;
+        level.from_euler(0.0, 0.0, AP::ahrs().get_yaw_rad());
+        const bool use_thrust = false;
+        copter.mode_guided.set_angle(level, Vector3f(), 0.0, use_thrust);
+        return true;
+    }
+#endif
     // zero velocity with a yaw rate of zero: a plain hold_position() would
     // leave the vehicle turning at the last yaw rate it was given
     const bool use_yaw = false;
@@ -112,14 +123,41 @@ bool AP_ExternalControl_Copter::return_to_launch(bool smart, ModeReason reason)
 #endif
 }
 
+/*
+  the modes the companion flies. AVOID_ADSB, FOLLOW and the scripted guided
+  modes are built on Guided and share its targets, but they belong to ADS-B
+  avoidance, the follow library and scripts: entering one takes authority
+  away (check_mode_change) and the companion's setpoints are refused there.
+ */
 bool AP_ExternalControl_Copter::in_external_control_mode() const
 {
-    return copter.flightmode->in_guided_mode();
+    const Mode *mode = copter.flightmode;
+#if MODE_GUIDED_NOGPS_ENABLED
+    if (mode == &copter.mode_guided_nogps) {
+        return true;
+    }
+#endif
+    return mode == static_cast<const Mode *>(&copter.mode_guided) || in_position_control_mode();
+}
+
+// Guided itself, or an Auto mission handing control over (NAV_GUIDED_ENABLE)
+bool AP_ExternalControl_Copter::in_position_control_mode() const
+{
+    const Mode *mode = copter.flightmode;
+    if (mode == static_cast<const Mode *>(&copter.mode_guided)) {
+        return true;
+    }
+#if MODE_AUTO_ENABLED
+    if (mode == static_cast<const Mode *>(&copter.mode_auto)) {
+        return mode->in_guided_mode();
+    }
+#endif
+    return false;
 }
 
 bool AP_ExternalControl_Copter::ready_for_external_control()
 {
-    return copter.flightmode->in_guided_mode() && copter.motors->armed();
+    return in_external_control_mode() && copter.motors->armed();
 }
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

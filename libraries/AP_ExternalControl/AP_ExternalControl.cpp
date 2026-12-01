@@ -170,6 +170,47 @@ uint32_t AP_ExternalControl::now_ms() const
     return AP_HAL::millis();
 }
 
+bool AP_ExternalControl::get_last_disarm_method(AP_Arming::Method &method) const
+{
+    const AP_Arming *arming = AP_Arming::get_singleton();
+    if (arming == nullptr) {
+        return false;
+    }
+    method = arming->last_disarm_method();
+    return true;
+}
+
+/*
+  a disarm by the pilot or the ground station takes authority away, so the
+  companion can never undo it on its own: an arm request it queued before
+  the disarm is refused, and it has to ask for authority again. Its own
+  disarm, landing and failsafe disarms leave authority alone.
+ */
+void AP_ExternalControl::check_disarm()
+{
+    const bool armed = hal.util->get_soft_armed();
+    const bool just_disarmed = was_armed && !armed;
+    was_armed = armed;
+    if (!just_disarmed || !has_authority()) {
+        return;
+    }
+    AP_Arming::Method method;
+    if (!get_last_disarm_method(method)) {
+        return;
+    }
+    switch (method) {
+    case AP_Arming::Method::RUDDER:
+    case AP_Arming::Method::AUXSWITCH:
+        release_authority(AuthorityReason::PILOT_DISARM);
+        break;
+    case AP_Arming::Method::MAVLINK:
+        release_authority(AuthorityReason::GCS_DISARM);
+        break;
+    default:
+        break;
+    }
+}
+
 // change the authority state, must be called with the semaphore held
 void AP_ExternalControl::set_state(AuthorityState new_state, AuthorityReason new_reason)
 {
@@ -453,6 +494,10 @@ void AP_ExternalControl::update()
     if (!check_mode_change()) {
         return;
     }
+
+    // before the arm request: one queued just before a pilot or GCS disarm
+    // must not go through
+    check_disarm();
 
     run_arm_request();
 

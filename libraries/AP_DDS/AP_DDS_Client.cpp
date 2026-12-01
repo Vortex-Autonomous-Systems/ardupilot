@@ -2115,7 +2115,11 @@ void AP_DDS_Client::write_control_status_topic()
 bool AP_DDS_Client::parameter_is_protected(const char *name)
 {
     static const char *const prefixes[] {
-        "DDS_", "RC", "FLTMODE", "MODE_CH", "FS_", "FENCE_", "ARMING_", "BRD_SAFE", "SERIAL", "NET_", "MAV",
+        "DDS_", "RC", "FLTMODE", "MODE_CH", "FS_", "FENCE_", "ARMING_", "BRD_", "SERIAL", "NET_", "MAV",
+        // battery failsafe thresholds, motor outputs, the scripts (and their
+        // checksum pins), the cloud arming lock, the attitude and position
+        // estimate, and the auto-disarm delay
+        "BATT", "SERVO", "SCR_", "VDCA_", "AHRS_", "EK2_", "EK3_", "DISARM_",
     };
     for (const char *prefix : prefixes) {
         if (strncasecmp(name, prefix, strlen(prefix)) == 0) {

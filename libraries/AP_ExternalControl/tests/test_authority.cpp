@@ -55,6 +55,7 @@ public:
     uint16_t disarm_calls = 0;
     bool arm_works = true;
     ModeReason last_action_reason = ModeReason::UNKNOWN;
+    AP_Arming::Method last_disarm = AP_Arming::Method::UNKNOWN;
 
     bool hold() override
     {
@@ -132,6 +133,11 @@ protected:
     void clear_rc_overrides() override
     {
         rc_override_clears++;
+    }
+    bool get_last_disarm_method(AP_Arming::Method &method) const override
+    {
+        method = last_disarm;
+        return true;
     }
     // the test drives time itself: the HAL clock can only be stopped and
     // stepped on some boards (on Linux only in Replay builds)
@@ -1377,6 +1383,50 @@ TEST_F(Authority, ConfigChangeTakesEffectWhileRunning)
     reconfigure();
     advance_with_heartbeat_ms(50);
     EXPECT_EQ(vehicle.state(), State::HOLD);
+}
+
+
+// a disarm by the pilot or the ground station takes authority away
+TEST_F(Authority, PilotOrGcsDisarmTakesAuthority)
+{
+    const struct {
+        AP_Arming::Method method;
+        Reason reason;
+    } cases[] = {
+        { AP_Arming::Method::RUDDER, Reason::PILOT_DISARM },
+        { AP_Arming::Method::AUXSWITCH, Reason::PILOT_DISARM },
+        { AP_Arming::Method::MAVLINK, Reason::GCS_DISARM },
+    };
+    for (const auto &c : cases) {
+        hal.util->set_soft_armed(true);
+        grant();
+        advance_with_heartbeat_ms(100);
+        vehicle.last_disarm = c.method;
+        hal.util->set_soft_armed(false);
+        advance_with_heartbeat_ms(100);
+        EXPECT_EQ(vehicle.state(), State::RELEASED);
+        EXPECT_EQ(vehicle.reason(), c.reason);
+    }
+}
+
+// the companion's own disarm, landing and failsafe disarms leave authority alone
+TEST_F(Authority, OtherDisarmsKeepAuthority)
+{
+    const AP_Arming::Method methods[] = {
+        AP_Arming::Method::DDS,
+        AP_Arming::Method::LANDED,
+        AP_Arming::Method::DISARMDELAY,
+        AP_Arming::Method::BATTERYFAILSAFE,
+    };
+    for (const auto method : methods) {
+        hal.util->set_soft_armed(true);
+        grant();
+        advance_with_heartbeat_ms(100);
+        vehicle.last_disarm = method;
+        hal.util->set_soft_armed(false);
+        advance_with_heartbeat_ms(100);
+        EXPECT_NE(vehicle.state(), State::RELEASED);
+    }
 }
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

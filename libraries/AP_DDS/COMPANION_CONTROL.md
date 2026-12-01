@@ -26,6 +26,7 @@ anything from it. Telemetry is always published, with or without authority.
 | Pilot changes flight mode with the mode switch or an aux switch | Authority removed |
 | Ground station changes flight mode | Authority removed |
 | Ground station directs the vehicle in guided mode (a position, velocity or attitude target, "fly to here", reposition, take-off, yaw, pause, or a guided speed, altitude or heading change) | Authority removed, vehicle holds and then follows the ground station |
+| Pilot disarms (sticks or an RC switch) or the ground station disarms over MAVLink | Authority removed; an arm the companion asked for just before is refused |
 | A failsafe changes flight mode | Authority removed |
 | The autopilot changes flight mode by itself, for example at the end of a mission | Authority removed |
 | Pilot turns the RC cut-off switch on (`DDS_RC_CUT_CH`) | Authority removed, vehicle holds, requests refused until it is off |
@@ -183,8 +184,10 @@ it off.
 
 The companion can never change the parameters that limit it or that the pilot
 and the operator rely on: `DDS_*`, `RC*`, `FLTMODE*`, `MODE_CH`, `FS_*` and
-any other failsafe parameter, `FENCE_*`, `ARMING_*`, `BRD_SAFE*`, `SERIAL*`,
-`NET_*` and `MAV*`. Parameter names are not case sensitive.
+any other failsafe parameter, `FENCE_*`, `ARMING_*`, `BRD_*`, `SERIAL*`,
+`NET_*`, `MAV*`, `BATT*`, `SERVO*`, `SCR_*`, `VDCA_*` (the cloud
+arming lock), `AHRS_*`, `EK2_*`, `EK3_*` and `DISARM_*`. Parameter names are
+not case sensitive.
 
 ## Parameters
 
@@ -193,7 +196,7 @@ any other failsafe parameter, `FENCE_*`, `ARMING_*`, `BRD_SAFE*`, `SERIAL*`,
 | `DDS_OPTIONS` | 0 | Bit 0: implicit authority, for older clients (below). Bit 1: allow the companion to change parameters |
 | `DDS_SP_TIMEOUT` | 500 ms | Stage 1 timeout. 0 disables |
 | `DDS_HB_TIMEOUT` | 5000 ms | Stage 2 timeout. 0 disables |
-| `DDS_LOSS_ACT` | 0 | Stage 2 action: 0 Hold, 1 RTL, 2 Land |
+| `DDS_LOSS_ACT` | 0 | Stage 2 action: 0 Hold, 1 RTL (SmartRTL first where the vehicle has it), 2 Land |
 | `DDS_RC_CUT_CH` | 0 | RC channel of the pilot's cut-off switch. High (above 1700) locks the companion out. 0 disables |
 | `DDS_SERVO_MASK` | 0 | Output channels the companion may drive |
 

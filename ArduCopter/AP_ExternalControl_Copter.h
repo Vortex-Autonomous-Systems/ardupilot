@@ -48,7 +48,8 @@ public:
     bool return_to_launch(bool smart, ModeReason reason) override WARN_IF_UNUSED;
 
     /*
-      Return true if Copter is in guided mode or guided within auto.
+      Return true in a mode the companion flies: Guided, GuidedNoGPS, or
+      Auto handing control over. Not AVOID_ADSB, FOLLOW or scripted modes.
     */
     bool in_external_control_mode() const override WARN_IF_UNUSED;
 
@@ -58,6 +59,12 @@ private:
       Currently checks mode and arm states.
     */
     bool ready_for_external_control() WARN_IF_UNUSED;
+
+    /*
+      Return true in a mode that flies Guided's position controller:
+      Guided, or Auto handing control over (NAV_GUIDED_ENABLE).
+    */
+    bool in_position_control_mode() const WARN_IF_UNUSED;
 };
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED
