@@ -15213,20 +15213,30 @@ switch value'''
             values[chan - 1] = pwm
         self.mav.mav.rc_channels_override_send(self.sysid_thismav(), 1, *values)
 
+    def vortex_stick_pwm(self, chan, high):
+        """the PWM for a stick at its high (or low) end, honouring RCn_REVERSED"""
+        reversed_ = self.get_parameter("RC%u_REVERSED" % chan) != 0
+        top = int(self.get_parameter("RC%u_MAX" % chan))
+        bottom = int(self.get_parameter("RC%u_MIN" % chan))
+        return top if high != reversed_ else bottom
+
     def vortex_try_override_stick_arm(self, seconds=6):
         """hold the sticks in the arming position through RC overrides (as a
         GCS joystick or the DDS joystick would); return whether it armed"""
         arming_channel = self.get_stick_arming_channel()
+        # the same positions arm_motors_with_rc_input uses, as overrides
+        sticks = {3: self.vortex_stick_pwm(3, False), arming_channel: self.vortex_stick_pwm(arming_channel, True)}
         tstart = self.get_sim_time()
         armed = False
         while self.get_sim_time_cached() - tstart < seconds:
-            self.vortex_override_rc({3: 1000, arming_channel: 2000})
+            self.vortex_override_rc(sticks)
             self.delay_sim_time(0.1)
             if self.armed():
                 armed = True
                 break
         # back to centre, then release every override (0 releases 1..8)
-        self.vortex_override_rc({3: 1000, arming_channel: 1500})
+        trim = int(self.get_parameter("RC%u_TRIM" % arming_channel))
+        self.vortex_override_rc({3: sticks[3], arming_channel: trim})
         self.mav.mav.rc_channels_override_send(self.sysid_thismav(), 1, *([0] * 8 + [65535] * 10))
         self.delay_sim_time(4)  # longer than RC_OVERRIDE_TIME
         return armed
