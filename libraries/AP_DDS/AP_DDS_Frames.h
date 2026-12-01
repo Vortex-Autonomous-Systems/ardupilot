@@ -14,7 +14,8 @@ static constexpr char MAP_FRAME[] = "map";
 // body frame forward-right-down). They do not depend on DDS, so their unit
 // tests build and run on every board.
 // https://www.ros.org/reps/rep-0103.html#axis-orientation
-namespace AP_DDS_Frames {
+namespace AP_DDS_Frames
+{
 
 // Convert an attitude from ArduPilot axes to ROS axes, as published.
 // Switch X and Y and invert Z (NED to ENU), then rotate 90 degrees about Z
