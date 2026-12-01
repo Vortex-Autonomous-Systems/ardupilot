@@ -15061,9 +15061,12 @@ switch value'''
                 dialect="all",
             )
 
-            self.progress("VDCA_ENABLE 0: arming is unaffected and 3001 is refused")
+            self.progress("VDCA_ENABLE 0: GCS (MAVLink) and stick arming are unaffected, 3001 is refused")
             self.wait_ready_to_arm()
             self.arm_vehicle()
+            self.disarm_vehicle()
+            self.wait_ready_to_arm()
+            self.arm_motors_with_rc_input()
             self.disarm_vehicle()
             self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
 
@@ -15100,6 +15103,18 @@ switch value'''
             self.set_parameter("VDCA_ENABLE", 0)
             self.wait_ready_to_arm()
             self.arm_vehicle()
+            self.disarm_vehicle()
+
+            self.progress("a lock left on by a power loss is cleared at boot: the pilot can arm")
+            self.set_parameter("VDCA_ENABLE", 1)
+            conn.close()
+            conn = None
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+            if self.get_parameter("VDCA_ENABLE") != 0:
+                raise NotAchievedException("VDCA_ENABLE was not cleared at boot")
+            self.wait_ready_to_arm()
+            self.arm_motors_with_rc_input()
             self.disarm_vehicle()
         finally:
             if conn is not None:
