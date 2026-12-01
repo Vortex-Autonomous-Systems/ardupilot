@@ -15090,6 +15090,104 @@ switch value'''
             conn.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
         return conn
 
+    def vortex_link_answers(self, port, signed, seconds=3):
+        """open a MAVLink connection to SITL TCP port (SERIAL1 5762, SERIAL2
+        5763, ...), optionally signing, and return whether the vehicle
+        answers a parameter read on it"""
+        conn = mavutil.mavlink_connection(
+            "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(port),
+            source_system=250,
+            source_component=191,
+            dialect="all",
+        )
+        try:
+            if signed:
+                conn.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
+            tstart = time.time()
+            while time.time() - tstart < seconds:
+                conn.mav.param_request_read_send(self.sysid_thismav(), 1, b"MAV_SYSID", -1)
+                m = conn.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.5)
+                if m is not None and m.param_id == "MAV_SYSID":
+                    return True
+            return False
+        finally:
+            conn.close()
+
+    def VortexSigningExemption(self):
+        """F-5: with signing provisioned only the declared ports (MAV_CC_PORT, MAV_ADSB_PORT) may accept
+        unsigned MAVLink; a misplaced or renumbered exemption fails the pre-arm checks, forced arming included"""
+        MISPLACED_SERIAL1 = "MAV2 unsigned, SERIAL1 not exempt port"
+        self.context_push()
+        try:
+            # SERIAL1 (TCP 5762, MAV2) stands for the station's radio link,
+            # SERIAL2 (TCP 5763, MAV3) for the companion's. The autotest's
+            # own link is channel 0, which always accepts unsigned messages.
+            self.set_parameters({
+                "MAV_CC_PORT": 2,
+                "MAV3_OPTIONS": 1,
+            })
+            self.reboot_sitl()
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+
+            self.progress("signing: the station's link drops unsigned messages and answers signed ones")
+            if self.vortex_link_answers(5762, signed=False):
+                raise NotAchievedException("unsigned message answered on the station's link")
+            if not self.vortex_link_answers(5762, signed=True):
+                raise NotAchievedException("signed message not answered on the station's link")
+            self.progress("the companion's declared port is exempt")
+            if not self.vortex_link_answers(5763, signed=False):
+                raise NotAchievedException("unsigned message not answered on the companion's exempt link")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+
+            self.progress("bit 0 on an undeclared port fails the pre-arm checks")
+            self.set_parameter("MAV2_OPTIONS", 1)
+            self.assert_prearm_failure(MISPLACED_SERIAL1, other_prearm_failures_fatal=False)
+            self.progress("forced arming is refused too (mandatory check)")
+            self.run_cmd(
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+                p1=1,
+                p2=2989,
+                want_result=mavutil.mavlink.MAV_RESULT_FAILED,
+            )
+            self.progress("declaring the port as the ADS-B receiver's makes it acceptable")
+            self.set_parameter("MAV_ADSB_PORT", 1)
+            self.wait_ready_to_arm()
+            self.set_parameters({"MAV_ADSB_PORT": -1, "MAV2_OPTIONS": 0})
+            self.wait_ready_to_arm()
+
+            self.progress("an exemption in force since boot counts even after bit 0 is cleared")
+            self.set_parameters({"MAV3_OPTIONS": 0, "MAV_CC_PORT": -1})
+            self.assert_prearm_failure("MAV3 unsigned, SERIAL2 not exempt port", other_prearm_failures_fatal=False)
+            self.set_parameters({"MAV3_OPTIONS": 1, "MAV_CC_PORT": 2})
+            self.wait_ready_to_arm()
+
+            self.progress("renumbering: the companion is MAV2 while SERIAL1 has no MAVLink")
+            self.set_parameters({
+                "SERIAL1_PROTOCOL": -1,
+                "MAV2_OPTIONS": 1,
+                "MAV3_OPTIONS": 0,
+            })
+            self.reboot_sitl()
+            self.wait_ready_to_arm()
+            if not self.vortex_link_answers(5763, signed=False):
+                raise NotAchievedException("companion link (now MAV2) not exempt")
+            self.progress("MAVLink on SERIAL1 moves MAV2, and its bit 0, onto the radio link")
+            self.set_parameter("SERIAL1_PROTOCOL", 2)
+            self.reboot_sitl()
+            self.assert_prearm_failure(MISPLACED_SERIAL1, other_prearm_failures_fatal=False)
+            if not self.vortex_link_answers(5762, signed=False):
+                raise NotAchievedException("expected the renumbered radio link to be exempt (that is the hazard)")
+
+            self.progress("without a signing key nothing is exempt, so nothing is checked")
+            self.vortex_set_signing_key(bytes(32))
+            self.wait_ready_to_arm()
+        finally:
+            self.vortex_set_signing_key(bytes(32))
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexCloudArmAuth(self):
         """vortex_cloud_arm_auth.lua: a cloud launch arms only after a valid 3001 from a signed link"""
         ACCEPTED = mavutil.mavlink.MAV_RESULT_ACCEPTED

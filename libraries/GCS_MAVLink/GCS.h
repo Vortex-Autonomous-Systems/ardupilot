@@ -1046,6 +1046,9 @@ private:
     static StorageAccess _signing_storage;
     static bool signing_key_save(const struct SigningKey &key);
     static bool signing_key_load(struct SigningKey &key);
+    // Vortex: true if a signing key is stored, i.e. signing is on for
+    // every channel that is not exempt (load_signing_key's test)
+    static bool signing_key_provisioned();
     void load_signing_key(void);
     bool signing_enabled(void) const;
     static void save_signing_timestamp(bool force_save_now);
@@ -1204,6 +1207,12 @@ public:
         const GCS_MAVLINK *c = chan(chan_num);
         return c != nullptr && c->signing_enabled();
     }
+
+    // Vortex (F-5): false, with the reason in failure_msg, if signing is
+    // provisioned and a MAVLink channel other than 0 accepts unsigned
+    // messages on a port that is not declared exempt (MAV_CC_PORT or
+    // MAV_ADSB_PORT)
+    bool signing_exemption_prearm_check(char *failure_msg, uint8_t failure_msg_len) const;
 #endif
     void send_message(enum ap_message id);
     void send_mission_item_reached_message(uint16_t mission_index);
@@ -1339,6 +1348,13 @@ protected:
     AP_Int16                 mav_gcs_sysid_high;
     AP_Enum16<Option>        mav_options;
     AP_Int8                  mav_telem_delay;
+#if AP_MAVLINK_SIGNING_ENABLED
+    // Vortex (F-5): the ports whose MAVLink channel may accept unsigned
+    // messages while signing is provisioned, as serial indexes (SERIALn = n,
+    // NET_Pn = 20 + n); -1 for none
+    AP_Int8                  mav_cc_port;
+    AP_Int8                  mav_adsb_port;
+#endif
 
 private:
 

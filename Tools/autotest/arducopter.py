@@ -16945,6 +16945,7 @@ return update, 1000
             self.VortexCloudArmAuthPilotScope,
             self.VortexCloudArmAuthPilotOnly,
             self.VortexCompanionIsNeverRCInput,
+            self.VortexSigningExemption,
             self.VortexCloudArmAuthRestartInFlight,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,
