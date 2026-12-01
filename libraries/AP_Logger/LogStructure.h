@@ -674,6 +674,17 @@ struct PACKED log_VER {
     uint32_t iomcu_cpu_id;
 };
 
+// build identity (AP_BuildIdentity)
+struct PACKED log_VBLD {
+    LOG_PACKET_HEADER;
+    uint64_t time_us;
+    uint8_t dirty;
+    uint8_t hash_state;
+    uint32_t image_size;
+    char source_sha[64];
+    char image_sha256[64];
+};
+
 
 // FMT messages define all message formats other than FMT
 // UNIT messages define units which can be referenced by FMTU messages
@@ -1164,6 +1175,15 @@ struct PACKED log_VER {
 // @Field: IMI: IOMCU MCU ID
 // @Field: ICI: IOMCU CPU ID
 
+// @LoggerMessage: VBLD
+// @Description: Build identity: the full source commit and the SHA-256 of the firmware image measured on the vehicle. Written at the start of every log and again when the image hash finishes.
+// @Field: TimeUS: Time since system startup
+// @Field: Dirty: 1 if the build was made from a work tree that differed from the commit
+// @Field: HSt: Image hash state: 0 pending, 1 done, 2 failed
+// @Field: Size: Image size in bytes, 0 until the hash is done
+// @Field: Src: Full source commit, 40 hex characters
+// @Field: Img: SHA-256 of the firmware image, 64 hex characters, empty until the hash is done
+
 // @LoggerMessage: MOTB
 // @Description: Motor mixer information
 // @Field: TimeUS: Time since system startup
@@ -1300,7 +1320,7 @@ LOG_STRUCTURE_FROM_AIS \
     { LOG_SCRIPTING_MSG, sizeof(log_Scripting), \
       "SCR",   "QNIii", "TimeUS,Name,Runtime,Total_mem,Run_mem", "s#sbb", "F-F--", true }, \
     { LOG_VER_MSG, sizeof(log_VER), \
-      "VER",   "QBHBBBBIZHBBII", "TimeUS,BT,BST,Maj,Min,Pat,FWT,GH,FWS,APJ,BU,FV,IMI,ICI", "s-------------", "F-------------", false }, \
+      "VER",   "QBHBBBBIZHBBII", "TimeUS,BT,BST,Maj,Min,Pat,FWT,GH,FWS,APJ,BU,FV,IMI,ICI", "s-------------", "F-------------", false },     { LOG_VBLD_MSG, sizeof(log_VBLD),       "VBLD",  "QBBIZZ", "TimeUS,Dirty,HSt,Size,Src,Img", "s-----", "F-----", false }, \
     { LOG_MOTBATT_MSG, sizeof(log_MotBatt), \
       "MOTB", "QfffffB",  "TimeUS,LiftMax,BatVolt,ThLimit,ThrAvMx,ThrOut,FailFlags", "s------", "F------" , true }, \
     { LOG_SPOL_MSG, sizeof(log_SPOL), \
@@ -1396,6 +1416,7 @@ enum LogMessages : uint8_t {
     LOG_RCOUT3_MSG,
     LOG_IDS_FROM_FENCE,
     LOG_IDS_FROM_HAL,
+    LOG_VBLD_MSG,
 
     _LOG_LAST_MSG_
 };
