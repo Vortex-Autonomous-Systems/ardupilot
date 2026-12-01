@@ -3669,6 +3669,10 @@ function arming:set_aux_auth_failed(auth_id, fail_msg) end
 ---@param auth_id integer
 function arming:set_aux_auth_passed(auth_id) end
 
+-- Vortex: arming with the sticks or an RC switch skips this authoriser's result
+---@param auth_id integer
+function arming:set_aux_auth_pilot_exempt(auth_id) end
+
 -- desc
 ---@return integer|nil
 function arming:get_aux_auth_id() end

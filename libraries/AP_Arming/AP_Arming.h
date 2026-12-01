@@ -144,6 +144,8 @@ public:
     bool get_aux_auth_id(uint8_t& auth_id);
     void set_aux_auth_passed(uint8_t auth_id);
     void set_aux_auth_failed(uint8_t auth_id, const char* fail_msg);
+    // Vortex: arming with the sticks or an RC switch skips this authoriser
+    void set_aux_auth_pilot_exempt(uint8_t auth_id);
     void reset_all_aux_auths();
 #endif
 
@@ -249,6 +251,8 @@ protected:
     bool aux_auth_checks(bool display_failure);
     // true while the pilot is arming with the sticks or an RC switch
     bool pilot_arming_in_progress() const;
+    // true if the pilot is arming and auth_id has asked to be skipped for that
+    bool aux_auth_skipped_for_pilot(uint8_t auth_id) const;
 #endif
 
     bool generator_checks(bool report) const;
@@ -324,6 +328,7 @@ private:
         AUTH_PASSED
     } aux_auth_state[aux_auth_count_max] = {};  // state of each auxiliary authorisation
     uint8_t aux_auth_count;     // number of auxiliary authorisers
+    uint8_t aux_auth_pilot_exempt_mask; // Vortex: bit per auth_id that stick/RC switch arming skips
     uint8_t aux_auth_fail_msg_source;   // authorisation id who set aux_auth_fail_msg
     char* aux_auth_fail_msg;    // buffer for holding failure messages
     bool aux_auth_error;        // true if too many auxiliary authorisers

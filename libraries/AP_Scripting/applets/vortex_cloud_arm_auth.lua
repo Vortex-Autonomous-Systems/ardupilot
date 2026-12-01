@@ -7,7 +7,9 @@
   MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on a link that enforces MAVLink
   signing. A valid 3001 opens a 5 second window for one arm. While
   VDCA_ENABLE is 0, arming is unaffected. The pilot outranks the cloud:
-  arming with the sticks or an RC switch skips this check (AP_Arming).
+  arming with the sticks or an RC switch skips this check
+  (arming:set_aux_auth_pilot_exempt). Other scripts' arming checks still
+  apply to the sticks.
   Disarming and emergency stops never pass through it.
 
   The script answers every 3001 itself with a COMMAND_ACK: ACCEPTED with
@@ -91,7 +93,9 @@ local function setup()
         error("no aux auth id free")
     end
     auth_id = id
+    -- passed before anything else that could fail, so a failure leaves arming unaffected
     arming:set_aux_auth_passed(auth_id)
+    arming:set_aux_auth_pilot_exempt(auth_id)
 end
 
 local setup_ok, setup_err = pcall(setup)

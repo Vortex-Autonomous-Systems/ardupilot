@@ -16936,6 +16936,7 @@ return update, 1000
             self.VortexCloudArmAuth,
             self.VortexCloudArmAuthChecksum,
             self.VortexCloudArmAuthFailOpen,
+            self.VortexCloudArmAuthPilotScope,
             self.VortexCloudArmAuthRestartInFlight,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,

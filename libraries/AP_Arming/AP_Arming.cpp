@@ -1503,6 +1503,24 @@ void AP_Arming::set_aux_auth_passed(uint8_t auth_id)
     aux_auth_state[auth_id] = AuxAuthStates::AUTH_PASSED;
 }
 
+/*
+  Vortex: mark an auxiliary authoriser as one the pilot outranks (the cloud
+  arming lock, vortex_cloud_arm_auth.lua). Arming with the sticks or an RC
+  switch skips its result. Every other authoriser still applies to every
+  way of arming.
+ */
+void AP_Arming::set_aux_auth_pilot_exempt(uint8_t auth_id)
+{
+    WITH_SEMAPHORE(aux_auth_sem);
+
+    // sanity check auth_id
+    if (auth_id >= aux_auth_count) {
+        return;
+    }
+
+    aux_auth_pilot_exempt_mask |= (1U << auth_id);
+}
+
 // set auxiliary authorisation failed and provide failure message
 void AP_Arming::set_aux_auth_failed(uint8_t auth_id, const char* fail_msg)
 {
@@ -1538,6 +1556,7 @@ void AP_Arming::reset_all_aux_auths()
 
     // clear all auxiliary authorisation ids
     aux_auth_count = 0;
+    aux_auth_pilot_exempt_mask = 0;
     // clear any previous allocation errors
     aux_auth_error = false;
 
@@ -1554,16 +1573,23 @@ void AP_Arming::reset_all_aux_auths()
 }
 
 /*
-  Vortex: the pilot outranks an auxiliary arming authorisation (the cloud
-  arming lock, vortex_cloud_arm_auth.lua). Arming with the sticks or an RC
-  switch skips the auxiliary authorisation checks; every other check still
-  applies, and every other way of arming still needs the authorisation.
+  Vortex: the pilot outranks the cloud arming lock
+  (vortex_cloud_arm_auth.lua). Arming with the sticks or an RC switch skips
+  the auxiliary authorisers marked with set_aux_auth_pilot_exempt; every
+  other check and every other authoriser still applies, and every other way
+  of arming still needs every authorisation.
  */
 bool AP_Arming::pilot_arming_in_progress() const
 {
     return running_arming_checks &&
            (arming_method_in_progress == Method::RUDDER ||
             arming_method_in_progress == Method::AUXSWITCH);
+}
+
+bool AP_Arming::aux_auth_skipped_for_pilot(uint8_t auth_id) const
+{
+    return pilot_arming_in_progress() &&
+           (aux_auth_pilot_exempt_mask & (1U << auth_id)) != 0;
 }
 
 bool AP_Arming::aux_auth_checks(bool display_failure)
@@ -1585,6 +1611,9 @@ bool AP_Arming::aux_auth_checks(bool display_failure)
     bool failure_msg_sent = false;
     bool waiting_for_responses = false;
     for (uint8_t i = 0; i < aux_auth_count; i++) {
+        if (aux_auth_skipped_for_pilot(i)) {
+            continue;
+        }
         switch (aux_auth_state[i]) {
         case AuxAuthStates::NO_RESPONSE:
             waiting_for_responses = true;
@@ -1755,7 +1784,7 @@ bool AP_Arming::pre_arm_checks(bool report)
         &  visodom_checks(report)
 #endif
 #if AP_ARMING_AUX_AUTH_ENABLED
-        &  (pilot_arming_in_progress() || aux_auth_checks(report))
+        &  aux_auth_checks(report)
 #endif
 #if AP_RC_CHANNEL_ENABLED
         &  disarm_switch_checks(report)

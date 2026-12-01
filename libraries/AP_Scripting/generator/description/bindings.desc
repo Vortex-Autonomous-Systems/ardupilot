@@ -91,6 +91,7 @@ singleton AP_Arming method arm_force boolean AP_Arming::Method::SCRIPTING'litera
 singleton AP_Arming method get_aux_auth_id boolean uint8_t'Null
 singleton AP_Arming method set_aux_auth_passed void uint8_t'skip_check
 singleton AP_Arming method set_aux_auth_failed void uint8_t'skip_check string
+singleton AP_Arming method set_aux_auth_pilot_exempt void uint8_t'skip_check
 
 include AP_BattMonitor/AP_BattMonitor.h
 

@@ -15209,6 +15209,39 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    def vortex_assert_rc_arming_refused(self):
+        '''the sticks must not arm the vehicle'''
+        try:
+            self.arm_motors_with_rc_input(timeout=5)
+        except NotAchievedException:
+            pass
+        if self.armed():
+            self.disarm_vehicle(force=True)
+            raise NotAchievedException("armed with the sticks past another script's arming check")
+
+    def VortexCloudArmAuthPilotScope(self):
+        """the sticks skip only the cloud arming lock: other scripts' arming checks still apply to them"""
+        OTHER_REFUSAL = "VDCA test: other check refused"
+        self.context_push()
+        try:
+            self.set_parameter("SCR_ENABLE", 1)
+            self.vortex_install_cloud_arm_auth()
+            self.install_test_script_context("vdca_other_aux_auth.lua")
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+
+            self.progress("VDCA_ENABLE 0: the other check refuses GCS and stick arming")
+            self.assert_prearm_failure(OTHER_REFUSAL, other_prearm_failures_fatal=False)
+            self.vortex_assert_rc_arming_refused()
+
+            self.progress("VDCA_ENABLE 1: the sticks skip the cloud lock, not the other check")
+            self.set_parameter("VDCA_ENABLE", 1)
+            self.delay_sim_time(1)
+            self.vortex_assert_rc_arming_refused()
+        finally:
+            self.context_pop()
+            self.reboot_sitl()
+
     def MAVFTP(self):
         '''ensure MAVProxy can do MAVFTP to ardupilot'''
         mavproxy = self.start_mavproxy()
