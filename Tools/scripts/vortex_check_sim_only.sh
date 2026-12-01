@@ -59,7 +59,10 @@ build head
 # put the simulation-only paths back as they were at the merge base, files
 # added since then included, and restore them however this script ends
 trap 'git checkout -q HEAD -- "${SIM_ONLY[@]}"; git clean -fdq -- "${SIM_ONLY[@]}"' EXIT
-git diff --binary "$base" HEAD -- "${SIM_ONLY[@]}" | git apply -R --allow-empty
+git diff --binary "$base" HEAD -- "${SIM_ONLY[@]}" > "$OUT/sim_only.patch"
+if [ -s "$OUT/sim_only.patch" ]; then
+    git apply -R "$OUT/sim_only.patch"
+fi
 build without_sim_changes
 
 sha256sum "$OUT/arducopter_head.bin" "$OUT/arducopter_without_sim_changes.bin"
