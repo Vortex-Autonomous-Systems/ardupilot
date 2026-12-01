@@ -171,6 +171,23 @@ def _git_head_hash(ctx, path, short=False, hash_abbrev=8):
 
     return out.strip()
 
+def _git_tree_dirty(ctx, path):
+    '''true when the work tree differs from HEAD: a modified or staged
+    tracked file, an untracked file that is not ignored, or a submodule
+    whose checked out commit or tracked content differs'''
+    cmd = [ctx.env.get_flat('GIT'), 'status', '--porcelain',
+           '--untracked-files=normal', '--ignore-submodules=untracked']
+    try:
+        out = ctx.cmd_and_log(cmd, quiet=Context.BOTH, cwd=path)
+    except Errors.WafError:
+        # if git cannot tell, the build must not claim to be clean
+        return True
+    return out.strip() != ''
+
+@conf
+def git_tree_dirty(self):
+    return _git_tree_dirty(self, self.srcnode.abspath())
+
 @conf
 def git_submodule_head_hash(self, name, short=False, hash_abbrev=8):
     module_node = self.srcnode.make_node(os.path.join('modules', name))
