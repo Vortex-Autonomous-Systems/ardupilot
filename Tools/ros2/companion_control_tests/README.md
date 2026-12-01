@@ -83,6 +83,7 @@ For each flight, in `<out>/<flight>/`:
 | `statustext.log` | Every message the vehicle sent to the operator |
 | `sitl.log`, `agent.log`, `pppd.log` | Output of the firmware, the DDS agent and `pppd` |
 | `sitl/logs/` | The onboard dataflash log |
+| `stalls.log` | Every time the harness itself stopped running for more than 1.5 s, with the stack of each thread at that moment (empty when it never stalled) |
 
 `<out>/results.json` holds the outcome of every scenario. `run.py` exits with
 a non-zero status if any scenario did not pass.

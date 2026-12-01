@@ -17,6 +17,7 @@ the interface being tested.
 """
 
 import csv
+import faulthandler
 import math
 import os
 import select
@@ -353,6 +354,47 @@ class Sitl(Process):
         cmd.extend(extra_args)
         super().__init__("sitl", cmd, log_dir, cwd=run_dir)
         self.run_dir = run_dir
+
+
+class StallWatch(threading.Thread):
+    """Records every time this process stops running Python code.
+
+    The F-2 run showed the whole harness freezing for seconds at a time (its
+    MAVLink reader and its heartbeat timer at once, on an idle host), which
+    is what something holding the GIL in a C call looks like. faulthandler's
+    watchdog runs in a C thread that needs no GIL: if this thread has not
+    re-armed it within `limit` seconds, it writes the stack of every thread
+    to stalls.log, so the call that froze the process is named. When Python
+    runs again this thread adds how long the stall lasted, on the same clock
+    as the t column of flight.csv.
+    """
+
+    def __init__(self, log_dir, limit=1.5, period=0.25):
+        super().__init__(daemon=True)
+        self.path = os.path.join(log_dir, "stalls.log")
+        self.limit = limit
+        self.period = period
+        self.running = True
+        self.file = None
+
+    def run(self):
+        self.file = open(self.path, "a")
+        while self.running:
+            faulthandler.dump_traceback_later(self.limit, repeat=False, file=self.file, exit=False)
+            began = time.monotonic()
+            time.sleep(self.period)
+            took = time.monotonic() - began
+            if took > self.limit:
+                self.file.write(f"{time.monotonic():.3f} python stalled for {took:.2f}s\n")
+                self.file.flush()
+        faulthandler.cancel_dump_traceback_later()
+
+    def stop(self):
+        self.running = False
+        self.join(timeout=2)
+        if self.file is not None:
+            self.file.close()
+            self.file = None
 
 
 class Pilot(threading.Thread):
@@ -931,9 +973,11 @@ class Flight:
         self.companion = None
         self.executor = None
         self.spin_thread = None
+        self.stall_watch = StallWatch(self.log_dir)
         self.results = []
 
     def start(self):
+        self.stall_watch.start()
         if self.cable is not None:
             self.cable.start()
         self.agent.start()
@@ -971,6 +1015,7 @@ class Flight:
         self.agent.stop()
         if self.cable is not None:
             self.cable.stop()
+        self.stall_watch.stop()
 
     def run(self, scenarios, stop_on_failure=True):
         """Run scenario functions in order, recording the outcome of each."""
