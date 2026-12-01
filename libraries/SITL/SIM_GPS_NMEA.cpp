@@ -69,11 +69,26 @@ void GPS_NMEA::publish(const GPS_Data *d)
              (deg - int(deg))*60,
              d->longitude<0?'W':'E');
 
+    // GGA fix quality: 1 GPS, 2 DGPS, 4 RTK fixed, 5 RTK float
+    uint8_t quality = 1;
+    switch (fix_type_setting()) {
+    case 4:
+        quality = 2;
+        break;
+    case 5:
+        quality = 5;
+        break;
+    case 6:
+        quality = 4;
+        break;
+    default:
+        break;
+    }
     nmea_printf("$GPGGA,%s,%s,%s,%01d,%02d,%04.1f,%07.2f,M,0.0,M,,",
                      tstring,
                      lat_string,
                      lng_string,
-                     d->have_lock?1:0,
+                     d->have_lock?quality:0,
                      d->have_lock?d->num_sats:3,
                      1.2,
                      d->altitude);

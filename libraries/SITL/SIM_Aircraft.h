@@ -248,6 +248,12 @@ protected:
 
     uint32_t motor_mask;
     float rpm[32];
+    // a magnetic field added to the earth's, NED milligauss; set by
+    // backends whose physics engine supplies one (JSON "mag_ef_add")
+    Vector3f mag_ef_add;
+    // GPS 1 and 2 fix type from the physics engine (JSON "gpsN_fix_type"),
+    // overriding SIM_GPSn_FIXTYPE; -1 for none
+    int8_t gps_fix_type[2] {-1, -1};
     uint8_t rcin_chan_count;
     float rcin[12];
 

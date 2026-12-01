@@ -60,6 +60,65 @@ except ImportError:
 
 
 # Enumeration convenience class for mavlink POSITION_TARGET_TYPEMASK
+class VortexJSONPhysics(threading.Thread):
+    """A minimal JSON physics backend for SITL (--model JSON:127.0.0.1):
+    the vehicle sits level and still on the ground. Optional keys under
+    test are sent from rpm (motor number -> rev/min) and mag_ef_add
+    (NED milligauss)."""
+
+    def __init__(self, port=9002):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.settimeout(0.5)
+        self.running = True
+        self.timestamp = 0.0
+        self.last_frame = None
+        self.rpm = {}
+        self.mag_ef_add = None
+        self.gps1_fix_type = None
+        self.frames = 0
+
+    def frame(self):
+        parts = [
+            '"timestamp":%.6f' % self.timestamp,
+            '"imu":{"gyro":[0,0,0],"accel_body":[0,0,-9.80665]}',
+            '"position":[0,0,0]',
+            '"attitude":[0,0,0]',
+            '"velocity":[0,0,0]',
+        ]
+        if self.rpm:
+            # in increasing order: the parser finds "rpm_1" before "rpm_10"
+            parts.append('"rpm":{%s}' % ",".join('"rpm_%u":%.1f' % (m, r) for m, r in sorted(self.rpm.items())))
+        if self.mag_ef_add is not None:
+            parts.append('"mag_ef_add":[%.2f,%.2f,%.2f]' % tuple(self.mag_ef_add))
+        if self.gps1_fix_type is not None:
+            parts.append('"gps1_fix_type":%u' % self.gps1_fix_type)
+        return "\n{" + ",".join(parts) + "}\n"
+
+    def run(self):
+        while self.running:
+            try:
+                data, addr = self.sock.recvfrom(128)
+            except socket.timeout:
+                continue
+            if len(data) < 8:
+                continue
+            magic, frame_rate, frame_count = struct.unpack("<HHI", data[:8])
+            if magic not in (18458, 29569):
+                continue
+            if frame_count != self.last_frame and frame_rate > 0:
+                self.timestamp += 1.0 / frame_rate
+                self.last_frame = frame_count
+            self.frames += 1
+            self.sock.sendto(self.frame().encode(), addr)
+
+    def stop(self):
+        self.running = False
+        self.join(timeout=2)
+        self.sock.close()
+
+
 class MAV_POS_TARGET_TYPE_MASK(enum.IntEnum):
     POS_IGNORE = (mavutil.mavlink.POSITION_TARGET_TYPEMASK_X_IGNORE |
                   mavutil.mavlink.POSITION_TARGET_TYPEMASK_Y_IGNORE |
@@ -15089,6 +15148,172 @@ switch value'''
         if signed:
             conn.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
         return conn
+
+    def vortex_mean_message_field(self, message, field, count=10):
+        """mean of field over the next count messages"""
+        values = []
+        while len(values) < count:
+            m = self.assert_receive_message(message, timeout=5)
+            values.append(getattr(m, field))
+        return sum(values) / len(values)
+
+    def VortexSimJSONRpmAndMag(self):
+        """F-6: a JSON physics backend can send motor rpm (rpm-locked vibration, ESC telemetry) and an external
+        magnetic field"""
+        physics = VortexJSONPhysics()
+        physics.start()
+        self.context_push()
+        try:
+            self.set_parameters({
+                "SIM_ESC_TELEM": 1,
+                "SIM_MAG_RND": 0,
+            })
+            self.customise_SITL_commandline([], model="JSON:127.0.0.1")
+            self.set_message_rate_hz("ESC_TELEMETRY_1_TO_4", 5)
+            self.set_message_rate_hz("SCALED_IMU", 10)
+            self.set_message_rate_hz("VIBRATION", 5)
+
+            # rotor-locked vibration, on with the motors "running" (any throttle)
+            self.set_parameters({
+                "SIM_INS_THR_MIN": -1,
+                "SIM_VIB_MOT_MAX": 400,
+                "SIM_ACC1_RND": 3,
+                "SIM_ACC2_RND": 3,
+            })
+            self.progress("without rpm keys the rotor-locked vibration has nothing to follow")
+            self.delay_sim_time(3)
+            quiet = self.vortex_mean_message_field("VIBRATION", "vibration_z", count=5)
+            tstart = self.get_sim_time()
+            while self.get_sim_time_cached() - tstart < 3:
+                m = self.mav.recv_match(type="ESC_TELEMETRY_1_TO_4", blocking=True, timeout=1)
+                if m is not None and any(m.rpm):
+                    raise NotAchievedException("ESC rpm %s before the physics sent any" % str(m.rpm))
+
+            self.progress("rpm from the physics drives it")
+            want = {1: 7200, 2: 7100, 3: 7300, 4: 7000}
+            physics.rpm = want
+            self.delay_sim_time(3)
+            shaking = self.vortex_mean_message_field("VIBRATION", "vibration_z", count=5)
+            self.progress("vibration_z %.2f -> %.2f m/s/s" % (quiet, shaking))
+            if shaking < quiet + 1:
+                raise NotAchievedException("rpm-locked vibration did not appear (%.2f -> %.2f)" % (quiet, shaking))
+            self.set_parameters({
+                "SIM_VIB_MOT_MAX": 0,
+                "SIM_ACC1_RND": 0,
+                "SIM_ACC2_RND": 0,
+            })
+
+            self.progress("and reaches ESC telemetry, as an absolute value for a reversed prop")
+            physics.rpm = {1: 7200, 2: -7100, 3: 7300, 4: -7000}
+            self.wait_message_field_values("ESC_TELEMETRY_1_TO_4", {
+                "rpm[0]": want[1],
+                "rpm[1]": want[2],
+                "rpm[2]": want[3],
+                "rpm[3]": want[4],
+            }, timeout=10, epsilon=20)
+            self.progress("a motor whose key stops arriving has no rpm, not its last one")
+            physics.rpm = {1: 7200, 2: 7100, 3: 7300}
+            tstart = self.get_sim_time()
+            while True:
+                if self.get_sim_time_cached() - tstart > 10:
+                    raise NotAchievedException("motor 4 still reports rpm after its key stopped")
+                m = self.assert_receive_message("ESC_TELEMETRY_1_TO_4", timeout=5)
+                if m.rpm[3] == 0:
+                    break
+
+            self.progress("an external field from the physics adds to what the compass measures")
+            before = self.vortex_mean_message_field("SCALED_IMU", "xmag")
+            physics.mag_ef_add = (150.0, 0.0, 0.0)  # milligauss north; level, facing north: body x
+            self.delay_sim_time(2)
+            after = self.vortex_mean_message_field("SCALED_IMU", "xmag")
+            self.progress("xmag %.1f -> %.1f mGauss" % (before, after))
+            if abs((after - before) - 150) > 20:
+                raise NotAchievedException("compass x changed by %.1f mGauss, want 150" % (after - before))
+            self.progress("a frame without the key adds no field")
+            physics.mag_ef_add = None
+            self.delay_sim_time(2)
+            back = self.vortex_mean_message_field("SCALED_IMU", "xmag")
+            if abs(back - before) > 20:
+                raise NotAchievedException("compass x %.1f after the field went, was %.1f" % (back, before))
+
+            self.progress("the GPS fix type from the physics overrides SIM_GPS1_FIXTYPE, frame by frame")
+            self.wait_message_field_values("GPS_RAW_INT", {"fix_type": 6}, timeout=30)
+            physics.gps1_fix_type = 5
+            self.wait_message_field_values("GPS_RAW_INT", {"fix_type": 5}, timeout=10)
+            physics.gps1_fix_type = None
+            self.wait_message_field_values("GPS_RAW_INT", {"fix_type": 6}, timeout=10)
+        finally:
+            self.reset_SITL_commandline()
+            physics.stop()
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexSimImuSaturation(self):
+        """F-6: SIM_ACCn_SAT and SIM_GYRn_SAT saturate each simulated IMU at its own range, and clipping is counted"""
+        self.context_push()
+        try:
+            self.set_message_rate_hz("SCALED_IMU", 10)
+            self.set_message_rate_hz("VIBRATION", 5)
+            self.progress("at rest the accelerometers read 1 g")
+            z = self.vortex_mean_message_field("SCALED_IMU", "zacc")
+            if abs(abs(z) - 1000) > 50:
+                raise NotAchievedException("zacc %.0f mG at rest" % z)
+
+            self.progress("a 5 m/s/s range on accelerometer 1 clamps it to 5 m/s/s and counts clipping")
+            self.set_message_rate_hz("SCALED_IMU2", 10)
+            clips_before = self.assert_receive_message("VIBRATION").clipping_0
+            self.set_parameter("SIM_ACC1_SAT", 5)
+            self.delay_sim_time(2)
+            z = self.vortex_mean_message_field("SCALED_IMU", "zacc")
+            want = 5 / 9.80665 * 1000
+            self.progress("zacc %.0f mG, want %.0f" % (z, want))
+            if abs(abs(z) - want) > 30:
+                raise NotAchievedException("zacc %.0f mG with SIM_ACC1_SAT 5, want %.0f" % (z, want))
+            z2 = self.vortex_mean_message_field("SCALED_IMU2", "zacc")
+            if abs(abs(z2) - 1000) > 50:
+                raise NotAchievedException("accelerometer 2 reads %.0f mG; only accelerometer 1 should saturate" % z2)
+            clips_after = self.assert_receive_message("VIBRATION").clipping_0
+            if clips_after <= clips_before:
+                raise NotAchievedException("no clipping counted (%u -> %u)" % (clips_before, clips_after))
+            self.set_parameter("SIM_ACC1_SAT", 0)
+            self.delay_sim_time(2)
+            z = self.vortex_mean_message_field("SCALED_IMU", "zacc")
+            if abs(abs(z) - 1000) > 50:
+                raise NotAchievedException("zacc %.0f mG after SIM_ACC1_SAT 0" % z)
+            clips_settled = self.assert_receive_message("VIBRATION").clipping_0
+            self.delay_sim_time(2)
+            if self.assert_receive_message("VIBRATION").clipping_0 != clips_settled:
+                raise NotAchievedException("clipping still counted at 1 g after SIM_ACC1_SAT 0")
+
+            self.progress("a 10 deg/s gyro range clamps a 30 deg/s bias")
+            self.set_parameters({
+                "SIM_GYR1_BIAS_X": math.radians(30),
+                "SIM_GYR1_SAT": 10,
+            })
+            self.delay_sim_time(2)
+            x = self.vortex_mean_message_field("SCALED_IMU", "xgyro")  # mrad/s
+            want = math.radians(10) * 1000
+            self.progress("xgyro %.0f mrad/s, want at most %.0f" % (x, want))
+            if x > want + 10:
+                raise NotAchievedException("xgyro %.0f mrad/s with SIM_GYR1_SAT 10 (%.0f)" % (x, want))
+        finally:
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexSimGpsFixType(self):
+        """F-6: SIM_GPS1_FIXTYPE sets the fix type the simulated u-blox reports, RTK degradation included"""
+        self.context_push()
+        try:
+            self.wait_ready_to_arm()
+            self.progress("the simulator's default is RTK fixed")
+            self.wait_message_field_values("GPS_RAW_INT", {"fix_type": 6}, timeout=10)
+            for fix_type in (5, 4, 3, 6):
+                self.set_parameter("SIM_GPS1_FIXTYPE", fix_type)
+                self.wait_message_field_values("GPS_RAW_INT", {"fix_type": fix_type}, timeout=10)
+                self.progress("GPS reports fix type %u" % fix_type)
+        finally:
+            self.context_pop()
+            self.reboot_sitl()
 
     def VortexCloudArmAuth(self):
         """vortex_cloud_arm_auth.lua: a cloud launch arms only after a valid 3001 from a signed link"""

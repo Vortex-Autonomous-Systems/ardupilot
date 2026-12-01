@@ -94,6 +94,11 @@ protected:
     class SIM *_sitl;
 
     static void simulation_timeval(struct timeval *tv);
+
+    // the fix type to report while locked, AP_GPS numbering, 0 for the
+    // simulator's default: the physics engine's if it sends one, else
+    // SIM_GPSn_FIXTYPE
+    uint8_t fix_type_setting() const;
 };
 
 class GPS : public SerialDevice {

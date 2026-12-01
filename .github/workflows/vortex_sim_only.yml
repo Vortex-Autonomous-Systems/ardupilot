@@ -1,0 +1,74 @@
+name: vortex sim-only check
+
+# Vortex (S-22, F-6): changes to the simulation must not change the flown
+# firmware. Builds Cube Orange+ Copter with and without this branch's
+# simulation-only changes and requires identical images.
+
+on:
+  push:
+    branches:
+      - 'vortex/**'
+    paths:
+      - 'libraries/SITL/**'
+      - 'libraries/AP_InertialSensor/AP_InertialSensor_SITL.*'
+      - 'Tools/scripts/vortex_check_sim_only.sh'
+      - '.github/workflows/vortex_sim_only.yml'
+  pull_request:
+    paths:
+      - 'libraries/SITL/**'
+      - 'libraries/AP_InertialSensor/AP_InertialSensor_SITL.*'
+      - 'Tools/scripts/vortex_check_sim_only.sh'
+      - '.github/workflows/vortex_sim_only.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{github.workflow}}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cube-identical:
+    runs-on: ubuntu-22.04
+    container: ardupilot/ardupilot-dev-chibios:v0.1.3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: 'recursive'
+      - name: Check the Cube Orange+ firmware is unchanged
+        shell: bash
+        run: |
+          set -ex
+          git config --global --add safe.directory ${GITHUB_WORKSPACE}
+          PATH="/github/home/.local/bin:$PATH"
+          git fetch -q origin vortex/fleet-4.7
+          OUT=$GITHUB_WORKSPACE/sim_only_check Tools/scripts/vortex_check_sim_only.sh origin/vortex/fleet-4.7
+      - name: Prove the check catches a change to the flown firmware
+        shell: bash
+        run: |
+          set -ex
+          git config --global --add safe.directory ${GITHUB_WORKSPACE}
+          PATH="/github/home/.local/bin:$PATH"
+          # a one-byte change to a string the Copter firmware contains,
+          # presented to the check as if it were simulation-only
+          sed -i 's/configured for RC input/configured for RC inpuT/' libraries/AP_Arming/AP_Arming.cpp
+          git diff --stat
+          git -c user.name=ci -c user.email=ci@example.invalid commit -q -am "negative test: one byte of flight code"
+          set +e
+          EXTRA_SIM_ONLY=libraries/AP_Arming/AP_Arming.cpp OUT=$GITHUB_WORKSPACE/sim_only_negative             Tools/scripts/vortex_check_sim_only.sh origin/vortex/fleet-4.7
+          rc=$?
+          set -e
+          git reset -q --hard HEAD~1
+          if [ "$rc" -ne 1 ]; then
+            echo "the check did not report the one-byte change (exit $rc)"
+            exit 1
+          fi
+          echo "the check reported the one-byte change, as it must"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-only-check
+          path: |
+            sim_only_check
+            sim_only_negative
+          retention-days: 7

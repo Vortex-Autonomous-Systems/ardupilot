@@ -496,6 +496,45 @@ void JSON::recv_fdm(const struct sitl_input &input)
         battery_current = state.bat_amp; 
     }
 
+    /*
+      motor speeds from the physics engine, by motor number (MOTn). Each
+      drives the rpm-locked vibration (SIM_VIB_MOT_*) and the ESC telemetry
+      of the output channel its motor is on. Only this frame's keys count:
+      a motor whose key is missing has no rpm, so a dropped key never leaves
+      the vibration running at a stale speed.
+     */
+    uint32_t rpm_mask = 0;
+    for (uint8_t i=0; i<ARRAY_SIZE(state.rpm); i++) {
+        if ((received_bitmask & (RPM_1 << i)) == 0) {
+            continue;
+        }
+        uint8_t chan;
+        if (!SRV_Channels::find_channel(SRV_Channels::get_motor_function(i), chan)) {
+            // no output assigned to this motor: take its number
+            chan = i;
+        }
+        if (chan < ARRAY_SIZE(rpm)) {
+            rpm[chan] = fabsf(state.rpm[i]);
+            rpm_mask |= 1U << chan;
+        }
+    }
+    for (uint8_t chan=0; chan<ARRAY_SIZE(rpm); chan++) {
+        if ((rpm_mask & (1U << chan)) == 0) {
+            rpm[chan] = 0;
+        }
+    }
+    motor_mask = rpm_mask;
+
+    // an external magnetic field (e.g. from power lines) at the vehicle,
+    // added to the earth's field that every simulated compass sees; none
+    // when the frame does not carry it
+    mag_ef_add = ((received_bitmask & MAG_EF_ADD) != 0) ? state.mag_ef_add : Vector3f();
+
+    // the GPS fix type this frame, overriding SIM_GPSn_FIXTYPE; -1 for none
+    for (uint8_t i=0; i<ARRAY_SIZE(state.gps_fix_type); i++) {
+        gps_fix_type[i] = ((received_bitmask & (GPS1_FIX_TYPE << i)) != 0) ? int8_t(state.gps_fix_type[i]) : -1;
+    }
+
     double deltat;
     if (state.timestamp_s < last_timestamp_s) {
         // Physics time has gone backwards, don't reset AP

@@ -179,6 +179,18 @@ void AP_InertialSensor_SITL::generate_accel()
             accel.x = accel.y = accel.z = sitl->accel_fail[accel_instance];
         }
 
+        // a real accelerometer saturates at its range
+        const float accel_sat = accel_instance < ARRAY_SIZE(sitl->accel_saturation) ? sitl->accel_saturation[accel_instance].get() : 0;
+        if (accel_sat > 0) {
+            accel.x = constrain_float(accel.x, -accel_sat, accel_sat);
+            accel.y = constrain_float(accel.y, -accel_sat, accel_sat);
+            accel.z = constrain_float(accel.z, -accel_sat, accel_sat);
+            // count clipping just inside the range, as the real drivers do
+            _clip_limit = MAX(accel_sat - 0.5f * GRAVITY_MSS, 0.5f * accel_sat);
+        } else {
+            _clip_limit = default_clip_limit;
+        }
+
 #if HAL_INS_TEMPERATURE_CAL_ENABLE
         const float T = get_temperature();
         sitl->imu_tcal[gyro_instance].sitl_apply_accel(T, accel);
@@ -290,6 +302,14 @@ void AP_InertialSensor_SITL::generate_gyro()
         // apply bias
         const Vector3f &gyro_bias = sitl->gyro_bias[gyro_instance].get();
         gyro += gyro_bias;
+
+        // a real gyro saturates at its range
+        const float gyro_sat = gyro_instance < ARRAY_SIZE(sitl->gyro_saturation) ? radians(sitl->gyro_saturation[gyro_instance].get()) : 0;
+        if (gyro_sat > 0) {
+            gyro.x = constrain_float(gyro.x, -gyro_sat, gyro_sat);
+            gyro.y = constrain_float(gyro.y, -gyro_sat, gyro_sat);
+            gyro.z = constrain_float(gyro.z, -gyro_sat, gyro_sat);
+        }
 
         gyro_accum += gyro;
         _notify_new_gyro_sensor_rate_sample(gyro_instance, gyro);

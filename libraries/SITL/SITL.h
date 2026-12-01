@@ -76,6 +76,7 @@ struct sitl_fdm {
     uint8_t num_motors;
     uint32_t motor_mask;
     float rpm[32];         // RPM of all motors
+    int8_t gps_fix_type[2]; // GPS 1 and 2 fix type from the physics engine, -1 for none
     uint8_t rcin_chan_count;
     float  rcin[12];         // RC input 0..1
     double range;           // rangefinder value
@@ -338,6 +339,7 @@ public:
         AP_Int8 jam; // jamming simulation enable
         AP_Float heading_offset; // heading offset in degrees
         AP_Int32 options; // GPS options bitmask
+        AP_Int8 fix_type; // reported fix type, AP_GPS numbering; 0: the simulator's default
     };
     GPSParms gps[AP_SIM_MAX_GPS_SENSORS];
 
@@ -620,6 +622,8 @@ public:
 
     // clamp simulation - servo channel starting at offset 1 (usually ailerons)
     AP_Int8 clamp_ch;
+    AP_Float accel_saturation[3];  // per accelerometer, m/s/s, 0 for none
+    AP_Float gyro_saturation[3];   // per gyro, deg/s, 0 for none
 
 #if AP_SIM_INS_FILE_ENABLED
     enum INSFileMode {

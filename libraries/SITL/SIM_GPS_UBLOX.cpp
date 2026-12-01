@@ -262,6 +262,23 @@ void GPS_UBlox::publish(const GPS_Data *d)
     pvt.nano = 0;
     pvt.fix_type = d->have_lock? 0x3 : 0;
     pvt.flags = 0b10000011; // carrsoln=fixed, psm = na, diffsoln and fixok
+    switch (fix_type_setting()) {
+    case 2:  // 2D
+        pvt.fix_type = d->have_lock? 0x2 : 0;
+        pvt.flags = 0b00000001; // fixok
+        break;
+    case 3:  // 3D
+        pvt.flags = 0b00000001; // fixok
+        break;
+    case 4:  // DGPS
+        pvt.flags = 0b00000011; // diffsoln and fixok
+        break;
+    case 5:  // RTK float
+        pvt.flags = 0b01000011; // carrsoln=float, diffsoln and fixok
+        break;
+    default: // 6 (RTK fixed) and 0 (the simulator's default)
+        break;
+    }
     pvt.flags2 =0;
     pvt.num_sv = d->have_lock ? d->num_sats : 3;
     pvt.lon = d->longitude * 1.0e7;

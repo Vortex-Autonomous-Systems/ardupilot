@@ -51,6 +51,8 @@ private:
     uint64_t flightaxis_imu_frame_num;
     float gyro_time;
     float accel_time;
+    // the backend's clipping limit when SIM_ACC_SAT is off
+    const float default_clip_limit = _clip_limit;
     float gyro_motor_phase[32];
     float accel_motor_phase[32];
     uint32_t temp_start_ms;

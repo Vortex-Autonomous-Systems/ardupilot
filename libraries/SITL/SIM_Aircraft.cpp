@@ -238,6 +238,9 @@ void Aircraft::update_mag_field_bf()
     // add scaled anomaly to earth field
     mag_ef += sitl->mag_anomaly_ned.get() * anomaly_scaler;
 
+    // add any field the physics backend supplies
+    mag_ef += mag_ef_add;
+
     // Rotate into body frame
     mag_bf = dcm.transposed() * mag_ef;
 
@@ -413,6 +416,8 @@ void Aircraft::fill_fdm(struct sitl_fdm &fdm)
     fdm.battery_current = battery_current;
     fdm.motor_mask = motor_mask | sitl->vibe_motor_mask;
     memcpy(fdm.rpm, rpm, sizeof(fdm.rpm));
+    fdm.gps_fix_type[0] = gps_fix_type[0];
+    fdm.gps_fix_type[1] = gps_fix_type[1];
     fdm.rcin_chan_count = rcin_chan_count;
     fdm.range = rangefinder_range();
     memcpy(fdm.rcin, rcin, rcin_chan_count * sizeof(float));

@@ -69,6 +69,33 @@ Note that the timestamp is the absolute physics time, not the timestep.
 
 It is possible to send optional fields to provide data for additional sensors, in most cases this will require setting the relevant sensor type param to the SITL driver.
 
+Motor speeds, which drive the rotor-locked vibration (SIM_VIB_MOT_*) and the
+simulated ESC telemetry of each motor reported. They are numbered by motor
+(MOTn, the frame's motor number, which may be on any output) and taken as
+absolute values. Only the motors in the frame count: a motor whose key is
+missing has no speed for that frame. Write them in increasing order, so that
+"rpm_1" is found before "rpm_10":
+```text
+    rpm:
+        rpm_1 ... rpm_12 (rev/min) by motor number
+```
+
+A magnetic field added to the earth's field, for example from power lines
+at the vehicle's position. Every simulated compass measures it, with its own
+offsets, scaling and motor interference on top. A frame without it adds no
+field:
+```text
+    mag_ef_add(north, east, down) (milligauss) earth frame
+```
+
+The fix type simulated GPS 1 and 2 report while they have a lock, for that
+frame, in place of SIM_GPS1_FIXTYPE and SIM_GPS2_FIXTYPE (0 the simulator's
+default, 2 2D, 3 3D, 4 DGPS, 5 RTK float, 6 RTK fixed):
+```text
+    gps1_fix_type
+    gps2_fix_type
+```
+
 rangefinder distances corresponding to driver instances:
 
 ```text

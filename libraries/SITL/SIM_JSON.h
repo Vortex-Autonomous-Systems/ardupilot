@@ -116,6 +116,9 @@ private:
         float airspeed;
         bool no_time_sync;
         bool no_lockstep;
+        float rpm[12];          // motor speed by motor number (MOTn), rev/min
+        Vector3f mag_ef_add;    // field added to the earth's, NED milligauss
+        float gps_fix_type[2];  // GPS 1 and 2 fix type, AP_GPS numbering
     } state;
 
     // table to aid parsing of JSON sensor data
@@ -125,7 +128,7 @@ private:
         void *ptr;
         enum data_type type;
         bool required;
-    } keytable[36] {
+    } keytable[51] {
         { "", "timestamp", &state.timestamp_s, DATA_DOUBLE, true },
         { "", "latitude", &state.latitude, DATA_DOUBLE, false },
         { "", "longitude", &state.longitude, DATA_DOUBLE, false },
@@ -162,6 +165,21 @@ private:
         { "rc", "rc_12", &state.rc[11], DATA_FLOAT, false },
         { "battery", "voltage", &state.bat_volt, DATA_FLOAT, false },
         { "battery", "current", &state.bat_amp, DATA_FLOAT, false },
+        { "rpm", "rpm_1", &state.rpm[0], DATA_FLOAT, false },
+        { "rpm", "rpm_2", &state.rpm[1], DATA_FLOAT, false },
+        { "rpm", "rpm_3", &state.rpm[2], DATA_FLOAT, false },
+        { "rpm", "rpm_4", &state.rpm[3], DATA_FLOAT, false },
+        { "rpm", "rpm_5", &state.rpm[4], DATA_FLOAT, false },
+        { "rpm", "rpm_6", &state.rpm[5], DATA_FLOAT, false },
+        { "rpm", "rpm_7", &state.rpm[6], DATA_FLOAT, false },
+        { "rpm", "rpm_8", &state.rpm[7], DATA_FLOAT, false },
+        { "rpm", "rpm_9", &state.rpm[8], DATA_FLOAT, false },
+        { "rpm", "rpm_10", &state.rpm[9], DATA_FLOAT, false },
+        { "rpm", "rpm_11", &state.rpm[10], DATA_FLOAT, false },
+        { "rpm", "rpm_12", &state.rpm[11], DATA_FLOAT, false },
+        { "", "mag_ef_add", &state.mag_ef_add, DATA_VECTOR3F, false },
+        { "", "gps1_fix_type", &state.gps_fix_type[0], DATA_FLOAT, false },
+        { "", "gps2_fix_type", &state.gps_fix_type[1], DATA_FLOAT, false },
     };
 
     // Enum coresponding to the ordering of keys in the keytable.
@@ -202,6 +220,21 @@ private:
         RC_12       = 0x0000000200000000ULL, // 1ULL << 33
         BAT_VOLT    = 0x0000000400000000ULL, // 1ULL << 34
         BAT_AMP     = 0x0000000800000000ULL, // 1ULL << 35
+        RPM_1       = 0x0000001000000000ULL, // 1ULL << 36
+        RPM_2       = 0x0000002000000000ULL, // 1ULL << 37
+        RPM_3       = 0x0000004000000000ULL, // 1ULL << 38
+        RPM_4       = 0x0000008000000000ULL, // 1ULL << 39
+        RPM_5       = 0x0000010000000000ULL, // 1ULL << 40
+        RPM_6       = 0x0000020000000000ULL, // 1ULL << 41
+        RPM_7       = 0x0000040000000000ULL, // 1ULL << 42
+        RPM_8       = 0x0000080000000000ULL, // 1ULL << 43
+        RPM_9       = 0x0000100000000000ULL, // 1ULL << 44
+        RPM_10      = 0x0000200000000000ULL, // 1ULL << 45
+        RPM_11      = 0x0000400000000000ULL, // 1ULL << 46
+        RPM_12      = 0x0000800000000000ULL, // 1ULL << 47
+        MAG_EF_ADD  = 0x0001000000000000ULL, // 1ULL << 48
+        GPS1_FIX_TYPE = 0x0002000000000000ULL, // 1ULL << 49
+        GPS2_FIX_TYPE = 0x0004000000000000ULL, // 1ULL << 50
     };
     uint64_t last_received_bitmask;
 

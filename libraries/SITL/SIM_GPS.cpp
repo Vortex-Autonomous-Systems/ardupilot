@@ -154,6 +154,13 @@ const AP_Param::GroupInfo SIM::GPSParms::var_info[] = {
     // @User: Advanced
     AP_GROUPINFO("OPTIONS",  18, GPSParms, options, 0),
 
+    // @Param: FIXTYPE
+    // @DisplayName: GPS fix type
+    // @Description: The fix type the simulated GPS reports while it has a lock, to test RTK degradation. A JSON physics backend can override it each frame (gps1_fix_type, gps2_fix_type). The u-blox simulator sets the carrier-solution and differential flags of its PVT message accordingly, and the NMEA simulator its GGA quality. 0 keeps the simulator's default (u-blox: RTK fixed). Losing the lock is controlled by the other GPS simulation parameters.
+    // @Values: 0:Default,2:2D,3:3D,4:DGPS,5:RTK float,6:RTK fixed
+    // @User: Advanced
+    AP_GROUPINFO("FIXTYPE",  19, GPSParms, fix_type, 0),
+
     AP_GROUPEND
 };
 }
@@ -336,6 +343,14 @@ void GPS::simulate_jamming(struct GPS_Data &d)
 /*
   return GPS time of week
  */
+uint8_t GPS_Backend::fix_type_setting() const
+{
+    if (instance < ARRAY_SIZE(_sitl->state.gps_fix_type) && _sitl->state.gps_fix_type[instance] >= 0) {
+        return uint8_t(_sitl->state.gps_fix_type[instance]);
+    }
+    return uint8_t(_sitl->gps[instance].fix_type.get());
+}
+
 GPS_Backend::GPS_TOW GPS_Backend::gps_time()
 {
     GPS_TOW gps_tow;

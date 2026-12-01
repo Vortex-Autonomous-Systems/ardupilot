@@ -1299,6 +1299,42 @@ const AP_Param::GroupInfo SIM::var_ins[] = {
     // @Description: If non-zero the vehicle will be clamped in position until the value on this servo channel passes 1800PWM
     AP_GROUPINFO("CLAMP_CH",     49, SIM, clamp_ch, 0),
 
+    // @Param: ACC1_SAT
+    // @DisplayName: Accel 1 saturation
+    // @Description: The range of simulated accelerometer 1. Every sample is clamped to it on each axis, as a real sensor saturates, so vibration beyond the range rectifies into a bias. Its clipping count then uses a limit 0.5 g below it, as the real drivers do. 0 disables saturation.
+    // @Units: m/s/s
+    // @Range: 0 400
+    // @User: Advanced
+    AP_GROUPINFO("ACC1_SAT",    50, SIM, accel_saturation[0], 0),
+
+    // @Param: ACC2_SAT
+    // @DisplayName: Accel 2 saturation
+    // @CopyFieldsFrom: SIM_ACC1_SAT
+    AP_GROUPINFO("ACC2_SAT",    51, SIM, accel_saturation[1], 0),
+
+    // @Param: ACC3_SAT
+    // @DisplayName: Accel 3 saturation
+    // @CopyFieldsFrom: SIM_ACC1_SAT
+    AP_GROUPINFO("ACC3_SAT",    52, SIM, accel_saturation[2], 0),
+
+    // @Param: GYR1_SAT
+    // @DisplayName: Gyro 1 saturation
+    // @Description: The range of simulated gyro 1. Every sample is clamped to it on each axis, as a real sensor saturates. 0 disables saturation.
+    // @Units: deg/s
+    // @Range: 0 4000
+    // @User: Advanced
+    AP_GROUPINFO("GYR1_SAT",    53, SIM, gyro_saturation[0], 0),
+
+    // @Param: GYR2_SAT
+    // @DisplayName: Gyro 2 saturation
+    // @CopyFieldsFrom: SIM_GYR1_SAT
+    AP_GROUPINFO("GYR2_SAT",    54, SIM, gyro_saturation[1], 0),
+
+    // @Param: GYR3_SAT
+    // @DisplayName: Gyro 3 saturation
+    // @CopyFieldsFrom: SIM_GYR1_SAT
+    AP_GROUPINFO("GYR3_SAT",    55, SIM, gyro_saturation[2], 0),
+
     // the IMUT parameters must be last due to the enable parameters
 #if HAL_INS_TEMPERATURE_CAL_ENABLE
 
