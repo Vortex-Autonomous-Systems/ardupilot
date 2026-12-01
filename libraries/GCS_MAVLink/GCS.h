@@ -539,6 +539,9 @@ protected:
         NO_FORWARD                = (1U << 1),  // don't forward MAVLink data to or from this device
         NOSTREAMOVERRIDE          = (1U << 2),  // ignore REQUEST_DATA_STREAM messages (eg. from GCSs)
         FORWARD_BAD_CRC           = (1U << 3),  // forward mavlink packets that don't pass CRC
+        // Vortex: this link is the companion computer's (e.g. MAVLink over
+        // PPP): RC_CHANNELS_OVERRIDE and MANUAL_CONTROL received on it are refused
+        COMPANION_LINK            = (1U << 14),
     };
     bool option_enabled(Option option) const {
         return options & static_cast<uint16_t>(option);
@@ -605,6 +608,8 @@ protected:
     void handle_param_request_read(const mavlink_message_t &msg);
     virtual bool params_ready() const { return true; }
     void handle_rc_channels_override(const mavlink_message_t &msg);
+    // Vortex: true if msg comes from the companion computer, which must never become RC input
+    bool is_companion_rc_input(const mavlink_message_t &msg) const;
     void handle_system_time_message(const mavlink_message_t &msg);
     void handle_common_rally_message(const mavlink_message_t &msg);
     void handle_rally_fetch_point(const mavlink_message_t &msg);

@@ -130,8 +130,12 @@
 #define AP_DDS_STATUS_PUB_ENABLED 1
 #endif
 
+// Vortex: the companion computer controls the vehicle only through setpoints
+// and guided commands, never as RC input (owner decision S-64), so the
+// /ap/joy RC-override subscription is not built. Define it to 1 to get the
+// upstream behaviour back.
 #ifndef AP_DDS_JOY_SUB_ENABLED
-#define AP_DDS_JOY_SUB_ENABLED 1
+#define AP_DDS_JOY_SUB_ENABLED 0
 #endif
 
 #ifndef AP_DDS_VEL_CTRL_ENABLED

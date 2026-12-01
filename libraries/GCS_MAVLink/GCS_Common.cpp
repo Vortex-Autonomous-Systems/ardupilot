@@ -4240,10 +4240,29 @@ void GCS_MAVLINK::handle_command_ack(const mavlink_message_t &msg)
 #if AP_RC_CHANNEL_ENABLED
 // allow override of RC channel values for complete GCS
 // control of switch position and RC PWM values.
+/*
+  Vortex: the companion computer controls the vehicle only through setpoints
+  and guided commands (owner decision S-64). It must never become RC input:
+  that would mask the RC-loss failsafe and stand in for the pilot's sticks.
+  A message is the companion's if it comes from an onboard-computer
+  component id (191 to 194), or arrives on a link marked as the companion's
+  (MAVn_OPTIONS bit 14), whatever system id it carries.
+ */
+bool GCS_MAVLINK::is_companion_rc_input(const mavlink_message_t &msg) const
+{
+    if (option_enabled(Option::COMPANION_LINK)) {
+        return true;
+    }
+    return msg.compid >= MAV_COMP_ID_ONBOARD_COMPUTER && msg.compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;
+}
+
 void GCS_MAVLINK::handle_rc_channels_override(const mavlink_message_t &msg)
 {
     if (!gcs().sysid_is_gcs(msg.sysid)) {
         return; // Only accept control from our gcs
+    }
+    if (is_companion_rc_input(msg)) {
+        return;
     }
 
     const uint32_t tnow = AP_HAL::millis();
@@ -7504,6 +7523,9 @@ void GCS_MAVLINK::handle_manual_control(const mavlink_message_t &msg)
 {
     if (!gcs().sysid_is_gcs(msg.sysid)) {
         return; // only accept control from our gcs
+    }
+    if (is_companion_rc_input(msg)) {
+        return; // the companion is never RC input (is_companion_rc_input)
     }
 
     mavlink_manual_control_t packet;

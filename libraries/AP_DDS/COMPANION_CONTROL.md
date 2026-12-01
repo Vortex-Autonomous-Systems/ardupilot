@@ -41,13 +41,19 @@ request it again; it is never handed back automatically.
 **When authority is removed the vehicle stops doing what the companion asked
 for.** If it is armed in guided mode and following anything the companion
 commanded (a setpoint stream, a position target on its way, a take-off), it
-stops and holds position. RC overrides the companion set on `/ap/joy` are
-removed at once. A mode change by the pilot or the ground station needs no
+stops and holds position. A mode change by the pilot or the ground station needs no
 hold: the vehicle is already in their mode.
 
 Without authority the autopilot refuses the companion's setpoints, arming and
-disarming, mode changes, take-off, vehicle commands, parameter changes and RC
-overrides on `/ap/joy`.
+disarming, mode changes, take-off, vehicle commands and parameter changes.
+
+The companion is never RC input (owner decision S-64): it flies the vehicle
+only through setpoints and guided commands. The Vortex build does not
+subscribe to `/ap/joy` (`AP_DDS_JOY_SUB_ENABLED` 0), and MAVLink
+`RC_CHANNELS_OVERRIDE` and `MANUAL_CONTROL` are refused from an
+onboard-computer component id (191 to 194) and on a link marked as the
+companion's (`MAVn_OPTIONS` bit 14), so the RC-loss failsafe and the pilot's
+sticks always see the real receiver.
 
 A ground station is recognised by its MAVLink system ID (`MAV_GCS_SYSID`). A
 companion that also sends MAVLink guided commands under the ground station's
@@ -106,7 +112,6 @@ Names are as seen from ROS 2.
 | `/ap/cmd_attitude` | `ardupilot_msgs/msg/AttitudeSetpoint` | Attitude or body rates, with thrust or climb rate. NED/FRD or ENU/FLU. Copter only |
 | `/ap/cmd_vel` | `geometry_msgs/msg/TwistStamped` | Velocity in `map` (ENU) or `base_link` (forward, left, up) |
 | `/ap/cmd_gps_pose` | `ardupilot_msgs/msg/GlobalPosition` | Global position target |
-| `/ap/joy` | `sensor_msgs/msg/Joy` | RC override of channels 1 to 8. Never applied to the flight mode channel, the cut-off channel, or a channel with a switch function (`RCx_OPTION`) assigned |
 
 What each vehicle accepts on `/ap/cmd_traj`:
 

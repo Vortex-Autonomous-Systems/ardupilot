@@ -718,34 +718,46 @@ def ground_station_fly_to_and_commands_take_control(flight):
     companion.stop_stream()
 
 
-def rc_overrides_end_with_authority(flight):
-    """RC overrides from the companion never reach the pilot's switches, and end the moment authority does."""
+def the_companion_is_never_rc_input(flight):
+    """The companion cannot override the receiver: the Vortex build has no /ap/joy (owner decision S-64)."""
     companion = flight.companion
     _ensure_control(flight)
     wait_until(lambda: flight.gcs.rc(1) is not None, 3, "receiver input from the vehicle")
-    mode_switch, function_switch = flight.gcs.rc(MODE_CHANNEL), flight.gcs.rc(8)
-
-    # roll right, and try for the mode switch and a switch with a function
-    axes = [0.5, 0.0, 0.0, 0.0, -1.0, NAN, NAN, 1.0]
-    companion.stream(companion.pub_joy, companion.joy(axes))
-    wait_until(lambda: (flight.gcs.rc(1) or 0) > 1650, 3, "the companion's roll override on the receiver input")
-    time.sleep(0.5)
-    check(
-        abs(flight.gcs.rc(MODE_CHANNEL) - mode_switch) < 10,
-        f"the pilot's mode switch was overridden: {flight.gcs.rc(MODE_CHANNEL)}",
+    sticks = [flight.gcs.rc(channel) for channel in (1, 2, 3, 4)]
+    # full roll, pitch, throttle and yaw on the old joystick topic
+    companion.stream(companion.pub_joy, companion.joy([1.0, 1.0, 1.0, 1.0]))
+    stays_true(
+        lambda: all(abs((flight.gcs.rc(c) or 0) - v) < 15 for c, v in zip((1, 2, 3, 4), sticks)),
+        3,
+        "the receiver input stays the pilot's",
     )
-    check(abs(flight.gcs.rc(8) - function_switch) < 10, f"a pilot switch was overridden: {flight.gcs.rc(8)}")
-    check(flight.gcs.mode() == GUIDED, "mode changed")
-
-    flight.pilot.set(CUTOFF_CHANNEL, 1900)
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_RC_CUTOFF)
-    took = wait_until(lambda: abs((flight.gcs.rc(1) or 0) - 1500) < 15, 1.5, "the pilot's own roll stick to be back")
-    # the companion keeps sending, to no effect
-    stays_true(lambda: abs((flight.gcs.rc(1) or 0) - 1500) < 15, 2, "the override stays off without authority")
+    check(flight.gcs.mode() == GUIDED, f"mode changed to {flight.gcs.mode()}")
     companion.stop_stream()
-    flight.pilot.set(CUTOFF_CHANNEL, 1100)
-    wait_until(lambda: not _status(flight).rc_cutoff, 2, "cut-off to clear")
-    return f"pilot's stick back {took:.2f}s after authority was removed"
+
+
+def rc_loss_failsafe_while_the_companion_flies(flight):
+    """The RC-loss failsafe still trips while the companion streams setpoints, and takes control from it."""
+    companion = flight.companion
+    flight.gcs.param_set("FS_OPTIONS", 0)
+    flight.gcs.param_set("FS_THR_ENABLE", 1)  # RTL on RC loss
+    _ensure_control(flight)
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
+    wait_until(lambda: flight.gcs.local().vy > 1.5, 10, "vehicle under companion control")
+
+    lost = time.monotonic()
+    flight.gcs.param_set("SIM_RC_FAIL", 1)  # the receiver stops sending pulses
+    try:
+        wait_until(lambda: flight.gcs.mode() in (RTL, SMART_RTL, LAND), 6, "RC-loss failsafe")
+        took = time.monotonic() - lost
+        companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_FAILSAFE_MODE_CHANGE)
+        # the companion keeps streaming, to no effect
+        stays_true(lambda: flight.gcs.mode() in (RTL, SMART_RTL, LAND), 2, "the failsafe keeps the vehicle")
+    finally:
+        companion.stop_stream()
+        flight.gcs.param_set("SIM_RC_FAIL", 0)
+        flight.gcs.param_set("FS_THR_ENABLE", 0)
+    wait_until(lambda: abs((flight.gcs.rc(3) or 0) - 1000) < 50, 5, "receiver input back")
+    return f"failsafe {took:.2f}s after the receiver went quiet (mode {flight.gcs.mode()})"
 
 
 def heartbeat_loss_holds(flight):
@@ -946,7 +958,8 @@ SCENARIOS = [
     losing_control_stops_a_position_target,
     hold_stops_a_commanded_turn,
     ground_station_fly_to_and_commands_take_control,
-    rc_overrides_end_with_authority,
+    the_companion_is_never_rc_input,
+    rc_loss_failsafe_while_the_companion_flies,
     heartbeat_loss_holds,
     companion_must_ask_again_after_heartbeat_loss,
     heartbeat_loss_returns_home,

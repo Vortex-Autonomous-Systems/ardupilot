@@ -184,6 +184,10 @@ class PlaneFbwbJoyControl(Node):
         self.climb_thread.start()
 
 
+# Vortex: the fleet build compiles /ap/joy out (AP_DDS_JOY_SUB_ENABLED 0,
+# owner decision S-64: the companion is never RC input), so this upstream
+# test has nothing to test here. Upstream CI keeps testing the topic.
+@pytest.mark.skip(reason="Vortex build: /ap/joy is compiled out (AP_DDS_JOY_SUB_ENABLED 0, decision S-64)")
 @pytest.mark.launch(fixture=launch_sitl_copter_dds_udp)
 def test_dds_udp_joy_msg_recv(launch_context, launch_sitl_copter_dds_udp):
     """Test joy messages are published by AP_DDS."""

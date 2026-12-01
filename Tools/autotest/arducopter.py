@@ -16943,6 +16943,7 @@ return update, 1000
             self.VortexCloudArmAuthFailOpen,
             self.VortexCloudArmAuthPilotScope,
             self.VortexCloudArmAuthPilotOnly,
+            self.VortexCompanionIsNeverRCInput,
             self.VortexCloudArmAuthRestartInFlight,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,

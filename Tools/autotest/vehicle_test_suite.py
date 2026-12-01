@@ -15236,6 +15236,75 @@ switch value'''
             self.delay_sim_time(0.2)
         return False
 
+    def vortex_rc_input_applied(self, send, channel, value, seconds=3):
+        """call send() at 10 Hz; return whether RC channel reaches at least value"""
+        tstart = self.get_sim_time()
+        applied = False
+        while self.get_sim_time_cached() - tstart < seconds:
+            send()
+            self.delay_sim_time(0.1)
+            m = self.mav.recv_match(type="RC_CHANNELS", blocking=True, timeout=1)
+            if m is not None and getattr(m, "chan%u_raw" % channel) >= value:
+                applied = True
+                break
+        # release, and let any override time out
+        self.mav.mav.rc_channels_override_send(self.sysid_thismav(), 1, *([0] * 8 + [65535] * 10))
+        self.delay_sim_time(4)
+        return applied
+
+    def VortexCompanionIsNeverRCInput(self):
+        """RC_CHANNELS_OVERRIDE and MANUAL_CONTROL from the companion's component ids or link are refused"""
+        self.context_push()
+        conn = None
+        try:
+            self.set_parameter("MAV_GCS_SYSID", 250)  # overrides are only taken from the GCS system id
+            target = self.sysid_thismav()
+            ROLL_RIGHT = 1650  # both senders below ask for well over this
+
+            def override_roll(mav):
+                mav.rc_channels_override_send(target, 1, 1800, *([65535] * 17))
+
+            def manual_roll(mav):
+                # y is roll, -1000..1000; z is throttle 0..1000
+                mav.manual_control_send(target, 0, 800, 500, 0, 0)
+
+            for name, send in (("RC_CHANNELS_OVERRIDE", override_roll), ("MANUAL_CONTROL", manual_roll)):
+                self.progress("%s from the ground station's component is applied (positive control)" % name)
+                self.mav.mav.srcComponent = 250
+                if not self.vortex_rc_input_applied(lambda: send(self.mav.mav), 1, ROLL_RIGHT):
+                    raise NotAchievedException("%s from the ground station was not applied" % name)
+                for compid in (191, 192, 193, 194):
+                    self.progress("%s from component %u (onboard computer) is refused" % (name, compid))
+                    self.mav.mav.srcComponent = compid
+                    applied = self.vortex_rc_input_applied(lambda: send(self.mav.mav), 1, ROLL_RIGHT, seconds=2)
+                    self.mav.mav.srcComponent = 250
+                    if applied:
+                        raise NotAchievedException("%s from component %u became RC input" % (name, compid))
+
+            self.progress("a link marked as the companion's (MAV2_OPTIONS bit 14) never gives RC input")
+            conn = mavutil.mavlink_connection(
+                "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+                source_system=250,
+                source_component=250,
+                dialect="all",
+            )
+            if not self.vortex_rc_input_applied(lambda: override_roll(conn.mav), 1, ROLL_RIGHT):
+                raise NotAchievedException("override on channel 1 not applied before marking it (positive control)")
+            self.set_parameter("MAV2_OPTIONS", 1 << 14)
+            if self.vortex_rc_input_applied(lambda: override_roll(conn.mav), 1, ROLL_RIGHT, seconds=2):
+                raise NotAchievedException("override on the companion link became RC input")
+            if self.vortex_rc_input_applied(lambda: manual_roll(conn.mav), 1, ROLL_RIGHT, seconds=2):
+                raise NotAchievedException("manual control on the companion link became RC input")
+            self.progress("the ground station's own link is unaffected")
+            if not self.vortex_rc_input_applied(lambda: override_roll(self.mav.mav), 1, ROLL_RIGHT):
+                raise NotAchievedException("ground station override refused after marking another link")
+        finally:
+            self.mav.mav.srcComponent = 250
+            if conn is not None:
+                conn.close()
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexCloudArmAuthPilotOnly(self):
         """only the physical receiver outranks the cloud arming lock: DO_AUX_FUNCTION and RC overrides do not"""
         NOT_AUTHORISED = "Cloud: launch not authorised"

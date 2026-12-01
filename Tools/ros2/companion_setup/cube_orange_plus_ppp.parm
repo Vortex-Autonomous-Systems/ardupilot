@@ -31,6 +31,15 @@ NET_P1_IP0 192
 NET_P1_IP1 168
 NET_P1_IP2 144
 NET_P1_IP3 15
+# Mark this MAVLink link as the companion's, so it can never become RC input
+# (RC_CHANNELS_OVERRIDE and MANUAL_CONTROL refused): set bit 14 (16384) in
+# the MAVn_OPTIONS of NET_P1. MAVLink channels are numbered over the serial
+# ports with a MAVLink protocol first (SERIAL0 is MAV1, then the next
+# MAVLink serial port is MAV2 and so on), then the network ports. With
+# MAVLink on SERIAL0, SERIAL1 and SERIAL5, NET_P1 is MAV4. Check the number
+# on each airframe (the ground station lists MAVn_OPTIONS per link) and
+# keep any bits it already has, for example:
+#   MAV4_OPTIONS 16384
 
 # Companion control.  See libraries/AP_DDS/COMPANION_CONTROL.md.
 # Keep DDS_OPTIONS at 0 unless the companion has to change parameters (2).
