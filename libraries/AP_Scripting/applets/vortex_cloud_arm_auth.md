@@ -42,9 +42,14 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
 - Everything that can fail at start-up happens before the script takes its
   auxiliary authorisation id, and it marks the id passed straight away. A
   script that fails to start leaves arming untouched.
-- It only takes part in the arming checks. Disarming, failsafes, the fence,
-  mode changes, RC control and all MAVLink and DDS traffic are not affected,
-  and nothing changes once the vehicle is armed.
+- The pilot outranks the cloud: arming with the sticks or an RC switch skips
+  the authorisation even while `VDCA_ENABLE` is 1 (the Vortex fork's
+  `AP_Arming::pilot_arming_in_progress()`). Every other pre-arm check still
+  applies.
+- It only takes part in the arming checks. Disarming, the motor emergency
+  stop, flight termination, the parachute, failsafes, the fence, mode
+  changes, RC control and all MAVLink and DDS traffic are not affected, and
+  nothing changes once the vehicle is armed.
 
 ## Requirements and limits
 
