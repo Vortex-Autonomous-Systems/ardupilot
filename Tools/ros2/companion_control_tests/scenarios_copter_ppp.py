@@ -11,6 +11,8 @@ tested: MAVLink has to work beside DDS, and the vehicle has to cope with the
 cable being pulled in flight and plugged back in.
 """
 
+import json
+import os
 import time
 
 import scenarios_copter as copter
@@ -135,6 +137,107 @@ def mavlink_shares_the_link(flight):
     return f"{heartbeats} MAVLink heartbeats, control status at {status_rate:.1f} Hz"
 
 
+# The PPP link: 921600 baud, 8N1, so 10 bits a byte.
+LINK_BYTES_PER_S = 921600 / 10
+# The autopilot's share of it that the check allows. On SENTINEL the whole
+# link ran at 21 % with the D-50 rates; DDS alone took 64 % at upstream's.
+LINK_LIMIT = 0.40
+# D-50: 10 Hz, set by DDS_IMU_MS, DDS_TIME_MS and DDS_CLK_MS
+D50_TOPICS = ("/ap/imu/experimental/data", "/ap/time", "/ap/clock")
+# the vehicle state a companion controls with, at upstream's 33 ms
+STATE_TOPICS = ("/ap/pose/filtered", "/ap/twist/filtered", "/ap/geopose/filtered")
+UPSTREAM_PERIODS = (("DDS_IMU_MS", 5), ("DDS_TIME_MS", 10), ("DDS_CLK_MS", 10))
+
+
+def _measure_link(flight, seconds):
+    """Topic rates, the bytes on the serial cable each way, and the autopilot's load, over a window."""
+    companion = flight.companion
+    cable = flight.ppp_cable
+    meter = companion.start_topic_meter()
+    time.sleep(3)  # let the subscriptions match
+    companion.begin_topic_meter(meter)
+    to_companion, to_autopilot = cable.bytes_to_companion, cable.bytes_to_autopilot
+    loads = []
+    began = time.monotonic()
+    while time.monotonic() - began < seconds:
+        sys_status = flight.gcs.get("SYS_STATUS")
+        if sys_status is not None:
+            loads.append(sys_status.load / 10.0)  # per mille to percent
+        time.sleep(0.5)
+    rates, elapsed = companion.stop_topic_meter(meter)
+    return {
+        "seconds": round(elapsed, 2),
+        "to_companion_bytes_per_s": round((cable.bytes_to_companion - to_companion) / elapsed),
+        "to_autopilot_bytes_per_s": round((cable.bytes_to_autopilot - to_autopilot) / elapsed),
+        "link_bytes_per_s": LINK_BYTES_PER_S,
+        "autopilot_load_percent": {
+            "mean": round(sum(loads) / len(loads), 1) if loads else None,
+            "max": max(loads) if loads else None,
+        },
+        "topics": {
+            topic: {"hz": round(hz, 2), "serialized_bytes_per_s": round(size)} for topic, (hz, size) in rates.items()
+        },
+        "message_type_not_installed": meter["missing"],
+    }
+
+
+def _hz(report, topic):
+    entry = report["topics"].get(topic)
+    check(entry is not None, f"{topic} could not be measured (message type not installed)")
+    return entry["hz"]
+
+
+def link_budget_and_topic_rates(flight):
+    """While the companion flies the vehicle the PPP link keeps room (D-50): IMU, time and clock at 10 Hz, the
+    vehicle state at about 30 Hz, the autopilot sending well under the link's capacity and its load normal.
+    Upstream's periods, set for a moment, load the link far more: the overflow D-50 prevents."""
+    companion = flight.companion
+    ensure_control(flight, GUIDED)
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(2, 0, 0)))
+    reports = {}
+    try:
+        wait_until(lambda: flight.gcs.local().vx > 1.5, 10, "vehicle under companion control")
+        d50 = reports["d50_defaults"] = _measure_link(flight, 10)
+        share = d50["to_companion_bytes_per_s"] / LINK_BYTES_PER_S
+
+        for name, value in UPSTREAM_PERIODS:
+            flight.gcs.param_set(name, value)
+        upstream = reports["upstream_periods"] = _measure_link(flight, 5)
+    finally:
+        for name, _ in UPSTREAM_PERIODS:
+            flight.gcs.param_set(name, 100)
+        companion.stop_stream()
+        with open(os.path.join(flight.log_dir, "link_budget.json"), "w") as fh:
+            json.dump(reports, fh, indent=2)
+
+    for topic in D50_TOPICS:
+        hz = _hz(d50, topic)
+        check(8 <= hz <= 11, f"{topic} at {hz:.1f} Hz, expected about 10 (D-50)")
+    for topic in STATE_TOPICS:
+        hz = _hz(d50, topic)
+        check(20 <= hz <= 35, f"{topic} at {hz:.1f} Hz, expected about 30")
+    check(_hz(d50, "/ap/control_status") >= 4, "control status below 4 Hz")
+    check(
+        share < LINK_LIMIT,
+        f"the autopilot sent {d50['to_companion_bytes_per_s']} B/s, {share:.0%} of the link (limit {LINK_LIMIT:.0%})",
+    )
+    load = d50["autopilot_load_percent"]
+    check(load["max"] is not None and load["max"] < 80, f"autopilot load reached {load['max']} %")
+    imu = "/ap/imu/experimental/data"
+    check(_hz(upstream, imu) > 5 * _hz(d50, imu), f"DDS_IMU_MS 5 left the IMU topic at {_hz(upstream, imu):.1f} Hz")
+    check(
+        upstream["to_companion_bytes_per_s"] > d50["to_companion_bytes_per_s"],
+        "upstream's periods did not load the link more than D-50's",
+    )
+    companion.wait_authority(ControlStatus.AUTHORITY_HOLD, 2)
+    _wait_stopped(flight)
+    return (
+        f"link {share:.0%} at D-50 ({d50['to_companion_bytes_per_s']} B/s), "
+        f"{upstream['to_companion_bytes_per_s'] / LINK_BYTES_PER_S:.0%} at upstream periods; "
+        f"IMU {_hz(d50, imu):.1f} Hz, pose {_hz(d50, '/ap/pose/filtered'):.1f} Hz; load max {load['max']} %"
+    )
+
+
 def _fly_east_under_companion_control(flight):
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
@@ -241,6 +344,7 @@ def pppd_restarts_in_flight(flight):
 # the whole Copter flight over the PPP link, with the link scenarios before the landing
 SCENARIOS = [signing_on_with_the_companion_exempt] + copter.SCENARIOS[:-1] + [
     mavlink_shares_the_link,
+    link_budget_and_topic_rates,
     cable_unplugged_in_flight_and_plugged_back,
     pppd_restarts_in_flight,
     copter.SCENARIOS[-1],

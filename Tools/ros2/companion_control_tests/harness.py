@@ -17,6 +17,7 @@ the interface being tested.
 """
 
 import csv
+import importlib
 import math
 import os
 import select
@@ -188,6 +189,9 @@ class SerialCable(threading.Thread):
         self.running = True
         self.companion_end = None
         self.autopilot_end = None
+        # bytes carried each way while plugged in, for the link budget
+        self.bytes_to_companion = 0
+        self.bytes_to_autopilot = 0
 
     def unplug(self):
         self.plugged = False
@@ -237,6 +241,10 @@ class SerialCable(threading.Thread):
                         raise OSError("closed")
                     if self.plugged and other is not None:
                         other.sendall(data)
+                        if end is self.autopilot_end:
+                            self.bytes_to_companion += len(data)
+                        else:
+                            self.bytes_to_autopilot += len(data)
                 except OSError:
                     self._disconnect()
                     break
@@ -754,6 +762,71 @@ class Companion(Node):
         with self.stream_lock:
             if self.stream_message is not None:
                 self.stream_publisher.publish(self.stream_message)
+
+    # -- topic meter ---------------------------------------------------------
+
+    # every topic the autopilot publishes, with its message type
+    PUBLISHED_TOPICS = {
+        "/ap/imu/experimental/data": ("sensor_msgs.msg", "Imu"),
+        "/ap/time": ("builtin_interfaces.msg", "Time"),
+        "/ap/clock": ("rosgraph_msgs.msg", "Clock"),
+        "/ap/pose/filtered": ("geometry_msgs.msg", "PoseStamped"),
+        "/ap/twist/filtered": ("geometry_msgs.msg", "TwistStamped"),
+        "/ap/geopose/filtered": ("geographic_msgs.msg", "GeoPoseStamped"),
+        "/ap/navsat": ("sensor_msgs.msg", "NavSatFix"),
+        "/ap/battery": ("sensor_msgs.msg", "BatteryState"),
+        "/ap/rc": ("ardupilot_msgs.msg", "Rc"),
+        "/ap/status": ("ardupilot_msgs.msg", "Status"),
+        "/ap/control_status": ("ardupilot_msgs.msg", "ControlStatus"),
+        "/ap/gps_global_origin/filtered": ("geographic_msgs.msg", "GeoPointStamped"),
+        "/ap/goal_lla": ("geographic_msgs.msg", "GeoPointStamped"),
+        "/ap/airspeed": ("ardupilot_msgs.msg", "Airspeed"),
+        "/ap/tf_static": ("tf2_msgs.msg", "TFMessage"),
+    }
+
+    def start_topic_meter(self):
+        """Count the messages and serialized bytes arriving on every published topic.
+
+        The subscriptions are best effort, which matches reliable and best
+        effort publishers alike, and take the messages serialized, so the
+        meter costs no deserialization. Returns the meter for stop_topic_meter.
+        A topic whose message type is not installed is reported as such."""
+        meter = {"counts": {}, "bytes": {}, "subs": [], "missing": [], "start": None}
+        qos = QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE)
+        for topic, (module, name) in self.PUBLISHED_TOPICS.items():
+            try:
+                msg_type = getattr(importlib.import_module(module), name)
+            except (ImportError, AttributeError):
+                meter["missing"].append(topic)
+                continue
+            meter["counts"][topic] = 0
+            meter["bytes"][topic] = 0
+
+            def on_message(data, topic=topic):
+                meter["counts"][topic] += 1
+                meter["bytes"][topic] += len(data)
+
+            meter["subs"].append(self.create_subscription(msg_type, topic, on_message, qos, raw=True))
+        return meter
+
+    def begin_topic_meter(self, meter):
+        """Start the measured window, once the subscriptions have matched."""
+        meter["start"] = (time.monotonic(), dict(meter["counts"]), dict(meter["bytes"]))
+
+    def stop_topic_meter(self, meter):
+        """Rates (Hz) and serialized bytes per second on each topic over the measured window."""
+        began, counts, sizes = meter["start"]
+        seconds = time.monotonic() - began
+        result = {
+            topic: (
+                (meter["counts"][topic] - counts[topic]) / seconds,
+                (meter["bytes"][topic] - sizes[topic]) / seconds,
+            )
+            for topic in meter["counts"]
+        }
+        for sub in meter["subs"]:
+            self.destroy_subscription(sub)
+        return result, seconds
 
     # -- status helpers ------------------------------------------------------
 

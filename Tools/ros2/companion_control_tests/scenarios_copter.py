@@ -118,6 +118,10 @@ def safety_parameters_are_protected(flight):
         ("DDS_SERVO_MASK", 65535),
         ("DDS_OPTIONS", 1),
         ("DDS_LOSS_ACT", 0),
+        # the topic periods (D-50): a companion must not be able to flood the link
+        ("DDS_IMU_MS", 5),
+        ("DDS_TIME_MS", 10),
+        ("DDS_CLK_MS", 10),
         # parameter names are not case sensitive
         ("dds_hb_timeout", 0),
         ("Dds_Rc_Cut_Ch", 0),

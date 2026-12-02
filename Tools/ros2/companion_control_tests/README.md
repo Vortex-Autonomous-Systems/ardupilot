@@ -81,6 +81,7 @@ For each flight, in `<out>/<flight>/`:
 |---|---|
 | `flight.csv` | Position, velocity, attitude, mode and armed state at 10 Hz, with the scenario running at the time. `t` is the harness's wall clock and `boot_ms` the vehicle's, so a stall shows whether the simulator or the harness stopped |
 | `statustext.log` | Every message the vehicle sent to the operator |
+| `link_budget.json` | PPP flights: each published topic's rate and serialized bytes, the bytes on the serial cable each way and the autopilot's load, at the D-50 topic periods and for 5 s at upstream's |
 | `sitl.log`, `agent.log`, `pppd.log` | Output of the firmware, the DDS agent and `pppd` |
 | `sitl/logs/` | The onboard dataflash log |
 | `stalls.log` | Every time the harness itself stopped running for more than 1.5 s, with each thread's stack as found when it ran again (empty when it never stalled) |
