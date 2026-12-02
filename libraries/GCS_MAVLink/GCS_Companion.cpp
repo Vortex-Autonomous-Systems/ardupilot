@@ -47,6 +47,7 @@
 #include <AP_HAL/AP_HAL.h>
 #include <AP_Param/AP_Param.h>
 #include <RC_Channel/RC_Channel.h>
+#include <AC_Fence/AC_Fence_config.h>
 
 extern const AP_HAL::HAL& hal;
 
@@ -164,7 +165,7 @@ bool GCS_MAVLINK::command_refused_from_companion(const mavlink_command_int_t &pa
         // as over DDS, but not disable it, wholly or the floor only
         return !is_equal(packet.param1, 1.0f);
 
-#if AP_RC_CHANNEL_ENABLED
+#if AP_RC_CHANNEL_ENABLED && AP_FENCE_ENABLED
     case MAV_CMD_DO_AUX_FUNCTION:
         // nor switch it off through the fence auxiliary function
         return uint16_t(packet.param1) == uint16_t(RC_Channel::AUX_FUNC::FENCE) &&
