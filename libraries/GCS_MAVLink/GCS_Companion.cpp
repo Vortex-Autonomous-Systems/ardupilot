@@ -51,6 +51,22 @@
 
 extern const AP_HAL::HAL& hal;
 
+/*
+  Vortex: the companion computer controls the vehicle only through setpoints
+  and guided commands (owner decision S-64). It must never become RC input:
+  that would mask the RC-loss failsafe and stand in for the pilot's sticks.
+  A message is the companion's if it comes from an onboard-computer
+  component id (191 to 194), or arrives on a link marked as the companion's
+  (MAVn_OPTIONS bit 14), whatever system id it carries.
+ */
+bool GCS_MAVLINK::is_companion_rc_input(const mavlink_message_t &msg) const
+{
+    if (option_enabled(Option::COMPANION_LINK)) {
+        return true;
+    }
+    return msg.compid >= MAV_COMP_ID_ONBOARD_COMPUTER && msg.compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;
+}
+
 bool GCS_MAVLINK::companion_restricted(const mavlink_message_t &msg) const
 {
     if (is_companion_rc_input(msg)) {
