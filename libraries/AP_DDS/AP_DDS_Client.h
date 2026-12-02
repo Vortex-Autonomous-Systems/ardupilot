@@ -403,6 +403,19 @@ public:
     //! @brief Maximum number of attempts to ping the XRCE agent before exiting
     AP_Int8 ping_max_retry;
 
+#if AP_DDS_IMU_PUB_ENABLED
+    //! @brief Period of the IMU topic
+    AP_Int16 imu_period_ms;
+#endif
+#if AP_DDS_TIME_PUB_ENABLED
+    //! @brief Period of the time topic
+    AP_Int16 time_period_ms;
+#endif
+#if AP_DDS_CLOCK_PUB_ENABLED
+    //! @brief Period of the clock topic
+    AP_Int16 clock_period_ms;
+#endif
+
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     //! @brief Option bits
     enum class Option : uint32_t {

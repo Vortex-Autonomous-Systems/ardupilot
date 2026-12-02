@@ -204,8 +204,19 @@ not case sensitive.
 | `DDS_LOSS_ACT` | 0 | Stage 2 action: 0 Hold, 1 RTL (SmartRTL first where the vehicle has it), 2 Land |
 | `DDS_RC_CUT_CH` | 0 | RC channel of the pilot's cut-off switch. High (above 1700) locks the companion out. 0 disables |
 | `DDS_SERVO_MASK` | 0 | Output channels the companion may drive |
+| `DDS_IMU_MS` | 100 ms | Period of `/ap/imu/experimental/data` (upstream 5 ms). Never shorter than 5 ms |
+| `DDS_TIME_MS` | 100 ms | Period of `/ap/time` (upstream 10 ms). Never shorter than 10 ms |
+| `DDS_CLK_MS` | 100 ms | Period of `/ap/clock` (upstream 10 ms). Never shorter than 10 ms |
 
-The watchdog parameters take effect at once, without a reboot.
+The watchdog and topic period parameters take effect at once, without a
+reboot. The companion can never change any `DDS_` parameter itself.
+
+The topic periods follow owner decision D-50: at upstream's 200 Hz IMU and
+100 Hz time and clock, DDS alone used 59 of the 92 KB/s a 921600 baud PPP
+link carries; at 10 Hz the whole link (DDS and MAVLink) ran at 21 %. The
+other topics keep upstream's rates: pose, twist and geopose about 30 Hz,
+control status 5 Hz and at once on a change, RC 10 Hz, status only when
+it changes, NavSatFix at the GPS rate, battery and GPS origin 1 Hz.
 
 Set `DDS_RC_CUT_CH` on a vehicle that flies. After the pilot or the ground
 station has taken the vehicle, a companion can ask for authority again and

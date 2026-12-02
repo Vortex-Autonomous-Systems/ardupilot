@@ -80,6 +80,15 @@ Release signing is deferred and will be added to this process later.
   always accepts unsigned messages, as upstream: physical USB access means
   unsigned control, and on a board whose SERIAL0 is not USB, channel 0 is an
   unchecked unsigned link.
+- DDS IMU, time and clock topics at 10 Hz, not upstream's 200/100/100 Hz
+  (owner decision D-50). This deliberately departs from upstream and applies
+  to every airframe and to SITL. At upstream's rates DDS alone used 59 of the
+  92 KB/s a 921600 baud PPP link carries; at 10 Hz the whole link ran at
+  21 %. `DDS_IMU_MS`, `DDS_TIME_MS` and `DDS_CLK_MS` change the periods per
+  airframe without a separate build, never faster than upstream, and the
+  companion cannot change them. The other topics keep upstream's rates.
+  The Cube Orange+ Copter build with DDS, as flown, is built by the `test
+  dds` CI workflow (`cube`), which keeps the images and their SHA-256.
 - Cloud arming lock script, `vortex_cloud_arm_auth.lua`
   (`libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md`). It is off
   until `VDCA_ENABLE` is set. The pilot's physical sticks and switches always

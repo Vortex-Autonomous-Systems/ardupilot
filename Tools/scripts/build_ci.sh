@@ -422,6 +422,20 @@ for t in $CI_BUILD_TARGET; do
         continue
     fi
 
+    if [ "$t" == "dds-cube" ]; then
+        # Vortex: the build flown on SENTINEL, Cube Orange+ Copter with DDS.
+        # The build fails if the image does not fit the flash; the images
+        # and their SHA-256 are kept for the release record.
+        echo "Building Copter with DDS for CubeOrangePlus"
+        $waf configure --board CubeOrangePlus --enable-DDS
+        $waf clean
+        $waf copter
+        mkdir -p /tmp/vortex_cube
+        cp build/CubeOrangePlus/bin/arducopter.apj build/CubeOrangePlus/bin/arducopter.abin build/CubeOrangePlus/bin/arducopter.bin /tmp/vortex_cube/
+        (cd /tmp/vortex_cube && sha256sum arducopter.* | tee SHA256SUMS)
+        continue
+    fi
+
     if [ "$t" == "dds-sitl" ]; then
         echo "Building with DDS support on SITL"
         $waf configure --board sitl --enable-DDS

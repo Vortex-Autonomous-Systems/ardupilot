@@ -58,15 +58,9 @@
 
 // Enable DDS at runtime by default
 static constexpr uint8_t ENABLED_BY_DEFAULT = 1;
-#if AP_DDS_TIME_PUB_ENABLED
-static constexpr uint16_t DELAY_TIME_TOPIC_MS = AP_DDS_DELAY_TIME_TOPIC_MS;
-#endif // AP_DDS_TIME_PUB_ENABLED
 #if AP_DDS_BATTERY_STATE_PUB_ENABLED
 static constexpr uint16_t DELAY_BATTERY_STATE_TOPIC_MS = AP_DDS_DELAY_BATTERY_STATE_TOPIC_MS;
 #endif // AP_DDS_BATTERY_STATE_PUB_ENABLED
-#if AP_DDS_IMU_PUB_ENABLED
-static constexpr uint16_t DELAY_IMU_TOPIC_MS = AP_DDS_DELAY_IMU_TOPIC_MS;
-#endif // AP_DDS_IMU_PUB_ENABLED
 #if AP_DDS_LOCAL_POSE_PUB_ENABLED
 static constexpr uint16_t DELAY_LOCAL_POSE_TOPIC_MS = AP_DDS_DELAY_LOCAL_POSE_TOPIC_MS;
 #endif // AP_DDS_LOCAL_POSE_PUB_ENABLED
@@ -85,13 +79,28 @@ static constexpr uint16_t DELAY_GEO_POSE_TOPIC_MS = AP_DDS_DELAY_GEO_POSE_TOPIC_
 #if AP_DDS_GOAL_PUB_ENABLED
 static constexpr uint16_t DELAY_GOAL_TOPIC_MS = AP_DDS_DELAY_GOAL_TOPIC_MS ;
 #endif // AP_DDS_GOAL_PUB_ENABLED
-#if AP_DDS_CLOCK_PUB_ENABLED
-static constexpr uint16_t DELAY_CLOCK_TOPIC_MS =AP_DDS_DELAY_CLOCK_TOPIC_MS;
-#endif // AP_DDS_CLOCK_PUB_ENABLED
 #if AP_DDS_GPS_GLOBAL_ORIGIN_PUB_ENABLED
 static constexpr uint16_t DELAY_GPS_GLOBAL_ORIGIN_TOPIC_MS = AP_DDS_DELAY_GPS_GLOBAL_ORIGIN_TOPIC_MS;
 #endif // AP_DDS_GPS_GLOBAL_ORIGIN_PUB_ENABLED
 static constexpr uint16_t DELAY_PING_MS = 500;
+#if AP_DDS_IMU_PUB_ENABLED || AP_DDS_TIME_PUB_ENABLED || AP_DDS_CLOCK_PUB_ENABLED
+// Vortex (D-50): the IMU, time and clock topic periods are parameters, but
+// never shorter than upstream ArduPilot's defaults, so no setting can make
+// the DDS thread or the link carry more than upstream does.
+#if AP_DDS_IMU_PUB_ENABLED
+static constexpr int16_t FASTEST_IMU_TOPIC_MS = 5;
+#endif
+#if AP_DDS_TIME_PUB_ENABLED
+static constexpr int16_t FASTEST_TIME_TOPIC_MS = 10;
+#endif
+#if AP_DDS_CLOCK_PUB_ENABLED
+static constexpr int16_t FASTEST_CLOCK_TOPIC_MS = 10;
+#endif
+static uint32_t topic_period_ms(const AP_Int16 &period_ms, int16_t fastest_ms)
+{
+    return uint32_t(MAX(period_ms.get(), fastest_ms));
+}
+#endif
 #if AP_DDS_STATUS_PUB_ENABLED
 static constexpr uint16_t DELAY_STATUS_TOPIC_MS = AP_DDS_DELAY_STATUS_TOPIC_MS;
 #endif // AP_DDS_STATUS_PUB_ENABLED
@@ -235,6 +244,39 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
     // @User: Standard
     AP_GROUPINFO("_SERVO_MASK", 15, AP_DDS_Client, servo_mask, 0),
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
+
+#if AP_DDS_IMU_PUB_ENABLED
+    // @Param: _IMU_MS
+    // @DisplayName: DDS IMU topic period
+    // @Description: Time between messages on the IMU topic (ap/imu/experimental/data). The default of 100 ms (10 Hz) leaves room on a serial PPP link; upstream ArduPilot uses 5 ms (200 Hz), which is also the shortest period used whatever this is set to.
+    // @Units: ms
+    // @Range: 5 1000
+    // @Increment: 1
+    // @User: Advanced
+    AP_GROUPINFO("_IMU_MS", 16, AP_DDS_Client, imu_period_ms, AP_DDS_DELAY_IMU_TOPIC_MS),
+#endif
+
+#if AP_DDS_TIME_PUB_ENABLED
+    // @Param: _TIME_MS
+    // @DisplayName: DDS time topic period
+    // @Description: Time between messages on the time topic (ap/time). The default of 100 ms (10 Hz) leaves room on a serial PPP link; upstream ArduPilot uses 10 ms (100 Hz), which is also the shortest period used whatever this is set to.
+    // @Units: ms
+    // @Range: 10 1000
+    // @Increment: 1
+    // @User: Advanced
+    AP_GROUPINFO("_TIME_MS", 17, AP_DDS_Client, time_period_ms, AP_DDS_DELAY_TIME_TOPIC_MS),
+#endif
+
+#if AP_DDS_CLOCK_PUB_ENABLED
+    // @Param: _CLK_MS
+    // @DisplayName: DDS clock topic period
+    // @Description: Time between messages on the clock topic (ap/clock). The default of 100 ms (10 Hz) leaves room on a serial PPP link; upstream ArduPilot uses 10 ms (100 Hz), which is also the shortest period used whatever this is set to.
+    // @Units: ms
+    // @Range: 10 1000
+    // @Increment: 1
+    // @User: Advanced
+    AP_GROUPINFO("_CLK_MS", 18, AP_DDS_Client, clock_period_ms, AP_DDS_DELAY_CLOCK_TOPIC_MS),
+#endif
 
     AP_GROUPEND
 };
@@ -2193,7 +2235,7 @@ void AP_DDS_Client::update()
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_DDS_TIME_PUB_ENABLED
-    if (cur_time_ms - last_time_time_ms > DELAY_TIME_TOPIC_MS) {
+    if (cur_time_ms - last_time_time_ms > topic_period_ms(time_period_ms, FASTEST_TIME_TOPIC_MS)) {
         update_topic(time_topic);
         last_time_time_ms = cur_time_ms;
         write_time_topic();
@@ -2248,7 +2290,7 @@ void AP_DDS_Client::update()
     }
 #endif // AP_DDS_RC_PUB_ENABLED
 #if AP_DDS_IMU_PUB_ENABLED
-    if (cur_time_ms - last_imu_time_ms > DELAY_IMU_TOPIC_MS) {
+    if (cur_time_ms - last_imu_time_ms > topic_period_ms(imu_period_ms, FASTEST_IMU_TOPIC_MS)) {
         update_topic(imu_topic);
         last_imu_time_ms = cur_time_ms;
         write_imu_topic();
@@ -2262,7 +2304,7 @@ void AP_DDS_Client::update()
     }
 #endif // AP_DDS_GEOPOSE_PUB_ENABLED
 #if AP_DDS_CLOCK_PUB_ENABLED
-    if (cur_time_ms - last_clock_time_ms > DELAY_CLOCK_TOPIC_MS) {
+    if (cur_time_ms - last_clock_time_ms > topic_period_ms(clock_period_ms, FASTEST_CLOCK_TOPIC_MS)) {
         update_topic(clock_topic);
         last_clock_time_ms = cur_time_ms;
         write_clock_topic();

@@ -22,6 +22,13 @@ DDS_IP0 192
 DDS_IP1 168
 DDS_IP2 144
 DDS_IP3 15
+# Topic periods (owner decision D-50). 10 Hz IMU, time and clock leave the
+# 921600 baud link room: at upstream's 200/100/100 Hz DDS alone used 59 of
+# 92 KB/s on SENTINEL, at 10 Hz the whole link ran at 21 %. These are the
+# firmware defaults; a period shorter than upstream's is never used.
+DDS_IMU_MS 100
+DDS_TIME_MS 100
+DDS_CLK_MS 100
 
 # MAVLink 2 to UDP port 14550 on the companion
 NET_P1_TYPE 1
