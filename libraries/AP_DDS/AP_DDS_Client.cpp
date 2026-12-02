@@ -1375,8 +1375,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             if (GCS_MAVLINK::parameter_protected_from_companion(param_key)) {
                 enum ap_var_type current_type;
                 const AP_Param *current = AP_Param::find(param_key, &current_type);
-                const bool tightens_fence = current != nullptr && !param_isnan && !param_isinf &&
-                    GCS_MAVLINK::companion_fence_change_allowed(param_key, current->cast_to_float(current_type), param_value);
+                bool tightens_fence = false;
+                if (current != nullptr && !param_isnan && !param_isinf) {
+                    const float current_value = current->cast_to_float(current_type);
+                    tightens_fence = GCS_MAVLINK::companion_fence_change_allowed(param_key, current_value, param_value);
+                }
                 if (!tightens_fence) {
                     set_parameter_response.results[i].successful = false;
                     strncpy(set_parameter_response.results[i].reason, "Parameter is protected", sizeof(set_parameter_response.results[i].reason));
