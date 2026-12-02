@@ -951,11 +951,40 @@ def return_and_land(flight):
     )
 
 
+# D-50: the IMU, time and clock topics at 10 Hz (DDS_IMU_MS, DDS_TIME_MS, DDS_CLK_MS)
+D50_TOPICS = ("/ap/imu/experimental/data", "/ap/time", "/ap/clock")
+# the vehicle state a companion controls with, at upstream's 33 ms
+STATE_TOPICS = ("/ap/pose/filtered", "/ap/twist/filtered", "/ap/geopose/filtered")
+
+
+def check_topic_rates(rates):
+    """IMU, time and clock at about 10 Hz (D-50), the vehicle state at about 30 Hz; rates: topic -> (hz, bytes/s)."""
+    for topic in D50_TOPICS + STATE_TOPICS:
+        check(topic in rates, f"{topic} could not be measured: its message type is not installed")
+    for topic in D50_TOPICS:
+        check(8 <= rates[topic][0] <= 11, f"{topic} at {rates[topic][0]:.1f} Hz, expected about 10 (D-50)")
+    for topic in STATE_TOPICS:
+        check(20 <= rates[topic][0] <= 35, f"{topic} at {rates[topic][0]:.1f} Hz, expected about 30")
+
+
+def published_topic_rates(flight):
+    """IMU, time and clock arrive at about 10 Hz (D-50) while pose, twist and geopose stay at about 30 Hz."""
+    companion = flight.companion
+    meter = companion.start_topic_meter()
+    time.sleep(3)  # let the subscriptions match
+    companion.begin_topic_meter(meter)
+    time.sleep(5)
+    rates, _ = companion.stop_topic_meter(meter)
+    check_topic_rates(rates)
+    return ", ".join(f"{topic.split('/')[2]} {rates[topic][0]:.1f} Hz" for topic in D50_TOPICS + STATE_TOPICS)
+
+
 SCENARIOS = [
     no_authority_is_refused,
     handshake,
     safety_parameters_are_protected,
     takeoff,
+    published_topic_rates,
     velocity_east_in_ros_axes,
     setpoint_timeout_holds,
     setpoints_resume_after_hold,

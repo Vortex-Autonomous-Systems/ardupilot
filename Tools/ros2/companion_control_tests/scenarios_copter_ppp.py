@@ -142,10 +142,6 @@ LINK_BYTES_PER_S = 921600 / 10
 # The autopilot's share of it that the check allows. On SENTINEL the whole
 # link ran at 21 % with the D-50 rates; DDS alone took 64 % at upstream's.
 LINK_LIMIT = 0.40
-# D-50: 10 Hz, set by DDS_IMU_MS, DDS_TIME_MS and DDS_CLK_MS
-D50_TOPICS = ("/ap/imu/experimental/data", "/ap/time", "/ap/clock")
-# the vehicle state a companion controls with, at upstream's 33 ms
-STATE_TOPICS = ("/ap/pose/filtered", "/ap/twist/filtered", "/ap/geopose/filtered")
 UPSTREAM_PERIODS = (("DDS_IMU_MS", 5), ("DDS_TIME_MS", 10), ("DDS_CLK_MS", 10))
 
 
@@ -188,8 +184,8 @@ def _hz(report, topic):
 
 
 def link_budget_and_topic_rates(flight):
-    """While the companion flies the vehicle the PPP link keeps room (D-50): IMU, time and clock at 10 Hz, the
-    vehicle state at about 30 Hz, the autopilot sending well under the link's capacity and its load normal.
+    """While the companion flies the vehicle the PPP link keeps room (D-50): the topic rates hold over the link,
+    the autopilot sends well under the link's capacity and its load stays normal.
     Upstream's periods, set for a moment, load the link far more: the overflow D-50 prevents."""
     companion = flight.companion
     ensure_control(flight, GUIDED)
@@ -210,12 +206,8 @@ def link_budget_and_topic_rates(flight):
         with open(os.path.join(flight.log_dir, "link_budget.json"), "w") as fh:
             json.dump(reports, fh, indent=2)
 
-    for topic in D50_TOPICS:
-        hz = _hz(d50, topic)
-        check(8 <= hz <= 11, f"{topic} at {hz:.1f} Hz, expected about 10 (D-50)")
-    for topic in STATE_TOPICS:
-        hz = _hz(d50, topic)
-        check(20 <= hz <= 35, f"{topic} at {hz:.1f} Hz, expected about 30")
+    # the rates hold over the link, and with MAVLink beside DDS
+    copter.check_topic_rates({topic: (entry["hz"], 0) for topic, entry in d50["topics"].items()})
     check(_hz(d50, "/ap/control_status") >= 4, "control status below 4 Hz")
     check(
         share < LINK_LIMIT,
