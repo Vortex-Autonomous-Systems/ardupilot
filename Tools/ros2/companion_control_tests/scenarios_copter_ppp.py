@@ -199,10 +199,11 @@ def companion_mavlink_link_is_restricted(flight):
         check(not _station_answers(signed=False), "the companion removed the signing key")
         check(_station_answers(signed=True), "the station's key stopped working")
 
-        reported = _param_set_over(link, "ARMING_CHECK", 0)
+        # ARMING_SKIPCHK -1 would skip every arming check that is not mandatory
+        reported = _param_set_over(link, "ARMING_SKIPCHK", -1)
         check(reported is not None, "no answer to a protected parameter set over the PPP link")
-        check(reported != 0, "the companion changed ARMING_CHECK over MAVLink")
-        check(flight.gcs.saw_text("Param write denied (ARMING_CHECK): protected", since), "no refusal reported")
+        check(reported != -1, "the companion changed ARMING_SKIPCHK over MAVLink")
+        check(flight.gcs.saw_text("Param write denied (ARMING_SKIPCHK): protected", since), "no refusal reported")
 
         reported = _param_set_over(link, "GUID_TIMEOUT", 3.0)
         check(reported is not None and abs(reported - 3.0) < 1e-3, f"an ordinary parameter was not set: {reported}")
@@ -216,7 +217,7 @@ def companion_mavlink_link_is_restricted(flight):
         check(result == mavutil.mavlink.MAV_RESULT_DENIED, f"failure creation from the companion: result {result}")
     finally:
         link.close()
-    return "signing key, ARMING_CHECK, fence disable and failure creation refused; GUID_TIMEOUT set"
+    return "signing key, ARMING_SKIPCHK, fence disable and failure creation refused; GUID_TIMEOUT set"
 
 
 def companion_mirrors_its_envelope_into_the_fence(flight):

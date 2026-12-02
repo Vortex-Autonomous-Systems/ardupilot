@@ -48,7 +48,7 @@ reports.
    (unsigned):
    - a parameter read works;
    - `SETUP_SIGNING` is refused ("Signing setup refused on MAVk");
-   - `ARMING_CHECK 0` is refused ("Param write denied (ARMING_CHECK): protected");
+   - `ARMING_SKIPCHK -1` is refused ("Param write denied (ARMING_SKIPCHK): protected");
    - `MAV_CMD_DO_FENCE_ENABLE 0` is denied;
    - on the ground, the envelope's fence mirror (D-49) uploads, reads back
      and enables the fence;

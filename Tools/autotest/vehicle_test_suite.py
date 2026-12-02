@@ -15596,7 +15596,7 @@ switch value'''
                 raise NotAchievedException("the station's key no longer works: the companion changed it")
 
             self.progress("protected parameters are refused, ordinary ones are not")
-            for name, value in (("ARMING_CHECK", 0), ("MAV_CC_PORT", -1), ("FENCE_ENABLE", 0), ("SCR_ENABLE", 0)):
+            for name, value in (("ARMING_SKIPCHK", -1), ("MAV_CC_PORT", -1), ("FENCE_ENABLE", 0), ("SCR_ENABLE", 0)):
                 before = self.get_parameter(name)
                 companion.mav.param_set_send(target, 1, name.encode(), value, REAL32)
                 self.wait_statustext("Param write denied (%s): protected" % name, check_context=True, timeout=5)
@@ -15746,7 +15746,7 @@ switch value'''
                             return m.param_value
                 return None
 
-            names = ("MAV_SYSID", "ARMING_CHECK", "FENCE_ENABLE", "MAV_CC_PORT", "LOG_BITMASK")
+            names = ("MAV_SYSID", "ARMING_SKIPCHK", "FENCE_ENABLE", "MAV_CC_PORT", "LOG_BITMASK")
             self.progress("signed parameter reads through the radio")
             for name in names:
                 if read_param(name) is None:

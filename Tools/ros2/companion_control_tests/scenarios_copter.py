@@ -132,7 +132,7 @@ def safety_parameters_are_protected(flight):
         ("FS_THR_ENABLE", 1),
         ("BATT_FS_LOW_ACT", 0),
         ("FENCE_ENABLE", 0),
-        ("ARMING_CHECK", 0),
+        ("ARMING_SKIPCHK", -1),
         ("SERIAL2_PROTOCOL", 2),
         # battery thresholds, motor outputs, scripts, the cloud arming lock,
         # the estimator, board options and the auto-disarm delay
