@@ -15187,25 +15187,56 @@ switch value'''
     VORTEX_SIGNING_KEY = bytes(range(1, 33))
 
     def vortex_signing_timestamp(self):
-        """MAVLink signing timestamp (10 us units since 2015-01-01) from the
-        vehicle's clock. SITL's GPS time runs at the speedup, minutes ahead
-        of the wall clock, and the vehicle drops a new signed stream more
-        than a minute older than its own timestamp, so a wall-clock
-        timestamp would make every new signed link silent once GPS locks"""
-        unix_s = time.time()
-        m = self.poll_message("SYSTEM_TIME", quiet=True)
-        if m.time_unix_usec > 0:
-            unix_s = max(unix_s, m.time_unix_usec * 1e-6)
-        return int((unix_s - 1420070400) * 100000)
+        """MAVLink signing timestamp (10 us units since 2015-01-01) to start a
+        signed link with: the vehicle's own, read from a message it has just
+        signed on channel 0, or the wall clock while it signs nothing.
+
+        Each side drops a new signed stream more than a minute behind its own
+        timestamp (MAVLINK_SIGNING_TIMESTAMP_LIMIT). The vehicle's follows
+        its GPS time, which SITL runs at the speedup, minutes ahead of the
+        wall clock; pymavlink's advances only with the messages it receives.
+        Starting a link from the wall clock makes the vehicle drop it, and
+        starting from SYSTEM_TIME makes pymavlink drop the vehicle's replies"""
+        self.drain_mav(quiet=True)
+        m = self.mav.recv_match(type="HEARTBEAT", blocking=True, timeout=5)
+        if m is not None:
+            buf = m.get_msgbuf()
+            if len(buf) > 13 and buf[0] == 0xFD and buf[2] & 0x01:
+                return int.from_bytes(bytes(buf[-12:-6]), "little")
+        return int((time.time() - 1420070400) * 100000)
 
     def vortex_sign(self, conn, key=None):
         """sign conn's outgoing messages with key (by default
-        VORTEX_SIGNING_KEY), timestamped from the vehicle's clock"""
+        VORTEX_SIGNING_KEY), timestamped from the vehicle's clock, and check
+        incoming signatures before their timestamps.
+
+        The MAVLink CRC does not cover the signature block, and pymavlink
+        records a stream's timestamp before it checks the signature
+        (mavgen_python check_signature). A frame whose signature block a
+        lossy radio garbled therefore passes the CRC, records a garbage
+        timestamp, and every later genuine frame on that stream is refused
+        as old. ArduPilot checks the signature first, so only the test's
+        side needs this"""
         conn.setup_signing(
             key if key is not None else self.VORTEX_SIGNING_KEY,
             sign_outgoing=True,
             initial_timestamp=self.vortex_signing_timestamp(),
         )
+        mav = conn.mav
+        check_signature = mav.check_signature
+
+        def check_signature_first(msgbuf, src_system, src_component):
+            stream = (msgbuf[-13], src_system, src_component)
+            before = mav.signing.stream_timestamps.get(stream)
+            if check_signature(msgbuf, src_system, src_component):
+                return True
+            if before is None:
+                mav.signing.stream_timestamps.pop(stream, None)
+            else:
+                mav.signing.stream_timestamps[stream] = before
+            return False
+
+        mav.check_signature = check_signature_first
 
     def vortex_set_signing_key(self, key):
         """install (or, with 32 zero bytes, remove) the vehicle's signing key
@@ -15707,6 +15738,10 @@ switch value'''
                 self.mav.mav.srcComponent = 250
 
             self.progress("the station's signed link may rotate the key")
+            # the old key works before the rotation, so its refusal after
+            # the rotation is the key's doing
+            if not self.vortex_link_answers(5762, signed=True):
+                raise NotAchievedException("the station's signed link does not answer before the rotation")
             station = mavutil.mavlink_connection(
                 "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
                 source_system=250,
@@ -15714,6 +15749,9 @@ switch value'''
                 dialect="all",
             )
             self.vortex_sign(station)
+            # a heartbeat the station accepts brings its timestamp up to the vehicle's
+            if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
+                raise NotAchievedException("no signed heartbeat on the station's link")
             station.mav.setup_signing_send(target, 1, new_key, self.vortex_signing_timestamp())
             self.delay_sim_time(2)
             if self.vortex_link_answers(5762, signed=True):
