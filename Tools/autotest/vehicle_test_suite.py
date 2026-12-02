@@ -15785,6 +15785,10 @@ switch value'''
                 raise NotAchievedException("the vehicle does not sign with the new key after the rotation "
                                            "(timestamp %s, key %s; station: %s)" %
                                            (timestamp, signer, self.vortex_signing_state(station)))
+            # a SITL TCP serial port serves one client at a time: the
+            # station's link must close before another can be heard there
+            station.close()
+            station = None
             if self.vortex_link_answers(5762, signed=True):
                 raise NotAchievedException("the old key still works after the station rotated it")
             if not self.vortex_link_answers(5762, signed=True, key=new_key):
@@ -15868,6 +15872,8 @@ switch value'''
 
             self.progress("the radio's own unsigned messages are dropped, apart from its link status")
             radio = mavutil.mavlink.MAVLink(None, srcSystem=51, srcComponent=68)
+            # rssi, remrssi, txbuf 100 (room to spare: a nearly full radio
+            # makes the vehicle hold back parameter replies), noise, remnoise
             bridge.inject_to_vehicle(radio.radio_status_encode(200, 190, 100, 10, 5, 0, 0).pack(radio))
             for _ in range(5):
                 bridge.inject_to_vehicle(radio.param_request_read_encode(target, 1, b"LOG_DISARMED", -1).pack(radio))
