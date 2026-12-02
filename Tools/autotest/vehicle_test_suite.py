@@ -11,6 +11,7 @@ import abc
 import copy
 import errno
 import glob
+import hashlib
 import io
 import math
 import os
@@ -15186,6 +15187,23 @@ switch value'''
 
     VORTEX_SIGNING_KEY = bytes(range(1, 33))
 
+    def vortex_vehicle_signature(self, keys=()):
+        """(timestamp, index into keys of the key that signed it) of the next
+        heartbeat the vehicle sends on channel 0; (None, None) if it is not
+        signed, index None if no key in keys signed it"""
+        self.drain_mav(quiet=True)
+        m = self.mav.recv_match(type="HEARTBEAT", blocking=True, timeout=5)
+        if m is None:
+            return None, None
+        buf = bytes(m.get_msgbuf())
+        if len(buf) <= 13 or buf[0] != 0xFD or not buf[2] & 0x01:
+            return None, None
+        timestamp = int.from_bytes(buf[-12:-6], "little")
+        for i, key in enumerate(keys):
+            if hashlib.sha256(bytes(key) + buf[:-6]).digest()[:6] == buf[-6:]:
+                return timestamp, i
+        return timestamp, None
+
     def vortex_signing_timestamp(self):
         """MAVLink signing timestamp (10 us units since 2015-01-01) to start a
         signed link with: the vehicle's own, read from a message it has just
@@ -15193,17 +15211,23 @@ switch value'''
 
         Each side drops a new signed stream more than a minute behind its own
         timestamp (MAVLINK_SIGNING_TIMESTAMP_LIMIT). The vehicle's follows
-        its GPS time, which SITL runs at the speedup, minutes ahead of the
-        wall clock; pymavlink's advances only with the messages it receives.
-        Starting a link from the wall clock makes the vehicle drop it, and
-        starting from SYSTEM_TIME makes pymavlink drop the vehicle's replies"""
-        self.drain_mav(quiet=True)
-        m = self.mav.recv_match(type="HEARTBEAT", blocking=True, timeout=5)
-        if m is not None:
-            buf = m.get_msgbuf()
-            if len(buf) > 13 and buf[0] == 0xFD and buf[2] & 0x01:
-                return int.from_bytes(bytes(buf[-12:-6]), "little")
+        its GPS time only in steps (AP_RTC), and SITL runs that at the
+        speedup, minutes away from the wall clock; pymavlink's advances only
+        with the messages it receives. Starting from the wall clock makes the
+        vehicle drop the link, and starting from SYSTEM_TIME makes pymavlink
+        drop the vehicle's replies"""
+        timestamp, _ = self.vortex_vehicle_signature()
+        if timestamp is not None:
+            return timestamp
         return int((time.time() - 1420070400) * 100000)
+
+    def vortex_signing_state(self, conn):
+        """pymavlink's signing state of conn, for failure messages"""
+        sig = conn.mav.signing
+        return ("timestamp %s, streams %s, signed %u (good %u, bad %u), unsigned accepted %u, rejected %u, "
+                "receive errors %u") % (
+            sig.timestamp, sig.stream_timestamps, sig.sig_count, sig.goodsig_count, sig.badsig_count,
+            sig.unsigned_count, sig.reject_count, conn.mav.total_receive_errors)
 
     def vortex_sign(self, conn, key=None):
         """sign conn's outgoing messages with key (by default
@@ -15468,6 +15492,8 @@ switch value'''
                 m = conn.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.5)
                 if m is not None and m.param_id == "MAV_SYSID":
                     return True
+            if signed:
+                self.progress("no answer on %u: %s" % (port, self.vortex_signing_state(conn)))
             return False
         finally:
             conn.close()
@@ -15754,6 +15780,11 @@ switch value'''
                 raise NotAchievedException("no signed heartbeat on the station's link")
             station.mav.setup_signing_send(target, 1, new_key, self.vortex_signing_timestamp())
             self.delay_sim_time(2)
+            timestamp, signer = self.vortex_vehicle_signature((self.VORTEX_SIGNING_KEY, new_key))
+            if signer != 1:
+                raise NotAchievedException("the vehicle does not sign with the new key after the rotation "
+                                           "(timestamp %s, key %s; station: %s)" %
+                                           (timestamp, signer, self.vortex_signing_state(station)))
             if self.vortex_link_answers(5762, signed=True):
                 raise NotAchievedException("the old key still works after the station rotated it")
             if not self.vortex_link_answers(5762, signed=True, key=new_key):
@@ -15805,7 +15836,8 @@ switch value'''
             self.progress("signed parameter reads through the radio")
             for name in names:
                 if read_param(name) is None:
-                    raise NotAchievedException("%s could not be read through the radio" % name)
+                    raise NotAchievedException("%s could not be read through the radio: %s" %
+                                               (name, self.vortex_signing_state(gcs)))
 
             self.progress("the largest signed frames both ways: write a file over MAVLink FTP and read it back")
             content = bytes((i * 7 + 3) & 0xFF for i in range(239))
@@ -15830,7 +15862,8 @@ switch value'''
             bridge.loss = 0.03
             for name in names:
                 if read_param(name, tries=20) is None:
-                    raise NotAchievedException("%s could not be read through a lossy radio" % name)
+                    raise NotAchievedException("%s could not be read through a lossy radio: %s" %
+                                               (name, self.vortex_signing_state(gcs)))
             bridge.loss = 0.0
 
             self.progress("the radio's own unsigned messages are dropped, apart from its link status")
@@ -15842,7 +15875,8 @@ switch value'''
                 if m is not None and m.param_id == "LOG_DISARMED":
                     raise NotAchievedException("an unsigned request from the radio was answered")
             if read_param("MAV_SYSID") is None:
-                raise NotAchievedException("the signed link stopped working after the radio's messages")
+                raise NotAchievedException("the signed link stopped working after the radio's messages: %s" %
+                                           self.vortex_signing_state(gcs))
         finally:
             if gcs is not None:
                 gcs.close()
