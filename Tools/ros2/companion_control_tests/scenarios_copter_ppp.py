@@ -92,6 +92,57 @@ def signing_on_with_the_companion_exempt(flight):
     return "station link signed, companion PPP link exempt"
 
 
+def _param_set_over(link, name, value, timeout=5):
+    """Set a parameter over link; returns the value the vehicle reports back (None if no answer)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        link.mav.param_set_send(
+            link.target_system, link.target_component, name.encode(), float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+        )
+        answer = link.recv_match(type="PARAM_VALUE", blocking=True, timeout=1)
+        if answer is not None and answer.param_id == name:
+            return answer.param_value
+    return None
+
+
+def _command_over(link, command, *params, timeout=5):
+    """Send COMMAND_LONG over link; returns the COMMAND_ACK result (None if no answer)."""
+    p = list(params) + [0] * (7 - len(params))
+    deadline = time.monotonic() + timeout
+    link.mav.command_long_send(link.target_system, link.target_component, command, 0, *p)
+    while time.monotonic() < deadline:
+        ack = link.recv_match(type="COMMAND_ACK", blocking=True, timeout=1)
+        if ack is not None and ack.command == command:
+            return ack.result
+    return None
+
+
+def companion_mavlink_link_is_restricted(flight):
+    """The companion's unsigned MAVLink over PPP cannot change the signing key, a protected parameter or the
+    fence; it can still change an ordinary parameter (F-7). Runs before the takeoff, with the key provisioned."""
+    since = time.monotonic()
+    link = _mavlink_over_ppp(flight)
+    try:
+        link.mav.setup_signing_send(link.target_system, link.target_component, bytes(32), 0)
+        wait_until(lambda: flight.gcs.saw_text("Signing setup refused", since), 5, "signing setup refused")
+        check(not _station_answers(signed=False), "the companion removed the signing key")
+        check(_station_answers(signed=True), "the station's key stopped working")
+
+        reported = _param_set_over(link, "ARMING_CHECK", 0)
+        check(reported is not None, "no answer to a protected parameter set over the PPP link")
+        check(reported != 0, "the companion changed ARMING_CHECK over MAVLink")
+        check(flight.gcs.saw_text("Param write denied (ARMING_CHECK): protected", since), "no refusal reported")
+
+        reported = _param_set_over(link, "GUID_TIMEOUT", 3.0)
+        check(reported is not None and abs(reported - 3.0) < 1e-3, f"an ordinary parameter was not set: {reported}")
+
+        result = _command_over(link, mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE, 0)
+        check(result == mavutil.mavlink.MAV_RESULT_DENIED, f"fence disable from the companion: result {result}")
+    finally:
+        link.close()
+    return "signing key, ARMING_CHECK and fence disable refused; GUID_TIMEOUT set"
+
+
 def mavlink_shares_the_link(flight):
     """MAVLink works in both directions over the same link while DDS flies the vehicle."""
     companion = flight.companion
@@ -169,6 +220,8 @@ def _measure_link(flight, seconds):
         "autopilot_load_percent": {
             "mean": round(sum(loads) / len(loads), 1) if loads else None,
             "max": max(loads) if loads else None,
+            "note": "SITL's SYS_STATUS load does not reflect processor use; it is no evidence of CPU headroom, "
+            "which needs the flight controller (@SYS/threads.txt) or hardware in the loop",
         },
         "topics": {
             topic: {"hz": round(hz, 2), "serialized_bytes_per_s": round(size)} for topic, (hz, size) in rates.items()
@@ -334,7 +387,7 @@ def pppd_restarts_in_flight(flight):
 
 
 # the whole Copter flight over the PPP link, with the link scenarios before the landing
-SCENARIOS = [signing_on_with_the_companion_exempt] + copter.SCENARIOS[:-1] + [
+SCENARIOS = [signing_on_with_the_companion_exempt, companion_mavlink_link_is_restricted] + copter.SCENARIOS[:-1] + [
     mavlink_shares_the_link,
     link_budget_and_topic_rates,
     cable_unplugged_in_flight_and_plugged_back,
