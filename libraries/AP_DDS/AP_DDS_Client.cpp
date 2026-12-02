@@ -1370,11 +1370,18 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 #if AP_DDS_COMPANION_CONTROL_ENABLED
             // Some parameters decide what the companion is allowed to do
             // and how the pilot takes the vehicle back, so the companion
-            // may not change them itself.
+            // may not change them itself, apart from tightening the fence
+            // on the ground (D-49), as over MAVLink.
             if (GCS_MAVLINK::parameter_protected_from_companion(param_key)) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, "Parameter is protected", sizeof(set_parameter_response.results[i].reason));
-                continue;
+                enum ap_var_type current_type;
+                const AP_Param *current = AP_Param::find(param_key, &current_type);
+                const bool tightens_fence = current != nullptr && !param_isnan && !param_isinf &&
+                    GCS_MAVLINK::companion_fence_change_allowed(param_key, current->cast_to_float(current_type), param_value);
+                if (!tightens_fence) {
+                    set_parameter_response.results[i].successful = false;
+                    strncpy(set_parameter_response.results[i].reason, "Parameter is protected", sizeof(set_parameter_response.results[i].reason));
+                    continue;
+                }
             }
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 

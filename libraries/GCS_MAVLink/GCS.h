@@ -508,6 +508,10 @@ public:
     // Vortex (F-7): parameters the companion may never change, over DDS or
     // MAVLink. Names are not case sensitive.
     static bool parameter_protected_from_companion(const char *name);
+    // Vortex (F-7, D-49): true if the companion may make this change to a
+    // protected fence parameter: on the ground, and only towards a tighter
+    // fence, so it can mirror its envelope into the fence
+    static bool companion_fence_change_allowed(const char *name, float old_value, float new_value);
     // Vortex (F-7): commands, and mission items, refused from a restricted
     // message
     static bool command_refused_from_companion(const mavlink_command_int_t &packet);

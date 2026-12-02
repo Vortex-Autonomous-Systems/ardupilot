@@ -83,8 +83,10 @@ Release signing is deferred and will be added to this process later.
 - The companion boundary over MAVLink: a restricted message (the companion's
   component ids or link, or any link other than USB accepting unsigned
   messages) can fly the vehicle but cannot change the signing key, protected
-  parameters, files or the fence, nor force arming, reset parameters, stop
-  the scripts or use the developer reboot sequences
+  parameters or files, change the fence in flight or loosen it, nor force
+  arming, reset parameters, stop the scripts or use the developer reboot
+  sequences. On the ground it may mirror its envelope into the fence (owner
+  decision D-49)
   (`libraries/AP_DDS/COMPANION_CONTROL.md`, `GCS_Companion.cpp`). DDS uses
   the same protected-parameter list.
 - DDS IMU, time and clock topics at 10 Hz, not upstream's 200/100/100 Hz
