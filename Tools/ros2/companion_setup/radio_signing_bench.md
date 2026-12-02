@@ -49,7 +49,10 @@ reports.
    - a parameter read works;
    - `SETUP_SIGNING` is refused ("Signing setup refused on MAVk");
    - `ARMING_CHECK 0` is refused ("Param write denied (ARMING_CHECK): protected");
-   - `MAV_CMD_DO_FENCE_ENABLE 0` is denied.
+   - `MAV_CMD_DO_FENCE_ENABLE 0` is denied;
+   - on the ground, the envelope's fence mirror (D-49) uploads, reads back
+     and enables the fence;
+   - armed, a fence upload is refused ("Fence change refused").
 
    The ground station shows each refusal.
 7. **ADS-B.** Prefer a receiver on UCP (`ADSB_TYPE 3`, `SERIALn_PROTOCOL 35`),
