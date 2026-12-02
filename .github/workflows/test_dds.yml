@@ -148,7 +148,8 @@ jobs:
       matrix:
         config: [
             sitl,
-            stm32h7
+            stm32h7,
+            cube  # Vortex: CubeOrangePlus Copter with DDS, as flown
         ]
     steps:
       # git checkout the PR
@@ -187,6 +188,14 @@ jobs:
           PATH="/tmp/Micro-XRCE-DDS-Gen/scripts:$PATH"
           which microxrceddsgen
           Tools/scripts/build_ci.sh
+
+      - name: Keep the Cube Orange+ images
+        uses: actions/upload-artifact@v6
+        if: success() && matrix.config == 'cube'
+        with:
+           name: vortex-cube-orange-plus-copter-dds
+           path: /tmp/vortex_cube
+           retention-days: 30
 
       - name: Archive buildlog artifacts
         uses: actions/upload-artifact@v6
