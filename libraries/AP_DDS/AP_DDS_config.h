@@ -31,16 +31,22 @@
 #define AP_DDS_IMU_PUB_ENABLED AP_DDS_EXPERIMENTAL_ENABLED
 #endif
 
+// Vortex (owner decision D-50): the IMU, time and clock topics default to
+// 10 Hz, not upstream's 200/100/100 Hz. At the upstream rates DDS alone
+// used 59 of the 92 KB/s a 921600 baud PPP link carries on SENTINEL; at
+// 10 Hz the link ran at 21 %. These are the defaults of DDS_IMU_MS,
+// DDS_TIME_MS and DDS_CLK_MS, which set the periods at run time.
 #ifndef AP_DDS_DELAY_IMU_TOPIC_MS
-#define AP_DDS_DELAY_IMU_TOPIC_MS 5
+#define AP_DDS_DELAY_IMU_TOPIC_MS 100
 #endif
 
 #ifndef AP_DDS_TIME_PUB_ENABLED
 #define AP_DDS_TIME_PUB_ENABLED 1
 #endif
 
+// Vortex D-50: 10 Hz, see AP_DDS_DELAY_IMU_TOPIC_MS
 #ifndef AP_DDS_DELAY_TIME_TOPIC_MS
-#define AP_DDS_DELAY_TIME_TOPIC_MS 10
+#define AP_DDS_DELAY_TIME_TOPIC_MS 100
 #endif
 
 #ifndef AP_DDS_NAVSATFIX_PUB_ENABLED
@@ -115,8 +121,9 @@
 #define AP_DDS_CLOCK_PUB_ENABLED 1
 #endif
 
+// Vortex D-50: 10 Hz, see AP_DDS_DELAY_IMU_TOPIC_MS
 #ifndef AP_DDS_DELAY_CLOCK_TOPIC_MS
-#define AP_DDS_DELAY_CLOCK_TOPIC_MS 10
+#define AP_DDS_DELAY_CLOCK_TOPIC_MS 100
 #endif
 
 #ifndef AP_DDS_GOAL_PUB_ENABLED
