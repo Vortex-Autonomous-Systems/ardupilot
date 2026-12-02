@@ -1724,6 +1724,25 @@ bool AP_Arming::serial_protocol_checks(bool display_failure)
     return true;
 }
 
+/*
+  Vortex (F-5): with MAVLink signing provisioned, a channel accepting
+  unsigned messages (MAVn_OPTIONS bit 0) must be on a port declared exempt
+  in MAV_CC_PORT or MAV_ADSB_PORT. Mandatory: it also runs for a forced
+  arm and with ARMING_CHECK 0, because a misplaced exemption opens a
+  link to unsigned commands.
+ */
+bool AP_Arming::signing_exemption_checks(bool display_failure)
+{
+#if AP_MAVLINK_SIGNING_ENABLED
+    char failure_msg[50] = {};
+    if (!gcs().signing_exemption_prearm_check(failure_msg, ARRAY_SIZE(failure_msg))) {
+        check_failed(display_failure, "%s", failure_msg);
+        return false;
+    }
+#endif
+    return true;
+}
+
 //Check for estop
 bool AP_Arming::estop_checks(bool display_failure)
 {
@@ -1831,6 +1850,7 @@ bool AP_Arming::pre_arm_checks(bool report)
         & crashdump_checks(report)
 #endif
         &  serial_protocol_checks(report)
+        &  signing_exemption_checks(report)
         &  estop_checks(report);
 
     if (!checks_result && last_prearm_checks_result) { // check went from true to false
@@ -1933,6 +1953,7 @@ bool AP_Arming::mandatory_checks(bool report)
 #endif
     ret &= rc_in_calibration_check(report);
     ret &= serial_protocol_checks(report);
+    ret &= signing_exemption_checks(report);
     return ret;
 }
 

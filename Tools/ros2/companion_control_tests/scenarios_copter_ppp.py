@@ -23,6 +23,15 @@ from pymavlink import mavutil
 from ardupilot_msgs.msg import ControlStatus
 
 PARAMS = dict(copter.PARAMS)
+# F-5: the companion's MAVLink link over PPP (NET_P1, port 21) is the one
+# signing exemption. In this SITL setup SERIAL0 is MAV1, SERIAL1 MAV2 and
+# NET_P1 MAV3 (SERIAL2 carries PPP), so MAV3 gets bit 0 (accept unsigned)
+# and bit 14 (never RC input). If the numbering differs, the pre-arm check
+# refuses the takeoff, which is the point of the check.
+PARAMS.update({"MAV_CC_PORT": 21, "MAV3_OPTIONS": 16385})
+
+# a signing key, provisioned as the station would at pairing
+SIGNING_KEY = bytes(range(101, 133))
 
 NED = copter.NED
 GUIDED = copter.GUIDED
@@ -38,6 +47,47 @@ def _mavlink_over_ppp(flight, timeout=30):
         link.close()
         check(False, f"no MAVLink heartbeat arrived over the PPP link within {timeout}s")
     return link
+
+
+def _station_answers(signed, seconds=3):
+    """Does the vehicle answer a parameter read on SERIAL1 (TCP 5762), which stands for the station's radio link?"""
+    conn = mavutil.mavlink_connection("tcp:127.0.0.1:5762", source_system=250, source_component=190)
+    try:
+        if signed:
+            conn.setup_signing(SIGNING_KEY, sign_outgoing=True)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            conn.mav.param_request_read_send(1, 1, b"MAV_SYSID", -1)
+            answer = conn.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.5)
+            if answer is not None and answer.param_id == "MAV_SYSID":
+                return True
+        return False
+    finally:
+        conn.close()
+
+
+def signing_on_with_the_companion_exempt(flight):
+    """With signing provisioned the station's link drops unsigned MAVLink, the companion's PPP link stays exempt,
+    and the pre-arm check accepts the declared exemption (F-5). Runs before the takeoff, which arms with the key."""
+    since = time.monotonic()
+    timestamp = int((time.time() - 1420070400) * 100000)  # 10 us units since 2015-01-01
+    flight.gcs.mav.mav.setup_signing_send(flight.gcs.mav.target_system, 1, SIGNING_KEY, timestamp)
+    time.sleep(1)
+    check(not _station_answers(signed=False), "unsigned MAVLink was answered on the station's link (SERIAL1)")
+    check(_station_answers(signed=True), "signed MAVLink was not answered on the station's link (SERIAL1)")
+    link = _mavlink_over_ppp(flight)
+    try:
+        answer = None
+        deadline = time.monotonic() + 10
+        while answer is None and time.monotonic() < deadline:
+            link.mav.param_request_read_send(link.target_system, link.target_component, b"MAV_CC_PORT", -1)
+            answer = link.recv_match(type="PARAM_VALUE", blocking=True, timeout=1)
+        check(answer is not None, "unsigned MAVLink over the companion's PPP link was not answered")
+        check(int(answer.param_value) == 21, f"MAV_CC_PORT is {answer.param_value}")
+    finally:
+        link.close()
+    check(not flight.gcs.saw_text("not exempt port", since), "the pre-arm check refused the declared exemption")
+    return "station link signed, companion PPP link exempt"
 
 
 def mavlink_shares_the_link(flight):
@@ -189,7 +239,7 @@ def pppd_restarts_in_flight(flight):
 
 
 # the whole Copter flight over the PPP link, with the link scenarios before the landing
-SCENARIOS = copter.SCENARIOS[:-1] + [
+SCENARIOS = [signing_on_with_the_companion_exempt] + copter.SCENARIOS[:-1] + [
     mavlink_shares_the_link,
     cable_unplugged_in_flight_and_plugged_back,
     pppd_restarts_in_flight,

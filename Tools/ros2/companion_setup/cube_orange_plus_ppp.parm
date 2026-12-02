@@ -40,6 +40,21 @@ NET_P1_IP3 15
 # on each airframe (the ground station lists MAVn_OPTIONS per link) and
 # keep any bits it already has, for example:
 #   MAV4_OPTIONS 16384
+#
+# MAVLink signing: the station provisions the key at pairing, and from then
+# on every MAVLink channel except channel 0 drops unsigned messages. The
+# companion does not sign, so its channel is exempt: also set bit 0 (1) in
+# the same MAVn_OPTIONS (16385 with bit 14), and name its port, so a channel
+# renumbering is caught before arming. NET_P1 is port 21 (NET_Pn = 20 + n,
+# SERIALn = n).
+MAV_CC_PORT 21
+#   MAV4_OPTIONS 16385
+# A MAVLink 1 ADS-B receiver (on SERIAL5 on the current carrier) cannot sign
+# either. Only on an airframe that has one, set bit 0 in its MAVn_OPTIONS and
+# declare its port; otherwise leave MAV_ADSB_PORT at -1. Any other channel
+# with bit 0 set fails the pre-arm check while signing is provisioned.
+#   MAV_ADSB_PORT 5
+#   MAV3_OPTIONS 1
 
 # Companion control.  See libraries/AP_DDS/COMPANION_CONTROL.md.
 # Keep DDS_OPTIONS at 0 unless the companion has to change parameters (2).

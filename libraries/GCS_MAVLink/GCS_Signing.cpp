@@ -104,6 +104,67 @@ void GCS_MAVLINK::handle_setup_signing(const mavlink_message_t &msg) const
 
 
 /*
+  Vortex: is a signing key stored? Mirrors load_signing_key: a key and
+  timestamp that are all zero mean signing is off.
+ */
+bool GCS_MAVLINK::signing_key_provisioned()
+{
+    struct SigningKey key;
+    if (!signing_key_load(key)) {
+        return false;
+    }
+    if (key.timestamp != 0) {
+        return true;
+    }
+    for (uint8_t i=0; i<sizeof(key.secret_key); i++) {
+        if (key.secret_key[i] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+  Vortex (F-5): with signing provisioned, only the declared ports may
+  carry a MAVLink channel that accepts unsigned messages: the companion
+  computer's (MAV_CC_PORT) and a MAVLink 1 ADS-B receiver's
+  (MAV_ADSB_PORT). A channel is exempt if MAVn_OPTIONS bit 0 is set now
+  (it takes effect at the next boot) or if no key is loaded for it now
+  (bit 0 was set at boot). The port, not the channel number, is compared:
+  enabling MAVLink on another serial or network port renumbers the
+  channels, which would move an exemption onto the wrong link.
+ */
+bool GCS::signing_exemption_prearm_check(char *failure_msg, uint8_t failure_msg_len) const
+{
+    if (!GCS_MAVLINK::signing_key_provisioned()) {
+        // no signing, so nothing is exempt from it
+        return true;
+    }
+    // channel 0 (USB on a flight controller) always accepts unsigned messages
+    for (uint8_t i=1; i<_num_gcs; i++) {
+        const GCS_MAVLINK *c = _chan[i];
+        if (c == nullptr) {
+            continue;
+        }
+        const bool exempt = c->option_enabled(GCS_MAVLINK::Option::MAVLINK2_SIGNING_DISABLED) || !c->signing_enabled();
+        if (!exempt) {
+            continue;
+        }
+        const int16_t port = (c->uartstate != nullptr) ? int16_t(c->uartstate->idx) : -1;
+        if (port >= 0 && (port == mav_cc_port.get() || port == mav_adsb_port.get())) {
+            continue;
+        }
+        if (port >= 20) {
+            hal.util->snprintf(failure_msg, failure_msg_len, "MAV%u unsigned, NET_P%d not exempt port", unsigned(i+1), int(port - 20));
+        } else {
+            hal.util->snprintf(failure_msg, failure_msg_len, "MAV%u unsigned, SERIAL%d not exempt port", unsigned(i+1), int(port));
+        }
+        return false;
+    }
+    return true;
+}
+
+/*
   callback to accept unsigned (or incorrectly signed) packets
  */
 extern "C" {

@@ -266,6 +266,8 @@ protected:
     bool opendroneid_checks(bool display_failure);
     
     bool serial_protocol_checks(bool display_failure);
+    // Vortex (F-5): no MAVLink channel accepts unsigned messages on an undeclared port
+    bool signing_exemption_checks(bool display_failure);
     
     bool estop_checks(bool display_failure);
 

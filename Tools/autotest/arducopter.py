@@ -16948,6 +16948,7 @@ return update, 1000
             self.VortexSimJSONRpmAndMag,
             self.VortexSimImuSaturation,
             self.VortexSimGpsFixType,
+            self.VortexSigningExemption,
             self.VortexCloudArmAuthRestartInFlight,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,
