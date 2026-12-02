@@ -59,6 +59,9 @@ public:
 
     virtual MAV_MISSION_TYPE mission_type() const = 0;
 
+    // Vortex (F-7): refuse a fence change from a restricted message
+    bool restricted_fence_change(const GCS_MAVLINK &_link, const mavlink_message_t &msg) const;
+
     bool receiving; // currently sending requests and expecting items
 
     // a method for GCS_MAVLINK to send warnings about received

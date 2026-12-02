@@ -240,9 +240,6 @@ private:
     bool control_status_published;
     //! @brief Serialize the control status and publish to the IO stream(s)
     void write_control_status_topic();
-
-    // return true if the companion is never allowed to change this parameter
-    static bool parameter_is_protected(const char *name);
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_DDS_STATIC_TF_PUB_ENABLED

@@ -1371,7 +1371,7 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             // Some parameters decide what the companion is allowed to do
             // and how the pilot takes the vehicle back, so the companion
             // may not change them itself.
-            if (parameter_is_protected(param_key)) {
+            if (GCS_MAVLINK::parameter_protected_from_companion(param_key)) {
                 set_parameter_response.results[i].successful = false;
                 strncpy(set_parameter_response.results[i].reason, "Parameter is protected", sizeof(set_parameter_response.results[i].reason));
                 continue;
@@ -2145,41 +2145,6 @@ void AP_DDS_Client::write_control_status_topic()
             control_status_published = false;
         }
     }
-}
-
-/*
-  return true if the companion is never allowed to change this parameter.
-  Protected are the parameters that limit the companion (DDS_), the pilot's
-  controls (RC, flight mode switch), the failsafes, the fence, arming and
-  the links the pilot and the ground station depend on.  Parameter names
-  are not case sensitive, so neither is this.
- */
-bool AP_DDS_Client::parameter_is_protected(const char *name)
-{
-    static const char *const prefixes[] {
-        "DDS_", "RC", "FLTMODE", "MODE_CH", "FS_", "FENCE_", "ARMING_", "BRD_", "SERIAL", "NET_", "MAV",
-        // battery failsafe thresholds, motor outputs, the scripts (and their
-        // checksum pins), the cloud arming lock, the attitude and position
-        // estimate, and the auto-disarm delay
-        "BATT", "SERVO", "SCR_", "VDCA_", "AHRS_", "EK2_", "EK3_", "DISARM_",
-    };
-    for (const char *prefix : prefixes) {
-        if (strncasecmp(name, prefix, strlen(prefix)) == 0) {
-            return true;
-        }
-    }
-    // failsafe settings of other subsystems, such as BATT_FS_LOW_ACT and THR_FAILSAFE
-    static const char *const fragments[] { "_FS_", "FAILSAFE" };
-    char upper[AP_MAX_NAME_SIZE + 1] {};
-    for (uint8_t i = 0; i < AP_MAX_NAME_SIZE && name[i] != 0; i++) {
-        upper[i] = toupper(name[i]);
-    }
-    for (const char *fragment : fragments) {
-        if (strstr(upper, fragment) != nullptr) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /*

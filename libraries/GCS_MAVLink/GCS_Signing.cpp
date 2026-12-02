@@ -78,6 +78,13 @@ void GCS_MAVLINK::handle_setup_signing(const mavlink_message_t &msg) const
         return;
     }
 
+    // Vortex (F-7): only over USB or a link that checks signatures
+    if (!signing_setup_allowed(msg)) {
+        // told on every link, so the operator sees the attempt
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Signing setup refused on MAV%u", unsigned(chan) + 1);
+        return;
+    }
+
     // decode
     mavlink_setup_signing_t packet;
     mavlink_msg_setup_signing_decode(&msg, &packet);

@@ -4486,7 +4486,7 @@ void GCS_MAVLINK::handle_message(const mavlink_message_t &msg)
 
 #if AP_MAVLINK_FTP_ENABLED
     case MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL:
-        GCS_FTP::handle_file_transfer_protocol(msg, chan);
+        GCS_FTP::handle_file_transfer_protocol(msg, chan, companion_restricted(msg));
         break;
 #endif
 
@@ -5489,7 +5489,15 @@ void GCS_MAVLINK::handle_command_long(const mavlink_message_t &msg)
 
     hal.util->persistent_data.last_mavlink_cmd = packet.command;
 
-    const MAV_RESULT result = try_command_long_as_command_int(packet, msg);
+    MAV_RESULT result;
+    mavlink_command_int_t packet_as_int;
+    convert_COMMAND_LONG_to_COMMAND_INT(packet, packet_as_int);
+    if (companion_restricted(msg) && command_refused_from_companion(packet_as_int)) {
+        // Vortex (F-7)
+        result = MAV_RESULT_DENIED;
+    } else {
+        result = try_command_long_as_command_int(packet, msg);
+    }
 
     // send ACK or NAK
     mavlink_msg_command_ack_send(chan, packet.command, result,
@@ -5981,7 +5989,9 @@ void GCS_MAVLINK::handle_command_int(const mavlink_message_t &msg)
 
     hal.util->persistent_data.last_mavlink_cmd = packet.command;
 
-    const MAV_RESULT result = handle_command_int_packet(packet, msg);
+    const MAV_RESULT result = (companion_restricted(msg) && command_refused_from_companion(packet)) ?
+        MAV_RESULT_DENIED :  // Vortex (F-7)
+        handle_command_int_packet(packet, msg);
 
     // send ACK or NAK
     mavlink_msg_command_ack_send(chan, packet.command, result,

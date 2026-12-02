@@ -58,7 +58,7 @@ bool GCS_FTP::init(void)
 /*
   handle a FILE_TRANSFER_PROTOCOL message
  */
-void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan)
+void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool read_only)
 {
 #if !defined(HAL_BUILD_AP_PERIPH)
     // check if ftp is disabled for memory savings
@@ -90,6 +90,7 @@ void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlin
         request.offset = le32toh_ptr(&packet.payload[8]);
         request.sysid = msg.sysid;
         request.compid = msg.compid;
+        request.read_only = read_only;
         memcpy(request.data, &packet.payload[12], sizeof(packet.payload) - 12);
 
         // if the push fails we drop the message
@@ -318,6 +319,25 @@ bool GCS_FTP::Session::handle_request(Transaction &request, Transaction &reply)
     }
 
     const uint32_t now = AP_HAL::millis();
+
+    // Vortex (F-7): a restricted message may read, never write: no
+    // scripts, no parameter files (@PARAM), nothing else
+    if (request.read_only) {
+        switch (request.opcode) {
+        case FTP_OP::CreateFile:
+        case FTP_OP::OpenFileWO:
+        case FTP_OP::WriteFile:
+        case FTP_OP::RemoveFile:
+        case FTP_OP::CreateDirectory:
+        case FTP_OP::RemoveDirectory:
+        case FTP_OP::TruncateFile:
+        case FTP_OP::Rename:
+            GCS_FTP::error(reply, FTP_ERROR::FileProtected);
+            return false;
+        default:
+            break;
+        }
+    }
 
     // dispatch the command as needed
     switch (request.opcode) {

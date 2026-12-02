@@ -500,6 +500,18 @@ public:
 
     MAV_RESULT set_message_interval(uint32_t msg_id, int32_t interval_us);
 
+    // Vortex (F-7): true if msg may not cross the companion boundary: it
+    // comes from the companion (see is_companion_rc_input), or arrives on
+    // a link other than channel 0 that accepts unsigned messages. See
+    // GCS_Companion.cpp.
+    bool companion_restricted(const mavlink_message_t &msg) const;
+    // Vortex (F-7): parameters the companion may never change, over DDS or
+    // MAVLink. Names are not case sensitive.
+    static bool parameter_protected_from_companion(const char *name);
+    // Vortex (F-7): commands, and mission items, refused from a restricted
+    // message
+    static bool command_refused_from_companion(const mavlink_command_int_t &packet);
+
 protected:
 
     bool mavlink_coordinate_frame_to_location_alt_frame(MAV_FRAME coordinate_frame,
@@ -610,6 +622,8 @@ protected:
     void handle_rc_channels_override(const mavlink_message_t &msg);
     // Vortex: true if msg comes from the companion computer, which must never become RC input
     bool is_companion_rc_input(const mavlink_message_t &msg) const;
+    // Vortex (F-7): true if this message may set up or change the signing key
+    bool signing_setup_allowed(const mavlink_message_t &msg) const;
     void handle_system_time_message(const mavlink_message_t &msg);
     void handle_common_rally_message(const mavlink_message_t &msg);
     void handle_rally_fetch_point(const mavlink_message_t &msg);
