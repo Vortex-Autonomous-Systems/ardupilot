@@ -15187,8 +15187,25 @@ switch value'''
     VORTEX_SIGNING_KEY = bytes(range(1, 33))
 
     def vortex_signing_timestamp(self):
-        """MAVLink signing timestamp: 10 us units since 2015-01-01"""
-        return int((time.time() - 1420070400) * 100000)
+        """MAVLink signing timestamp (10 us units since 2015-01-01) from the
+        vehicle's clock. SITL's GPS time runs at the speedup, minutes ahead
+        of the wall clock, and the vehicle drops a new signed stream more
+        than a minute older than its own timestamp, so a wall-clock
+        timestamp would make every new signed link silent once GPS locks"""
+        unix_s = time.time()
+        m = self.poll_message("SYSTEM_TIME", quiet=True)
+        if m.time_unix_usec > 0:
+            unix_s = max(unix_s, m.time_unix_usec * 1e-6)
+        return int((unix_s - 1420070400) * 100000)
+
+    def vortex_sign(self, conn, key=None):
+        """sign conn's outgoing messages with key (by default
+        VORTEX_SIGNING_KEY), timestamped from the vehicle's clock"""
+        conn.setup_signing(
+            key if key is not None else self.VORTEX_SIGNING_KEY,
+            sign_outgoing=True,
+            initial_timestamp=self.vortex_signing_timestamp(),
+        )
 
     def vortex_set_signing_key(self, key):
         """install (or, with 32 zero bytes, remove) the vehicle's signing key
@@ -15231,7 +15248,7 @@ switch value'''
             dialect="all",
         )
         if signed:
-            conn.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
+            self.vortex_sign(conn)
         return conn
 
     def vortex_mean_message_field(self, message, field, count=10):
@@ -15413,7 +15430,7 @@ switch value'''
         )
         try:
             if signed:
-                conn.setup_signing(key if key is not None else self.VORTEX_SIGNING_KEY, sign_outgoing=True)
+                self.vortex_sign(conn, key)
             tstart = time.time()
             while time.time() - tstart < seconds:
                 conn.mav.param_request_read_send(self.sysid_thismav(), 1, b"MAV_SYSID", -1)
@@ -15696,7 +15713,7 @@ switch value'''
                 source_component=190,
                 dialect="all",
             )
-            station.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
+            self.vortex_sign(station)
             station.mav.setup_signing_send(target, 1, new_key, self.vortex_signing_timestamp())
             self.delay_sim_time(2)
             if self.vortex_link_answers(5762, signed=True):
@@ -15734,7 +15751,7 @@ switch value'''
                 source_component=190,
                 dialect="all",
             )
-            gcs.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
+            self.vortex_sign(gcs)
 
             def read_param(name, tries=10):
                 for _ in range(tries):
