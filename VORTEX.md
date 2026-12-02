@@ -80,6 +80,13 @@ Release signing is deferred and will be added to this process later.
   always accepts unsigned messages, as upstream: physical USB access means
   unsigned control, and on a board whose SERIAL0 is not USB, channel 0 is an
   unchecked unsigned link.
+- The companion boundary over MAVLink: a restricted message (the companion's
+  component ids or link, or any link other than USB accepting unsigned
+  messages) can fly the vehicle but cannot change the signing key, protected
+  parameters, files or the fence, nor force arming, reset parameters, stop
+  the scripts or use the developer reboot sequences
+  (`libraries/AP_DDS/COMPANION_CONTROL.md`, `GCS_Companion.cpp`). DDS uses
+  the same protected-parameter list.
 - DDS IMU, time and clock topics at 10 Hz, not upstream's 200/100/100 Hz
   (owner decision D-50). This deliberately departs from upstream and applies
   to every airframe and to SITL. At upstream's rates DDS alone used 59 of the

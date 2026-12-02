@@ -272,6 +272,32 @@ the serial port, `pppd` as a service that brings the link back by itself, and
 the DDS agent as a service. `cube_orange_plus_ppp.parm` there has the
 autopilot's side.
 
+### The companion's MAVLink link
+
+The companion's MAVLink link stays unsigned once the station's links are
+signed: declare its port in `MAV_CC_PORT` and set bits 0 and 14 of its
+`MAVn_OPTIONS` (16385; `NET_P1` is port 21). Like DDS, that link can fly the
+vehicle but cannot cross the companion boundary. A message is restricted when
+it comes from an onboard-computer component id (191 to 194) on any link, from
+a link marked as the companion's (bit 14), or from a link other than USB that
+accepts unsigned messages (bit 0, so a MAVLink 1 ADS-B receiver too). A
+restricted message cannot:
+
+- set up or change the signing key
+- change a parameter protected from the companion (the same list DDS uses)
+- write, create, rename or remove files over MAVLink FTP, so neither scripts
+  nor `@PARAM` files; reading is allowed
+- upload or clear the fence, or put a refused command into a mission
+- reset parameters, force arming or disarming, disable the fence (directly
+  or by the fence auxiliary function), terminate the flight, set the safety
+  switch, stop or restart the scripts (which run the cloud arming lock),
+  flash the bootloader, or reboot while armed, into the bootloader or with
+  the developer failure-creation sequences
+
+Refusals are announced to every link. USB (channel 0) stays the recovery path
+for every other component id, and the station's signed link may rotate the
+key.
+
 In simulation the PPP link carries the whole Copter flight with MAVLink
 alongside, and recovers by itself from the connector being pulled in flight
 and from `pppd` being restarted. It has not yet been run on a Cube Orange+
