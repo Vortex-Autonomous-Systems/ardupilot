@@ -61,8 +61,12 @@
 #endif
 
 // allow removal of developer-centric mavlink commands
+// Vortex (owner ruling, F-7): flight controllers never carry them. They let
+// any ground station lock up the main loop, panic, wipe the parameter
+// storage or create long loops, even in flight. SITL keeps them for fault
+// testing.
 #ifndef AP_MAVLINK_FAILURE_CREATION_ENABLED
-#define AP_MAVLINK_FAILURE_CREATION_ENABLED 1
+#define AP_MAVLINK_FAILURE_CREATION_ENABLED (CONFIG_HAL_BOARD != HAL_BOARD_CHIBIOS)
 #endif
 
 // CODE_REMOVAL

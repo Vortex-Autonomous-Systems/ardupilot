@@ -432,6 +432,19 @@ for t in $CI_BUILD_TARGET; do
         $waf copter
         mkdir -p /tmp/vortex_cube
         cp build/CubeOrangePlus/bin/arducopter.apj build/CubeOrangePlus/bin/arducopter.abin build/CubeOrangePlus/bin/arducopter.bin /tmp/vortex_cube/
+        # the developer failure-creation commands are compiled out of flight
+        # controllers (owner ruling, F-7): none of their messages may be in
+        # the image, while a message the image must carry is
+        image=build/CubeOrangePlus/bin/arducopter.bin
+        grep -a -q -F "Signing setup refused on MAV" "$image" || { echo "check broken: expected string not in $image"; exit 1; }
+        for s in "entering lockup" "dereferencing a bad thing" "calling AP_HAL::panic" "wiping parameter storage header" \
+                 "Creating long loop" "Creating internal error" "Creating mutex deadlock" "YOU~RE WELCOME"; do
+            if grep -a -q -F "$s" "$image"; then
+                echo "failure creation is compiled into $image: found \"$s\""
+                exit 1
+            fi
+        done
+        echo "no failure-creation handler in $image"
         (cd /tmp/vortex_cube && sha256sum arducopter.* | tee SHA256SUMS)
         continue
     fi

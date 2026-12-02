@@ -89,6 +89,12 @@ Release signing is deferred and will be added to this process later.
   decision D-49)
   (`libraries/AP_DDS/COMPANION_CONTROL.md`, `GCS_Companion.cpp`). DDS uses
   the same protected-parameter list.
+- No developer failure creation on flight controllers (owner ruling):
+  `AP_MAVLINK_FAILURE_CREATION_ENABLED` is 0 on ChibiOS boards, so no ground
+  station can lock up, panic or wipe the parameters of a flown autopilot
+  through the reboot command's magic sequences. SITL keeps them for fault
+  tests. The `test dds` CI `cube` build checks the image carries none of
+  their code.
 - DDS IMU, time and clock topics at 10 Hz, not upstream's 200/100/100 Hz
   (owner decision D-50). This deliberately departs from upstream and applies
   to every airframe and to SITL. At upstream's rates DDS alone used 59 of the

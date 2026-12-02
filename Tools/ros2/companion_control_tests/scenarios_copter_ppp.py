@@ -209,9 +209,14 @@ def companion_mavlink_link_is_restricted(flight):
 
         result = _command_over(link, mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE, 0)
         check(result == mavutil.mavlink.MAV_RESULT_DENIED, f"fence disable from the companion: result {result}")
+
+        # a developer failure-creation sequence (97: a 250 ms loop). SITL
+        # still has the handler; flight controllers have it compiled out
+        result = _command_over(link, mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, 71, 97)
+        check(result == mavutil.mavlink.MAV_RESULT_DENIED, f"failure creation from the companion: result {result}")
     finally:
         link.close()
-    return "signing key, ARMING_CHECK and fence disable refused; GUID_TIMEOUT set"
+    return "signing key, ARMING_CHECK, fence disable and failure creation refused; GUID_TIMEOUT set"
 
 
 def companion_mirrors_its_envelope_into_the_fence(flight):
