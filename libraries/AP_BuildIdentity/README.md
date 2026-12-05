@@ -2,7 +2,7 @@
 
 Reports which source a firmware was built from and a SHA-256 of the image
 that is actually running, so that a ground station and the cloud can match
-the vehicle against a release-signed build manifest (vortex-contracts
+the vehicle against a build manifest (vortex-contracts
 `cloud-gcs-firmware-manifest`, document `vortex.build-identity/1`).
 
 `AUTOPILOT_VERSION.flight_custom_version` is not enough for that: it holds
@@ -91,6 +91,11 @@ too, if a log is open): `Build <12 hex>[ dirty] img <12 hex>`. For
 people reading the messages only; never match on it.
 
 ## Release pipeline
+
+Release signing is planned, not yet in place (see `VORTEX.md`). Until then,
+Vortex staff admit builds by hand in the staff console. The signing steps
+will be:
+
 
 - Build from a clean checkout: a dirty build must never be signed, and the
   cloud never admits one.

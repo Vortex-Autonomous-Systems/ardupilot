@@ -241,7 +241,8 @@ public:
 
     // give up or take away authority.  If the vehicle was following anything
     // the companion commanded it is told to hold position, and any RC
-    // overrides the companion set are removed.
+    // overrides the companion set are removed (only possible with upstream's
+    // /ap/joy, which the Vortex build does not compile).
     // The caller must hold the scheduler semaphore if it is not the main thread.
     void release_authority(AuthorityReason reason);
 
@@ -268,7 +269,8 @@ public:
     void note_rejected(Result why);
 
     // record that the companion has set RC overrides, so that they are
-    // removed when it loses authority
+    // removed when it loses authority. Only /ap/joy calls it, and the
+    // Vortex build does not compile it (AP_DDS_JOY_SUB_ENABLED 0)
     void note_rc_override();
 
     // called by the ground station link when the ground station sends a

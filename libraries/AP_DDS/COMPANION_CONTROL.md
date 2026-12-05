@@ -79,14 +79,12 @@ armed in guided mode at that moment, `DDS_LOSS_ACT` is carried out:
 | `DDS_LOSS_ACT` | Action |
 |---|---|
 | 0 (default) | Hold position and wait for the pilot |
-| 1 | Return to launch. Falls back to Land, then Hold |
+| 1 | Return to launch (SmartRTL first on Copter and Rover). Falls back to Land, then Hold |
 | 2 | Land. Falls back to Hold |
 
 If the vehicle is not in guided mode, for example because the companion
 started an AUTO mission, the heartbeat loss removes authority and the mission
-carries on. If the companion was flying a pilot mode with RC overrides, the
-overrides are removed and the vehicle answers to the pilot's sticks, or to the
-RC failsafe if there is no pilot.
+carries on.
 
 The watchdog runs in the autopilot's main loop, not in the DDS thread, so it
 keeps working if the DDS link or the DDS thread stops. It also follows changes
@@ -128,8 +126,9 @@ outside an enabled fence is refused.
 
 ### QuadPlane
 
-Plane's guided mode takes position targets only, so a QuadPlane is flown with
-take-off, position targets, hold, return and land.
+Plane's guided mode takes position targets, and an airspeed command
+(`/ap/cmd_vel` in `base_link` with only `linear.x` set), so a QuadPlane is
+flown with take-off, position targets, hold, return and land.
 
 - **Position target.** With `Q_GUIDED_MODE` 0 (the default) the aircraft flies
   to the target as a fixed wing, transitioning to forward flight if it was
@@ -163,6 +162,8 @@ ends in a hold exactly as silence does.
 | `/ap/mode_switch` | `ardupilot_msgs/srv/ModeSwitch` | Needs authority |
 | `/ap/experimental/takeoff` | `ardupilot_msgs/srv/Takeoff` | Needs authority |
 | `/ap/set_parameters` | `rcl_interfaces/srv/SetParameters` | Off unless `DDS_OPTIONS` bit 1 is set; then needs authority. Protected parameters are always refused |
+| `/ap/get_parameters` | `rcl_interfaces/srv/GetParameters` | Upstream: read parameters |
+| `/ap/prearm_check` | `std_srvs/srv/Trigger` | Upstream: whether the pre-arm checks pass |
 
 Result codes are listed in `ControlStatus.msg`: accepted, no authority, not
 ready (not armed or not in guided mode), invalid, unsupported, denied.

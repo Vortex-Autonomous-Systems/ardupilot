@@ -1590,8 +1590,9 @@ void AP_Arming::reset_all_aux_auths()
 
   "The pilot" means the physical receiver, so all of these must hold:
   - the arm runs in the main thread (never a script's thread);
-  - no RC override is active: RC_CHANNELS_OVERRIDE, MANUAL_CONTROL and the
-    DDS joystick all drive the same channels as the sticks and switches;
+  - no RC override is active: RC_CHANNELS_OVERRIDE and MANUAL_CONTROL drive
+    the same channels as the sticks and switches (upstream's DDS joystick,
+    /ap/joy, is not built);
   - a switch arm was triggered by a physical RC switch, not by
     MAV_CMD_DO_AUX_FUNCTION, rc:run_aux_function() or a button, which use
     the same Method::AUXSWITCH.
