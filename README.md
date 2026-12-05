@@ -1,0 +1,254 @@
+# Vortex fleet firmware
+
+The flight controller firmware for Vortex Autonomous Systems drones
+(SENTINEL, Ranger and the models that follow). It is
+[ArduPilot](https://ardupilot.org) `Copter-4.7.3` plus the Vortex changes:
+
+- a companion computer can fly the drone over DDS (ROS 2) without ever
+  becoming RC input;
+- the ground station's MAVLink is signed;
+- a cloud-commanded flight can only arm once the Vortex ground station
+  authorises it;
+- the firmware reports exactly which build is running.
+
+The branch to build is **`vortex/fleet-4.7`**. It is the same on GitHub and
+GitLab. Most models fly the same fleet build. Each model's own setup
+(parameters, RC switches, scripts) goes on the drone, not into the firmware.
+
+This repository is not a general ArduPilot distribution. For ArduPilot
+itself, see [README.ArduPilot.md](README.ArduPilot.md) and
+[ardupilot.org](https://ardupilot.org).
+
+| | |
+|---|---|
+| Base | ArduPilot `Copter-4.7.3` (tag `Copter-4.7.3`, the same commit as Plane and Rover 4.7.3) |
+| Reference hardware | Cube Orange+, Copter, with DDS and PPP |
+| Companion computers | Raspberry Pi 5 (Ubuntu 24.04, ROS 2 Jazzy) or NVIDIA Jetson Orin (JetPack 6, ROS 2 Humble) |
+| Branch and release rules | [VORTEX.md](VORTEX.md) |
+
+## Contents
+
+- [Who controls the drone](#who-controls-the-drone)
+- [What the Vortex changes add](#what-the-vortex-changes-add)
+- [Getting the firmware](#getting-the-firmware)
+- [Setting up a drone](#setting-up-a-drone)
+- [Vortex parameters](#vortex-parameters)
+- [Tests](#tests)
+- [Documentation](#documentation)
+- [Branches, tags and releases](#branches-tags-and-releases)
+- [Licence](#licence)
+
+## Who controls the drone
+
+Three sources can command the drone. A higher one always takes the vehicle
+from a lower one:
+
+1. **The pilot's RC transmitter.** The physical sticks and switches always
+   win. They also bypass the cloud arming lock.
+2. **The ground station**, over signed MAVLink.
+3. **The companion computer**, over DDS or its own MAVLink link. It flies
+   only through position, velocity and attitude setpoints and guided
+   commands, and only while it holds control authority. It is never RC
+   input:
+   - `/ap/joy` is not built;
+   - RC overrides and manual control are refused from its component ids and
+     its link;
+   - it cannot change the signing key, protected parameters or files.
+
+A watchdog holds the drone when the companion's setpoints stop. It then runs
+`DDS_LOSS_ACT` when the companion's heartbeat stops. The pilot can lock the
+companion out with an RC switch (`DDS_RC_CUT_CH`).
+
+The full rules are in
+[libraries/AP_DDS/COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md).
+
+## What the Vortex changes add
+
+| Feature | What it does | Details |
+|---|---|---|
+| Companion control over DDS | Control authority handshake, heartbeat watchdog, trajectory, attitude and velocity setpoints, vehicle commands and a control status topic, for Copter, Plane, QuadPlane and Rover | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md) |
+| The companion's MAVLink is restricted | Messages from component ids 191 to 194, from a link marked as the companion's (`MAVn_OPTIONS` bit 14), or from a link other than USB that accepts unsigned messages can fly the vehicle. They cannot cross the companion boundary. On the ground they may tighten the fence, to mirror the companion's envelope (decision D-49) | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md#the-companions-mavlink-link) |
+| Signing exemptions only on declared ports | With a signing key set, a port that accepts unsigned MAVLink must be the companion's (`MAV_CC_PORT`) or a MAVLink 1 ADS-B receiver's (`MAV_ADSB_PORT`). Otherwise arming is refused | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
+| Signed MAVLink over off-the-shelf radios | SiYi and Skydroid links carry signed MAVLink as a transparent transport. A bench checklist checks each radio model | [radio_signing_bench.md](Tools/ros2/companion_setup/radio_signing_bench.md) |
+| Cloud arming lock | `vortex_cloud_arm_auth.lua` is embedded in the Cube Orange+ image. While `VDCA_ENABLE` is 1, arming needs `MAV_CMD_ARM_AUTHORIZATION_REQUEST` from the ground station on a signed link. The pilot's sticks and switches always arm | [vortex_cloud_arm_auth.md](libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md) |
+| Build identity | The full commit, a dirty flag and a SHA-256 of the running image, in `@SYS/build.json` (MAVLink FTP) and the `VBLD` log message, so the staff console can match a drone to an admitted build | [AP_BuildIdentity/README.md](libraries/AP_BuildIdentity/README.md) |
+| DDS topic rates for a serial link | IMU, time and clock at 10 Hz, not upstream's 200/100/100 Hz, so DDS and MAVLink fit one 921600 baud PPP link (decision D-50). The periods can be set per airframe | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md#parameters) |
+| No developer failure creation on flight controllers | The reboot command's lock-up, panic and parameter-wipe sequences are compiled out of every ChibiOS board (`AP_MAVLINK_FAILURE_CREATION_ENABLED` 0). SITL keeps them for fault tests | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
+| Vortex boot tune | The buzzer plays the Vortex tune at boot (`NTF_BOOT_TUNE`) | [Vortex parameters](#vortex-parameters) |
+| Simulation additions | SITL JSON RPM and compass inputs, IMU saturation and GPS fix type, for vortex-sim. CI proves they leave the flight controller image byte for byte unchanged | [SITL JSON readme](libraries/SITL/examples/JSON/readme.md), [vortex_check_sim_only.sh](Tools/scripts/vortex_check_sim_only.sh) |
+
+For every commit, run `git log --first-parent Copter-4.7.3..vortex/fleet-4.7`.
+
+## Getting the firmware
+
+### Release images from CI
+
+Every push that touches the firmware runs the `test dds` workflow. Its
+`cube` job builds Copter with DDS for the Cube Orange+ (the flown
+configuration). The job:
+
+- fails if the image does not fit the flash;
+- fails if the image carries any of the failure-creation code;
+- records the SHA-256 of the `.apj`, `.abin` and `.bin`.
+
+It keeps the images as the `vortex-cube-orange-plus-copter-dds` artifact, with a
+`SHA256SUMS` file, for 30 days. Use these images for drones. The build
+identity a drone reports must match the `.bin`'s SHA-256.
+
+```bash
+gh run download <run id> -R Vortex-Autonomous-Systems/ardupilot -n vortex-cube-orange-plus-copter-dds
+sha256sum -c SHA256SUMS
+```
+
+### Building it yourself
+
+The build is the standard ArduPilot one
+([build instructions](BUILD.md)), with DDS turned on:
+
+```bash
+git clone --recursive -b vortex/fleet-4.7 https://github.com/Vortex-Autonomous-Systems/ardupilot.git
+cd ardupilot
+Tools/environment_install/install-prereqs-ubuntu.sh -y   # once
+
+# Cube Orange+, as flown
+./waf configure --board CubeOrangePlus --enable-DDS
+./waf copter            # build/CubeOrangePlus/bin/arducopter.apj
+
+# SITL, for the tests
+./waf configure --board sitl --enable-DDS
+./waf copter plane rover
+```
+
+Building DDS needs `microxrceddsgen` on the `PATH`, as described in
+[libraries/AP_DDS/README.md](libraries/AP_DDS/README.md). Flash the `.apj`
+with a ground station or `Tools/scripts/uploader.py`.
+
+## Setting up a drone
+
+The firmware does not decide whether a drone is trusted. Vortex staff do,
+in the staff console. To set up a drone:
+
+1. **Flash** the fleet image (or the model's build, see
+   [VORTEX.md](VORTEX.md)).
+2. **Connect the companion.** Load
+   [cube_orange_plus_ppp.parm](Tools/ros2/companion_setup/cube_orange_plus_ppp.parm)
+   on the autopilot. Run
+   [setup_companion.sh](Tools/ros2/companion_setup/setup_companion.sh) on
+   the Raspberry Pi 5 or Jetson, then check with
+   [check_companion_link.sh](Tools/ros2/companion_setup/check_companion_link.sh).
+   One serial cable carries PPP, with DDS and MAVLink on it. See
+   [companion_setup/README.md](Tools/ros2/companion_setup/README.md).
+3. **Make the link safe:**
+   - set `DDS_RC_CUT_CH` to the pilot's cut-off switch;
+   - keep `DDS_OPTIONS` at 0;
+   - choose `DDS_LOSS_ACT`.
+4. **Sign MAVLink.** Have the ground station provision the signing key, for
+   example over USB. Declare the companion's port in `MAV_CC_PORT` and give its link
+   `MAVn_OPTIONS` bits 0 and 14 (16385). If a MAVLink 1 ADS-B receiver is
+   fitted, declare it in `MAV_ADSB_PORT` with bit 0. Arming is refused while
+   any other port except USB accepts unsigned messages. For telemetry radios, follow the
+   [radio signing bench checklist](Tools/ros2/companion_setup/radio_signing_bench.md).
+5. **Turn on the cloud arming lock** where the drone flies cloud missions:
+   set `SCR_ENABLE` to 1. The ground station sets `VDCA_ENABLE` per session.
+6. **Record the build** in the staff console:
+   - the build identity from `@SYS/build.json`;
+   - the script checksums;
+   - the keys and the drone's identity.
+
+   Then admit the firmware for that model. Release signing will be added to
+   this step later.
+
+Do the first power-up of a new setup on the bench, with the propellers off.
+
+## Vortex parameters
+
+Parameters the Vortex changes add or change. Everything else is upstream
+ArduPilot 4.7: see the
+[Copter parameter list](https://ardupilot.org/copter/docs/parameters.html).
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DDS_OPTIONS` | 0 | Bit 0: implicit authority, for older clients. Bit 1: allow the companion to change parameters. Leave 0 on a vehicle that flies |
+| `DDS_SP_TIMEOUT` | 500 ms | Hold when no setpoint arrives for this long. 0 disables |
+| `DDS_HB_TIMEOUT` | 5000 ms | Run `DDS_LOSS_ACT` when no companion heartbeat arrives for this long. 0 disables |
+| `DDS_LOSS_ACT` | 0 | 0 Hold, 1 RTL (SmartRTL first where available), 2 Land |
+| `DDS_RC_CUT_CH` | 0 | RC channel of the pilot's companion cut-off switch (high locks the companion out). 0 disables |
+| `DDS_SERVO_MASK` | 0 | Output channels the companion may drive |
+| `DDS_IMU_MS` | 100 | Period of the DDS IMU topic in ms, never shorter than 5 |
+| `DDS_TIME_MS` | 100 | Period of `/ap/time` in ms, never shorter than 10 |
+| `DDS_CLK_MS` | 100 | Period of `/ap/clock` in ms, never shorter than 10 |
+| `MAV_CC_PORT` | -1 | The companion's port, which may accept unsigned MAVLink (1 to 9: `SERIALn`; 21 to 24: `NET_Pn`) |
+| `MAV_ADSB_PORT` | -1 | A MAVLink 1 ADS-B receiver's port, which may accept unsigned MAVLink |
+| `MAVn_OPTIONS` | 0 | Upstream bitmask, plus bit 14: this link is the companion's, so it is restricted |
+| `VDCA_ENABLE` | 0 | Cloud arming lock (script). 1 refuses arming until the ground station authorises it. Cleared at every boot |
+| `VDCA_STATE` | 0 | Written by the script: 1 while the lock is in force |
+| `NTF_BOOT_TUNE` | 1 | -1 silent, 0 ArduPilot's tune, 1 the Vortex tune, 2 the first line of `APM/boot_tune.txt` |
+
+The companion can never change a `DDS_` parameter, `MAV_CC_PORT`,
+`MAV_ADSB_PORT`, `MAVn_OPTIONS` or the cloud lock's parameters. The list is
+`parameter_protected_from_companion()` in
+[GCS_Companion.cpp](libraries/GCS_MAVLink/GCS_Companion.cpp).
+
+## Tests
+
+| What | Where | Runs |
+|---|---|---|
+| Upstream ArduPilot CI plus the Vortex autotests (`Vortex*` in [arducopter.py](Tools/autotest/arducopter.py), [arduplane.py](Tools/autotest/arduplane.py) and [quadplane.py](Tools/autotest/quadplane.py)): the companion is never RC input, the restricted companion link, signing exemptions, signed MAVLink through a lossy 57600 baud radio, the cloud arming lock, the simulation additions | [.github/workflows](.github/workflows) | GitHub Actions, every push |
+| Control authority unit tests | [libraries/AP_ExternalControl/tests](libraries/AP_ExternalControl/tests) | `test unit tests and sitl building` |
+| Cube Orange+ image: fits, no failure creation, SHA-256 | `test dds`, job `cube` | every push that touches the firmware |
+| Simulation changes leave the flight image unchanged | [vortex_sim_only.yml](.github/workflows/vortex_sim_only.yml) | pushes touching SITL |
+| Documentation matches the code | [vortex_check_docs.py](Tools/scripts/vortex_check_docs.py), workflow [vortex_docs.yml](.github/workflows/vortex_docs.yml) | every push to `vortex/**` |
+| End-to-end companion flights over DDS, serial and PPP, with a separate MAVLink ground station checking what the vehicle did | [companion_control_tests](Tools/ros2/companion_control_tests/README.md) | on demand, and as the vortex-sim AWS gate ([fw_e2e_job.sh](Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh)) |
+| Signed MAVLink through a real radio | [radio_signing_bench.md](Tools/ros2/companion_setup/radio_signing_bench.md) | on the bench, per radio model |
+
+A change merges into fleet only after the full GitHub CI is green. A change
+to flight code also needs the vortex-sim AWS end-to-end run (see
+[VORTEX.md](VORTEX.md#keeping-fleet-stable)).
+
+To run one Vortex autotest locally:
+
+```bash
+Tools/autotest/autotest.py build.Copter test.Copter.VortexCompanionLinkRestricted
+```
+
+## Documentation
+
+| Document | For |
+|---|---|
+| [VORTEX.md](VORTEX.md) | Branches, tags, merge rules, how a build gets onto a drone |
+| [libraries/AP_DDS/COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md) | The companion interface: authority, watchdog, topics, services, parameters, the MAVLink boundary |
+| [Tools/ros2/companion_setup/README.md](Tools/ros2/companion_setup/README.md) | Wiring and setting up a Raspberry Pi 5 or Jetson companion |
+| [Tools/ros2/companion_setup/radio_signing_bench.md](Tools/ros2/companion_setup/radio_signing_bench.md) | Proving signed MAVLink through a telemetry radio |
+| [Tools/ros2/companion_control_tests/README.md](Tools/ros2/companion_control_tests/README.md) | Running the end-to-end companion flights |
+| [libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md](libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md) | The cloud arming lock |
+| [libraries/AP_BuildIdentity/README.md](libraries/AP_BuildIdentity/README.md) | Build identity and the release record |
+| [README.ArduPilot.md](README.ArduPilot.md) | Upstream ArduPilot's README |
+
+## Branches, tags and releases
+
+| Branch | What it is |
+|---|---|
+| `vortex/fleet-4.7` (default, protected) | The fleet firmware |
+| `ArduPilot-4.7` | Unmodified upstream stable 4.7 |
+| `master` | Unmodified upstream `master` |
+
+Tags:
+
+- `Copter-4.7.3` and `Copter-4.7.2` are the upstream bases.
+- `flown/<drone>-<sha>` marks a commit that has flown on a named aircraft.
+- `archive/<topic>` keeps the history of merged or superseded branches.
+- `vortex-fleet-<version>-r<n>` marks a fleet release, once it has passed
+  bench and flight tests.
+
+Work happens on `vortex/<topic>` branches. They merge into fleet by
+fast-forward or a merge commit, and fleet is never rebased or force-pushed.
+GitHub and GitLab are pushed together. The full rules are in
+[VORTEX.md](VORTEX.md).
+
+## Licence
+
+ArduPilot, and therefore this firmware, is free software under the GNU
+General Public License version 3 ([COPYING.txt](COPYING.txt)). The Vortex
+changes are under the same licence. ArduPilot is developed by the ArduPilot
+team and community: see [README.ArduPilot.md](README.ArduPilot.md) and
+[ardupilot.org](https://ardupilot.org).
