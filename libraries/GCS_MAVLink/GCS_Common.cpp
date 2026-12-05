@@ -4240,22 +4240,7 @@ void GCS_MAVLINK::handle_command_ack(const mavlink_message_t &msg)
 #if AP_RC_CHANNEL_ENABLED
 // allow override of RC channel values for complete GCS
 // control of switch position and RC PWM values.
-/*
-  Vortex: the companion computer controls the vehicle only through setpoints
-  and guided commands (owner decision S-64). It must never become RC input:
-  that would mask the RC-loss failsafe and stand in for the pilot's sticks.
-  A message is the companion's if it comes from an onboard-computer
-  component id (191 to 194), or arrives on a link marked as the companion's
-  (MAVn_OPTIONS bit 14), whatever system id it carries.
- */
-bool GCS_MAVLINK::is_companion_rc_input(const mavlink_message_t &msg) const
-{
-    if (option_enabled(Option::COMPANION_LINK)) {
-        return true;
-    }
-    return msg.compid >= MAV_COMP_ID_ONBOARD_COMPUTER && msg.compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;
-}
-
+// Vortex: never from the companion (is_companion_rc_input, GCS_Companion.cpp)
 void GCS_MAVLINK::handle_rc_channels_override(const mavlink_message_t &msg)
 {
     if (!gcs().sysid_is_gcs(msg.sysid)) {
@@ -4486,7 +4471,7 @@ void GCS_MAVLINK::handle_message(const mavlink_message_t &msg)
 
 #if AP_MAVLINK_FTP_ENABLED
     case MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL:
-        GCS_FTP::handle_file_transfer_protocol(msg, chan);
+        GCS_FTP::handle_file_transfer_protocol(msg, chan, companion_restricted(msg));
         break;
 #endif
 
@@ -5489,7 +5474,15 @@ void GCS_MAVLINK::handle_command_long(const mavlink_message_t &msg)
 
     hal.util->persistent_data.last_mavlink_cmd = packet.command;
 
-    const MAV_RESULT result = try_command_long_as_command_int(packet, msg);
+    MAV_RESULT result;
+    mavlink_command_int_t packet_as_int;
+    convert_COMMAND_LONG_to_COMMAND_INT(packet, packet_as_int);
+    if (companion_restricted(msg) && command_refused_from_companion(packet_as_int)) {
+        // Vortex (F-7)
+        result = MAV_RESULT_DENIED;
+    } else {
+        result = try_command_long_as_command_int(packet, msg);
+    }
 
     // send ACK or NAK
     mavlink_msg_command_ack_send(chan, packet.command, result,
@@ -5981,7 +5974,9 @@ void GCS_MAVLINK::handle_command_int(const mavlink_message_t &msg)
 
     hal.util->persistent_data.last_mavlink_cmd = packet.command;
 
-    const MAV_RESULT result = handle_command_int_packet(packet, msg);
+    const MAV_RESULT result = (companion_restricted(msg) && command_refused_from_companion(packet)) ?
+        MAV_RESULT_DENIED :  // Vortex (F-7)
+        handle_command_int_packet(packet, msg);
 
     // send ACK or NAK
     mavlink_msg_command_ack_send(chan, packet.command, result,

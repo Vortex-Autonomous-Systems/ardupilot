@@ -16,7 +16,9 @@
 
 class GCS_FTP {
 public:
-    static void handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan);
+    // read_only: refuse every request that writes, creates, renames or
+    // removes a file or directory (Vortex F-7: restricted messages)
+    static void handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool read_only);
     static uint32_t get_last_send_ms(mavlink_channel_t chan);
 
 private:
@@ -66,6 +68,7 @@ private:
         uint8_t session;
         uint8_t sysid;
         uint8_t compid;
+        bool read_only;
         uint8_t data[239];
     };
 

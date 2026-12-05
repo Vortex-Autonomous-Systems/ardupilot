@@ -11,6 +11,7 @@ import abc
 import copy
 import errno
 import glob
+import hashlib
 import io
 import math
 import os
@@ -59,7 +60,6 @@ except ImportError:
     import Queue
 
 
-# Enumeration convenience class for mavlink POSITION_TARGET_TYPEMASK
 class VortexJSONPhysics(threading.Thread):
     """A minimal JSON physics backend for SITL (--model JSON:127.0.0.1):
     the vehicle sits level and still on the ground. Optional keys under
@@ -119,6 +119,92 @@ class VortexJSONPhysics(threading.Thread):
         self.sock.close()
 
 
+class VortexRadioBridge:
+    """Vortex (F-7): a transparent telemetry radio between a ground station and
+    a SITL serial port, the way a SIYI or Skydroid air and ground unit pair
+    carries MAVLink. Bytes pass through unchanged, but in arbitrary chunks, at
+    the radio's serial baud rate in each direction, and with chunks lost at
+    the rate set in loss. inject_to_vehicle() sends bytes as the radio itself
+    would. The ground station connects to port."""
+
+    def __init__(self, sitl_port, baud=57600, seed=1):
+        self.sitl_port = sitl_port
+        self.baud = baud
+        self.loss = 0.0
+        self.random = random.Random(seed)
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(1)
+        self.port = self.server.getsockname()[1]
+        self.running = True
+        self.gcs = None
+        self.vehicle = None
+        self.vehicle_lock = threading.Lock()
+        self.threads = []
+        accept = threading.Thread(target=self._accept, daemon=True)
+        accept.start()
+        self.threads.append(accept)
+
+    def _accept(self):
+        self.server.settimeout(1)
+        while self.running and self.gcs is None:
+            try:
+                self.gcs, _ = self.server.accept()
+            except socket.timeout:
+                continue
+        if self.gcs is None:
+            return
+        self.vehicle = socket.create_connection(("127.0.0.1", self.sitl_port), timeout=5)
+        self.vehicle.settimeout(0.5)
+        self.gcs.settimeout(0.5)
+        for src, dst, lock in ((self.gcs, self.vehicle, self.vehicle_lock), (self.vehicle, self.gcs, None)):
+            t = threading.Thread(target=self._pump, args=(src, dst, lock), daemon=True)
+            t.start()
+            self.threads.append(t)
+
+    def _pump(self, src, dst, lock):
+        while self.running:
+            try:
+                data = src.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if not data:
+                return
+            while data:
+                n = self.random.randint(1, 64)
+                chunk, data = data[:n], data[n:]
+                if self.loss > 0 and self.random.random() < self.loss:
+                    continue
+                try:
+                    if lock is not None:
+                        with lock:
+                            dst.sendall(chunk)
+                    else:
+                        dst.sendall(chunk)
+                except OSError:
+                    return
+                time.sleep(len(chunk) * 10.0 / self.baud)
+
+    def inject_to_vehicle(self, data):
+        with self.vehicle_lock:
+            self.vehicle.sendall(data)
+
+    def stop(self):
+        self.running = False
+        for t in self.threads:
+            t.join(timeout=2)
+        for s in (self.gcs, self.vehicle, self.server):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+# Enumeration convenience class for mavlink POSITION_TARGET_TYPEMASK
 class MAV_POS_TARGET_TYPE_MASK(enum.IntEnum):
     POS_IGNORE = (mavutil.mavlink.POSITION_TARGET_TYPEMASK_X_IGNORE |
                   mavutil.mavlink.POSITION_TARGET_TYPEMASK_Y_IGNORE |
@@ -15101,9 +15187,80 @@ switch value'''
 
     VORTEX_SIGNING_KEY = bytes(range(1, 33))
 
+    def vortex_vehicle_signature(self, keys=()):
+        """(timestamp, index into keys of the key that signed it) of the next
+        heartbeat the vehicle sends on channel 0; (None, None) if it is not
+        signed, index None if no key in keys signed it"""
+        self.drain_mav(quiet=True)
+        m = self.mav.recv_match(type="HEARTBEAT", blocking=True, timeout=5)
+        if m is None:
+            return None, None
+        buf = bytes(m.get_msgbuf())
+        if len(buf) <= 13 or buf[0] != 0xFD or not buf[2] & 0x01:
+            return None, None
+        timestamp = int.from_bytes(buf[-12:-6], "little")
+        for i, key in enumerate(keys):
+            if hashlib.sha256(bytes(key) + buf[:-6]).digest()[:6] == buf[-6:]:
+                return timestamp, i
+        return timestamp, None
+
     def vortex_signing_timestamp(self):
-        """MAVLink signing timestamp: 10 us units since 2015-01-01"""
+        """MAVLink signing timestamp (10 us units since 2015-01-01) to start a
+        signed link with: the vehicle's own, read from a message it has just
+        signed on channel 0, or the wall clock while it signs nothing.
+
+        Each side drops a new signed stream more than a minute behind its own
+        timestamp (MAVLINK_SIGNING_TIMESTAMP_LIMIT). The vehicle's follows
+        its GPS time only in steps (AP_RTC), and SITL runs that at the
+        speedup, minutes away from the wall clock; pymavlink's advances only
+        with the messages it receives. Starting from the wall clock makes the
+        vehicle drop the link, and starting from SYSTEM_TIME makes pymavlink
+        drop the vehicle's replies"""
+        timestamp, _ = self.vortex_vehicle_signature()
+        if timestamp is not None:
+            return timestamp
         return int((time.time() - 1420070400) * 100000)
+
+    def vortex_signing_state(self, conn):
+        """pymavlink's signing state of conn, for failure messages"""
+        sig = conn.mav.signing
+        return ("timestamp %s, streams %s, signed %u (good %u, bad %u), unsigned accepted %u, rejected %u, "
+                "receive errors %u") % (
+            sig.timestamp, sig.stream_timestamps, sig.sig_count, sig.goodsig_count, sig.badsig_count,
+            sig.unsigned_count, sig.reject_count, conn.mav.total_receive_errors)
+
+    def vortex_sign(self, conn, key=None):
+        """sign conn's outgoing messages with key (by default
+        VORTEX_SIGNING_KEY), timestamped from the vehicle's clock, and check
+        incoming signatures before their timestamps.
+
+        The MAVLink CRC does not cover the signature block, and pymavlink
+        records a stream's timestamp before it checks the signature
+        (mavgen_python check_signature). A frame whose signature block a
+        lossy radio garbled therefore passes the CRC, records a garbage
+        timestamp, and every later genuine frame on that stream is refused
+        as old. ArduPilot checks the signature first, so only the test's
+        side needs this"""
+        conn.setup_signing(
+            key if key is not None else self.VORTEX_SIGNING_KEY,
+            sign_outgoing=True,
+            initial_timestamp=self.vortex_signing_timestamp(),
+        )
+        mav = conn.mav
+        check_signature = mav.check_signature
+
+        def check_signature_first(msgbuf, src_system, src_component):
+            stream = (msgbuf[-13], src_system, src_component)
+            before = mav.signing.stream_timestamps.get(stream)
+            if check_signature(msgbuf, src_system, src_component):
+                return True
+            if before is None:
+                mav.signing.stream_timestamps.pop(stream, None)
+            else:
+                mav.signing.stream_timestamps[stream] = before
+            return False
+
+        mav.check_signature = check_signature_first
 
     def vortex_set_signing_key(self, key):
         """install (or, with 32 zero bytes, remove) the vehicle's signing key
@@ -15146,7 +15303,7 @@ switch value'''
             dialect="all",
         )
         if signed:
-            conn.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
+            self.vortex_sign(conn)
         return conn
 
     def vortex_mean_message_field(self, message, field, count=10):
@@ -15315,10 +15472,11 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
-    def vortex_link_answers(self, port, signed, seconds=3):
+    def vortex_link_answers(self, port, signed, seconds=3, key=None):
         """open a MAVLink connection to SITL TCP port (SERIAL1 5762, SERIAL2
-        5763, ...), optionally signing, and return whether the vehicle
-        answers a parameter read on it"""
+        5763, ...), optionally signing (with key, by default
+        VORTEX_SIGNING_KEY), and return whether the vehicle answers a
+        parameter read on it"""
         conn = mavutil.mavlink_connection(
             "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(port),
             source_system=250,
@@ -15327,13 +15485,15 @@ switch value'''
         )
         try:
             if signed:
-                conn.setup_signing(self.VORTEX_SIGNING_KEY, sign_outgoing=True)
+                self.vortex_sign(conn, key)
             tstart = time.time()
             while time.time() - tstart < seconds:
                 conn.mav.param_request_read_send(self.sysid_thismav(), 1, b"MAV_SYSID", -1)
                 m = conn.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.5)
                 if m is not None and m.param_id == "MAV_SYSID":
                     return True
+            if signed:
+                self.progress("no answer on %u: %s" % (port, self.vortex_signing_state(conn)))
             return False
         finally:
             conn.close()
@@ -15409,6 +15569,325 @@ switch value'''
             self.vortex_set_signing_key(bytes(32))
             self.wait_ready_to_arm()
         finally:
+            self.vortex_set_signing_key(bytes(32))
+            self.context_pop()
+            self.reboot_sitl()
+
+    def vortex_command_result(self, conn, command, *params, timeout=5):
+        """send COMMAND_LONG on conn and return the result of its COMMAND_ACK
+        (None if none came)"""
+        p = list(params) + [0] * (7 - len(params))
+        conn.mav.command_long_send(self.sysid_thismav(), 1, command, 0, *p)
+        tstart = time.time()
+        while time.time() - tstart < timeout:
+            m = conn.recv_match(type="COMMAND_ACK", blocking=True, timeout=0.5)
+            if m is not None and m.command == command:
+                return m.result
+        return None
+
+    def vortex_ftp(self, conn, opcode, data=b"", session=0, offset=0, size=None, timeout=3):
+        """send one MAVLink FTP request on conn; return (opcode, data) of the
+        reply, or (None, b"") if none came"""
+        self.vortex_ftp_seq = getattr(self, "vortex_ftp_seq", 0) + 2
+        seq = self.vortex_ftp_seq & 0xFFFF
+        if size is None:
+            size = len(data)
+        payload = struct.pack("<HBBBBBBI", seq, session, opcode, size, 0, 0, 0, offset) + data
+        payload = payload + bytes(251 - len(payload))
+        conn.mav.file_transfer_protocol_send(0, self.sysid_thismav(), 1, list(payload))
+        tstart = time.time()
+        while time.time() - tstart < timeout:
+            m = conn.recv_match(type="FILE_TRANSFER_PROTOCOL", blocking=True, timeout=0.5)
+            if m is None:
+                continue
+            reply = bytes(m.payload)
+            if struct.unpack("<H", reply[0:2])[0] != (seq + 1) & 0xFFFF:
+                continue
+            return reply[3], reply[12:12 + reply[4]]
+        return None, b""
+
+    def vortex_mission_upload_result(self, conn, mission_type, items, timeout=10):
+        """upload items (tuples of frame, command, param1..4, x, y, z) on conn
+        with the mission protocol; return the type of the MISSION_ACK"""
+        target = self.sysid_thismav()
+        conn.mav.mission_count_send(target, 1, len(items), mission_type)
+        tstart = time.time()
+        while time.time() - tstart < timeout:
+            m = conn.recv_match(type=["MISSION_REQUEST", "MISSION_REQUEST_INT", "MISSION_ACK"], blocking=True, timeout=0.5)
+            if m is None or m.mission_type != mission_type:
+                continue
+            if m.get_type() == "MISSION_ACK":
+                return m.type
+            frame, command, p1, p2, p3, p4, x, y, z = items[m.seq]
+            conn.mav.mission_item_int_send(target, 1, m.seq, frame, command, 0, 1, p1, p2, p3, p4, x, y, z, mission_type)
+        raise NotAchievedException("no MISSION_ACK for the upload")
+
+    def VortexCompanionLinkRestricted(self):
+        """F-7: the companion's unsigned link (MAV_CC_PORT) cannot change the signing key, protected parameters
+        or files, change the fence in flight or loosen it, nor send forced, developer or parameter-reset commands;
+        on the ground it may mirror its envelope into the fence (D-49); ordinary parameters and commands still
+        work, and the station's signed link may rotate the key"""
+        mav = mavutil.mavlink
+        DENIED = mav.MAV_RESULT_DENIED
+        REAL32 = mav.MAV_PARAM_TYPE_REAL32
+        target = self.sysid_thismav()
+        new_key = bytes(range(140, 172))
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        station = None
+        try:
+            # SERIAL2 (TCP 5763, MAV3) is the companion's link: exempt from
+            # signing (bit 0) and marked as the companion's (bit 14)
+            self.set_parameters({
+                "MAV_CC_PORT": 2,
+                "MAV3_OPTIONS": 16385,
+                "LOG_DISARMED": 0,
+                # restored by context_pop after the companion changes them
+                "FENCE_ENABLE": 0,
+                "FENCE_TYPE": 5,
+                "FENCE_ACTION": self.get_parameter("FENCE_ACTION"),
+                "FENCE_ALT_MAX": self.get_parameter("FENCE_ALT_MAX"),
+            })
+            self.reboot_sitl()
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            companion = mavutil.mavlink_connection(
+                "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5763),
+                source_system=250,
+                source_component=191,
+                dialect="all",
+            )
+            companion.wait_heartbeat(timeout=10)
+
+            self.progress("the companion can neither remove nor replace the signing key")
+            companion.mav.setup_signing_send(target, 1, bytes(32), 0)
+            self.wait_statustext("Signing setup refused on MAV3", check_context=True, timeout=5)
+            companion.mav.setup_signing_send(target, 1, new_key, self.vortex_signing_timestamp())
+            self.delay_sim_time(1)
+            if self.vortex_link_answers(5762, signed=False):
+                raise NotAchievedException("the station's link answers unsigned messages: the key was removed")
+            if not self.vortex_link_answers(5762, signed=True):
+                raise NotAchievedException("the station's key no longer works: the companion changed it")
+
+            self.progress("protected parameters are refused, ordinary ones are not")
+            for name, value in (("ARMING_SKIPCHK", -1), ("MAV_CC_PORT", -1), ("FENCE_ENABLE", 0), ("SCR_ENABLE", 0)):
+                before = self.get_parameter(name)
+                companion.mav.param_set_send(target, 1, name.encode(), value, REAL32)
+                self.wait_statustext("Param write denied (%s): protected" % name, check_context=True, timeout=5)
+                self.assert_parameter_value(name, before)
+            companion.mav.param_set_send(target, 1, b"LOG_DISARMED", 1, REAL32)
+            self.wait_parameter_value("LOG_DISARMED", 1)
+
+            self.progress("files: the companion may read, never write (no scripts, no @PARAM)")
+            for opcode, path in ((mav.MAV_FTP_OPCODE_CREATEFILE, b"vortex_f7.txt"),
+                                 (mav.MAV_FTP_OPCODE_OPENFILEWO, b"@PARAM/param.pck"),
+                                 (mav.MAV_FTP_OPCODE_REMOVEFILE, b"APM/scripts/vortex.lua")):
+                op, data = self.vortex_ftp(companion, opcode, path)
+                if op != mav.MAV_FTP_OPCODE_NAK or data[:1] != bytes([mav.MAV_FTP_ERR_FILEPROTECTED]):
+                    raise NotAchievedException("FTP opcode %u on %s: reply %s %s, want NAK FileProtected" %
+                                               (opcode, path, op, data[:1]))
+            op, _ = self.vortex_ftp(companion, mav.MAV_FTP_OPCODE_LISTDIRECTORY, b"@SYS")
+            if op != mav.MAV_FTP_OPCODE_ACK:
+                raise NotAchievedException("the companion could not list a directory (reply %s)" % op)
+            self.vortex_ftp(companion, mav.MAV_FTP_OPCODE_RESETSESSION)
+
+            self.progress("refused commands")
+            for what, command, params in (
+                    ("fence disable", mav.MAV_CMD_DO_FENCE_ENABLE, (0,)),
+                    ("fence off by auxiliary function", mav.MAV_CMD_DO_AUX_FUNCTION, (11, 0)),
+                    ("parameter reset", mav.MAV_CMD_PREFLIGHT_STORAGE, (2,)),
+                    ("developer failure creation", mav.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, (42, 24, 71, 97)),
+                    ("reboot to the bootloader", mav.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, (3,)),
+                    ("forced arming", mav.MAV_CMD_COMPONENT_ARM_DISARM, (1, 2989)),
+                    ("stopping the scripts", mav.MAV_CMD_SCRIPTING, (3,)),
+                    ("flight termination", mav.MAV_CMD_DO_FLIGHTTERMINATION, (1,)),
+                    ("safety switch", mav.MAV_CMD_DO_SET_SAFETY_SWITCH_STATE, (1,)),
+            ):
+                result = self.vortex_command_result(companion, command, *params)
+                if result != DENIED:
+                    raise NotAchievedException("%s from the companion: result %s, want DENIED" % (what, result))
+            result = self.vortex_command_result(companion, mav.MAV_CMD_REQUEST_MESSAGE,
+                                                mav.MAVLINK_MSG_ID_AUTOPILOT_VERSION)
+            if result != mav.MAV_RESULT_ACCEPTED:
+                raise NotAchievedException("an ordinary command from the companion: result %s" % result)
+
+            home = (mav.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, mav.MAV_CMD_NAV_WAYPOINT, 0, 0, 0, 0,
+                    int(-35.363261 * 1e7), int(149.165230 * 1e7), 0)
+            circle = (mav.MAV_FRAME_GLOBAL_INT, mav.MAV_CMD_NAV_FENCE_CIRCLE_INCLUSION, 300, 0, 0, 0,
+                      int(-35.363261 * 1e7), int(149.165230 * 1e7), 0)
+
+            self.progress("armed, the companion can neither change the fence nor its parameters")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            try:
+                result = self.vortex_mission_upload_result(companion, mav.MAV_MISSION_TYPE_FENCE, [circle])
+                if result != mav.MAV_MISSION_DENIED:
+                    raise NotAchievedException("the companion uploaded a fence while armed (result %s)" % result)
+                companion.mav.param_set_send(target, 1, b"FENCE_ALT_MAX", 50, REAL32)
+                self.wait_statustext("Param write denied (FENCE_ALT_MAX): protected", check_context=True, timeout=5)
+            finally:
+                self.disarm_vehicle()
+
+            self.progress("on the ground the companion mirrors its envelope into the fence (D-49)")
+            result = self.vortex_mission_upload_result(companion, mav.MAV_MISSION_TYPE_FENCE, [circle])
+            if result != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("the companion's fence upload on the ground was refused (result %s)" % result)
+            for name, value in (("FENCE_TYPE", 7), ("FENCE_ALT_MAX", 80), ("FENCE_ACTION", 4), ("FENCE_ENABLE", 1)):
+                companion.mav.param_set_send(target, 1, name.encode(), value, REAL32)
+                self.wait_parameter_value(name, value)
+            self.progress("but only towards a tighter fence")
+            for name, value in (("FENCE_TYPE", 5), ("FENCE_ACTION", 1)):
+                before = self.get_parameter(name)
+                companion.mav.param_set_send(target, 1, name.encode(), value, REAL32)
+                self.wait_statustext("Param write denied (%s): protected" % name, check_context=True, timeout=5)
+                self.assert_parameter_value(name, before)
+            companion.mav.mission_clear_all_send(target, 1, mav.MAV_MISSION_TYPE_FENCE)
+            m = companion.recv_match(type="MISSION_ACK", blocking=True, timeout=5)
+            if m is None or m.type != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("the companion could not clear its fence on the ground: %s" % m)
+
+            self.progress("a refused command cannot be put into a mission")
+            fence_off = (mav.MAV_FRAME_MISSION, mav.MAV_CMD_DO_FENCE_ENABLE, 0, 0, 0, 0, 0, 0, 0)
+            result = self.vortex_mission_upload_result(companion, mav.MAV_MISSION_TYPE_MISSION, [home, fence_off])
+            if result != mav.MAV_MISSION_DENIED:
+                raise NotAchievedException("the companion put a fence disable into a mission (result %s)" % result)
+            result = self.vortex_mission_upload_result(companion, mav.MAV_MISSION_TYPE_MISSION, [home, home])
+            if result != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("an ordinary mission from the companion was refused (result %s)" % result)
+
+            self.progress("a companion component id is restricted on any link, USB included")
+            self.mav.mav.srcComponent = 191
+            try:
+                self.mav.mav.param_set_send(target, 1, b"BATT_LOW_VOLT", 1, REAL32)
+                self.wait_statustext("Param write denied (BATT_LOW_VOLT): protected", check_context=True, timeout=5)
+            finally:
+                self.mav.mav.srcComponent = 250
+
+            self.progress("the station's signed link may rotate the key")
+            # the old key works before the rotation, so its refusal after
+            # the rotation is the key's doing
+            if not self.vortex_link_answers(5762, signed=True):
+                raise NotAchievedException("the station's signed link does not answer before the rotation")
+            station = mavutil.mavlink_connection(
+                "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+                source_system=250,
+                source_component=190,
+                dialect="all",
+            )
+            self.vortex_sign(station)
+            # a heartbeat the station accepts brings its timestamp up to the vehicle's
+            if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
+                raise NotAchievedException("no signed heartbeat on the station's link")
+            station.mav.setup_signing_send(target, 1, new_key, self.vortex_signing_timestamp())
+            self.delay_sim_time(2)
+            timestamp, signer = self.vortex_vehicle_signature((self.VORTEX_SIGNING_KEY, new_key))
+            if signer != 1:
+                raise NotAchievedException("the vehicle does not sign with the new key after the rotation "
+                                           "(timestamp %s, key %s; station: %s)" %
+                                           (timestamp, signer, self.vortex_signing_state(station)))
+            # a SITL TCP serial port serves one client at a time: the
+            # station's link must close before another can be heard there
+            station.close()
+            station = None
+            if self.vortex_link_answers(5762, signed=True):
+                raise NotAchievedException("the old key still works after the station rotated it")
+            if not self.vortex_link_answers(5762, signed=True, key=new_key):
+                raise NotAchievedException("the new key does not work after the station rotated it")
+        finally:
+            self.mav.mav.srcComponent = 250
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.vortex_set_signing_key(bytes(32))
+            self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+            self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_FENCE)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexSignedOverRadioBridge(self):
+        """F-7: signed MAVLink through a transparent telemetry radio (as SIYI or Skydroid units carry it): in chunks,
+        at 57600 baud, with chunks lost, every signed exchange still works, the largest frames included; the radio's
+        own unsigned messages are dropped, apart from its link status"""
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        self.context_push()
+        bridge = None
+        gcs = None
+        try:
+            self.set_parameter("SERIAL1_BAUD", 57)
+            self.reboot_sitl()
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            bridge = VortexRadioBridge(self.adjust_ardupilot_port(5762), baud=57600)
+            gcs = mavutil.mavlink_connection(
+                "tcp:127.0.0.1:%u" % bridge.port,
+                source_system=250,
+                source_component=190,
+                dialect="all",
+            )
+            self.vortex_sign(gcs)
+
+            def read_param(name, tries=10):
+                for _ in range(tries):
+                    gcs.mav.param_request_read_send(target, 1, name.encode(), -1)
+                    tstart = time.time()
+                    while time.time() - tstart < 1.5:
+                        m = gcs.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.5)
+                        if m is not None and m.param_id == name:
+                            return m.param_value
+                return None
+
+            names = ("MAV_SYSID", "ARMING_SKIPCHK", "FENCE_ENABLE", "MAV_CC_PORT", "LOG_BITMASK")
+            self.progress("signed parameter reads through the radio")
+            for name in names:
+                if read_param(name) is None:
+                    raise NotAchievedException("%s could not be read through the radio: %s" %
+                                               (name, self.vortex_signing_state(gcs)))
+
+            self.progress("the largest signed frames both ways: write a file over MAVLink FTP and read it back")
+            content = bytes((i * 7 + 3) & 0xFF for i in range(239))
+            op, _ = self.vortex_ftp(gcs, mav.MAV_FTP_OPCODE_CREATEFILE, b"vortex_radio.bin", timeout=5)
+            if op != mav.MAV_FTP_OPCODE_ACK:
+                raise NotAchievedException("FTP create through the radio: reply %s" % op)
+            op, _ = self.vortex_ftp(gcs, mav.MAV_FTP_OPCODE_WRITEFILE, content, timeout=5)
+            if op != mav.MAV_FTP_OPCODE_ACK:
+                raise NotAchievedException("FTP write of a full frame through the radio: reply %s" % op)
+            self.vortex_ftp(gcs, mav.MAV_FTP_OPCODE_TERMINATESESSION, timeout=5)
+            op, _ = self.vortex_ftp(gcs, mav.MAV_FTP_OPCODE_OPENFILERO, b"vortex_radio.bin", timeout=5)
+            if op != mav.MAV_FTP_OPCODE_ACK:
+                raise NotAchievedException("FTP open through the radio: reply %s" % op)
+            op, data = self.vortex_ftp(gcs, mav.MAV_FTP_OPCODE_READFILE, size=len(content), timeout=5)
+            if op != mav.MAV_FTP_OPCODE_ACK or data != content:
+                raise NotAchievedException("FTP read through the radio: reply %s, %u bytes, match %s" %
+                                           (op, len(data), data == content))
+            self.vortex_ftp(gcs, mav.MAV_FTP_OPCODE_TERMINATESESSION, timeout=5)
+            self.vortex_ftp(gcs, mav.MAV_FTP_OPCODE_REMOVEFILE, b"vortex_radio.bin", timeout=5)
+
+            self.progress("with 3 % of the radio's chunks lost, signed reads still complete, with retries")
+            bridge.loss = 0.03
+            for name in names:
+                if read_param(name, tries=20) is None:
+                    raise NotAchievedException("%s could not be read through a lossy radio: %s" %
+                                               (name, self.vortex_signing_state(gcs)))
+            bridge.loss = 0.0
+
+            self.progress("the radio's own unsigned messages are dropped, apart from its link status")
+            radio = mavutil.mavlink.MAVLink(None, srcSystem=51, srcComponent=68)
+            # rssi, remrssi, txbuf 100 (room to spare: a nearly full radio
+            # makes the vehicle hold back parameter replies), noise, remnoise
+            bridge.inject_to_vehicle(radio.radio_status_encode(200, 190, 100, 10, 5, 0, 0).pack(radio))
+            for _ in range(5):
+                bridge.inject_to_vehicle(radio.param_request_read_encode(target, 1, b"LOG_DISARMED", -1).pack(radio))
+                m = gcs.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.6)
+                if m is not None and m.param_id == "LOG_DISARMED":
+                    raise NotAchievedException("an unsigned request from the radio was answered")
+            if read_param("MAV_SYSID") is None:
+                raise NotAchievedException("the signed link stopped working after the radio's messages: %s" %
+                                           self.vortex_signing_state(gcs))
+        finally:
+            if gcs is not None:
+                gcs.close()
+            if bridge is not None:
+                bridge.stop()
             self.vortex_set_signing_key(bytes(32))
             self.context_pop()
             self.reboot_sitl()

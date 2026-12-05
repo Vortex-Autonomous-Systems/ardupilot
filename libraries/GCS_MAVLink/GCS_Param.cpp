@@ -288,6 +288,17 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
 
     float old_value = vp->cast_to_float(var_type);
 
+    // Vortex (F-7): the companion, or a link accepting unsigned messages,
+    // may not change a protected parameter, apart from tightening the
+    // fence on the ground (D-49)
+    if (companion_restricted(msg) && parameter_protected_from_companion(key) &&
+        !companion_fence_change_allowed(key, old_value, packet.param_value)) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Param write denied (%s): protected", key);
+        send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
+        send_parameter_value(key, var_type, old_value);
+        return;
+    }
+
     if (!vp->allow_set_via_mavlink(parameter_flags)) {
         // don't warn the user about this failure if we are dropping
         // messages here.  This is on the assumption that scripting is

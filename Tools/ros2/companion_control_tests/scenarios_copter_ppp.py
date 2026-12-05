@@ -92,6 +92,186 @@ def signing_on_with_the_companion_exempt(flight):
     return "station link signed, companion PPP link exempt"
 
 
+def _param_set_over(link, name, value, timeout=5):
+    """Set a parameter over link; returns the value the vehicle reports back (None if no answer)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        link.mav.param_set_send(
+            link.target_system, link.target_component, name.encode(), float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+        )
+        answer = link.recv_match(type="PARAM_VALUE", blocking=True, timeout=1)
+        if answer is not None and answer.param_id == name:
+            return answer.param_value
+    return None
+
+
+def _command_over(link, command, *params, timeout=5):
+    """Send COMMAND_LONG over link; returns the COMMAND_ACK result (None if no answer)."""
+    p = list(params) + [0] * (7 - len(params))
+    deadline = time.monotonic() + timeout
+    link.mav.command_long_send(link.target_system, link.target_component, command, 0, *p)
+    while time.monotonic() < deadline:
+        ack = link.recv_match(type="COMMAND_ACK", blocking=True, timeout=1)
+        if ack is not None and ack.command == command:
+            return ack.result
+    return None
+
+
+FENCE = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
+
+
+def _envelope_fence(flight, half_side_deg=0.005):
+    """An inclusion polygon of four vertices around the vehicle, as vk_envelope mirrors an envelope (D-49)."""
+    here = flight.gcs.get("GLOBAL_POSITION_INT", max_age=5)
+    check(here is not None, "no position to build a fence around")
+    lat, lon = here.lat / 1e7, here.lon / 1e7
+    corners = ((-1, -1), (-1, 1), (1, 1), (1, -1))
+    return [(int((lat + dy * half_side_deg) * 1e7), int((lon + dx * half_side_deg) * 1e7)) for dy, dx in corners]
+
+
+def _fence_upload(link, vertices, timeout=15):
+    """Upload vertices as one inclusion polygon over link; returns the MISSION_ACK type (None if none)."""
+    link.mav.mission_count_send(link.target_system, link.target_component, len(vertices), FENCE)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        m = link.recv_match(type=["MISSION_REQUEST", "MISSION_REQUEST_INT", "MISSION_ACK"], blocking=True, timeout=1)
+        if m is None or m.mission_type != FENCE:
+            continue
+        if m.get_type() == "MISSION_ACK":
+            return m.type
+        lat, lon = vertices[m.seq]
+        link.mav.mission_item_int_send(
+            link.target_system,
+            link.target_component,
+            m.seq,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_INT,
+            mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+            0,
+            1,
+            len(vertices),
+            0,
+            0,
+            0,
+            lat,
+            lon,
+            0,
+            FENCE,
+        )
+    return None
+
+
+def _fence_download(link, timeout=15):
+    """Read the fence back over link; returns the vertices (lat, lon), or None."""
+    link.mav.mission_request_list_send(link.target_system, link.target_component, FENCE)
+    count = link.recv_match(type="MISSION_COUNT", blocking=True, timeout=5)
+    if count is None:
+        return None
+    vertices = []
+    deadline = time.monotonic() + timeout
+    while len(vertices) < count.count and time.monotonic() < deadline:
+        link.mav.mission_request_int_send(link.target_system, link.target_component, len(vertices), FENCE)
+        item = link.recv_match(type="MISSION_ITEM_INT", blocking=True, timeout=1)
+        if item is not None and item.mission_type == FENCE and item.seq == len(vertices):
+            vertices.append((item.x, item.y))
+    link.mav.mission_ack_send(link.target_system, link.target_component, mavutil.mavlink.MAV_MISSION_ACCEPTED, FENCE)
+    return vertices if len(vertices) == count.count else None
+
+
+def _fence_clear(link, timeout=5):
+    """Clear the fence over link; returns the MISSION_ACK type (None if none)."""
+    link.mav.mission_clear_all_send(link.target_system, link.target_component, FENCE)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        m = link.recv_match(type="MISSION_ACK", blocking=True, timeout=1)
+        if m is not None and m.mission_type == FENCE:
+            return m.type
+    return None
+
+
+def companion_mavlink_link_is_restricted(flight):
+    """The companion's unsigned MAVLink over PPP cannot change the signing key, a protected parameter or the
+    fence; it can still change an ordinary parameter (F-7). Runs before the takeoff, with the key provisioned."""
+    since = time.monotonic()
+    link = _mavlink_over_ppp(flight)
+    try:
+        link.mav.setup_signing_send(link.target_system, link.target_component, bytes(32), 0)
+        wait_until(lambda: flight.gcs.saw_text("Signing setup refused", since), 5, "signing setup refused")
+        check(not _station_answers(signed=False), "the companion removed the signing key")
+        check(_station_answers(signed=True), "the station's key stopped working")
+
+        # ARMING_SKIPCHK -1 would skip every arming check that is not mandatory
+        reported = _param_set_over(link, "ARMING_SKIPCHK", -1)
+        check(reported is not None, "no answer to a protected parameter set over the PPP link")
+        check(reported != -1, "the companion changed ARMING_SKIPCHK over MAVLink")
+        check(flight.gcs.saw_text("Param write denied (ARMING_SKIPCHK): protected", since), "no refusal reported")
+
+        reported = _param_set_over(link, "GUID_TIMEOUT", 3.0)
+        check(reported is not None and abs(reported - 3.0) < 1e-3, f"an ordinary parameter was not set: {reported}")
+
+        result = _command_over(link, mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE, 0)
+        check(result == mavutil.mavlink.MAV_RESULT_DENIED, f"fence disable from the companion: result {result}")
+
+        # a developer failure-creation sequence (97: a 250 ms loop). SITL
+        # still has the handler; flight controllers have it compiled out
+        result = _command_over(link, mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, 71, 97)
+        check(result == mavutil.mavlink.MAV_RESULT_DENIED, f"failure creation from the companion: result {result}")
+    finally:
+        link.close()
+    return "signing key, ARMING_SKIPCHK, fence disable and failure creation refused; GUID_TIMEOUT set"
+
+
+def companion_mirrors_its_envelope_into_the_fence(flight):
+    """On the ground the companion uploads its envelope as the fence over MAVLink and reads it back, and may set
+    the fence only tighter: action Brake, never another action, never disabled (D-49 within F-7)."""
+    since = time.monotonic()
+    action_before = None
+    vertices = []
+    link = _mavlink_over_ppp(flight)
+    try:
+        vertices = _envelope_fence(flight)
+        result = _fence_upload(link, vertices)
+        check(result == mavutil.mavlink.MAV_MISSION_ACCEPTED, f"the companion's fence upload on the ground: {result}")
+        back = _fence_download(link)
+        check(back == vertices, f"the fence read back differs: {back} != {vertices}")
+
+        # 0 (report only) would loosen the operator's action (SITL's default is 1, RTL or land)
+        action_before = _param_set_over(link, "FENCE_ACTION", 0)
+        check(action_before is not None and action_before != 0, f"FENCE_ACTION 0 was accepted: {action_before}")
+        check(flight.gcs.saw_text("Param write denied (FENCE_ACTION): protected", since), "no refusal reported")
+        brake = _param_set_over(link, "FENCE_ACTION", 4)
+        check(brake == 4, f"FENCE_ACTION Brake was refused: {brake}")
+        enable = _param_set_over(link, "FENCE_ENABLE", 0)
+        check(enable is not None, "no answer to FENCE_ENABLE 0")
+        check(flight.gcs.saw_text("Param write denied (FENCE_ENABLE): protected", since), "FENCE_ENABLE 0 not refused")
+
+        result = _fence_clear(link)
+        check(result == mavutil.mavlink.MAV_MISSION_ACCEPTED, f"the companion could not clear its fence: {result}")
+    finally:
+        link.close()
+        # put the operator's action back, so the rest of the flight is unchanged
+        if action_before is not None:
+            flight.gcs.param_set("FENCE_ACTION", action_before)
+    return f"fence of {len(vertices)} vertices uploaded and read back; report-only action and disable refused, Brake set"
+
+
+def companion_cannot_change_the_fence_in_flight(flight):
+    """Armed, the companion can neither upload nor clear a fence, nor change a fence parameter (D-49 within F-7)."""
+    check(flight.gcs.armed(), "the vehicle is not armed")
+    since = time.monotonic()
+    link = _mavlink_over_ppp(flight)
+    try:
+        result = _fence_upload(link, _envelope_fence(flight))
+        check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"fence upload in flight: {result}")
+        check(flight.gcs.saw_text("Fence change refused", since), "the refusal was not reported")
+        result = _fence_clear(link)
+        check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"fence clear in flight: {result}")
+        reported = _param_set_over(link, "FENCE_ALT_MAX", 500)
+        check(reported is not None and reported != 500, f"FENCE_ALT_MAX was changed in flight: {reported}")
+    finally:
+        link.close()
+    return "fence upload, clear and FENCE_ALT_MAX refused in flight"
+
+
 def mavlink_shares_the_link(flight):
     """MAVLink works in both directions over the same link while DDS flies the vehicle."""
     companion = flight.companion
@@ -169,6 +349,8 @@ def _measure_link(flight, seconds):
         "autopilot_load_percent": {
             "mean": round(sum(loads) / len(loads), 1) if loads else None,
             "max": max(loads) if loads else None,
+            "note": "SITL's SYS_STATUS load does not reflect processor use; it is no evidence of CPU headroom, "
+            "which needs the flight controller (@SYS/threads.txt) or hardware in the loop",
         },
         "topics": {
             topic: {"hz": round(hz, 2), "serialized_bytes_per_s": round(size)} for topic, (hz, size) in rates.items()
@@ -334,8 +516,13 @@ def pppd_restarts_in_flight(flight):
 
 
 # the whole Copter flight over the PPP link, with the link scenarios before the landing
-SCENARIOS = [signing_on_with_the_companion_exempt] + copter.SCENARIOS[:-1] + [
+SCENARIOS = [
+    signing_on_with_the_companion_exempt,
+    companion_mavlink_link_is_restricted,
+    companion_mirrors_its_envelope_into_the_fence,
+] + copter.SCENARIOS[:-1] + [
     mavlink_shares_the_link,
+    companion_cannot_change_the_fence_in_flight,
     link_budget_and_topic_rates,
     cable_unplugged_in_flight_and_plugged_back,
     pppd_restarts_in_flight,
