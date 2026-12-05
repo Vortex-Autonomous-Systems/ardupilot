@@ -193,7 +193,7 @@ def main():
             token = m.group(1).strip()
             where = "%s:%u" % (doc, line_of(text, m.start()))
             if token.startswith("/ap/"):
-                if token not in topics:
+                if token != "/ap/" and token not in topics:
                     problems.append("%s: DDS topic or service %s is not in libraries/AP_DDS" % (where, token))
                 continue
             if re.match(r"^Vortex[A-Z]\w+$", token):
@@ -201,7 +201,9 @@ def main():
                     problems.append("%s: autotest %s is not defined in Tools/autotest" % (where, token))
                 continue
             if re.match(r"^[\w.\-]+(/[\w.\-]+)+/?$", token) and token.split("/")[0] in TOP_LEVEL:
-                check_path("", token, problems, where)
+                # from the top of the tree, or from the document's directory
+                if not os.path.exists(os.path.join(ROOT, os.path.dirname(doc), token)):
+                    check_path("", token, problems, where)
                 continue
             if looks_like_parameter(token, prefixes):
                 # a parameter, or the prefix of a group of them (NET_P1)
