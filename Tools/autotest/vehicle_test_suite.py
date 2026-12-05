@@ -16024,7 +16024,7 @@ switch value'''
 
     def vortex_try_override_stick_arm(self, seconds=6):
         """hold the sticks in the arming position through RC overrides (as a
-        GCS joystick or the DDS joystick would); return whether it armed"""
+        GCS joystick would); return whether it armed"""
         arming_channel = self.get_stick_arming_channel()
         # the same positions arm_motors_with_rc_input uses, as overrides
         sticks = {3: self.vortex_stick_pwm(3, False), arming_channel: self.vortex_stick_pwm(arming_channel, True)}

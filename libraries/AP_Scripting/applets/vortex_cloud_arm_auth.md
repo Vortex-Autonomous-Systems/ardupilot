@@ -64,8 +64,9 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   auxiliary authorisations, such as `arming-checks.lua`.
 - "The pilot" is the physical receiver only (`AP_Arming::pilot_arming_in_progress`):
   the arm runs in the main thread, no RC override is active
-  (`RC_CHANNELS_OVERRIDE`, `MANUAL_CONTROL` and the DDS joystick drive the
-  same channels), and a switch arm came from a physical RC switch.
+  (`RC_CHANNELS_OVERRIDE` and `MANUAL_CONTROL` from a ground station drive
+  the same channels; the companion can send neither), and a switch arm came
+  from a physical RC switch.
   `MAV_CMD_DO_AUX_FUNCTION`, `rc:run_aux_function()` and buttons use the
   same arming method but still need the authorisation.
 - It only takes part in the arming checks. Disarming, the motor emergency
@@ -82,14 +83,18 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   SD-card scripts), so an added or changed script fails the pre-arm checks.
   `SCR_RUN_CHECKSUM` stays -1 (vortex-contracts `scripting_checksums.json`
   and the per-airframe pins).
-- A MAVLink force-arm skips every pre-arm check, this one included; MAVLink
-  signing is the guard. The signing-exempt companion channel can also write
-  `VDCA_ENABLE` 0. Both are recorded residual risks.
+- A MAVLink force-arm from the signed ground station (or USB) skips every
+  pre-arm check, this one included. That is a recorded residual risk. The
+  companion and any other unsigned link cannot force-arm, and cannot write
+  `VDCA_ENABLE` (`VDCA_` is protected from the companion, over MAVLink and
+  DDS).
 - The script sees an arm by polling every 100 ms. An arm and disarm both
   inside one poll could leave the window open for a second arm within its
   5 s, and an arm within 100 ms of `VDCA_ENABLE` going 0 to 1 (before
   "Cloud: arming lock on") is not yet refused. Recorded residual risks.
-- If scripting is stopped (`MAV_CMD_SCRIPTING` stop), the last answer stays
+- Only the signed ground station or USB can stop scripting: `MAV_CMD_SCRIPTING`
+  from the companion or an unsigned link is refused. If scripting is stopped,
+  the last answer stays
   until scripting restarts or the vehicle reboots: a refusal keeps GCS and
   DDS arming refused even if `VDCA_ENABLE` is then written 0. Sticks still
   arm. Restart scripting or reboot to clear it.

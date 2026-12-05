@@ -13,7 +13,7 @@ ROS 2 node playing the companion. The interface is described in
 
 | Flight | Scenarios |
 |---|---|
-| `copter` | Handshake, take-off, every setpoint type in both axis conventions, malformed setpoints, vehicle commands, servo limits, protected parameters, pilot takeover, every kind of ground station takeover, RC cut-off, a position target stopped when control is lost, RC overrides ending with authority, both watchdog stages with each loss action, loss and recovery of the DDS link, landing |
+| `copter` | Handshake, take-off, every setpoint type in both axis conventions, malformed setpoints, vehicle commands, servo limits, protected parameters, pilot takeover, every kind of ground station takeover, RC cut-off, a position target stopped when control is lost, the companion is never RC input, RC-loss failsafe while the companion flies, both watchdog stages with each loss action, loss and recovery of the DDS link, landing |
 | `copter_implicit` | The same vehicle with `DDS_OPTIONS` bit 0 set, for clients without the handshake or a heartbeat |
 | `rover` | Handshake, velocity with heading and turn rate, position target, refused setpoints, pilot takeover, both watchdog stages |
 | `quadplane` | With `Q_GUIDED_MODE` 1: handshake, vertical take-off, position target, refused setpoints, hold command, pilot takeover, return and land as a VTOL on heartbeat loss |

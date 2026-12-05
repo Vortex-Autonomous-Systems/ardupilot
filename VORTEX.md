@@ -65,7 +65,8 @@ Release signing is deferred and will be added to this process later.
 
 - Companion computer control over DDS, with explicit authority rules
   (`libraries/AP_DDS/COMPANION_CONTROL.md`). The companion flies only through
-  position and velocity setpoints and guided commands. It is never RC input:
+  setpoints (position, velocity, acceleration, attitude) and guided
+  commands. It is never RC input:
   `/ap/joy` is not built, and MAVLink RC overrides and manual control are
   refused from onboard-computer component ids and from links marked with
   `MAVn_OPTIONS` bit 14.
@@ -107,7 +108,8 @@ Release signing is deferred and will be added to this process later.
 - Cloud arming lock script, `vortex_cloud_arm_auth.lua`
   (`libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md`). It is off
   until `VDCA_ENABLE` is set. The pilot's physical sticks and switches always
-  bypass the lock.
+  bypass the lock. On the Cube Orange+ the script and its MAVLink modules are
+  embedded in ROMFS, so they are part of the build identity.
 - End-to-end companion flight tests
   (`Tools/ros2/companion_control_tests/README.md`), plus the SITL autotests
   named `Vortex*`.
