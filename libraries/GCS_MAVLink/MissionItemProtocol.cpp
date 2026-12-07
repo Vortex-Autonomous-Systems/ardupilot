@@ -6,8 +6,6 @@
 
 #include "GCS.h"
 
-extern const AP_HAL::HAL& hal;
-
 void MissionItemProtocol::init_send_requests(GCS_MAVLINK &_link,
                                              const mavlink_message_t &msg,
                                              const int16_t _request_first,
@@ -32,16 +30,15 @@ void MissionItemProtocol::init_send_requests(GCS_MAVLINK &_link,
 }
 
 /*
-  Vortex (F-7): the geofence is the operator's limit, so a restricted
+  Vortex (F-7, F-11): the geofence is the operator's limit, and the
+  station is the only fence writer (owner decision D-97). So a restricted
   message (the companion, or a link accepting unsigned messages) may not
-  upload, change or clear it in flight. On the ground it may: the
-  companion mirrors its envelope into the fence (owner decision D-49).
+  upload, change or clear it, armed or disarmed. It may read it back.
   Returns true, having refused, if so.
  */
 bool MissionItemProtocol::restricted_fence_change(const GCS_MAVLINK &_link, const mavlink_message_t &msg) const
 {
-    if (mission_type() != MAV_MISSION_TYPE_FENCE || !_link.companion_restricted(msg) ||
-        !hal.util->get_soft_armed()) {
+    if (mission_type() != MAV_MISSION_TYPE_FENCE || !_link.companion_restricted(msg)) {
         return false;
     }
     GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Fence change refused on MAV%u", unsigned(_link.get_chan()) + 1);

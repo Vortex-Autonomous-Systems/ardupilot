@@ -285,14 +285,13 @@ accepts unsigned messages (bit 0, so a MAVLink 1 ADS-B receiver too). A
 restricted message cannot:
 
 - set up or change the signing key
-- change a parameter protected from the companion (the same list DDS uses),
-  except that on the ground it may tighten the fence (owner decision D-49):
-  `FENCE_ENABLE` to 1, `FENCE_ACTION` to Brake (4), `FENCE_TYPE` only adding
-  fence types, and `FENCE_ALT_MAX` and `FENCE_MARGIN`; over DDS too
+- change a parameter protected from the companion (the same list DDS uses).
+  The fence parameters are protected without exception: the station is the
+  only fence writer (owner decision D-97, F-11)
 - write, create, rename or remove files over MAVLink FTP, so neither scripts
   nor `@PARAM` files; reading is allowed
-- upload or clear the fence while armed (on the ground it may: the companion
-  mirrors its envelope into the fence, D-49), or put a refused command into a
+- upload, change or clear the fence, armed or disarmed (it may read the
+  fence back to check it, F-11), or put a refused command into a
   mission
 - reset parameters, force arming or disarming, disable the fence (directly
   or by the fence auxiliary function), terminate the flight, set the safety

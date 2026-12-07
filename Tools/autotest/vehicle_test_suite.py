@@ -15623,10 +15623,10 @@ switch value'''
         raise NotAchievedException("no MISSION_ACK for the upload")
 
     def VortexCompanionLinkRestricted(self):
-        """F-7: the companion's unsigned link (MAV_CC_PORT) cannot change the signing key, protected parameters
-        or files, change the fence in flight or loosen it, nor send forced, developer or parameter-reset commands;
-        on the ground it may mirror its envelope into the fence (D-49); ordinary parameters and commands still
-        work, and the station's signed link may rotate the key"""
+        """F-7, F-11: the companion's unsigned link (MAV_CC_PORT) cannot change the signing key, protected
+        parameters or files, nor send forced, developer or parameter-reset commands; it cannot upload, clear or
+        change the fence, armed or disarmed, because the station is the only fence writer (D-97); ordinary
+        parameters and commands still work, and the station's signed link may write the fence and rotate the key"""
         mav = mavutil.mavlink
         DENIED = mav.MAV_RESULT_DENIED
         REAL32 = mav.MAV_PARAM_TYPE_REAL32
@@ -15648,6 +15648,7 @@ switch value'''
                 "FENCE_TYPE": 5,
                 "FENCE_ACTION": self.get_parameter("FENCE_ACTION"),
                 "FENCE_ALT_MAX": self.get_parameter("FENCE_ALT_MAX"),
+                "FENCE_MARGIN": self.get_parameter("FENCE_MARGIN"),
             })
             self.reboot_sitl()
             self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
@@ -15716,35 +15717,41 @@ switch value'''
             circle = (mav.MAV_FRAME_GLOBAL_INT, mav.MAV_CMD_NAV_FENCE_CIRCLE_INCLUSION, 300, 0, 0, 0,
                       int(-35.363261 * 1e7), int(149.165230 * 1e7), 0)
 
-            self.progress("armed, the companion can neither change the fence nor its parameters")
+            fence_parameters = (("FENCE_ENABLE", 1), ("FENCE_ACTION", 4), ("FENCE_TYPE", 7),
+                                ("FENCE_ALT_MAX", 80), ("FENCE_MARGIN", 3))
+
+            def assert_fence_refused(conn, where):
+                """conn may neither upload nor clear the fence, nor change a fence parameter"""
+                result = self.vortex_mission_upload_result(conn, mav.MAV_MISSION_TYPE_FENCE, [circle])
+                if result != mav.MAV_MISSION_DENIED:
+                    raise NotAchievedException("%s: fence upload result %s, want DENIED" % (where, result))
+                conn.mav.mission_clear_all_send(target, 1, mav.MAV_MISSION_TYPE_FENCE)
+                m = conn.recv_match(type="MISSION_ACK", blocking=True, timeout=5)
+                if m is None or m.type != mav.MAV_MISSION_DENIED:
+                    raise NotAchievedException("%s: fence clear answered %s, want DENIED" % (where, m))
+                for name, value in fence_parameters:
+                    before = self.get_parameter(name)
+                    conn.mav.param_set_send(target, 1, name.encode(), value, REAL32)
+                    self.wait_statustext("Param write denied (%s): protected" % name, check_context=True, timeout=5)
+                    self.assert_parameter_value(name, before)
+
+            self.progress("F-11: on the ground the companion's link cannot write the fence")
+            assert_fence_refused(companion, "companion link, disarmed")
+
+            self.progress("F-11: a component id that is not the companion's is restricted on the companion's link too")
+            companion.mav.srcComponent = 100
+            try:
+                assert_fence_refused(companion, "compid 100 on the companion link, disarmed")
+            finally:
+                companion.mav.srcComponent = 191
+
+            self.progress("F-11: armed, the companion's link cannot write the fence either")
             self.wait_ready_to_arm()
             self.arm_vehicle()
             try:
-                result = self.vortex_mission_upload_result(companion, mav.MAV_MISSION_TYPE_FENCE, [circle])
-                if result != mav.MAV_MISSION_DENIED:
-                    raise NotAchievedException("the companion uploaded a fence while armed (result %s)" % result)
-                companion.mav.param_set_send(target, 1, b"FENCE_ALT_MAX", 50, REAL32)
-                self.wait_statustext("Param write denied (FENCE_ALT_MAX): protected", check_context=True, timeout=5)
+                assert_fence_refused(companion, "companion link, armed")
             finally:
                 self.disarm_vehicle()
-
-            self.progress("on the ground the companion mirrors its envelope into the fence (D-49)")
-            result = self.vortex_mission_upload_result(companion, mav.MAV_MISSION_TYPE_FENCE, [circle])
-            if result != mav.MAV_MISSION_ACCEPTED:
-                raise NotAchievedException("the companion's fence upload on the ground was refused (result %s)" % result)
-            for name, value in (("FENCE_TYPE", 7), ("FENCE_ALT_MAX", 80), ("FENCE_ACTION", 4), ("FENCE_ENABLE", 1)):
-                companion.mav.param_set_send(target, 1, name.encode(), value, REAL32)
-                self.wait_parameter_value(name, value)
-            self.progress("but only towards a tighter fence")
-            for name, value in (("FENCE_TYPE", 5), ("FENCE_ACTION", 1)):
-                before = self.get_parameter(name)
-                companion.mav.param_set_send(target, 1, name.encode(), value, REAL32)
-                self.wait_statustext("Param write denied (%s): protected" % name, check_context=True, timeout=5)
-                self.assert_parameter_value(name, before)
-            companion.mav.mission_clear_all_send(target, 1, mav.MAV_MISSION_TYPE_FENCE)
-            m = companion.recv_match(type="MISSION_ACK", blocking=True, timeout=5)
-            if m is None or m.type != mav.MAV_MISSION_ACCEPTED:
-                raise NotAchievedException("the companion could not clear its fence on the ground: %s" % m)
 
             self.progress("a refused command cannot be put into a mission")
             fence_off = (mav.MAV_FRAME_MISSION, mav.MAV_CMD_DO_FENCE_ENABLE, 0, 0, 0, 0, 0, 0, 0)
@@ -15763,6 +15770,22 @@ switch value'''
             finally:
                 self.mav.mav.srcComponent = 250
 
+            self.progress("F-11: component ids 191 to 194 cannot write the fence on any link, armed or disarmed")
+            for armed in (False, True):
+                if armed:
+                    self.wait_ready_to_arm()
+                    self.arm_vehicle()
+                try:
+                    for compid in (191, 192, 193, 194):
+                        self.mav.mav.srcComponent = compid
+                        try:
+                            assert_fence_refused(self.mav, "compid %u on USB, %s" % (compid, "armed" if armed else "disarmed"))
+                        finally:
+                            self.mav.mav.srcComponent = 250
+                finally:
+                    if armed:
+                        self.disarm_vehicle()
+
             self.progress("the station's signed link may rotate the key")
             # the old key works before the rotation, so its refusal after
             # the rotation is the key's doing
@@ -15778,6 +15801,20 @@ switch value'''
             # a heartbeat the station accepts brings its timestamp up to the vehicle's
             if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
                 raise NotAchievedException("no signed heartbeat on the station's link")
+
+            self.progress("F-11: the signed station still writes the fence (D-97: it is the only fence writer)")
+            result = self.vortex_mission_upload_result(station, mav.MAV_MISSION_TYPE_FENCE, [circle])
+            if result != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("the signed station's fence upload was refused (result %s)" % result)
+            for name, value in fence_parameters:
+                station.mav.param_set_send(target, 1, name.encode(), value, REAL32)
+                self.wait_parameter_value(name, value)
+            station.mav.mission_clear_all_send(target, 1, mav.MAV_MISSION_TYPE_FENCE)
+            m = station.recv_match(type="MISSION_ACK", blocking=True, timeout=5)
+            if m is None or m.type != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("the signed station could not clear the fence: %s" % m)
+            self.set_parameter("FENCE_ENABLE", 0)
+
             station.mav.setup_signing_send(target, 1, new_key, self.vortex_signing_timestamp())
             self.delay_sim_time(2)
             timestamp, signer = self.vortex_vehicle_signature((self.VORTEX_SIGNING_KEY, new_key))

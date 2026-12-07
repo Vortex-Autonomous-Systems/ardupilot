@@ -84,10 +84,9 @@ Release signing is deferred and will be added to this process later.
 - The companion boundary over MAVLink: a restricted message (the companion's
   component ids or link, or any link other than USB accepting unsigned
   messages) can fly the vehicle but cannot change the signing key, protected
-  parameters or files, change the fence in flight or loosen it, nor force
-  arming, reset parameters, stop the scripts or use the developer reboot
-  sequences. On the ground it may mirror its envelope into the fence (owner
-  decision D-49)
+  parameters or files, write the fence (armed or disarmed: the station is the
+  only fence writer, owner decision D-97, F-11), nor force arming, reset
+  parameters, stop the scripts or use the developer reboot sequences
   (`libraries/AP_DDS/COMPANION_CONTROL.md`, `GCS_Companion.cpp`). DDS uses
   the same protected-parameter list.
 - No developer failure creation on flight controllers (owner ruling):

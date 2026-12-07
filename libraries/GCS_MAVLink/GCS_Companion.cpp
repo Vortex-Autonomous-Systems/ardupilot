@@ -24,13 +24,13 @@
   vehicle as the companion does over DDS, but it may not:
 
   - set up or change the signing key (signing_setup_allowed)
-  - change a protected parameter, by PARAM_SET or by writing @PARAM files,
-    except that on the ground it may tighten the fence (owner decision D-49:
-    the companion mirrors its envelope into the Cube's fence)
+  - change a protected parameter, by PARAM_SET or by writing @PARAM files.
+    The fence parameters are protected: the station is the only fence
+    writer (owner decision D-97, F-11)
   - write, create, rename or remove files over MAVLink FTP (scripts
     included)
-  - upload or clear the geofence while armed (D-49 allows it on the
-    ground), or upload mission items carrying a refused command
+  - upload, change or clear the geofence, armed or disarmed (F-11), or
+    upload mission items carrying a refused command
   - send the commands in command_refused_from_companion
 
   Channel 0 (USB) stays the recovery path for every other component id.
@@ -111,39 +111,6 @@ bool GCS_MAVLINK::parameter_protected_from_companion(const char *name)
         }
     }
     return false;
-}
-
-/*
-  Owner decision D-49: on the ground, the companion mirrors its envelope
-  into the Cube's fence (polygon, keep-outs and ceiling, action Brake) and
-  enables it; it can enable a fence, never disable one. So, while disarmed
-  only, the companion may set:
-  - FENCE_ENABLE to 1
-  - FENCE_ACTION to Brake (AC_Fence::Action::BRAKE, 4)
-  - FENCE_TYPE to a value that keeps every fence type already configured
-  - FENCE_ALT_MAX and FENCE_MARGIN to any value (the envelope's ceiling;
-    the device verifies the fence by read-back and the station shows it
-    before arming)
-  Every other change to a protected parameter stays refused, and so does
-  any change while armed.
- */
-bool GCS_MAVLINK::companion_fence_change_allowed(const char *name, float old_value, float new_value)
-{
-    if (hal.util->get_soft_armed()) {
-        return false;
-    }
-    if (strcasecmp(name, "FENCE_ENABLE") == 0) {
-        return is_equal(new_value, 1.0f);
-    }
-    if (strcasecmp(name, "FENCE_ACTION") == 0) {
-        return is_equal(new_value, 4.0f);
-    }
-    if (strcasecmp(name, "FENCE_TYPE") == 0) {
-        const int32_t old_types = int32_t(old_value);
-        const int32_t new_types = int32_t(new_value);
-        return new_types >= 0 && is_equal(new_value, float(new_types)) && (new_types & old_types) == old_types;
-    }
-    return strcasecmp(name, "FENCE_ALT_MAX") == 0 || strcasecmp(name, "FENCE_MARGIN") == 0;
 }
 
 /*

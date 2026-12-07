@@ -105,6 +105,17 @@ def _param_set_over(link, name, value, timeout=5):
     return None
 
 
+def _param_read_over(link, name, timeout=5):
+    """Read a parameter over link; returns its value (None if no answer)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        link.mav.param_request_read_send(link.target_system, link.target_component, name.encode(), -1)
+        answer = link.recv_match(type="PARAM_VALUE", blocking=True, timeout=1)
+        if answer is not None and answer.param_id == name:
+            return answer.param_value
+    return None
+
+
 def _command_over(link, command, *params, timeout=5):
     """Send COMMAND_LONG over link; returns the COMMAND_ACK result (None if no answer)."""
     p = list(params) + [0] * (7 - len(params))
@@ -121,7 +132,7 @@ FENCE = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
 
 
 def _envelope_fence(flight, half_side_deg=0.005):
-    """An inclusion polygon of four vertices around the vehicle, as vk_envelope mirrors an envelope (D-49)."""
+    """An inclusion polygon of four vertices around the vehicle, the shape of an envelope's fence."""
     here = flight.gcs.get("GLOBAL_POSITION_INT", max_age=5)
     check(here is not None, "no position to build a fence around")
     lat, lon = here.lat / 1e7, here.lon / 1e7
@@ -220,56 +231,58 @@ def companion_mavlink_link_is_restricted(flight):
     return "signing key, ARMING_SKIPCHK, fence disable and failure creation refused; GUID_TIMEOUT set"
 
 
-def companion_mirrors_its_envelope_into_the_fence(flight):
-    """On the ground the companion uploads its envelope as the fence over MAVLink and reads it back, and may set
-    the fence only tighter: action Brake, never another action, never disabled (D-49 within F-7)."""
+# the fence parameters and values a companion could use to mirror its
+# envelope into the fence; F-11 refuses each one from the companion
+_FENCE_WRITES = (("FENCE_ENABLE", 1), ("FENCE_ACTION", 4), ("FENCE_TYPE", 7), ("FENCE_ALT_MAX", 80), ("FENCE_MARGIN", 3))
+
+
+def _assert_companion_cannot_write_the_fence(flight, link, where):
+    """F-11: the companion may neither upload nor clear the fence, nor change a fence parameter (MAVLink, DDS)."""
     since = time.monotonic()
-    action_before = None
-    vertices = []
+    result = _fence_upload(link, _envelope_fence(flight))
+    check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"{where}: fence upload answered {result}, want DENIED")
+    check(flight.gcs.saw_text("Fence change refused", since), f"{where}: the fence refusal was not reported")
+    result = _fence_clear(link)
+    check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"{where}: fence clear answered {result}, want DENIED")
+    for name, value in _FENCE_WRITES:
+        before = _param_read_over(link, name)
+        check(before is not None, f"{where}: {name} could not be read")
+        reported = _param_set_over(link, name, value)
+        check(reported is not None, f"{where}: no answer to the MAVLink write of {name}")
+        check(
+            flight.gcs.saw_text(f"Param write denied ({name}): protected", since),
+            f"{where}: the MAVLink write of {name} was not refused",
+        )
+        check(_param_read_over(link, name) == before, f"{where}: {name} changed over MAVLink")
+        result = flight.companion.set_param(name, value)
+        check(not result.successful, f"{where}: {name} could be changed over DDS")
+        check("protected" in result.reason, f"{where}: DDS refused {name} for the wrong reason: {result.reason}")
+        check(_param_read_over(link, name) == before, f"{where}: {name} changed over DDS")
+
+
+def companion_cannot_write_the_fence_on_the_ground(flight):
+    """F-11: the station is the only fence writer (D-97). On the ground the companion may read the fence back, but it
+    can neither upload nor clear it, nor change a fence parameter, over MAVLink or DDS."""
+    check(not flight.gcs.armed(), "the vehicle is armed")
     link = _mavlink_over_ppp(flight)
     try:
-        vertices = _envelope_fence(flight)
-        result = _fence_upload(link, vertices)
-        check(result == mavutil.mavlink.MAV_MISSION_ACCEPTED, f"the companion's fence upload on the ground: {result}")
         back = _fence_download(link)
-        check(back == vertices, f"the fence read back differs: {back} != {vertices}")
-
-        # 0 (report only) would loosen the operator's action (SITL's default is 1, RTL or land)
-        action_before = _param_set_over(link, "FENCE_ACTION", 0)
-        check(action_before is not None and action_before != 0, f"FENCE_ACTION 0 was accepted: {action_before}")
-        check(flight.gcs.saw_text("Param write denied (FENCE_ACTION): protected", since), "no refusal reported")
-        brake = _param_set_over(link, "FENCE_ACTION", 4)
-        check(brake == 4, f"FENCE_ACTION Brake was refused: {brake}")
-        enable = _param_set_over(link, "FENCE_ENABLE", 0)
-        check(enable is not None, "no answer to FENCE_ENABLE 0")
-        check(flight.gcs.saw_text("Param write denied (FENCE_ENABLE): protected", since), "FENCE_ENABLE 0 not refused")
-
-        result = _fence_clear(link)
-        check(result == mavutil.mavlink.MAV_MISSION_ACCEPTED, f"the companion could not clear its fence: {result}")
+        check(back is not None, "the companion could not read the fence back")
+        _assert_companion_cannot_write_the_fence(flight, link, "on the ground")
     finally:
         link.close()
-        # put the operator's action back, so the rest of the flight is unchanged
-        if action_before is not None:
-            flight.gcs.param_set("FENCE_ACTION", action_before)
-    return f"fence of {len(vertices)} vertices uploaded and read back; report-only action and disable refused, Brake set"
+    return "fence read back; upload, clear and fence parameter writes refused over MAVLink and DDS"
 
 
 def companion_cannot_change_the_fence_in_flight(flight):
-    """Armed, the companion can neither upload nor clear a fence, nor change a fence parameter (D-49 within F-7)."""
+    """F-11: armed, the companion can neither upload nor clear a fence, nor change a fence parameter."""
     check(flight.gcs.armed(), "the vehicle is not armed")
-    since = time.monotonic()
     link = _mavlink_over_ppp(flight)
     try:
-        result = _fence_upload(link, _envelope_fence(flight))
-        check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"fence upload in flight: {result}")
-        check(flight.gcs.saw_text("Fence change refused", since), "the refusal was not reported")
-        result = _fence_clear(link)
-        check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"fence clear in flight: {result}")
-        reported = _param_set_over(link, "FENCE_ALT_MAX", 500)
-        check(reported is not None and reported != 500, f"FENCE_ALT_MAX was changed in flight: {reported}")
+        _assert_companion_cannot_write_the_fence(flight, link, "in flight")
     finally:
         link.close()
-    return "fence upload, clear and FENCE_ALT_MAX refused in flight"
+    return "fence upload, clear and fence parameter writes refused in flight over MAVLink and DDS"
 
 
 def mavlink_shares_the_link(flight):
@@ -519,7 +532,7 @@ def pppd_restarts_in_flight(flight):
 SCENARIOS = [
     signing_on_with_the_companion_exempt,
     companion_mavlink_link_is_restricted,
-    companion_mirrors_its_envelope_into_the_fence,
+    companion_cannot_write_the_fence_on_the_ground,
 ] + copter.SCENARIOS[:-1] + [
     mavlink_shares_the_link,
     companion_cannot_change_the_fence_in_flight,
