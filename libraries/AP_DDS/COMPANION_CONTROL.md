@@ -143,6 +143,42 @@ flown with take-off, position targets, hold, return and land.
 - **Land.** QLAND, a vertical landing where the aircraft is. From forward
   flight the aircraft slows to a hover first.
 
+### Companion segments in AUTO
+
+A mission can give control to the companion for one part of the flight,
+then take it back. The item `MAV_CMD_DO_GUIDED_LIMITS` sets the limits, and
+the item `MAV_CMD_NAV_GUIDED_ENABLE` (param1 1) after it starts the segment.
+In the segment the vehicle stays in AUTO, and it accepts the companion's
+setpoints as in guided mode. It holds its position until the first
+setpoint arrives. When a limit trips, the segment ends and AUTO continues
+with the next item. The companion can also end the segment with
+`MAV_CMD_DO_SET_MISSION_CURRENT`.
+
+| Limit (`DO_GUIDED_LIMITS`) | Meaning |
+|---|---|
+| param1 | time in seconds from the start of the segment |
+| param2, param3 | lowest and highest height in metres above the EKF origin |
+| param4 | largest horizontal distance in metres from the start of the segment |
+
+A zero disables a limit. AUTO clears the limits each time it starts. On
+Plane and QuadPlane, a segment that AUTO resumes (for example after a fence
+return) keeps its limits, its start time and its start position.
+
+- **Copter** uses the upstream behaviour: the AUTO submode NAVGUIDED.
+- **Plane and QuadPlane** (Vortex F-10) have the same items and the same
+  limit meanings. A segment keeps the flight type of its start: a plane in
+  forward flight loiters at the companion's target, and a QuadPlane that
+  hovers stays a VTOL and flies to each target in VTOL flight. In a
+  segment, `MAV_CMD_DO_VTOL_TRANSITION` is refused, and `Q_GUIDED_MODE`
+  does not change a forward flight segment into a VTOL loiter. Position
+  targets, hold, a station `MAV_CMD_DO_REPOSITION` (the vehicle stays in
+  AUTO) and the altitude of `SET_POSITION_TARGET_GLOBAL_INT` work in a
+  segment. The guided slews (`MAV_CMD_GUIDED_CHANGE_SPEED`,
+  `MAV_CMD_GUIDED_CHANGE_ALTITUDE`, `MAV_CMD_GUIDED_CHANGE_HEADING`), the
+  airspeed setpoint and `SET_ATTITUDE_TARGET` work only in
+  GUIDED mode. A segment uses `WP_LOITER_RAD`, not the radius of a
+  reposition.
+
 ### Input checks
 
 Every setpoint is checked before it is used. It is refused if any value is
@@ -323,3 +359,8 @@ flying.
 - `Tools/ros2/companion_control_tests`: simulated flights of Copter, Rover and
   QuadPlane driven over DDS, including every way control is taken away, every
   watchdog stage, and each kind of link.
+- `VortexPlaneNavGuided` (`Tools/autotest/arduplane.py`) and
+  `VortexQuadPlaneNavGuided` (`Tools/autotest/quadplane.py`): companion
+  segments in AUTO over MAVLink. They trip each limit, hand control back with
+  `MAV_CMD_DO_SET_MISSION_CURRENT`, and run each kind of item after a
+  segment. The QuadPlane test also refuses a VTOL transition in a segment.
