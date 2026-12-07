@@ -51,6 +51,13 @@ public:
      */
     bool find_by_mavtype_and_compid(uint8_t mavtype, uint8_t compid, uint8_t &sysid, mavlink_channel_t &channel) const;
 
+    /*
+      Vortex F-9: search for a component of this vehicle's system id that
+      was learned on a payload board's link (MAV_PAY_PORTS) and retrieve
+      its channel. Returns true if a match is found
+     */
+    bool find_payload_component(uint8_t compid, mavlink_channel_t &channel) const;
+
 private:
     // a simple linear routing table. We don't expect to have a lot of
     // routes, so a scalable structure isn't worthwhile yet.

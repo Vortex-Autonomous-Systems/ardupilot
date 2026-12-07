@@ -57,6 +57,11 @@ public:
     // valid - returns true if we have a gripper and it should work
     bool valid() const;
 
+#if AP_GRIPPER_MAVLINK_ENABLED
+    // Vortex F-9: a COMMAND_ACK that this vehicle received
+    void handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid);
+#endif
+
     static const struct AP_Param::GroupInfo        var_info[];
 
     // parameters
@@ -78,6 +83,7 @@ public:
         AP_Int8     regrab_interval;       // Time in seconds that EPM gripper will regrab the cargo to ensure grip has not weakened
         AP_Float    autoclose_time;        // Automatic close time (in seconds)
         AP_Int16    uavcan_hardpoint_id;
+        AP_Int16    mav_compid;            // Vortex F-9: component id of a MAVLink payload board
 
         gripper_state state = STATE_NEUTRAL;
     } config;

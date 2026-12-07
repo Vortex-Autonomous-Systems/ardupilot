@@ -51,6 +51,11 @@ public:
     // type-specific periodic updates:
     virtual void update_gripper() { };
 
+#if AP_GRIPPER_MAVLINK_ENABLED
+    // Vortex F-9: a COMMAND_ACK that this vehicle received
+    virtual void handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid) { }
+#endif
+
 protected:
 
     uint32_t _last_grab_or_release; // ms; time last grab or release happened

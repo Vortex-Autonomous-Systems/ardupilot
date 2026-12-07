@@ -221,6 +221,13 @@ bool MAVLink_routing::forward(GCS_MAVLINK &in_link,
              target_component != routes[i].compid)) {
             continue;
         }
+        // Vortex F-9: to a payload board's link only frames addressed to a
+        // component on it, never a broadcast (GCS_Payload.cpp)
+        if (out_link->is_payload_link() &&
+            (target_system != routes[i].sysid ||
+             target_component != routes[i].compid)) {
+            continue;
+        }
 
         if (broadcast_system || (target_system == routes[i].sysid &&
                                  (broadcast_component || 
@@ -281,6 +288,12 @@ void MAVLink_routing::send_to_components(const char *pkt, const mavlink_msg_entr
             // we've already send it on this link
             continue;
         }
+        const GCS_MAVLINK *out_link = gcs().chan(routes[i].channel);
+        if (out_link != nullptr && out_link->is_payload_link()) {
+            // Vortex F-9: a broadcast to this vehicle's components is not
+            // for a payload board (GCS_Payload.cpp)
+            continue;
+        }
         if (comm_get_txspace(routes[i].channel) <
             ((uint16_t)entry->max_msg_len) + GCS_MAVLINK::packet_overhead_chan(routes[i].channel)) {
             // it doesn't fit on this channel
@@ -338,6 +351,27 @@ bool MAVLink_routing::find_by_mavtype_and_compid(uint8_t mavtype, uint8_t compid
     for (uint8_t i=0; i<num_routes; i++) {
         if ((routes[i].mavtype == mavtype) && (routes[i].compid == compid)) {
             sysid = routes[i].sysid;
+            channel = routes[i].channel;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+  Vortex F-9: search for a component of this vehicle's system id that was
+  learned on a payload board's link and retrieve its channel. A component
+  with the same ids on another link (the companion's, for example) does
+  not count.
+ */
+bool MAVLink_routing::find_payload_component(uint8_t compid, mavlink_channel_t &channel) const
+{
+    for (uint8_t i=0; i<num_routes; i++) {
+        if (routes[i].sysid != mavlink_system.sysid || routes[i].compid != compid) {
+            continue;
+        }
+        const GCS_MAVLINK *link = gcs().chan(routes[i].channel);
+        if (link != nullptr && link->is_payload_link()) {
             channel = routes[i].channel;
             return true;
         }

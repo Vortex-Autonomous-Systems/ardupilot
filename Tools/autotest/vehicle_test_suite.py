@@ -16122,6 +16122,373 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    VORTEX_PAYLOAD_PORT = 5763  # SERIAL2: MAV3 in SITL, MAV_PAY_PORTS bit 2
+    VORTEX_PAYLOAD_COMPID = 26  # the drop board (MAV_COMP_ID_USER2)
+
+    def vortex_payload_board(self, compid=None, sysid=None):
+        """open the payload board's end of SERIAL2, as this vehicle's system
+        id and a payload component id unless told otherwise"""
+        return mavutil.mavlink_connection(
+            "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(self.VORTEX_PAYLOAD_PORT),
+            source_system=self.sysid_thismav() if sysid is None else sysid,
+            source_component=self.VORTEX_PAYLOAD_COMPID if compid is None else compid,
+            dialect="all",
+        )
+
+    def vortex_payload_pump(self, board, seconds, heartbeat=True, answer_gripper=True):
+        """run sim time forward for seconds. Meanwhile the board sends its
+        HEARTBEAT at 1 Hz (if heartbeat), answers each MAV_CMD_DO_GRIPPER
+        addressed to it with COMMAND_ACK ACCEPTED (if answer_gripper), and
+        keeps what it receives. Returns the list of received messages"""
+        received = []
+        tstart = self.get_sim_time()
+        next_heartbeat = tstart
+        while True:
+            now = self.get_sim_time_cached()
+            if now - tstart >= seconds:
+                return received
+            if heartbeat and now >= next_heartbeat:
+                board.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GENERIC, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+                next_heartbeat = now + 1
+            while True:
+                m = board.recv_match(blocking=False)
+                if m is None:
+                    break
+                if m.get_type() == "BAD_DATA":
+                    continue
+                received.append(m)
+                if (answer_gripper and m.get_type() == "COMMAND_LONG" and
+                        m.command == mavutil.mavlink.MAV_CMD_DO_GRIPPER and
+                        m.target_component == board.mav.srcComponent):
+                    board.mav.command_ack_send(mavutil.mavlink.MAV_CMD_DO_GRIPPER, mavutil.mavlink.MAV_RESULT_ACCEPTED,
+                                               0, 0, m.get_srcSystem(), m.get_srcComponent())
+            self.get_sim_time(drain_mav=True)
+
+    @staticmethod
+    def vortex_gripper_commands(received, action=None):
+        """the MAV_CMD_DO_GRIPPER commands in received (of one action, 0
+        release or 1 grab, if given)"""
+        return [m for m in received
+                if m.get_type() == "COMMAND_LONG" and m.command == mavutil.mavlink.MAV_CMD_DO_GRIPPER and
+                (action is None or int(m.param2) == action)]
+
+    def vortex_collect_from(self, sysid, compid):
+        """install a message hook on the autotest's own link (channel 0) and
+        return the list it fills with every message from sysid/compid"""
+        got = []
+
+        def hook(mav, m):
+            if m.get_type() != "BAD_DATA" and m.get_srcSystem() == sysid and m.get_srcComponent() == compid:
+                got.append(m)
+        self.install_message_hook_context(hook)
+        return got
+
+    def vortex_payload_setup(self, gripper=False):
+        """SERIAL2 is a payload board's port: exempt from signing (bit 0) and
+        declared in MAV_PAY_PORTS"""
+        params = {
+            "MAV_PAY_PORTS": 1 << 2,
+            "MAV3_OPTIONS": 1,
+        }
+        if gripper:
+            params.update({
+                "GRIP_ENABLE": 1,
+                "GRIP_TYPE": 3,
+                "GRIP_MAV_COMPID": self.VORTEX_PAYLOAD_COMPID,
+            })
+        self.set_parameters(params)
+        self.reboot_sitl()
+
+    def VortexPayloadPort(self):
+        """F-9: a payload board's port (MAV_PAY_PORTS) accepts frames only from this vehicle's system id and a
+        component id from 25 to 99, the vehicle acts on none of its commands, and forwarding to and from it
+        follows the D-135 rules"""
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        REAL32 = mav.MAV_PARAM_TYPE_REAL32
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        board = None
+        try:
+            self.vortex_payload_setup()
+            board = self.vortex_payload_board()
+            from_board = self.vortex_collect_from(target, self.VORTEX_PAYLOAD_COMPID)
+
+            self.progress("forwarding, board to GCS: the board's HEARTBEAT")
+            self.vortex_payload_pump(board, 3)
+            if not any(m.get_type() == "HEARTBEAT" for m in from_board):
+                raise NotAchievedException("the board's HEARTBEAT did not reach the GCS")
+
+            self.progress("forwarding, board to GCS: a frame addressed to the GCS")
+            board.mav.command_long_send(250, 250, mav.MAV_CMD_USER_1, 0, 7, 0, 0, 0, 0, 0, 0)
+            self.vortex_payload_pump(board, 2)
+            if not any(m.get_type() == "COMMAND_LONG" and m.command == mav.MAV_CMD_USER_1 for m in from_board):
+                raise NotAchievedException("the board's frame addressed to the GCS did not arrive")
+
+            self.progress("forwarding, GCS to board: a frame addressed to the board arrives")
+            self.mav.mav.command_long_send(target, self.VORTEX_PAYLOAD_COMPID, mav.MAV_CMD_USER_2, 0, 0, 0, 0, 0, 0, 0, 0)
+            got = self.vortex_payload_pump(board, 2)
+            if not any(m.get_type() == "COMMAND_LONG" and m.command == mav.MAV_CMD_USER_2 for m in got):
+                raise NotAchievedException("a frame addressed to the board did not arrive")
+
+            self.progress("forwarding, GCS to board: a broadcast does not arrive")
+            self.mav.mav.command_long_send(0, 0, mav.MAV_CMD_USER_3, 0, 0, 0, 0, 0, 0, 0, 0)
+            self.mav.mav.command_long_send(target, 0, mav.MAV_CMD_USER_4, 0, 0, 0, 0, 0, 0, 0, 0)
+            got = self.vortex_payload_pump(board, 3)
+            for m in got:
+                if m.get_type() == "COMMAND_LONG" and m.command in (mav.MAV_CMD_USER_3, mav.MAV_CMD_USER_4):
+                    raise NotAchievedException("a broadcast reached the board: %s" % m)
+
+            self.progress("spoofed sources on the payload port are dropped, forwarded nowhere and learned nowhere")
+            log_disarmed = self.get_parameter("LOG_DISARMED")
+            other_value = 0 if log_disarmed else 1
+            for sysid, compid in ((255, 190), (target, 1), (target, 191), (target, 154), (target, 100), (target, 24)):
+                spoofed = self.vortex_collect_from(sysid, compid)
+                board.mav.srcSystem = sysid
+                board.mav.srcComponent = compid
+                try:
+                    board.mav.heartbeat_send(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+                    board.mav.command_long_send(250, 250, mav.MAV_CMD_USER_5, 0, sysid, compid, 0, 0, 0, 0, 0)
+                    board.mav.param_set_send(target, 1, b"LOG_DISARMED", other_value, REAL32)
+                    board.mav.command_long_send(target, 1, mav.MAV_CMD_COMPONENT_ARM_DISARM, 0, 1, 0, 0, 0, 0, 0, 0)
+                finally:
+                    board.mav.srcSystem = target
+                    board.mav.srcComponent = self.VORTEX_PAYLOAD_COMPID
+                self.vortex_payload_pump(board, 2)
+                if (sysid, compid) != (target, 1) and len(spoofed) > 0:
+                    raise NotAchievedException("a frame that claims %u/%u reached the GCS: %s" % (sysid, compid, spoofed[0]))
+                self.assert_parameter_value("LOG_DISARMED", log_disarmed)
+                if self.armed():
+                    raise NotAchievedException("a spoofed frame armed the vehicle")
+            self.progress("no route was learned to the spoofed companion id")
+            self.mav.mav.command_long_send(target, 191, mav.MAV_CMD_USER_1, 0, 0, 0, 0, 0, 0, 0, 0)
+            got = self.vortex_payload_pump(board, 2)
+            if any(m.get_type() == "COMMAND_LONG" and m.command == mav.MAV_CMD_USER_1 for m in got):
+                raise NotAchievedException("a frame for 1/191 reached the payload port")
+
+            self.progress("refused: each command class from 1/26 on the payload port has no effect")
+            mode_before = self.get_mode_from_mode_mapping(self.mav.flightmode)
+            for what, command, params in (
+                    ("arm", mav.MAV_CMD_COMPONENT_ARM_DISARM, (1,)),
+                    ("forced arm", mav.MAV_CMD_COMPONENT_ARM_DISARM, (1, 2989)),
+                    ("mode change", mav.MAV_CMD_DO_SET_MODE, (mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4)),
+                    ("takeoff", mav.MAV_CMD_NAV_TAKEOFF, (0, 0, 0, 0, 0, 0, 10)),
+                    ("reboot", mav.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, (1,)),
+            ):
+                boot_ms = self.assert_receive_message("SYSTEM_TIME").time_boot_ms
+                result = self.vortex_command_result(board, command, *params, timeout=3)
+                if result is not None:
+                    raise NotAchievedException("%s from the payload board was answered (%s)" % (what, result))
+                self.vortex_payload_pump(board, 2)
+                if self.armed():
+                    raise NotAchievedException("%s from the payload board armed the vehicle" % what)
+                if self.get_mode_from_mode_mapping(self.mav.flightmode) != mode_before:
+                    raise NotAchievedException("%s from the payload board changed the mode" % what)
+                if self.assert_receive_message("SYSTEM_TIME").time_boot_ms < boot_ms:
+                    raise NotAchievedException("%s from the payload board rebooted the vehicle" % what)
+            board.mav.set_mode_send(target, mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4)
+            self.vortex_payload_pump(board, 2)
+            if self.get_mode_from_mode_mapping(self.mav.flightmode) != mode_before:
+                raise NotAchievedException("SET_MODE from the payload board changed the mode")
+
+            self.progress("refused: mission and fence uploads")
+            count_before = self.get_mission_count()
+            for mission_type in (mav.MAV_MISSION_TYPE_MISSION, mav.MAV_MISSION_TYPE_FENCE):
+                board.mav.mission_count_send(target, 1, 2, mission_type)
+                got = self.vortex_payload_pump(board, 3)
+                if any(m.get_type() in ("MISSION_REQUEST", "MISSION_REQUEST_INT", "MISSION_ACK") for m in got):
+                    raise NotAchievedException("the vehicle answered a mission upload (type %u) from the board" % mission_type)
+            if self.get_mission_count() != count_before:
+                raise NotAchievedException("the mission changed")
+
+            self.progress("refused: PARAM_SET")
+            board.mav.param_set_send(target, 1, b"LOG_DISARMED", other_value, REAL32)
+            got = self.vortex_payload_pump(board, 2)
+            self.assert_parameter_value("LOG_DISARMED", log_disarmed)
+
+            self.progress("refused: FTP write")
+            op, _ = self.vortex_ftp(board, mav.MAV_FTP_OPCODE_CREATEFILE, b"vortex_f9.txt")
+            if op is not None:
+                raise NotAchievedException("the vehicle answered an FTP write from the board (%s)" % op)
+
+            self.progress("refused: RC_CHANNELS_OVERRIDE, even from a system id taken as the GCS")
+            # restored by context_pop
+            self.set_parameter("MAV_GCS_SYSID", target)
+            applied = self.vortex_rc_input_applied(
+                lambda: board.mav.rc_channels_override_send(target, 1, 1800, *([65535] * 17)), 1, 1650, seconds=3)
+            if applied:
+                raise NotAchievedException("RC_CHANNELS_OVERRIDE from the payload board became RC input")
+        finally:
+            if board is not None:
+                board.close()
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexPayloadPortSigning(self):
+        """F-9 with signing: the payload port is exempt and passes the pre-arm check, every other port except USB
+        still drops unsigned frames, and the S-59 emergency functions (RC arm, disarm, motor emergency stop) work"""
+        self.context_push()
+        board = None
+        try:
+            self.set_parameters({
+                "RC9_OPTION": 31,  # motor emergency stop on the pilot's RC
+            })
+            self.vortex_payload_setup()
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            board = self.vortex_payload_board()
+            self.vortex_payload_pump(board, 2)
+
+            self.progress("the payload port passes the signing-exemption pre-arm check")
+            self.wait_ready_to_arm()
+            self.set_parameter("MAV_PAY_PORTS", 0)
+            self.assert_prearm_failure("MAV3 unsigned, SERIAL2 not exempt port", other_prearm_failures_fatal=False)
+            self.set_parameter("MAV_PAY_PORTS", 1 << 2)
+            self.wait_ready_to_arm()
+
+            self.progress("every other port except USB still drops unsigned frames")
+            if self.vortex_link_answers(5762, signed=False):
+                raise NotAchievedException("SERIAL1 answered an unsigned frame with a payload port set")
+            if not self.vortex_link_answers(5762, signed=True):
+                raise NotAchievedException("SERIAL1 did not answer a signed frame")
+            board.close()
+            board = None
+            if self.vortex_link_answers(self.VORTEX_PAYLOAD_PORT, signed=False):
+                raise NotAchievedException("the payload port answered a parameter read from 1/191")
+
+            self.progress("S-59: the pilot's RC arms and disarms")
+            self.arm_motors_with_rc_input()
+            self.disarm_motors_with_rc_input()
+
+            self.progress("S-59: the pilot's motor emergency stop stops the motors")
+            self.arm_motors_with_rc_input()
+            self.wait_servo_channel_value(1, 1050, comparator=operator.ge, timeout=5)
+            self.set_rc(9, 2000)
+            self.wait_servo_channel_value(1, 1000, comparator=operator.le, timeout=5)
+            self.set_rc(9, 1000)
+            self.disarm_vehicle(force=True)
+        finally:
+            if board is not None:
+                board.close()
+            self.set_rc(9, 1000)
+            self.vortex_set_signing_key(bytes(32))
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexPayloadGripper(self):
+        """F-9: GRIP_TYPE 3 (MAVLink) sends MAV_CMD_DO_GRIPPER to the payload board once for each command, from a
+        signed GCS and from a mission item, and never by itself: not at a vehicle reboot, a board reboot, a lost
+        board or noise on the port. (No Lua binding for AP_Gripper exists, so no script test.)"""
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        RELEASE = mav.GRIPPER_ACTION_RELEASE
+        GRAB = mav.GRIPPER_ACTION_GRAB
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        board = None
+        station = None
+        try:
+            if int(self.get_parameter("FS_OPTIONS")) & 32 or int(self.get_parameter("FLIGHT_OPTIONS")) & 4:
+                raise NotAchievedException("an automatic gripper release (FS_OPTIONS 32, FLIGHT_OPTIONS 4) is on by default")
+            self.vortex_payload_setup(gripper=True)
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+
+            self.progress("no release at boot")
+            board = self.vortex_payload_board()
+            got = self.vortex_payload_pump(board, 10)
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("the vehicle sent a gripper command at boot")
+
+            self.progress("a release from the signed GCS reaches the board once")
+            station = mavutil.mavlink_connection(
+                "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+                source_system=250,
+                source_component=190,
+                dialect="all",
+            )
+            self.vortex_sign(station)
+            if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
+                raise NotAchievedException("no signed heartbeat on the station's link")
+            station.mav.command_long_send(target, 1, mav.MAV_CMD_DO_GRIPPER, 0, 1, RELEASE, 0, 0, 0, 0, 0)
+            got = self.vortex_payload_pump(board, 3)
+            sent = self.vortex_gripper_commands(got, RELEASE)
+            if len(sent) != 1:
+                raise NotAchievedException("want one release at the board, got %u" % len(sent))
+            if sent[0].get_srcSystem() != target or sent[0].get_srcComponent() != 1 or sent[0].target_system != target:
+                raise NotAchievedException("the release has the wrong ids: %s" % sent[0])
+            self.wait_statustext("Gripper load released", check_context=True, timeout=5)
+
+            self.progress("no repeat while the board is lost, nor when it comes back")
+            got = self.vortex_payload_pump(board, 10, heartbeat=False)
+            got += self.vortex_payload_pump(board, 5)
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("the vehicle sent a gripper command after the board was lost")
+
+            self.progress("no command at a board reboot")
+            board.close()
+            board = None
+            self.delay_sim_time(5)
+            board = self.vortex_payload_board()
+            got = self.vortex_payload_pump(board, 5)
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("the vehicle sent a gripper command when the board came back")
+
+            self.progress("no command when the port sends noise")
+            rng = random.Random(135)
+            for _ in range(10):
+                board.write(bytes(rng.getrandbits(8) for _ in range(256)))
+                got = self.vortex_payload_pump(board, 0.5)
+                if self.vortex_gripper_commands(got):
+                    raise NotAchievedException("noise on the payload port made the vehicle send a gripper command")
+            got = self.vortex_payload_pump(board, 3)
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("noise on the payload port made the vehicle send a gripper command")
+
+            self.progress("a grab from the signed GCS, then a release from a mission item")
+            station.mav.command_long_send(target, 1, mav.MAV_CMD_DO_GRIPPER, 0, 1, GRAB, 0, 0, 0, 0, 0)
+            got = self.vortex_payload_pump(board, 3)
+            if len(self.vortex_gripper_commands(got, GRAB)) != 1:
+                raise NotAchievedException("the grab did not reach the board once")
+            self.wait_statustext("Gripper load grabbed", check_context=True, timeout=5)
+            station.close()
+            station = None
+
+            self.set_parameter("AUTO_OPTIONS", 3)
+            self.upload_simple_relhome_mission([
+                (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+                self.create_MISSION_ITEM_INT(mav.MAV_CMD_DO_GRIPPER, p1=1, p2=RELEASE),
+                (mav.MAV_CMD_NAV_LAND, 0, 0, 0),
+            ])
+            self.change_mode("AUTO")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            got = []
+            tstart = self.get_sim_time()
+            while not self.vortex_gripper_commands(got, RELEASE):
+                if self.get_sim_time_cached() - tstart > 60:
+                    raise NotAchievedException("the mission's release did not reach the board")
+                got += self.vortex_payload_pump(board, 1)
+            got += self.vortex_payload_pump(board, 3)
+            if len(self.vortex_gripper_commands(got, RELEASE)) != 1:
+                raise NotAchievedException("the mission's release reached the board more than once")
+            self.wait_disarmed(timeout=120)
+
+            self.progress("no command at a vehicle reboot")
+            board.close()
+            board = None
+            self.reboot_sitl()
+            board = self.vortex_payload_board()
+            got = self.vortex_payload_pump(board, 10)
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("the vehicle sent a gripper command after a reboot")
+        finally:
+            for conn in (board, station):
+                if conn is not None:
+                    conn.close()
+            self.vortex_set_signing_key(bytes(32))
+            self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexCloudArmAuthPilotOnly(self):
         """only the physical receiver outranks the cloud arming lock: DO_AUX_FUNCTION and RC overrides do not"""
         NOT_AUTHORISED = "Cloud: launch not authorised"

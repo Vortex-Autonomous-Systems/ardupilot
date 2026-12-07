@@ -16950,6 +16950,9 @@ return update, 1000
             self.VortexSimGpsFixType,
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
+            self.VortexPayloadPort,
+            self.VortexPayloadPortSigning,
+            self.VortexPayloadGripper,
             # real time: the radio bridge paces bytes at 57600 baud in wall
             # time, which a vehicle running at the speedup would outrun
             Test(self.VortexSignedOverRadioBridge, speedup=1),

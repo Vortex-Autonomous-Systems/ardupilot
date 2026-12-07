@@ -1909,12 +1909,25 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
                                      const mavlink_status_t &status,
                                      const mavlink_message_t &msg)
 {
+    // Vortex F-9: on a payload board's link, drop a frame that does not
+    // come from a payload board before anything learns a route from it
+    // or acts on it (GCS_Payload.cpp)
+    const bool payload_link = is_payload_link();
+    if (payload_link && !payload_source_valid(msg)) {
+        return;
+    }
+
     if (framing_status == MAVLINK_FRAMING_OK) {
         packetReceived(status, msg);
     }
 
     if (!routing.check_and_forward(framing_status, *this, msg)) {
         // the routing code has indicated we should not handle this packet locally
+        return;
+    }
+
+    if (payload_link && !payload_message_processed_locally(msg.msgid)) {
+        // Vortex F-9: forwarded only
         return;
     }
     if (msg.msgid == MAVLINK_MSG_ID_GLOBAL_POSITION_INT) {
@@ -2046,7 +2059,8 @@ GCS_MAVLINK::update_receive(uint32_t max_time_us)
 
         }
 #if AP_SCRIPTING_ENABLED
-        if (framing == MAVLINK_FRAMING_BAD_CRC) {
+        // Vortex F-9: never from a payload board's link
+        if (framing == MAVLINK_FRAMING_BAD_CRC && !is_payload_link()) {
             // This may be a valid message that we don't know the crc extra for, pass it to scripting which might
             AP_Scripting *scripting = AP_Scripting::get_singleton();
             if (scripting != nullptr) {
@@ -4221,6 +4235,18 @@ void GCS_MAVLINK::handle_vision_speed_estimate(const mavlink_message_t &msg)
 
 void GCS_MAVLINK::handle_command_ack(const mavlink_message_t &msg)
 {
+#if AP_GRIPPER_ENABLED && AP_GRIPPER_MAVLINK_ENABLED
+    {
+        // Vortex F-9: the answer of a payload board to MAV_CMD_DO_GRIPPER
+        mavlink_command_ack_t ack;
+        mavlink_msg_command_ack_decode(&msg, &ack);
+        AP_Gripper *gripper = AP_Gripper::get_singleton();
+        if (gripper != nullptr) {
+            gripper->handle_command_ack(ack.command, ack.result, msg.sysid, msg.compid);
+        }
+    }
+#endif
+
 #if HAL_INS_ACCELCAL_ENABLED
     mavlink_command_ack_t packet;
     mavlink_msg_command_ack_decode(&msg, &packet);

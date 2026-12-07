@@ -4,6 +4,7 @@
 
 #include "AP_Gripper_Servo.h"
 #include "AP_Gripper_EPM.h"
+#include "AP_Gripper_MAVLink.h"
 
 extern const AP_HAL::HAL& hal;
 
@@ -26,7 +27,7 @@ const AP_Param::GroupInfo AP_Gripper::var_info[] = {
     // @DisplayName: Gripper Type
     // @Description: Gripper enable/disable
     // @User: Standard
-    // @Values: 0:None,1:Servo,2:EPM
+    // @Values: 0:None,1:Servo,2:EPM,3:MAVLink
     AP_GROUPINFO("TYPE", 1, AP_Gripper, config.type, 0),
 
     // @Param: GRAB
@@ -76,6 +77,15 @@ const AP_Param::GroupInfo AP_Gripper::var_info[] = {
     // @Units: s
     AP_GROUPINFO("AUTOCLOSE",  7, AP_Gripper, config.autoclose_time, GRIPPER_AUTOCLOSE_DEFAULT),
 
+#if AP_GRIPPER_MAVLINK_ENABLED
+    // @Param: MAV_COMPID
+    // @DisplayName: MAVLink gripper component id
+    // @Description: With GRIP_TYPE MAVLink, the component id of the payload board that releases and grabs. The vehicle sends MAV_CMD_DO_GRIPPER to this component of its own system id, once for each grab or release command, on the link where it last received a frame from that component; it sends nothing at boot and never repeats a command. Declare the board's port in MAV_PAY_PORTS.
+    // @Range: 25 99
+    // @User: Advanced
+    AP_GROUPINFO("MAV_COMPID", 8, AP_Gripper, config.mav_compid, 26),
+#endif
+
     AP_GROUPEND
 };
 
@@ -119,6 +129,11 @@ void AP_Gripper::init()
 #if AP_GRIPPER_EPM_ENABLED
     case 2:
         backend = NEW_NOTHROW AP_Gripper_EPM(config);
+        break;
+#endif
+#if AP_GRIPPER_MAVLINK_ENABLED
+    case 3:
+        backend = NEW_NOTHROW AP_Gripper_MAVLink(config);
         break;
 #endif
     default:
@@ -165,6 +180,16 @@ PASS_TO_BACKEND(released)
 PASS_TO_BACKEND(grabbed)
 
 #undef PASS_TO_BACKEND
+
+#if AP_GRIPPER_MAVLINK_ENABLED
+void AP_Gripper::handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid)
+{
+    if (!enabled() || backend == nullptr) {
+        return;
+    }
+    backend->handle_command_ack(command, result, sysid, compid);
+}
+#endif
 
 namespace AP {
 
