@@ -14,6 +14,7 @@ import os
 import shutil
 import tempfile
 import time
+import zlib
 import numpy
 import pathlib
 import re
@@ -13606,6 +13607,147 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         if finished.Dirty != (1 if identity["dirty"] else 0):
             raise NotAchievedException("VBLD Dirty is %u but build.json dirty is %s" % (finished.Dirty, identity["dirty"]))
 
+    # Vortex F-8: names that a Cube airframe file may set but that the SITL
+    # build does not hold (hardware only). They are reported, not failed.
+    # NOT VERIFIED until the first fw-e2e run: extend only with evidence.
+    VORTEX_SITL_ABSENT = (r"^CAN_", r"^BRD_SER[0-9]_RTSCTS$")
+
+    # Vortex F-8: the SITL replacements for the airframe's hardware, applied
+    # after the load check. The airframe values stay checked; only the
+    # simulated vehicle gets these.
+    VORTEX_SITL_HARDWARE = {
+        "GPS1_TYPE": 1,           # the simulated GPS, not a DroneCAN receiver
+        "SERIAL3_PROTOCOL": 5,    # SITL's GPS is on SERIAL3
+        "SIM_BATT_VOLTAGE": 25.2,  # a full 6S pack, so the airframe's battery thresholds apply
+    }
+
+    def vortex_airframe_parameters(self, path):
+        """the NAME VALUE lines of a .parm file, in order"""
+        params = []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                body = line.split("#", 1)[0].strip()
+                if not body:
+                    continue
+                name, value = body.split()[:2]
+                params.append((name, float(value)))
+        return params
+
+    def vortex_script_checksum(self, paths):
+        """SCR_LD_CHECKSUM for a script set: ArduPilot crc_crc32 (initial 0, no
+        final xor) of each file, XOR over the set, masked to 23 bits (S-60)"""
+        checksum = 0
+        for path in paths:
+            with open(path, "rb") as f:
+                checksum ^= zlib.crc32(f.read(), 0xFFFFFFFF) ^ 0xFFFFFFFF
+        return checksum & 0x007FFFFF
+
+    def VortexAirframeParameters(self):
+        """F-8 (S-59, S-60, S-72): an airframe's pinned parameter file loads in SITL with no unknown or refused
+        parameter, pins MAV_GCS_SYSID 255, the admitted MAV_SYSID and its script set's SCR_LD_CHECKSUM, passes
+        the pre-arm checks with that script set and a signing key, and arms and disarms with the sticks under
+        signing with the cloud arming lock on.
+
+        The fw-e2e airframe job sets:
+        - VORTEX_AIRFRAME_PARM: the file, e.g. vortex-ap-firmware/firmware/autopilot-setup/params/ranger-cube.parm
+        - VORTEX_AIRFRAME_SCRIPTS: the SD card scripts of that airframe, separated by commas (may be empty)
+        - VORTEX_ADMITTED_SYSID: the MAV_SYSID of the airframe's admission record
+        - VORTEX_S59_ESTOP_EXCEPTION: 1 if the owner has excepted the airframe from an RC motor emergency stop
+        Without VORTEX_AIRFRAME_PARM the test only says so: the airframe files are not in this repository."""
+        path = os.environ.get("VORTEX_AIRFRAME_PARM")
+        if not path:
+            self.progress("VORTEX_AIRFRAME_PARM is not set: the fw-e2e airframe job runs this check")
+            return
+        scripts = [p for p in os.environ.get("VORTEX_AIRFRAME_SCRIPTS", "").split(",") if p]
+        admitted = os.environ.get("VORTEX_ADMITTED_SYSID")
+        if admitted is None:
+            raise NotAchievedException("VORTEX_ADMITTED_SYSID is not set")
+        estop_exception = os.environ.get("VORTEX_S59_ESTOP_EXCEPTION") == "1"
+        params = self.vortex_airframe_parameters(path)
+        values = dict(params)
+        self.progress("airframe file %s: %u parameters" % (path, len(params)))
+
+        self.progress("identity (S-72, D-12): MAV_GCS_SYSID 255 and the admitted MAV_SYSID")
+        if values.get("MAV_GCS_SYSID") != 255:
+            raise NotAchievedException("MAV_GCS_SYSID is %s, want 255" % values.get("MAV_GCS_SYSID"))
+        if values.get("MAV_SYSID") != float(admitted):
+            raise NotAchievedException("MAV_SYSID is %s, want the admitted %s" % (values.get("MAV_SYSID"), admitted))
+
+        self.progress("scripts (S-60): SCR_LD_CHECKSUM pins the script set, SCR_RUN_CHECKSUM is -1")
+        script_set = [self.script_applet_source_path("vortex_cloud_arm_auth.lua")] + scripts
+        expected = self.vortex_script_checksum(script_set)
+        if values.get("SCR_LD_CHECKSUM") != expected:
+            raise NotAchievedException("SCR_LD_CHECKSUM is %s, want %u for %s" %
+                                       (values.get("SCR_LD_CHECKSUM"), expected, script_set))
+        if values.get("SCR_RUN_CHECKSUM") != -1:
+            raise NotAchievedException("SCR_RUN_CHECKSUM is %s, want -1" % values.get("SCR_RUN_CHECKSUM"))
+
+        self.progress("emergency functions (S-59): stick arming and an RC motor emergency stop")
+        if values.get("ARMING_RUDDER", 2) == 0:
+            raise NotAchievedException("ARMING_RUDDER 0: the sticks cannot arm or disarm")
+        estop = [n for n, v in params if re.match(r"^RC[0-9]+_OPTION$", n) and v == 31]
+        if not estop and not estop_exception:
+            raise NotAchievedException("no RCx_OPTION 31 (motor emergency stop) and no owner exception")
+        self.progress("motor emergency stop: %s" % (", ".join(estop) if estop else "owner exception (no switch)"))
+
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            # MAV_SYSID stays 1 in SITL: the test framework addresses system
+            # 1. Its file value was checked above.
+            load = [(n, v) for n, v in params if n != "MAV_SYSID"]
+
+            self.progress("load the file two times, with a reboot between (some groups appear only after a reboot)")
+            for attempt in (1, 2):
+                for name, value in load:
+                    self.send_set_parameter_direct(name, value)
+                    self.delay_sim_time(0.05)
+                self.reboot_sitl()
+
+            self.progress("read every parameter back: none unknown, none refused")
+            unknown = []
+            refused = []
+            absent = []
+            for name, value in load:
+                try:
+                    got = self.get_parameter(name, timeout=5, verbose=False)
+                except Exception:  # noqa: BLE001
+                    if any(re.match(pattern, name) for pattern in self.VORTEX_SITL_ABSENT):
+                        absent.append(name)
+                    else:
+                        unknown.append(name)
+                    continue
+                if abs(got - value) > max(1e-4, abs(value) * 1e-6):
+                    refused.append("%s=%s (want %s)" % (name, got, value))
+            if absent:
+                self.progress("hardware only, not in the SITL build: %s" % ", ".join(absent))
+            if unknown or refused:
+                raise NotAchievedException("unknown: %s; refused: %s" % (unknown, refused))
+
+            self.progress("SITL hardware replacements: %s" % self.VORTEX_SITL_HARDWARE)
+            self.set_parameters(self.VORTEX_SITL_HARDWARE)
+            self.vortex_install_cloud_arm_auth()
+            for script in scripts:
+                self.install_script(script, os.path.basename(script))
+                self.context_get().installed_scripts.append(os.path.basename(script))
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+
+            self.progress("pre-arm passes with the pinned script set and a signing key")
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            self.wait_ready_to_arm()
+
+            self.progress("S-59: with the cloud lock on, the sticks arm and disarm under signing")
+            self.set_parameter("VDCA_ENABLE", 1)
+            self.wait_ready_to_arm(check_prearm_bit=False)
+            self.arm_motors_with_rc_input()
+            self.disarm_motors_with_rc_input()
+            self.set_parameter("VDCA_ENABLE", 0)
+        finally:
+            self.vortex_set_signing_key(bytes(32))
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexCloudArmAuthRestartInFlight(self):
         """restarting vortex_cloud_arm_auth.lua in flight clears VDCA_ENABLE and leaves the flight alone"""
         self.context_push()
@@ -16954,6 +17096,7 @@ return update, 1000
             # time, which a vehicle running at the speedup would outrun
             Test(self.VortexSignedOverRadioBridge, speedup=1),
             self.VortexCloudArmAuthRestartInFlight,
+            self.VortexAirframeParameters,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,
             self.FETtecESC,
