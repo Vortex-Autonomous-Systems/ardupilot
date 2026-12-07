@@ -26,6 +26,9 @@ bool Plane::start_command(const AP_Mission::Mission_Command& cmd)
         // reset loiter start time. New command is a new loiter
         loiter.start_time_ms = 0;
 
+        // Vortex F-10: a new NAV item ends a companion segment
+        nav_guided.started = false;
+
         // Mission lookahead is only valid in auto
         if (control_mode == &mode_auto) {
             AP_Mission::Mission_Command next_nav_cmd;
@@ -200,7 +203,16 @@ bool Plane::start_command(const AP_Mission::Mission_Command& cmd)
     case MAV_CMD_NAV_DELAY:
         mode_auto.do_nav_delay(cmd);
         break;
-        
+
+    // Vortex F-10: the companion segment
+    case MAV_CMD_NAV_GUIDED_ENABLE:
+        do_nav_guided_enable(cmd);
+        break;
+
+    case MAV_CMD_DO_GUIDED_LIMITS:
+        do_guided_limits(cmd);
+        break;
+
     default:
         // unable to use the command, allow the vehicle to try the next command
         return false;
@@ -305,6 +317,9 @@ bool Plane::verify_command(const AP_Mission::Mission_Command& cmd)        // Ret
      case MAV_CMD_NAV_DELAY:
          return mode_auto.verify_nav_delay(cmd);
 
+    case MAV_CMD_NAV_GUIDED_ENABLE:
+        return verify_nav_guided_enable(cmd);
+
     // do commands (always return true)
     case MAV_CMD_DO_CHANGE_SPEED:
     case MAV_CMD_DO_SET_HOME:
@@ -320,6 +335,7 @@ bool Plane::verify_command(const AP_Mission::Mission_Command& cmd)        // Ret
     case MAV_CMD_DO_MOUNT_CONTROL:
     case MAV_CMD_DO_VTOL_TRANSITION:
     case MAV_CMD_DO_ENGINE_CONTROL:
+    case MAV_CMD_DO_GUIDED_LIMITS:
         return true;
 
     default:
@@ -1345,3 +1361,149 @@ bool Plane::in_auto_mission_id(uint16_t command) const
     return control_mode == &mode_auto && mission.get_current_nav_id() == command;
 }
 
+
+/*
+  Vortex F-10: the companion segment in AUTO.
+
+  MAV_CMD_DO_GUIDED_LIMITS sets the limits of the next segment, and
+  MAV_CMD_NAV_GUIDED_ENABLE gives control to the companion until a limit
+  trips. The vehicle then continues with the next mission item. The limits
+  have the meanings that Copter gives them: heights above the EKF origin,
+  horizontal distance from the start of the segment, and zero disables a
+  limit.
+
+  A segment keeps the flight type of its start. A QuadPlane that is not in
+  completed fixed wing flight hovers, and a plane in fixed wing flight
+  loiters at the guided target. Inside a segment, a VTOL transition is
+  refused (GCS_MAVLINK_Plane::handle_command_DO_VTOL_TRANSITION) and Q_GUIDED_MODE does not
+  change a fixed wing loiter to a VTOL loiter (QuadPlane::guided_mode_enabled).
+ */
+void Plane::do_guided_limits(const AP_Mission::Mission_Command& cmd)
+{
+    nav_guided.timeout_ms = uint32_t(cmd.p1) * 1000U;
+    nav_guided.alt_min_m = cmd.content.guided_limits.alt_min;
+    nav_guided.alt_max_m = cmd.content.guided_limits.alt_max;
+    nav_guided.horiz_max_m = cmd.content.guided_limits.horiz_max;
+}
+
+void Plane::nav_guided_clear_limits(void)
+{
+    nav_guided.timeout_ms = 0;
+    nav_guided.alt_min_m = 0;
+    nav_guided.alt_max_m = 0;
+    nav_guided.horiz_max_m = 0;
+}
+
+void Plane::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
+{
+    nav_guided.started = false;
+    if (cmd.p1 == 0) {
+        // the item does not give control to the companion
+        return;
+    }
+
+    // the horizontal limit needs a position from the EKF origin
+    Vector2f start_ne_m;
+    if (!ahrs.get_relative_position_NE_origin_float(start_ne_m)) {
+        gcs().send_text(MAV_SEVERITY_WARNING, "Guided segment: no position, skipped");
+        return;
+    }
+
+    nav_guided.vtol = false;
+#if HAL_QUADPLANE_ENABLED
+    if (quadplane.available()) {
+        nav_guided.vtol = auto_state.vtol_mode || !quadplane.transition->complete();
+    }
+#endif
+
+    // hold the current position until the companion sends a target
+    nav_guided_set_target(current_loc);
+
+    nav_guided.index = cmd.index;
+    nav_guided.start_ms = millis();
+    nav_guided.start_ne_m = start_ne_m;
+    nav_guided.started = true;
+    gcs().send_text(MAV_SEVERITY_INFO, "Guided segment started (%s)", nav_guided.vtol ? "VTOL" : "fixed wing");
+}
+
+bool Plane::verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
+{
+    if (cmd.p1 == 0 || !nav_guided.started) {
+        return true;
+    }
+    if (!nav_guided.vtol) {
+        // loiter at the guided target, as GUIDED mode does. A hovering
+        // segment is flown by QuadPlane::control_auto
+        update_loiter(0);
+    }
+    if (nav_guided_limit_tripped()) {
+        nav_guided.started = false;
+        return true;
+    }
+    return false;
+}
+
+/*
+  set a new target inside the segment. A hovering segment stays a VTOL
+  loiter: set_guided_WP() clears auto_state.vtol_loiter
+ */
+void Plane::nav_guided_set_target(const Location &target)
+{
+    set_guided_WP(target);
+#if HAL_QUADPLANE_ENABLED
+    if (nav_guided.vtol) {
+        auto_state.vtol_loiter = true;
+        quadplane.guided_start();
+        // a far target makes guided_start() plan a fixed wing approach.
+        // The segment must not transition: fly to the target as a VTOL
+        const auto state = quadplane.poscontrol.get_state();
+        if (state == QuadPlane::QPOS_APPROACH || state == QuadPlane::QPOS_AIRBRAKE) {
+            quadplane.poscontrol.set_state(QuadPlane::QPOS_POSITION1);
+        }
+    }
+#endif
+}
+
+/*
+  return true if a limit of the segment has tripped
+ */
+bool Plane::nav_guided_limit_tripped(void)
+{
+    const uint32_t now_ms = millis();
+    if (nav_guided.timeout_ms > 0 && now_ms - nav_guided.start_ms >= nav_guided.timeout_ms) {
+        gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: time limit");
+        return true;
+    }
+
+    float pos_d_m;
+    if (ahrs.get_relative_position_D_origin_float(pos_d_m)) {
+        const float height_m = -pos_d_m;
+        if (!is_zero(nav_guided.alt_min_m) && height_m < nav_guided.alt_min_m) {
+            gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: lowest height");
+            return true;
+        }
+        if (!is_zero(nav_guided.alt_max_m) && height_m > nav_guided.alt_max_m) {
+            gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: highest height");
+            return true;
+        }
+    }
+
+    Vector2f pos_ne_m;
+    if (nav_guided.horiz_max_m > 0 && ahrs.get_relative_position_NE_origin_float(pos_ne_m)) {
+        if ((pos_ne_m - nav_guided.start_ne_m).length() > nav_guided.horiz_max_m) {
+            gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: distance limit");
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+  return true in AUTO while a companion segment runs
+ */
+bool Plane::nav_guided_active(void) const
+{
+    return control_mode == &mode_auto &&
+        nav_guided.started &&
+        mission.get_current_nav_cmd().id == MAV_CMD_NAV_GUIDED_ENABLE;
+}
