@@ -182,12 +182,12 @@ PASS_TO_BACKEND(grabbed)
 #undef PASS_TO_BACKEND
 
 #if AP_GRIPPER_MAVLINK_ENABLED
-void AP_Gripper::handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid)
+void AP_Gripper::handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid, uint8_t channel)
 {
     if (!enabled() || backend == nullptr) {
         return;
     }
-    backend->handle_command_ack(command, result, sysid, compid);
+    backend->handle_command_ack(command, result, sysid, compid, channel);
 }
 #endif
 

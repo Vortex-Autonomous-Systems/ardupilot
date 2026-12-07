@@ -16449,6 +16449,21 @@ switch value'''
             if len(self.vortex_gripper_commands(got, GRAB)) != 1:
                 raise NotAchievedException("the grab did not reach the board once")
             self.wait_statustext("Gripper load grabbed", check_context=True, timeout=5)
+
+            self.progress("an ACK with the board's ids on another link does not count")
+            self.context_clear_collection("STATUSTEXT")
+            station.mav.command_long_send(target, 1, mav.MAV_CMD_DO_GRIPPER, 0, 1, RELEASE, 0, 0, 0, 0, 0)
+            got = self.vortex_payload_pump(board, 0.5, answer_gripper=False)
+            if len(self.vortex_gripper_commands(got, RELEASE)) != 1:
+                raise NotAchievedException("the release did not reach the board once")
+            src = (station.mav.srcSystem, station.mav.srcComponent)
+            station.mav.srcSystem, station.mav.srcComponent = target, self.VORTEX_PAYLOAD_COMPID
+            station.mav.command_ack_send(mav.MAV_CMD_DO_GRIPPER, mav.MAV_RESULT_ACCEPTED, 0, 0, target, 1)
+            station.mav.srcSystem, station.mav.srcComponent = src
+            self.wait_statustext("Gripper: no answer from payload board %u" % self.VORTEX_PAYLOAD_COMPID,
+                                 check_context=True, timeout=10)
+            if self.statustext_in_collections("Gripper load released"):
+                raise NotAchievedException("an ACK from another link set the gripper state")
             station.close()
             station = None
 

@@ -4242,7 +4242,7 @@ void GCS_MAVLINK::handle_command_ack(const mavlink_message_t &msg)
         mavlink_msg_command_ack_decode(&msg, &ack);
         AP_Gripper *gripper = AP_Gripper::get_singleton();
         if (gripper != nullptr) {
-            gripper->handle_command_ack(ack.command, ack.result, msg.sysid, msg.compid);
+            gripper->handle_command_ack(ack.command, ack.result, msg.sysid, msg.compid, uint8_t(chan));
         }
     }
 #endif

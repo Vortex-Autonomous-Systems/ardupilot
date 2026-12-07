@@ -34,6 +34,7 @@ bool AP_Gripper_MAVLink::send_command(uint8_t action)
     link->send_message(MAVLINK_MSG_ID_COMMAND_LONG, (const char*)&pkt);
 
     pending_action = action;
+    command_channel = uint8_t(chan);
     waiting_for_answer = true;
     _last_grab_or_release = AP_HAL::millis();
     return true;
@@ -73,11 +74,12 @@ void AP_Gripper_MAVLink::release()
     LOGGER_WRITE_EVENT(LogEvent::GRIPPER_RELEASE);
 }
 
-void AP_Gripper_MAVLink::handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid)
+void AP_Gripper_MAVLink::handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid, uint8_t channel)
 {
     if (command != MAV_CMD_DO_GRIPPER ||
         sysid != mavlink_system.sysid ||
         compid != uint8_t(config.mav_compid.get()) ||
+        channel != command_channel ||
         !waiting_for_answer) {
         return;
     }

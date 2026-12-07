@@ -54,8 +54,10 @@ public:
     // valid - returns true if the vehicle has a link to the board
     bool valid() const override;
 
-    // a COMMAND_ACK that this vehicle received
-    void handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid) override;
+    // a COMMAND_ACK that this vehicle received on a MAVLink channel. Only
+    // the board's answer on the channel of the command counts: the same
+    // ids on another link (the unsigned companion link) do not
+    void handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid, uint8_t channel) override;
 
 protected:
 
@@ -74,6 +76,8 @@ private:
     // the action sent last, and whether its answer is still expected
     uint8_t pending_action = 0;  // GRIPPER_ACTION_RELEASE
     bool waiting_for_answer = false;
+    // the MAVLink channel of the board when the command was sent
+    uint8_t command_channel = 0;
 };
 
 #endif  // AP_GRIPPER_MAVLINK_ENABLED
