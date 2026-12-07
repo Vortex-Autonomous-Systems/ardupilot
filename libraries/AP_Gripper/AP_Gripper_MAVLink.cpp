@@ -1,3 +1,11 @@
+/*
+  Vortex F-9 (D-135): a payload board that releases on MAV_CMD_DO_GRIPPER.
+
+  The STATUSTEXT strings in this file are the gripper report of the
+  interface payload-mcu-mavlink (vortex-contracts, SPEC 8.1). The station
+  and the companion read a release result only from them. They are
+  stable: a change to one is a breaking change of that interface.
+ */
 #include "AP_Gripper_MAVLink.h"
 
 #if AP_GRIPPER_MAVLINK_ENABLED
