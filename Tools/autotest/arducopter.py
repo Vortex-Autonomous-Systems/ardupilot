@@ -7562,6 +7562,17 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 (expected, instance, count))
         self.progress("Notch %u has %u filters" % (instance, count))
 
+    def notch_stop_band_peak_db(self, psd, centre_hz, bandwidth_hz):
+        """the highest PSD level (dB) inside the stop band of a notch at centre_hz with bandwidth_hz. The bin
+        frequencies use the scale of hover_and_check_matched_frequency_with_fft_and_psd (psd["F"] * 1000 /
+        1024), which gave centre_hz"""
+        hz = numpy.array(psd["F"]) * (1000. / 1024.)
+        in_band = (hz >= centre_hz - bandwidth_hz / 2.0) & (hz <= centre_hz + bandwidth_hz / 2.0)
+        if not numpy.any(in_band):
+            raise NotAchievedException("No FFT bin between %fHz and %fHz" %
+                                       (centre_hz - bandwidth_hz / 2.0, centre_hz + bandwidth_hz / 2.0))
+        return float(numpy.amax(numpy.array(psd["X"])[in_band]))
+
     def DynamicNotches(self):
         """Use dynamic harmonic notch to control motor noise."""
         self.progress("Flying with dynamic notches")
@@ -7581,76 +7592,58 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.takeoff(10, mode="ALT_HOLD")
 
         # find a motor peak
-        freq, hover_throttle, peakdb = self.hover_and_check_matched_frequency_with_fft(-15, 200, 300)
+        motor_hz, hover_throttle, peakdb = self.hover_and_check_matched_frequency_with_fft(-15, 200, 300)
+        bandwidth_hz = motor_hz / 2
+
+        # Each notch run below enables notch-per-motor (INS_HNTCH_OPTS bit
+        # 1). The single-notch reference uses it too, so that the runs differ
+        # only in the composite count, not in the frequency tracking. With
+        # notch-per-motor the number of allocated filters is visible in the
+        # NF field of FCN (FCN is only logged for a multi-source notch), so a
+        # quintuple notch that silently runs as a triple notch fails.
+        motors = 4      # the default frame is a quad
+        harmonics = 2   # INS_HNTCH_HMNCS is 5, the first and third harmonic
+
+        # Each run is compared in the stop band of the notch (motor_hz +/-
+        # bandwidth_hz / 2), where the notch acts. The highest level in the
+        # whole 20 to 350 Hz window after notching is low-frequency control
+        # noise (CI logs: 36 to 67 Hz), which no notch option changes, so a
+        # comparison there is not a measure of the notch.
 
         # now add a dynamic notch and check that the peak is squashed
         self.set_parameters({
             "INS_LOG_BAT_OPT": 2,
             "INS_HNTCH_ENABLE": 1,
-            "INS_HNTCH_FREQ": freq,
+            "INS_HNTCH_FREQ": motor_hz,
             "INS_HNTCH_REF": hover_throttle/100.,
             "INS_HNTCH_HMNCS": 5, # first and third harmonic
             "INS_HNTCH_ATT": 50,
-            "INS_HNTCH_BW": freq/2,
+            "INS_HNTCH_BW": bandwidth_hz,
+            "INS_HNTCH_OPTS": 2,  # notch-per-motor, as for the composite runs
         })
         self.reboot_sitl()
 
-        freq, hover_throttle, peakdb1 = \
-            self.hover_and_check_matched_frequency_with_fft(-10, 20, 350, reverse=True)
+        _, _, _, psd = self.hover_and_check_matched_frequency_with_fft_and_psd(-10, 20, 350, reverse=True)
+        self.assert_notch_filter_count(motors * harmonics)
+        single_db = self.notch_stop_band_peak_db(psd, motor_hz, bandwidth_hz)
+        self.progress("single notch: %fdB in the stop band" % single_db)
 
-        # a peak check alone cannot tell a quintuple notch from a triple one, so
-        # notch-per-motor is enabled for the composite notch runs below.  That
-        # makes the number of allocated filters visible in the NF field of FCN,
-        # which is only logged for a multi-source notch.  Note this also moves
-        # throttle tracking onto per-motor thrust, so the runs below fly a notch
-        # per motor rather than a single throttle-derived notch.
-        motors = 4      # the default frame is a quad
-        harmonics = 2   # INS_HNTCH_HMNCS is 5, the first and third harmonic
+        for (name, opts, count) in (("Double", 3, 2),       # double-notch, notch-per-motor
+                                    ("Triple", 18, 3),      # triple-notch, notch-per-motor
+                                    ("Quintuple", 66, 5)):  # quintuple-notch, notch-per-motor
+            self.set_parameter("INS_HNTCH_OPTS", opts)
+            self.reboot_sitl()
 
-        # now add double dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 3)  # double-notch, notch-per-motor
-        self.reboot_sitl()
+            _, _, _, psd = self.hover_and_check_matched_frequency_with_fft_and_psd(-15, 20, 350, reverse=True)
+            self.assert_notch_filter_count(motors * harmonics * count)
+            composite_db = self.notch_stop_band_peak_db(psd, motor_hz, bandwidth_hz)
+            self.progress("%s notch: %fdB in the stop band" % (name.lower(), composite_db))
 
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
-
-        self.assert_notch_filter_count(motors * harmonics * 2)
-
-        # double-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Double-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
-
-        # now add triple dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 18)  # triple-notch, notch-per-motor
-        self.reboot_sitl()
-
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
-
-        self.assert_notch_filter_count(motors * harmonics * 3)
-
-        # triple-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Triple-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
-
-        # now add quintuple dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 66)  # quintuple-notch, notch-per-motor
-        self.reboot_sitl()
-
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
-
-        self.assert_notch_filter_count(motors * harmonics * 5)
-
-        # quintuple-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Quintuple-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
+            # the composite notch should do better, but check for within 5%
+            if composite_db * 1.05 > single_db:
+                raise NotAchievedException(
+                    "%s-notch peak was higher than single-notch peak in the stop band %fdB > %fdB" %
+                    (name, composite_db, single_db))
 
     def DynamicRpmNotches(self):
         """Use dynamic harmonic notch to control motor noise via ESC telemetry."""
@@ -14157,7 +14150,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
              self.TestLocalHomePosition,
              self.TestGripperMission,
              self.VisionPosition,
-             self.ATTITUDE_FAST,
+             # speedup 10: in SITL the logger IO thread is a real thread that
+             # drains at most HAL_LOGGER_WRITE_CHUNK_SIZE bytes for each wall-
+             # clock wake-up, so its drain rate in sim time falls as the
+             # speedup rises; at speedup 100 a busy runner drops ANG blocks
+             Test(self.ATTITUDE_FAST, speedup=10),
              self.BaseLoggingRates,
              self.BodyFrameOdom,
              self.GPSViconSwitching,
@@ -17105,11 +17102,15 @@ return update, 1000
         '''return list of all tests'''
         ret = ([
             self.MotorVibration,
-            Test(self.DynamicNotches, attempts=4),
+            # speedup 10: the batch-sampler log must have no dropped blocks
+            # for the FFT (see ATTITUDE_FAST)
+            Test(self.DynamicNotches, speedup=10),
             self.PositionWhenGPSIsZero,
             self.DynamicRpmNotches, # Do not add attempts to this - failure is sign of a bug
             self.DynamicRpmNotchesRateThread,
-            self.RateThreadPostFilterGyroLog,
+            # speedup 10: the test logs every gyro sample and fails on a dropped
+            # log block (see ATTITUDE_FAST)
+            Test(self.RateThreadPostFilterGyroLog, speedup=10),
             self.PIDNotches,
             self.mission_NAV_LOITER_TURNS,
             self.mission_NAV_LOITER_TURNS_off_center,
