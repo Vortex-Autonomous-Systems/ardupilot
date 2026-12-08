@@ -5,6 +5,9 @@
 #include "AP_Gripper_Servo.h"
 #include "AP_Gripper_EPM.h"
 #include "AP_Gripper_MAVLink.h"
+#if AP_GRIPPER_MAVLINK_ENABLED
+#include <GCS_MAVLink/GCS_MAVLink.h>
+#endif
 
 extern const AP_HAL::HAL& hal;
 
@@ -188,6 +191,15 @@ void AP_Gripper::handle_command_ack(uint16_t command, uint8_t result, uint8_t sy
         return;
     }
     backend->handle_command_ack(command, result, sysid, compid, channel);
+}
+
+uint8_t AP_Gripper::command_from(uint8_t action, uint8_t channel, uint8_t sysid, uint8_t compid, uint8_t &result_param2)
+{
+    result_param2 = 0;
+    if (!enabled() || backend == nullptr) {
+        return MAV_RESULT_FAILED;
+    }
+    return backend->command_from(action, channel, sysid, compid, result_param2);
 }
 #endif
 

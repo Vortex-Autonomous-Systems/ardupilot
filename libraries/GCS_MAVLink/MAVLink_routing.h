@@ -81,6 +81,11 @@ private:
     // special handling for heartbeat messages
     void handle_heartbeat(GCS_MAVLINK &link, const mavlink_message_t &msg);
 
+    // Vortex F-9: send a forwarded frame on out_chan. A frame from a
+    // payload board's link is finalized again for out_chan (signed if
+    // out_chan signs); any other frame is sent as received
+    void resend(const GCS_MAVLINK &in_link, mavlink_channel_t out_chan, const mavlink_message_t &msg);
+
     void send_to_components(const char *pkt, const mavlink_msg_entry_t *entry, uint8_t pkt_len);
 
     // forward a message to learned routes.  Returns true if the

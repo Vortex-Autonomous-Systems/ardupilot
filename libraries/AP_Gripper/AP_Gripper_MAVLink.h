@@ -59,6 +59,11 @@ public:
     // ids on another link (the unsigned companion link) do not
     void handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid, uint8_t channel) override;
 
+    // a grab or release from a MAVLink requester: the first COMMAND_ACK
+    // result now, and one final COMMAND_ACK when the board answers or
+    // after the answer timeout (payload-mcu-mavlink SPEC 8.1)
+    uint8_t command_from(uint8_t action, uint8_t channel, uint8_t sysid, uint8_t compid, uint8_t &result_param2) override;
+
 protected:
 
     // type-specific initialisations: none, nothing is sent at boot
@@ -70,14 +75,25 @@ protected:
 private:
 
     // send MAV_CMD_DO_GRIPPER with this action (GRIPPER_ACTIONS) to the
-    // board one time; false if there is no link to the board or no space
-    bool send_command(uint8_t action);
+    // board one time; a MAV_RESULT (ACCEPTED when sent)
+    uint8_t send_command(uint8_t action);
+
+    // a grab or release from any source; the MAV_RESULT for a requester
+    uint8_t request(uint8_t action, bool &already);
+
+    // the final COMMAND_ACK to the MAVLink requester, if there is one
+    void finish(uint8_t result);
 
     // the action sent last, and whether its answer is still expected
     uint8_t pending_action = 0;  // GRIPPER_ACTION_RELEASE
     bool waiting_for_answer = false;
     // the MAVLink channel of the board when the command was sent
     uint8_t command_channel = 0;
+    // the MAVLink requester of the command that waits for its answer
+    bool has_requester = false;
+    uint8_t requester_channel = 0;
+    uint8_t requester_sysid = 0;
+    uint8_t requester_compid = 0;
 };
 
 #endif  // AP_GRIPPER_MAVLINK_ENABLED

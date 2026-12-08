@@ -530,6 +530,11 @@ public:
     // that comes from a payload board. Other messages are only forwarded.
     static bool payload_message_processed_locally(uint32_t msgid);
 
+    // Vortex F-9: result_param2 of the next COMMAND_ACK of a command that
+    // this link received (handle_command_long, handle_command_int); a
+    // handler sets it, and the ACK resets it to 0
+    uint8_t command_ack_result_param2 = 0;
+
 protected:
 
     bool mavlink_coordinate_frame_to_location_alt_frame(MAV_FRAME coordinate_frame,
@@ -751,7 +756,7 @@ protected:
     MAV_RESULT handle_command_camera(const mavlink_command_int_t &packet);
     MAV_RESULT handle_command_do_set_roi(const mavlink_command_int_t &packet);
     virtual MAV_RESULT handle_command_do_set_roi(const Location &roi_loc);
-    MAV_RESULT handle_command_do_gripper(const mavlink_command_int_t &packet);
+    MAV_RESULT handle_command_do_gripper(const mavlink_command_int_t &packet, const mavlink_message_t &msg);
     MAV_RESULT handle_command_do_sprayer(const mavlink_command_int_t &packet);
     MAV_RESULT handle_command_do_set_mode(const mavlink_command_int_t &packet);
     MAV_RESULT handle_command_get_home_position(const mavlink_command_int_t &packet);

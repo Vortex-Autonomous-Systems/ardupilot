@@ -61,6 +61,11 @@ public:
     // Vortex F-9: a COMMAND_ACK that this vehicle received on a MAVLink
     // channel
     void handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid, uint8_t channel);
+
+    // Vortex F-9: a grab or release (GRIPPER_ACTIONS) from a MAVLink
+    // requester (MAV_CMD_DO_GRIPPER). Returns the MAV_RESULT of the
+    // requester's first COMMAND_ACK, and sets result_param2 for it
+    uint8_t command_from(uint8_t action, uint8_t channel, uint8_t sysid, uint8_t compid, uint8_t &result_param2);
 #endif
 
     static const struct AP_Param::GroupInfo        var_info[];
