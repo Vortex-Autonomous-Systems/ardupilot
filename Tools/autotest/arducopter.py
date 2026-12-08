@@ -14129,7 +14129,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         """exactly one VX_CRASH event on the companion's link, value (cause << 24) | count, at earliest_ms or
         later: three sends at 1 Hz with the same value and time_boot_ms, no other send for 4 s, then (if
         repeats) that many repeats about 10 s apart with the same value and time_boot_ms (R-5). Repeats of
-        the event previous = (value, time_boot_ms) before the new event are skipped. Return (time, value)"""
+        the event previous = (value, time_boot_ms) before the new event are skipped. Return the event as
+        (value, time_boot_ms), the form that previous and vortex_assert_no_vx_crash_for(allowed=) take"""
         sends = self.vortex_companion_messages(
             companion, "VX_CRASH", 3, others=others,
             skip=lambda m: previous is not None and (m.value, m.time_boot_ms) == previous)
@@ -14166,7 +14167,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                                            (n + 1, gap))
             self.progress("VX_CRASH repeat %u: %#x, %u ms after the last send" % (n + 1, want, gap))
             last_ms = sent_ms
-        return (event_ms, want)
+        return (want, event_ms)
 
     def VortexCompanionCrashEvent(self):
         """F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1, the time of the event) three
