@@ -4714,6 +4714,20 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         self.set_rc(2, 1500)
 
         self.change_mode('FBWA')
+
+        # AUTOTUNE leaves the plane at a height that depends on the run
+        # (seen 535 m to 615 m above home in CI). The landing mission then
+        # has about 3 km to lose it, and a run that ends high arrives at the
+        # land point too high: it flares 110 m up and does not disarm in
+        # time (CI run 47974061912, "Landing approach start at 165.0m").
+        # Descend to a fixed height first, so that the landing does not
+        # depend on the result of the tune
+        if self.get_altitude(relative=True) > 120:
+            self.set_rc(2, 2000)  # nose down in FBWA
+            self.wait_altitude(80, 120, relative=True, timeout=300)
+            self.set_rc(2, 1500)
+            self.wait_level_flight()
+
         self.fly_home_land_and_disarm(timeout=tdelta+240)
 
     def AutotuneFiltering(self):
