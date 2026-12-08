@@ -98,9 +98,15 @@ Release signing is deferred and will be added to this process later.
   heartbeats and frames addressed to a component on that link
   (`GCS_Payload.cpp`). `GRIP_TYPE` 3 (MAVLink) sends `MAV_CMD_DO_GRIPPER`
   to the board (`GRIP_MAV_COMPID`) once for each grab or release, and
-  never by itself (`libraries/AP_Gripper/AP_Gripper_MAVLink.h`). Keep the
-  automatic releases off: `FS_OPTIONS` "release gripper" and
-  `FLIGHT_OPTIONS` "release gripper on thrust loss".
+  never by itself (`libraries/AP_Gripper/AP_Gripper_MAVLink.h`). A
+  MAVLink requester gets `MAV_RESULT_IN_PROGRESS` at once and one final
+  `COMMAND_ACK` with the board's answer, or `MAV_RESULT_FAILED` after 3 s
+  with no answer (payload-mcu-mavlink SPEC 8.1). The vehicle signs the
+  board's forwarded frames again for each out link that signs, so a signed
+  station can read them; frames from any other link go out as received
+  (`MAVLink_routing::resend`). Keep the automatic releases off:
+  `FS_OPTIONS` "release gripper" and `FLIGHT_OPTIONS` "release gripper on
+  thrust loss".
 - No developer failure creation on flight controllers (owner ruling):
   `AP_MAVLINK_FAILURE_CREATION_ENABLED` is 0 on ChibiOS boards, so no ground
   station can lock up, panic or wipe the parameters of a flown autopilot

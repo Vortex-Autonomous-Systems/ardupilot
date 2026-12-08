@@ -16135,11 +16135,14 @@ switch value'''
             dialect="all",
         )
 
-    def vortex_payload_pump(self, board, seconds, heartbeat=True, answer_gripper=True):
+    def vortex_payload_pump(self, board, seconds, heartbeat=True, answer_gripper=True, answer_result=None):
         """run sim time forward for seconds. Meanwhile the board sends its
         HEARTBEAT at 1 Hz (if heartbeat), answers each MAV_CMD_DO_GRIPPER
-        addressed to it with COMMAND_ACK ACCEPTED (if answer_gripper), and
-        keeps what it receives. Returns the list of received messages"""
+        addressed to it with COMMAND_ACK answer_result (default ACCEPTED; if
+        answer_gripper), and keeps what it receives. Returns the list of
+        received messages"""
+        if answer_result is None:
+            answer_result = mavutil.mavlink.MAV_RESULT_ACCEPTED
         received = []
         tstart = self.get_sim_time()
         next_heartbeat = tstart
@@ -16160,7 +16163,7 @@ switch value'''
                 if (answer_gripper and m.get_type() == "COMMAND_LONG" and
                         m.command == mavutil.mavlink.MAV_CMD_DO_GRIPPER and
                         m.target_component == board.mav.srcComponent):
-                    board.mav.command_ack_send(mavutil.mavlink.MAV_CMD_DO_GRIPPER, mavutil.mavlink.MAV_RESULT_ACCEPTED,
+                    board.mav.command_ack_send(mavutil.mavlink.MAV_CMD_DO_GRIPPER, answer_result,
                                                0, 0, m.get_srcSystem(), m.get_srcComponent())
             self.get_sim_time(drain_mav=True)
 
@@ -16535,6 +16538,197 @@ switch value'''
         finally:
             if board is not None:
                 board.close()
+            self.context_pop()
+            self.reboot_sitl()
+
+    def vortex_signed_station(self):
+        """open the station's end of SERIAL1, signed with VORTEX_SIGNING_KEY
+        and refusing unsigned frames (pymavlink's default with no
+        allow_unsigned_callback). It sends one HEARTBEAT, so that the vehicle
+        learns a route to it"""
+        station = mavutil.mavlink_connection(
+            "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+            source_system=250,
+            source_component=190,
+            dialect="all",
+        )
+        self.vortex_sign(station)
+        if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
+            station.close()
+            raise NotAchievedException("no signed heartbeat on the station's link")
+        station.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+        return station
+
+    def vortex_pump_with_station(self, board, station, seconds, **kwargs):
+        """run vortex_payload_pump in 0.2 s steps for seconds, and keep the
+        MAV_CMD_DO_GRIPPER COMMAND_ACKs that the station receives meanwhile.
+        Returns (acks, the board's received messages)"""
+        acks = []
+        got = []
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < seconds:
+            got += self.vortex_payload_pump(board, 0.2, **kwargs)
+            while True:
+                m = station.recv_match(type="COMMAND_ACK", blocking=False)
+                if m is None:
+                    break
+                if m.command == mavutil.mavlink.MAV_CMD_DO_GRIPPER:
+                    acks.append(m)
+        return acks, got
+
+    def VortexPayloadSignedForward(self):
+        """F-9 (payload-mcu-mavlink SPEC 2.1): the vehicle signs again for a signed station the payload board's frames
+        that it forwards, so a station that refuses unsigned frames receives the board's NAMED_VALUE_INT and HEARTBEAT.
+        A frame forwarded from any other link goes out as received: an unsigned one stays unsigned"""
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        COMPANION = mav.MAV_COMP_ID_ONBOARD_COMPUTER
+        self.context_push()
+        board = None
+        station = None
+        src = None
+        try:
+            self.vortex_payload_setup()
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            board = self.vortex_payload_board()
+            self.vortex_payload_pump(board, 3)
+            station = self.vortex_signed_station()
+
+            self.progress("the board's D_STATE and HEARTBEAT reach the signed station, signed")
+            seen = {}
+            tstart = self.get_sim_time()
+            while len(seen) < 2:
+                if self.get_sim_time_cached() - tstart > 20:
+                    raise NotAchievedException("the signed station did not receive the board's frames (got %s; %s)" %
+                                               (sorted(seen), self.vortex_signing_state(station)))
+                board.mav.named_value_int_send(0, b"D_STATE", 2)
+                self.vortex_payload_pump(board, 0.5)
+                station.mav.heartbeat_send(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+                while True:
+                    m = station.recv_match(blocking=False)
+                    if m is None:
+                        break
+                    if m.get_srcSystem() != target or m.get_srcComponent() != self.VORTEX_PAYLOAD_COMPID:
+                        continue
+                    if m.get_type() not in ("NAMED_VALUE_INT", "HEARTBEAT"):
+                        continue
+                    if not m.get_signed():
+                        raise NotAchievedException("a board frame reached the station without a valid signature: %s" % m)
+                    if m.get_type() == "NAMED_VALUE_INT" and (m.name != "D_STATE" or m.value != 2):
+                        continue
+                    seen[m.get_type()] = m
+
+            self.progress("a frame from another unsigned link (channel 0, as the companion 1/191) is not signed again")
+            station.mav.signing.allow_unsigned_callback = lambda link, msgid: True
+            src = (self.mav.mav.srcSystem, self.mav.mav.srcComponent)
+            self.mav.mav.srcSystem, self.mav.mav.srcComponent = target, COMPANION
+            other = None
+            tstart = self.get_sim_time()
+            while other is None:
+                if self.get_sim_time_cached() - tstart > 10:
+                    raise NotAchievedException("the station did not receive the frame from channel 0")
+                self.mav.mav.named_value_int_send(0, b"CC_TEST", 7)
+                self.delay_sim_time(0.5)
+                while True:
+                    m = station.recv_match(type="NAMED_VALUE_INT", blocking=False)
+                    if m is None:
+                        break
+                    if m.get_srcSystem() == target and m.get_srcComponent() == COMPANION and m.name == "CC_TEST":
+                        other = m
+            self.mav.mav.srcSystem, self.mav.mav.srcComponent = src
+            src = None
+            if other.get_signed():
+                raise NotAchievedException("a frame from a link that is not a payload link was signed again")
+        finally:
+            if src is not None:
+                self.mav.mav.srcSystem, self.mav.mav.srcComponent = src
+            for conn in (board, station):
+                if conn is not None:
+                    conn.close()
+            self.vortex_set_signing_key(bytes(32))
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexPayloadGripperAcks(self):
+        """F-9 (payload-mcu-mavlink SPEC 8.1): MAV_CMD_DO_GRIPPER from a MAVLink requester with GRIP_TYPE 3 is a
+        long-running command: IN_PROGRESS at once, then one final COMMAND_ACK with the board's answer, or FAILED after
+        3 s with no answer. In the asked state already: ACCEPTED with result_param2 1 and nothing sent. One request at
+        a time: a second one is TEMPORARILY_REJECTED. The STATUSTEXT report comes for each request"""
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        RELEASE = mav.GRIPPER_ACTION_RELEASE
+        GRAB = mav.GRIPPER_ACTION_GRAB
+        IN_PROGRESS = mav.MAV_RESULT_IN_PROGRESS
+        ACCEPTED = mav.MAV_RESULT_ACCEPTED
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        board = None
+        station = None
+        try:
+            self.vortex_payload_setup(gripper=True)
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            board = self.vortex_payload_board()
+            self.vortex_payload_pump(board, 5)
+            station = self.vortex_signed_station()
+
+            def request(action):
+                station.mav.command_long_send(target, 1, mav.MAV_CMD_DO_GRIPPER, 0, 1, action, 0, 0, 0, 0, 0)
+
+            def check(acks, want, what):
+                got = [(int(a.result), int(a.result_param2)) for a in acks]
+                if got != want:
+                    raise NotAchievedException("%s: want ACKs %s, got %s" % (what, want, got))
+
+            self.progress("a release: IN_PROGRESS, then one final ACCEPTED; one command at the board")
+            self.context_clear_collection("STATUSTEXT")
+            request(RELEASE)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "release")
+            if len(self.vortex_gripper_commands(got, RELEASE)) != 1:
+                raise NotAchievedException("the release did not reach the board one time")
+            self.wait_statustext("Gripper load releasing", check_context=True, timeout=5)
+            self.wait_statustext("Gripper load released", check_context=True, timeout=5)
+
+            self.progress("a release while released: ACCEPTED with result_param2 1, nothing sent, the report text")
+            self.context_clear_collection("STATUSTEXT")
+            request(RELEASE)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(ACCEPTED, 1)], "release while released")
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("a command reached the board for a release while released")
+            self.wait_statustext("Gripper load released", check_context=True, timeout=5)
+            if self.statustext_in_collections("Gripper load releasing"):
+                raise NotAchievedException("a release while released reported releasing")
+
+            self.progress("a grab that the board refuses: IN_PROGRESS, then the board's DENIED")
+            self.context_clear_collection("STATUSTEXT")
+            request(GRAB)
+            acks, got = self.vortex_pump_with_station(board, station, 3, answer_result=mav.MAV_RESULT_DENIED)
+            check(acks, [(IN_PROGRESS, 0), (mav.MAV_RESULT_DENIED, 0)], "grab refused by the board")
+            if len(self.vortex_gripper_commands(got, GRAB)) != 1:
+                raise NotAchievedException("the grab did not reach the board one time")
+            self.wait_statustext("Gripper: payload board refused (%u)" % mav.MAV_RESULT_DENIED,
+                                 check_context=True, timeout=5)
+
+            self.progress("no answer: IN_PROGRESS, a second request TEMPORARILY_REJECTED, then FAILED after 3 s")
+            self.context_clear_collection("STATUSTEXT")
+            request(GRAB)
+            acks, got = self.vortex_pump_with_station(board, station, 1, answer_gripper=False)
+            request(RELEASE)
+            more_acks, more_got = self.vortex_pump_with_station(board, station, 4, answer_gripper=False)
+            check(acks + more_acks,
+                  [(IN_PROGRESS, 0), (mav.MAV_RESULT_TEMPORARILY_REJECTED, 0), (mav.MAV_RESULT_FAILED, 0)],
+                  "grab with no answer, and a release meanwhile")
+            sent = self.vortex_gripper_commands(got + more_got)
+            if len(sent) != 1 or int(sent[0].param2) != GRAB:
+                raise NotAchievedException("want only the grab at the board, got %s" % [int(m.param2) for m in sent])
+            self.wait_statustext("Gripper: no answer from payload board %u" % self.VORTEX_PAYLOAD_COMPID,
+                                 check_context=True, timeout=5)
+        finally:
+            for conn in (board, station):
+                if conn is not None:
+                    conn.close()
+            self.vortex_set_signing_key(bytes(32))
             self.context_pop()
             self.reboot_sitl()
 
