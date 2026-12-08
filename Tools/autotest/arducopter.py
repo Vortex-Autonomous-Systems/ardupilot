@@ -14189,7 +14189,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         not fire, because the vehicle is level (it needs an actual lean over 15 degrees). The land detector must
         still detect the landing, and the vehicle must disarm by itself, in LOITER, POSHOLD and LAND.
         Before the fix the vehicle stayed armed on the ground (companion SITL run sitl-20261208T163527Z-102f8e5b;
-        this test failed on the old code: fwe2e-f16-repro-20261208T232122Z)"""
+        this test failed on the old code: fwe2e-f16-repro-20261208T232122Z). The companion run had a SITL model
+        fault (SIM_BATT_VOLTAGE 25.2 on the 12.6 V generic quad model, about 4 times the thrust for each command).
+        This test does not change SIM_BATT_VOLTAGE or the model, so the deadlock does not need that fault."""
         self.context_push()
         self.context_collect("STATUSTEXT")
         try:

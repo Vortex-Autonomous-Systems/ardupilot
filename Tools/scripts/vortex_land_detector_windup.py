@@ -3,6 +3,14 @@
 Vortex: analyse a Copter dataflash log for the land-detector deadlock after
 a hard touchdown (companion SITL run sitl-20261208T163527Z-102f8e5b).
 
+NOTE: that run had a SITL model fault. It used the generic quad model
+(maxVoltage 12.6 V, libraries/SITL/SIM_Frame.h:102) with SIM_BATT_VOLTAGE
+25.2, so SIM_Motor.cpp voltage_scale was 2.0 and the thrust for each command
+was about 4 times too high. With the default rate gains this gave a rate
+limit cycle with a saturated mixer before the descent. The descent and the
+bounce in that log are thus mostly from the SITL fault, not from the
+airframe tune.
+
 It prints, around the impact (-10 s .. +60 s), the land-detector state
 (LDET), the attitude target and attitude (ATT), the horizontal position
 controller (PSCN, PSCE), the NE velocity PID (PIDN, PIDE, if logged), the
