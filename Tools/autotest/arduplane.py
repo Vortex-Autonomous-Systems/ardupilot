@@ -3240,6 +3240,42 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         '''Test VectorNav EAHRS support'''
         self.fly_external_AHRS("VectorNav", 1)
 
+    def VortexBaroLateCalibration(self):
+        '''a baro that gives no data during the boot calibration is calibrated when its data starts, only while
+        disarmed (the cause of the VectorNavEAHRS "PreArm: Baro: not healthy" failure)'''
+        # An external AHRS baro (VectorNav) can start after the boot baro
+        # calibration. Before the fix the sensor stayed uncalibrated, and
+        # arming was refused until a reboot. SIM_BAR2_DISABLE gives the
+        # same condition every run: baro 2 is registered but has no data
+        # during the boot calibration
+        LATE = "Barometer 2 calibration complete"
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        try:
+            self.set_parameter("SIM_BAR2_DISABLE", 1)
+            self.reboot_sitl()
+            self.delay_sim_time(5)
+            self.progress("baro 2 had no data during the boot calibration: not healthy")
+            self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
+
+            self.progress("armed: the data starts, but no late calibration")
+            self.arm_vehicle(force=True)
+            self.context_clear_collection('STATUSTEXT')
+            self.set_parameter("SIM_BAR2_DISABLE", 0)
+            self.delay_sim_time(3)
+            if self.statustext_in_collections(LATE):
+                raise NotAchievedException("baro 2 was calibrated while armed")
+
+            self.progress("disarmed: baro 2 is calibrated after 1 s of good data, and the vehicle can arm")
+            self.disarm_vehicle(force=True)
+            self.wait_statustext(LATE, check_context=True, timeout=10)
+            self.wait_ready_to_arm()
+        finally:
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
     def MicroStrainEAHRS5(self):
         '''Test MicroStrain EAHRS series 5 support'''
         self.fly_external_AHRS("MicroStrain5", 2)
@@ -4565,6 +4601,11 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
                 p6=new_home.longitude,
                 p7=new_home.altitude/1000.0, # mm => m
             )
+            # SITL saves the watchdog persistent data (with home) every
+            # 100 ms of sim time (HAL_SITL_Class.cpp).  Let several saves
+            # pass, so that the reset restores the new home, not the
+            # home before DO_SET_HOME
+            self.delay_sim_time(0.5)
             old_bootcount = self.get_parameter('STAT_BOOTCNT')
             self.progress("Forcing watchdog reset")
             os.kill(self.sitl.pid, signal.SIGALRM)
@@ -4583,7 +4624,18 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.print_exception_caught(e)
             ex = e
 
-        self.reboot_sitl()
+        # The SIGALRM above makes SITL putenv("SITL_WATCHDOG_RESET=1")
+        # and exec itself, and reboot_sitl() execs too, so that variable
+        # - and the internal error every boot then raises because of it -
+        # follows this process for as long as it lives.  Whatever runs
+        # next on this SITL cannot become armable:
+        #     PreArm: Internal errors 0x800 l:243 watchdog_rst
+        # Rebooting does not shake it off; only a new process does.
+        # customise_SITL_commandline() starts one, and tells the
+        # framework it did, so the tidy-up afterwards knows the SITL has
+        # been replaced - doing the stop/start by hand here left the
+        # next test with no vehicle at all.
+        self.customise_SITL_commandline([])
 
         if ex is not None:
             raise ex
@@ -8070,6 +8122,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         return [
             self.TerrainLoiter,
             self.VectorNavEAHRS,
+            self.VortexBaroLateCalibration,
             self.MicroStrainEAHRS5,
             self.MicroStrainEAHRS7,
             self.InertialLabsEAHRS,
