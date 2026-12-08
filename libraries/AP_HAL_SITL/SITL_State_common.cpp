@@ -312,7 +312,11 @@ SITL::SerialDevice *SITL_State_Common::create_serial_sim(const char *name, const
         if (aeron != nullptr) {
             AP_HAL::panic("Only one Aeron-PLX3 INS at a time");
         }
-        aeron = NEW_NOTHROW SITL::Aeron();
+        const bool bad_data = (arg != nullptr) && streq(arg, "baddata");
+        if ((arg != nullptr) && !bad_data) {
+            AP_HAL::panic("Aeron-PLX3: unknown option %s", arg);
+        }
+        aeron = NEW_NOTHROW SITL::Aeron(bad_data);
         return aeron;
 #endif  // AP_SIM_AERON_ENABLED
 #if AP_SIM_AIS_ENABLED
