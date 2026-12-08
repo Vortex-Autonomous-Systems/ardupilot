@@ -52,6 +52,55 @@
 
 extern const AP_HAL::HAL &hal;
 
+// Wide physical limits for the frame value checks (see the header). A value
+// outside a limit can only come from a corrupted frame. The position and
+// height limits also keep the int32_t conversions (1e7 deg, cm) in range.
+static constexpr double LAT_LIMIT_DEG        = 90.0;
+static constexpr double LON_LIMIT_DEG        = 180.0;
+static constexpr float  HEIGHT_MIN_M         = -1000.0f;
+static constexpr float  HEIGHT_MAX_M         = 100000.0f;
+static constexpr float  UNDULATION_LIMIT_M   = 200.0f;
+static constexpr float  VEL_LIMIT_MPS        = 1000.0f;
+static constexpr float  QUAT_COMPONENT_LIMIT = 1.1f;
+static constexpr float  QUAT_NORM_SQ_MIN     = 0.81f;   // |q| >= 0.9
+static constexpr float  QUAT_NORM_SQ_MAX     = 1.21f;   // |q| <= 1.1
+static constexpr float  GYRO_LIMIT_DPS       = 5000.0f;
+static constexpr float  ACCEL_LIMIT_MSS      = 1000.0f;
+static constexpr float  MAG_LIMIT_MGAUSS     = 100000.0f;
+static constexpr float  TEMP_MIN_C           = -100.0f;
+static constexpr float  TEMP_MAX_C           = 200.0f;
+static constexpr float  PRESSURE_MAX_PA      = 200000.0f;
+static constexpr float  DOP_LIMIT            = 1000.0f;
+static constexpr float  ACCURACY_LIMIT       = 1.0e6f;
+
+// Finite tests on the raw bits. They do no floating point operation, so a
+// signalling NaN from a corrupted frame cannot raise a trap here (SITL
+// enables FE_INVALID, and an ordered compare on a NaN raises it).
+static bool bits_finite(float v)
+{
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    return (b & 0x7F800000U) != 0x7F800000U;
+}
+
+static bool bits_finite(double v)
+{
+    uint64_t b;
+    memcpy(&b, &v, sizeof(b));
+    return (b & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+// The compares run only on a finite value.
+static bool in_limits(float v, float lo, float hi)
+{
+    return bits_finite(v) && v >= lo && v <= hi;
+}
+
+static bool in_limits(double v, double lo, double hi)
+{
+    return bits_finite(v) && v >= lo && v <= hi;
+}
+
 AP_ExternalAHRS_Aeron_plx::AP_ExternalAHRS_Aeron_plx(AP_ExternalAHRS *_frontend,
                                                      AP_ExternalAHRS::state_t &_state)
     : AP_ExternalAHRS_backend(_frontend, _state)
@@ -228,45 +277,75 @@ void AP_ExternalAHRS_Aeron_plx::handle_chunk_buf_packet(uint16_t prp_id,
                                                         AeronDeferredMsgs &msgs)
 {
     switch (AeronPacketID(prp_id)) {
-    case AeronPacketID::NAV_PARA1:
+    case AeronPacketID::NAV_PARA1: {
         if (payload_len < sizeof(NavPara1Payload)) {
             msgs.bad_length = true;
             return;
         }
-        publish_nav_para1(*reinterpret_cast<const NavPara1Payload *>(payload));
+        const NavPara1Payload &p = *reinterpret_cast<const NavPara1Payload *>(payload);
+        if (!nav_para1_valid(p)) {
+            msgs.bad_data = true;
+            return;
+        }
+        publish_nav_para1(p);
         return;
+    }
 
-    case AeronPacketID::NAV_PARA2:
+    case AeronPacketID::NAV_PARA2: {
         if (payload_len < sizeof(NavPara2Payload)) {
             msgs.bad_length = true;
             return;
         }
-        publish_nav_para2(*reinterpret_cast<const NavPara2Payload *>(payload));
+        const NavPara2Payload &p = *reinterpret_cast<const NavPara2Payload *>(payload);
+        if (!nav_para2_valid(p)) {
+            msgs.bad_data = true;
+            return;
+        }
+        publish_nav_para2(p);
         return;
+    }
 
-    case AeronPacketID::SENS_PARA:
+    case AeronPacketID::SENS_PARA: {
         if (payload_len < sizeof(SensParaPayload)) {
             msgs.bad_length = true;
             return;
         }
-        publish_sens_para(*reinterpret_cast<const SensParaPayload *>(payload));
+        const SensParaPayload &p = *reinterpret_cast<const SensParaPayload *>(payload);
+        if (!sens_para_valid(p)) {
+            msgs.bad_data = true;
+            return;
+        }
+        publish_sens_para(p);
         return;
+    }
 
-    case AeronPacketID::GPS_PARA:
+    case AeronPacketID::GPS_PARA: {
         if (payload_len < sizeof(GpsParaPayload)) {
             msgs.bad_length = true;
             return;
         }
-        publish_gps_para(*reinterpret_cast<const GpsParaPayload *>(payload), msgs);
+        const GpsParaPayload &p = *reinterpret_cast<const GpsParaPayload *>(payload);
+        if (!gps_para_valid(p)) {
+            msgs.bad_data = true;
+            return;
+        }
+        publish_gps_para(p, msgs);
         return;
+    }
 
-    case AeronPacketID::EXTD_GNSS:
+    case AeronPacketID::EXTD_GNSS: {
         if (payload_len < sizeof(ExtdGnssPayload)) {
             msgs.bad_length = true;
             return;
         }
-        publish_extd_gnss(*reinterpret_cast<const ExtdGnssPayload *>(payload));
+        const ExtdGnssPayload &p = *reinterpret_cast<const ExtdGnssPayload *>(payload);
+        if (!extd_gnss_valid(p)) {
+            msgs.bad_data = true;
+            return;
+        }
+        publish_extd_gnss(p);
         return;
+    }
 
     case AeronPacketID::EXT_SENSORS_MAG: {
         if (payload_len < 1) {
@@ -307,6 +386,77 @@ void AP_ExternalAHRS_Aeron_plx::handle_chunk_buf_packet(uint16_t prp_id,
     // Unknown packet ID - flag as garbage.
     msgs.unknown_pkt = true;
     msgs.unknown_id = prp_id;
+}
+
+bool AP_ExternalAHRS_Aeron_plx::nav_para1_valid(const NavPara1Payload &p)
+{
+    // euler and course are only logged. They need only a finite test: the
+    // float to double promotion for the log raises a trap on a signalling NaN.
+    for (uint8_t i = 0; i < 3; i++) {
+        if (!in_limits(p.velocity_ned[i], -VEL_LIMIT_MPS, VEL_LIMIT_MPS) ||
+            !bits_finite(p.euler[i])) {
+            return false;
+        }
+    }
+    return bits_finite(p.course) &&
+           in_limits(p.position[0], -LAT_LIMIT_DEG, LAT_LIMIT_DEG) &&
+           in_limits(p.position[1], -LON_LIMIT_DEG, LON_LIMIT_DEG) &&
+           in_limits(p.height_abv_ellip, HEIGHT_MIN_M, HEIGHT_MAX_M);
+}
+
+bool AP_ExternalAHRS_Aeron_plx::nav_para2_valid(const NavPara2Payload &p)
+{
+    // Only the quaternion is used. The component limit keeps the sum of
+    // squares far from a float overflow.
+    float norm_sq = 0;
+    for (uint8_t i = 0; i < 4; i++) {
+        const float q = p.quat[i];
+        if (!in_limits(q, -QUAT_COMPONENT_LIMIT, QUAT_COMPONENT_LIMIT)) {
+            return false;
+        }
+        norm_sq += q * q;
+    }
+    return norm_sq >= QUAT_NORM_SQ_MIN && norm_sq <= QUAT_NORM_SQ_MAX;
+}
+
+bool AP_ExternalAHRS_Aeron_plx::sens_para_valid(const SensParaPayload &p)
+{
+    // baro_altitude is only logged, so it needs only a finite test.
+    // euler_rates is not used, so it is not checked.
+    for (uint8_t i = 0; i < 3; i++) {
+        if (!in_limits(p.gyro[i], -GYRO_LIMIT_DPS, GYRO_LIMIT_DPS) ||
+            !in_limits(p.accel[i], -ACCEL_LIMIT_MSS, ACCEL_LIMIT_MSS) ||
+            !in_limits(p.mag[i], -MAG_LIMIT_MGAUSS, MAG_LIMIT_MGAUSS)) {
+            return false;
+        }
+    }
+    return in_limits(p.temperature, TEMP_MIN_C, TEMP_MAX_C) &&
+           in_limits(p.baro_pressure, 0.0f, PRESSURE_MAX_PA) &&
+           in_limits(p.baro_temperature, TEMP_MIN_C, TEMP_MAX_C) &&
+           bits_finite(p.baro_altitude);
+}
+
+bool AP_ExternalAHRS_Aeron_plx::gps_para_valid(const GpsParaPayload &p)
+{
+    // pdop and gdop are not used, so they are not checked.
+    return in_limits(p.gps_position[0], -LAT_LIMIT_DEG, LAT_LIMIT_DEG) &&
+           in_limits(p.gps_position[1], -LON_LIMIT_DEG, LON_LIMIT_DEG) &&
+           in_limits(p.gps_height_abv_ellip, HEIGHT_MIN_M, HEIGHT_MAX_M) &&
+           in_limits(p.gps_undulation, -UNDULATION_LIMIT_M, UNDULATION_LIMIT_M) &&
+           in_limits(p.hdop, 0.0f, DOP_LIMIT);
+}
+
+bool AP_ExternalAHRS_Aeron_plx::extd_gnss_valid(const ExtdGnssPayload &p)
+{
+    for (uint8_t i = 0; i < 3; i++) {
+        if (!in_limits(p.gnss_vned[i], -double(VEL_LIMIT_MPS), double(VEL_LIMIT_MPS))) {
+            return false;
+        }
+    }
+    return in_limits(p.hpa, 0.0f, ACCURACY_LIMIT) &&
+           in_limits(p.vpa, 0.0f, ACCURACY_LIMIT) &&
+           in_limits(p.hva, 0.0f, ACCURACY_LIMIT) &&
+           in_limits(p.vdop, 0.0f, DOP_LIMIT);
 }
 
 // NAV_PARA1: velocity, position, euler angles, course
@@ -763,6 +913,11 @@ void AP_ExternalAHRS_Aeron_plx::send_deferred_messages(const AeronDeferredMsgs &
             GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Aeron: Bad packet length");
         }
         last_garbage_warn_ms = now;
+    }
+
+    if (msgs.bad_data && (now - last_bad_data_warn_ms) >= WARN_THROTTLE_MS) {
+        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Aeron: invalid data rejected");
+        last_bad_data_warn_ms = now;
     }
 
     if (msgs.stale_data && (now - last_stale_data_ms) >= WARN_THROTTLE_MS) {

@@ -137,6 +137,7 @@ private:
         bool     ext_mag_checked;
         bool     ext_asp_checked;
         bool     stale_data;
+        bool     bad_data;      // CRC-valid frame with a non-finite or out-of-limit value
         uint16_t unknown_id;    // only meaningful when unknown_pkt is set
     };
 
@@ -254,6 +255,18 @@ private:
     void publish_sens_para(const SensParaPayload &p);
     void publish_gps_para(const GpsParaPayload &p, AeronDeferredMsgs &msgs);
     void publish_extd_gnss(const ExtdGnssPayload &p);
+
+    // Value checks for a CRC-valid frame, done before it is published.
+    // The 8-bit XOR checksum accepts about 1 in 256 corrupted frames, so
+    // the checksum alone does not prove the values. A frame fails if a
+    // value that the driver uses or converts is not finite or is outside
+    // a wide physical limit. The limits reject corrupted data; they do not
+    // judge sensor quality. A failed frame is dropped as a whole.
+    static bool nav_para1_valid(const NavPara1Payload &p);
+    static bool nav_para2_valid(const NavPara2Payload &p);
+    static bool sens_para_valid(const SensParaPayload &p);
+    static bool gps_para_valid(const GpsParaPayload &p);
+    static bool extd_gnss_valid(const ExtdGnssPayload &p);
 
     // GPS formatting - combines GPS_PARA + EXTD_GNSS + NAV_PARA1 fields
     void format_and_push_gps(AeronDeferredMsgs &msgs);
@@ -387,6 +400,7 @@ private:
     uint32_t last_crc_warn_ms;
     uint32_t last_garbage_warn_ms;
     uint32_t last_stale_data_ms;
+    uint32_t last_bad_data_warn_ms;
 
     // Per-message log decimation timestamps (high-rate messages only).
     uint32_t last_aern_log_ms;
