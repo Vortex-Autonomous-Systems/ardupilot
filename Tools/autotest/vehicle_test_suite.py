@@ -16504,6 +16504,40 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    def VortexPayloadGripperLua(self):
+        """F-9: a script commands the MAVLink gripper through gcs:run_command_int (there is no AP_Gripper binding).
+        Each request reaches the payload board one time, and nothing is sent again"""
+        mav = mavutil.mavlink
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        board = None
+        try:
+            self.set_parameter("SCR_ENABLE", 1)
+            self.install_test_script_context("vortex_gripper_lua.lua")
+            self.vortex_payload_setup(gripper=True)
+            board = self.vortex_payload_board()
+            # the board's heartbeat makes the route; the script starts meanwhile
+            self.vortex_payload_pump(board, 15)
+            for request, action, text in ((1, mav.GRIPPER_ACTION_GRAB, "Gripper load grabbed"),
+                                          (2, mav.GRIPPER_ACTION_RELEASE, "Gripper load released")):
+                self.progress("SCR_USER1 %u: the script sends DO_GRIPPER action %u" % (request, action))
+                # no read-back: the script sets SCR_USER1 to 0 at once
+                self.send_set_parameter_direct("SCR_USER1", request)
+                got = self.vortex_payload_pump(board, 3)
+                sent = self.vortex_gripper_commands(got)
+                if len(sent) != 1 or int(sent[0].param2) != action:
+                    raise NotAchievedException("want one action %u at the board, got %s" %
+                                               (action, [int(m.param2) for m in sent]))
+                self.wait_statustext(text, check_context=True, timeout=5)
+            got = self.vortex_payload_pump(board, 5)
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("a gripper command was sent again after the script's requests")
+        finally:
+            if board is not None:
+                board.close()
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexCloudArmAuthPilotOnly(self):
         """only the physical receiver outranks the cloud arming lock: DO_AUX_FUNCTION and RC overrides do not"""
         NOT_AUTHORISED = "Cloud: launch not authorised"
