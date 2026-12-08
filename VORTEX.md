@@ -107,6 +107,21 @@ Release signing is deferred and will be added to this process later.
   (`MAVLink_routing::resend`). Keep the automatic releases off:
   `FS_OPTIONS` "release gripper" and `FLIGHT_OPTIONS` "release gripper on
   thrust loss".
+- Companion events (F-13, device decisions D-183 and D-176): the
+  companion's link (`MAV_CC_PORT`, or `MAVn_OPTIONS` bit 14), and no other
+  link, gets two `NAMED_VALUE_INT` messages (`GCS_Companion.cpp`):
+  - `VX_FENCE`: bits 0-7 are the enabled fences
+    (`AC_Fence::get_enabled_fences()`), bits 8-15 the fences present
+    (`AC_Fence::present()`), as `FENCE_TYPE` bits; 0 with no fence. It is
+    sent at 1 Hz in each state, and at once when the value changes.
+  - `VX_CRASH`: `(cause << 24) | count`. Cause 1 is a crash-check disarm,
+    2 a parachute release, 3 other (reserved). The count is 0 at boot and
+    the first event has count 1. `time_boot_ms` is the time of the event.
+    Each event is sent three times at 1 Hz. With the crash check off
+    (`FS_CRASH_CHECK` 0) a crash gives no event. The `Crash: Disarming`
+    text does not change.
+
+  Both names are NUL-filled to the 10 bytes of the field.
 - No developer failure creation on flight controllers (owner ruling):
   `AP_MAVLINK_FAILURE_CREATION_ENABLED` is 0 on ChibiOS boards, so no ground
   station can lock up, panic or wipe the parameters of a flown autopilot

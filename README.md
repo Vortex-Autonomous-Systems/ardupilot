@@ -76,6 +76,7 @@ The full rules are in
 | Build identity | The full commit, a dirty flag and a SHA-256 of the running image, in `@SYS/build.json` (MAVLink FTP) and the `VBLD` log message, so the staff console can match a drone to an admitted build | [AP_BuildIdentity/README.md](libraries/AP_BuildIdentity/README.md) |
 | DDS topic rates for a serial link | IMU, time and clock at 10 Hz, not upstream's 200/100/100 Hz, so DDS and MAVLink fit one 921600 baud PPP link (decision D-50). The periods can be set per airframe | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md#parameters) |
 | No developer failure creation on flight controllers | The reboot command's lock-up, panic and parameter-wipe sequences are compiled out of every ChibiOS board (`AP_MAVLINK_FAILURE_CREATION_ENABLED` 0). SITL keeps them for fault tests | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
+| Companion events | The companion's link, and no other link, gets `VX_FENCE` (the enabled and present fences, at 1 Hz and at once on a change) and `VX_CRASH` (cause and count of a crash-check disarm or a parachute release, three times at 1 Hz) as `NAMED_VALUE_INT` (F-13) | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
 | Vortex boot tune | The buzzer plays the Vortex tune at boot (`NTF_BOOT_TUNE`) | [Vortex parameters](#vortex-parameters) |
 | Simulation additions | SITL JSON RPM and compass inputs, IMU saturation and GPS fix type, for vortex-sim. CI proves they leave the flight controller image byte for byte unchanged | [SITL JSON readme](libraries/SITL/examples/JSON/readme.md), [vortex_check_sim_only.sh](Tools/scripts/vortex_check_sim_only.sh) |
 
@@ -201,7 +202,7 @@ the cloud lock's parameters. The list is
 
 | What | Where | Runs |
 |---|---|---|
-| Upstream ArduPilot CI plus the Vortex autotests (`Vortex*` in [arducopter.py](Tools/autotest/arducopter.py), [arduplane.py](Tools/autotest/arduplane.py) and [quadplane.py](Tools/autotest/quadplane.py)): the companion is never RC input, the restricted companion link, signing exemptions, signed MAVLink through a lossy 57600 baud radio, the cloud arming lock, the simulation additions | [.github/workflows](.github/workflows) | GitHub Actions, every push |
+| Upstream ArduPilot CI plus the Vortex autotests (`Vortex*` in [arducopter.py](Tools/autotest/arducopter.py), [arduplane.py](Tools/autotest/arduplane.py) and [quadplane.py](Tools/autotest/quadplane.py)): the companion is never RC input, the restricted companion link, signing exemptions, signed MAVLink through a lossy 57600 baud radio, the cloud arming lock, the companion events, the simulation additions | [.github/workflows](.github/workflows) | GitHub Actions, every push |
 | Control authority unit tests | [libraries/AP_ExternalControl/tests](libraries/AP_ExternalControl/tests) | `test unit tests and sitl building` |
 | Cube Orange+ image: fits, no failure creation, SHA-256 | `test dds`, job `cube` | every push that touches the firmware |
 | Simulation changes leave the flight image unchanged | [vortex_sim_only.yml](.github/workflows/vortex_sim_only.yml) | pushes touching SITL |

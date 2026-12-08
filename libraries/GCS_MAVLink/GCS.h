@@ -535,6 +535,12 @@ public:
     // handler sets it, and the ACK resets it to 0
     uint8_t command_ack_result_param2 = 0;
 
+    // Vortex (F-13): true if this channel is the companion's link: its
+    // MAVn_OPTIONS has bit 14 (COMPANION_LINK), or its port is MAV_CC_PORT.
+    // A payload board's link is never the companion's. See
+    // GCS_Companion.cpp.
+    bool is_companion_link() const;
+
 protected:
 
     bool mavlink_coordinate_frame_to_location_alt_frame(MAV_FRAME coordinate_frame,
@@ -851,6 +857,18 @@ private:
     mavlink_status_t _channel_status;
 
     const AP_SerialManager::UARTState *uartstate;
+
+    // Vortex (F-13): send VX_FENCE and VX_CRASH (NAMED_VALUE_INT) on the
+    // companion's link. See GCS_Companion.cpp.
+    void send_vortex_companion_events();
+    void send_vortex_named_int(const char *name, uint32_t time_boot_ms, int32_t value);
+    struct {
+        uint32_t fence_last_ms;         // time of the last VX_FENCE
+        int32_t fence_last_value = -1;  // value of the last VX_FENCE, -1 for none
+        uint32_t crash_count;           // count of the VX_CRASH event in progress
+        uint32_t crash_last_ms;         // time of the last VX_CRASH
+        uint8_t crash_sends_left;       // sends of that event still to do
+    } vortex_events;
 
     // last time we got a non-zero RSSI from RADIO_STATUS
     static struct LastRadioStatus {
@@ -1359,6 +1377,24 @@ public:
     // bitmask of serial indexes (SERIALn = bit n, NET_Pn = bit 20 + n)
     uint32_t payload_ports() const { return uint32_t(mav_pay_ports.get()); }
 
+    // Vortex (F-13): the companion's port (MAV_CC_PORT), as a serial index
+    // (SERIALn = n, NET_Pn = 20 + n); -1 for none
+    int8_t companion_port() const;
+
+    // Vortex (F-13): the causes of a VX_CRASH event. A cause is less than
+    // 128, so that the event value (cause << 24 | count) is positive.
+    enum class VortexCrashCause : uint8_t {
+        CRASH_CHECK = 1,        // the crash check disarmed the motors
+        PARACHUTE_RELEASE = 2,  // the parachute was released
+        OTHER = 3,              // reserved: no source sends it yet
+    };
+    // Vortex (F-13): record a crash event. The companion's link sends it
+    // as VX_CRASH, three times at 1 Hz. Any thread may call this.
+    void vortex_crash_event(VortexCrashCause cause);
+    // Vortex (F-13): the last crash event; false if there was none since
+    // boot. count is 1 for the first event.
+    bool vortex_crash_last(uint32_t &count, uint8_t &cause, uint32_t &time_boot_ms);
+
 #if AP_SCRIPTING_ENABLED
     // lua access to command_int
     MAV_RESULT lua_command_int_packet(const mavlink_command_int_t &packet);
@@ -1400,6 +1436,12 @@ protected:
     AP_Int32                 mav_pay_ports;
 
 private:
+
+    // Vortex (F-13): the last crash event, see vortex_crash_event()
+    HAL_Semaphore vortex_crash_sem;
+    uint32_t vortex_crash_count;
+    uint32_t vortex_crash_ms;
+    uint8_t vortex_crash_cause;
 
     static GCS *_singleton;
 

@@ -48,6 +48,9 @@
 #include <AP_Param/AP_Param.h>
 #include <RC_Channel/RC_Channel.h>
 #include <AC_Fence/AC_Fence_config.h>
+#if AP_FENCE_ENABLED
+#include <AC_Fence/AC_Fence.h>
+#endif
 
 extern const AP_HAL::HAL& hal;
 
@@ -221,5 +224,113 @@ bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const
     return signing_enabled() || !signing_key_provisioned();
 }
 #endif  // AP_MAVLINK_SIGNING_ENABLED
+
+/*
+  Vortex (F-13): companion events. The companion's link (and only that
+  link) gets two NAMED_VALUE_INT messages, so the companion knows the
+  fence state and a crash without parsing STATUSTEXT:
+
+  - VX_FENCE: bits 0-7 are the enabled fences (AC_Fence::get_enabled_fences),
+    bits 8-15 the fences present (AC_Fence::present), in the AC_FENCE_TYPE_*
+    bits; 0 when the vehicle has no fence. Sent at 1 Hz in each state, and
+    at once when the value changes.
+  - VX_CRASH: (cause << 24) | count, see GCS::VortexCrashCause. The count
+    is 0 at boot and goes up by one at each event, so the first event has
+    count 1. time_boot_ms is the time of the event. Each event is sent
+    three times at 1 Hz; a newer event replaces an older one that is still
+    being sent.
+
+  Names are NUL-filled to the 10 bytes of the field.
+ */
+int8_t GCS::companion_port() const
+{
+#if AP_MAVLINK_SIGNING_ENABLED
+    return mav_cc_port.get();
+#else
+    return -1;
+#endif
+}
+
+bool GCS_MAVLINK::is_companion_link() const
+{
+    if (is_payload_link()) {
+        return false;
+    }
+    if (option_enabled(Option::COMPANION_LINK)) {
+        return true;
+    }
+    const int8_t port = gcs().companion_port();
+    return port >= 0 && uartstate != nullptr && int16_t(uartstate->idx) == port;
+}
+
+void GCS::vortex_crash_event(VortexCrashCause cause)
+{
+    WITH_SEMAPHORE(vortex_crash_sem);
+    vortex_crash_count++;
+    vortex_crash_ms = AP_HAL::millis();
+    vortex_crash_cause = uint8_t(cause);
+}
+
+bool GCS::vortex_crash_last(uint32_t &count, uint8_t &cause, uint32_t &time_boot_ms)
+{
+    WITH_SEMAPHORE(vortex_crash_sem);
+    if (vortex_crash_count == 0) {
+        return false;
+    }
+    count = vortex_crash_count;
+    cause = vortex_crash_cause;
+    time_boot_ms = vortex_crash_ms;
+    return true;
+}
+
+void GCS_MAVLINK::send_vortex_named_int(const char *name, uint32_t time_boot_ms, int32_t value)
+{
+    char nul_filled_name[MAVLINK_MSG_NAMED_VALUE_INT_FIELD_NAME_LEN+1] {};
+    strncpy(nul_filled_name, name, MAVLINK_MSG_NAMED_VALUE_INT_FIELD_NAME_LEN);
+    mavlink_msg_named_value_int_send(chan, time_boot_ms, nul_filled_name, value);
+}
+
+void GCS_MAVLINK::send_vortex_companion_events()
+{
+    if (!is_companion_link()) {
+        return;
+    }
+    const uint32_t now_ms = AP_HAL::millis();
+
+    int32_t fence_value = 0;
+#if AP_FENCE_ENABLED
+    const AC_Fence *fence = AP::fence();
+    if (fence != nullptr) {
+        fence_value = int32_t(fence->get_enabled_fences()) | (int32_t(fence->present()) << 8);
+    }
+#endif
+    if ((fence_value != vortex_events.fence_last_value || now_ms - vortex_events.fence_last_ms >= 1000) &&
+        HAVE_PAYLOAD_SPACE(chan, NAMED_VALUE_INT)) {
+        send_vortex_named_int("VX_FENCE", now_ms, fence_value);
+        vortex_events.fence_last_value = fence_value;
+        vortex_events.fence_last_ms = now_ms;
+    }
+
+    uint32_t count = 0;
+    uint8_t cause = 0;
+    uint32_t event_ms = 0;
+    if (!gcs().vortex_crash_last(count, cause, event_ms)) {
+        return;
+    }
+    if (count != vortex_events.crash_count) {
+        // a new event: send it now, then twice more at 1 Hz
+        vortex_events.crash_count = count;
+        vortex_events.crash_sends_left = 3;
+        vortex_events.crash_last_ms = now_ms - 1000;
+    }
+    if (vortex_events.crash_sends_left > 0 &&
+        now_ms - vortex_events.crash_last_ms >= 1000 &&
+        HAVE_PAYLOAD_SPACE(chan, NAMED_VALUE_INT)) {
+        const int32_t value = int32_t((uint32_t(cause & 0x7F) << 24) | (count & 0xFFFFFF));
+        send_vortex_named_int("VX_CRASH", event_ms, value);
+        vortex_events.crash_sends_left--;
+        vortex_events.crash_last_ms = now_ms;
+    }
+}
 
 #endif  // HAL_GCS_ENABLED
