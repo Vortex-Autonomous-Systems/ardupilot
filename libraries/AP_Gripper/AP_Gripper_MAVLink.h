@@ -101,7 +101,7 @@ private:
         uint32_t sent_ms;   // when it was sent
     };
     static constexpr uint8_t SENT_MAX = 4;
-    SentCommand sent[SENT_MAX] {};
+    SentCommand sent_commands[SENT_MAX] {};
     uint8_t sent_count = 0;
     // a number for each command sent; current_seq is the number of the
     // command whose answer is expected (valid while waiting_for_answer)

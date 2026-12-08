@@ -27,14 +27,14 @@ extern const AP_HAL::HAL& hal;
 void AP_Gripper_MAVLink::expire_sent(uint32_t now_ms)
 {
     uint8_t n = 0;
-    while (n < sent_count && now_ms - sent[n].sent_ms > GRIPPER_MAVLINK_STALE_MS) {
+    while (n < sent_count && now_ms - sent_commands[n].sent_ms > GRIPPER_MAVLINK_STALE_MS) {
         n++;
     }
     if (n == 0) {
         return;
     }
     for (uint8_t i = n; i < sent_count; i++) {
-        sent[i - n] = sent[i];
+        sent_commands[i - n] = sent_commands[i];
     }
     sent_count -= n;
 }
@@ -43,12 +43,12 @@ void AP_Gripper_MAVLink::push_sent(uint32_t seq, uint32_t now_ms)
 {
     if (sent_count == SENT_MAX) {
         for (uint8_t i = 1; i < sent_count; i++) {
-            sent[i - 1] = sent[i];
+            sent_commands[i - 1] = sent_commands[i];
         }
         sent_count--;
     }
-    sent[sent_count].seq = seq;
-    sent[sent_count].sent_ms = now_ms;
+    sent_commands[sent_count].seq = seq;
+    sent_commands[sent_count].sent_ms = now_ms;
     sent_count++;
 }
 
@@ -57,9 +57,9 @@ bool AP_Gripper_MAVLink::pop_sent(SentCommand &entry)
     if (sent_count == 0) {
         return false;
     }
-    entry = sent[0];
+    entry = sent_commands[0];
     for (uint8_t i = 1; i < sent_count; i++) {
-        sent[i - 1] = sent[i];
+        sent_commands[i - 1] = sent_commands[i];
     }
     sent_count--;
     return true;
