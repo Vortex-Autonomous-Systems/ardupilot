@@ -19,6 +19,52 @@ extern const AP_HAL::HAL& hal;
 // state becomes unknown (neutral); the command is not sent again.
 #define GRIPPER_MAVLINK_ANSWER_TIMEOUT_MS 3000
 
+// how long a sent command can still be paired with an answer (ms). The
+// board answers at once, so an answer later than this is out of contract.
+// The expiry stops one lost answer from shifting all later pairings
+#define GRIPPER_MAVLINK_STALE_MS 5000
+
+void AP_Gripper_MAVLink::expire_sent(uint32_t now_ms)
+{
+    uint8_t n = 0;
+    while (n < sent_count && now_ms - sent[n].sent_ms > GRIPPER_MAVLINK_STALE_MS) {
+        n++;
+    }
+    if (n == 0) {
+        return;
+    }
+    for (uint8_t i = n; i < sent_count; i++) {
+        sent[i - n] = sent[i];
+    }
+    sent_count -= n;
+}
+
+void AP_Gripper_MAVLink::push_sent(uint32_t seq, uint32_t now_ms)
+{
+    if (sent_count == SENT_MAX) {
+        for (uint8_t i = 1; i < sent_count; i++) {
+            sent[i - 1] = sent[i];
+        }
+        sent_count--;
+    }
+    sent[sent_count].seq = seq;
+    sent[sent_count].sent_ms = now_ms;
+    sent_count++;
+}
+
+bool AP_Gripper_MAVLink::pop_sent(SentCommand &entry)
+{
+    if (sent_count == 0) {
+        return false;
+    }
+    entry = sent[0];
+    for (uint8_t i = 1; i < sent_count; i++) {
+        sent[i - 1] = sent[i];
+    }
+    sent_count--;
+    return true;
+}
+
 /*
   send MAV_CMD_DO_GRIPPER to the board one time. Returns
   MAV_RESULT_ACCEPTED when it is sent, MAV_RESULT_FAILED when there is no
@@ -53,10 +99,16 @@ uint8_t AP_Gripper_MAVLink::send_command(uint8_t action)
     pkt.param2 = action;    // GRIPPER_ACTION_RELEASE or GRIPPER_ACTION_GRAB
     link->send_message(MAVLINK_MSG_ID_COMMAND_LONG, (const char*)&pkt);
 
+    const uint32_t now_ms = AP_HAL::millis();
+    expire_sent(now_ms);
+    command_seq++;
+    push_sent(command_seq, now_ms);
+    current_seq = command_seq;
+
     pending_action = action;
     command_channel = uint8_t(chan);
     waiting_for_answer = true;
-    _last_grab_or_release = AP_HAL::millis();
+    _last_grab_or_release = now_ms;
     return MAV_RESULT_ACCEPTED;
 }
 
@@ -168,11 +220,26 @@ void AP_Gripper_MAVLink::handle_command_ack(uint16_t command, uint8_t result, ui
     if (command != MAV_CMD_DO_GRIPPER ||
         sysid != mavlink_system.sysid ||
         compid != uint8_t(config.mav_compid.get()) ||
-        channel != command_channel ||
-        !waiting_for_answer) {
+        channel != command_channel) {
         return;
     }
     if (result == MAV_RESULT_IN_PROGRESS) {
+        return;
+    }
+    // pair the answer with the oldest command that has no answer yet,
+    // also when no answer is expected now: a late answer must use up its
+    // own entry, so that it cannot be taken as the answer to a newer command
+    expire_sent(AP_HAL::millis());
+    SentCommand entry {};
+    if (!pop_sent(entry)) {
+        // an answer to no command that the vehicle sent
+        return;
+    }
+    if (!waiting_for_answer || entry.seq != current_seq) {
+        // the answer to a replaced or timed-out command: it changes no
+        // state and sends no text. When the answer of the newer command
+        // is lost, the newer command times out ("no answer", the state is
+        // not known): never a false success
         return;
     }
     waiting_for_answer = false;
