@@ -4407,7 +4407,8 @@ class TestSuite(abc.ABC):
 
     def TestLogDownloadOldestRemoved(self):
         """Vortex: the log list is correct after the oldest logs are removed (Prep_MinSpace, a user, or the
-        autotest's log move after a failed test): no entry for a log that does not exist"""
+        autotest's log move after a failed test): no entry for a log that does not exist. Then after a
+        LOG_ERASE the new logs start at 1 and the list has exactly them"""
         if self.is_tracker():
             # tracker starts armed, which is annoying
             return
@@ -4444,6 +4445,29 @@ class TestSuite(abc.ABC):
             if entry.size != os.path.getsize(log):
                 raise NotAchievedException("List entry %u size %u, want %u (%s)" %
                                            (list_id, entry.size, os.path.getsize(log), log))
+
+        self.start_subtest("an erase, then new logs, then the log list")
+        self.mav.mav.log_erase_send(self.sysid_thismav(), 1)
+        tstart = self.get_sim_time()
+        while len(self.log_list()) != 0 or os.path.exists(os.path.join("logs", "LASTLOG.TXT")):
+            if self.get_sim_time_cached() - tstart > 60:
+                raise NotAchievedException("LOG_ERASE did not remove the logs: %s" % str(self.log_list()))
+            self.delay_sim_time(1)
+        for i in range(0, 2):
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.delay_sim_time(1)
+            self.disarm_vehicle()
+        logs = self.log_list()
+        want = [os.path.join("logs", "00000001.BIN"), os.path.join("logs", "00000002.BIN")]
+        if [os.path.normpath(x) for x in logs] != [os.path.normpath(x) for x in want]:
+            raise NotAchievedException("After an erase and 2 logs, want %s, got %s" % (str(want), str(logs)))
+        entries = self.download_full_log_list()
+        if sorted(entries.keys()) != [1, 2] or entries[1].num_logs != 2:
+            raise NotAchievedException("After an erase and 2 logs, want list entries 1 and 2, got %s" %
+                                       str(entries))
+        if entries[1].size != os.path.getsize(logs[0]):
+            raise NotAchievedException("List entry 1 size %u, want %u" % (entries[1].size, os.path.getsize(logs[0])))
 
     def download_log(self, log_id, timeout=360):
         tstart = self.get_sim_time()
