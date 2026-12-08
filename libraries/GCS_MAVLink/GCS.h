@@ -475,6 +475,9 @@ public:
     // same as above, but returns a pointer to the GCS_MAVLINK object
     // corresponding to the channel
     static GCS_MAVLINK *find_by_mavtype_and_compid(uint8_t mav_type, uint8_t compid, uint8_t &sysid);
+    // Vortex F-9: the channel of a payload board's component, see
+    // MAVLink_routing::find_payload_component
+    static bool find_payload_component(uint8_t compid, mavlink_channel_t &channel) { return routing.find_payload_component(compid, channel); }
 
 #if AP_MAVLINK_SIGNING_ENABLED
     // update signing timestamp on GPS lock
@@ -515,6 +518,22 @@ public:
     // Vortex (F-7): commands, and mission items, refused from a restricted
     // message
     static bool command_refused_from_companion(const mavlink_command_int_t &packet);
+
+    // Vortex (F-9): true if this channel is a payload board's link: its
+    // port is in MAV_PAY_PORTS. See GCS_Payload.cpp.
+    bool is_payload_link() const;
+    // Vortex (F-9): true if a frame received on a payload board's link
+    // comes from a payload board: this vehicle's system id and a component
+    // id from MAV_COMP_ID_USER1 to MAV_COMP_ID_USER75
+    static bool payload_source_valid(const mavlink_message_t &msg);
+    // Vortex (F-9): true if this vehicle may process a message of this id
+    // that comes from a payload board. Other messages are only forwarded.
+    static bool payload_message_processed_locally(uint32_t msgid);
+
+    // Vortex F-9: result_param2 of the next COMMAND_ACK of a command that
+    // this link received (handle_command_long, handle_command_int); a
+    // handler sets it, and the ACK resets it to 0
+    uint8_t command_ack_result_param2 = 0;
 
 protected:
 
@@ -737,7 +756,7 @@ protected:
     MAV_RESULT handle_command_camera(const mavlink_command_int_t &packet);
     MAV_RESULT handle_command_do_set_roi(const mavlink_command_int_t &packet);
     virtual MAV_RESULT handle_command_do_set_roi(const Location &roi_loc);
-    MAV_RESULT handle_command_do_gripper(const mavlink_command_int_t &packet);
+    MAV_RESULT handle_command_do_gripper(const mavlink_command_int_t &packet, const mavlink_message_t &msg);
     MAV_RESULT handle_command_do_sprayer(const mavlink_command_int_t &packet);
     MAV_RESULT handle_command_do_set_mode(const mavlink_command_int_t &packet);
     MAV_RESULT handle_command_get_home_position(const mavlink_command_int_t &packet);
@@ -1336,6 +1355,10 @@ public:
     uint8_t sysid_this_mav() const { return sysid; }
     uint32_t telem_delay() const { return mav_telem_delay; }
 
+    // Vortex (F-9): the ports of the payload boards (MAV_PAY_PORTS), as a
+    // bitmask of serial indexes (SERIALn = bit n, NET_Pn = bit 20 + n)
+    uint32_t payload_ports() const { return uint32_t(mav_pay_ports.get()); }
+
 #if AP_SCRIPTING_ENABLED
     // lua access to command_int
     MAV_RESULT lua_command_int_packet(const mavlink_command_int_t &packet);
@@ -1373,6 +1396,8 @@ protected:
     AP_Int8                  mav_cc_port;
     AP_Int8                  mav_adsb_port;
 #endif
+    // Vortex (F-9): the ports of the payload boards, see payload_ports()
+    AP_Int32                 mav_pay_ports;
 
 private:
 

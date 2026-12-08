@@ -51,6 +51,13 @@ public:
      */
     bool find_by_mavtype_and_compid(uint8_t mavtype, uint8_t compid, uint8_t &sysid, mavlink_channel_t &channel) const;
 
+    /*
+      Vortex F-9: search for a component of this vehicle's system id that
+      was learned on a payload board's link (MAV_PAY_PORTS) and retrieve
+      its channel. Returns true if a match is found
+     */
+    bool find_payload_component(uint8_t compid, mavlink_channel_t &channel) const;
+
 private:
     // a simple linear routing table. We don't expect to have a lot of
     // routes, so a scalable structure isn't worthwhile yet.
@@ -73,6 +80,11 @@ private:
 
     // special handling for heartbeat messages
     void handle_heartbeat(GCS_MAVLINK &link, const mavlink_message_t &msg);
+
+    // Vortex F-9: send a forwarded frame on out_chan. A frame from a
+    // payload board's link is finalized again for out_chan (signed if
+    // out_chan signs); any other frame is sent as received
+    void resend(const GCS_MAVLINK &in_link, mavlink_channel_t out_chan, const mavlink_message_t &msg);
 
     void send_to_components(const char *pkt, const mavlink_msg_entry_t *entry, uint8_t pkt_len);
 

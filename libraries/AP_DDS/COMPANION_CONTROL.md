@@ -228,7 +228,8 @@ The companion can never change the parameters that limit it or that the pilot
 and the operator rely on: `DDS_*`, `RC*`, `FLTMODE*`, `MODE_CH`, `FS_*` and
 any other failsafe parameter, `FENCE_*`, `ARMING_*`, `BRD_*`, `SERIAL*`,
 `NET_*`, `MAV*`, `BATT*`, `SERVO*`, `SCR_*`, `VDCA_*` (the cloud
-arming lock), `AHRS_*`, `EK2_*`, `EK3_*` and `DISARM_*`. Parameter names are
+arming lock), `AHRS_*`, `EK2_*`, `EK3_*`, `DISARM_*` and `GRIP_*` (the
+gripper's setup; the companion may still command a release). Parameter names are
 not case sensitive.
 
 ## Parameters

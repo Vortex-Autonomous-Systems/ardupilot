@@ -64,14 +64,19 @@ bool GCS_MAVLINK::is_companion_rc_input(const mavlink_message_t &msg) const
     if (option_enabled(Option::COMPANION_LINK)) {
         return true;
     }
+    if (is_payload_link()) {
+        // Vortex F-9: a payload board is never RC input either
+        return true;
+    }
     return msg.compid >= MAV_COMP_ID_ONBOARD_COMPUTER && msg.compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;
 }
 
 bool GCS_MAVLINK::companion_restricted(const mavlink_message_t &msg) const
 {
     if (is_companion_rc_input(msg)) {
-        // an onboard-computer component id, or a link marked as the
-        // companion's (MAVn_OPTIONS bit 14)
+        // an onboard-computer component id, a link marked as the
+        // companion's (MAVn_OPTIONS bit 14), or a payload board's link
+        // (Vortex F-9, MAV_PAY_PORTS)
         return true;
     }
     // a link other than USB that accepts unsigned messages
@@ -85,7 +90,8 @@ bool GCS_MAVLINK::companion_restricted(const mavlink_message_t &msg) const
   controls (RC, flight mode switch), the failsafes, the fence, arming,
   battery thresholds, motor outputs, the scripts (and their checksum
   pins), the cloud arming lock, the attitude and position estimate, board
-  options and the auto-disarm delay. Parameter names are not case
+  options, the auto-disarm delay and the gripper's setup (Vortex F-9: the
+  companion may command a release, but not change which board releases). Parameter names are not case
   sensitive, so neither is this.
  */
 bool GCS_MAVLINK::parameter_protected_from_companion(const char *name)
@@ -93,6 +99,7 @@ bool GCS_MAVLINK::parameter_protected_from_companion(const char *name)
     static const char *const prefixes[] {
         "DDS_", "RC", "FLTMODE", "MODE_CH", "FS_", "FENCE_", "ARMING_", "BRD_", "SERIAL", "NET_", "MAV",
         "BATT", "SERVO", "SCR_", "VDCA_", "AHRS_", "EK2_", "EK3_", "DISARM_",
+        "GRIP_",
     };
     for (const char *prefix : prefixes) {
         if (strncasecmp(name, prefix, strlen(prefix)) == 0) {
