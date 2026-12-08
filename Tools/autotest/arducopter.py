@@ -13768,6 +13768,21 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.reboot_sitl()
             self.vortex_wait_cloud_arm_auth_loaded()
 
+            # The airframe's mode switch (FLTMODE_CH): the SITL default PWM of
+            # that channel can select a slot whose mode needs a mission (Ranger:
+            # slot 6 = AUTO, "PreArm: Mode requires mission"). Put the switch on
+            # the first slot whose mode is not AUTO, as a pilot does before arming.
+            mode_ch = int(values.get("FLTMODE_CH", 5))
+            slot_pwm = (1165, 1295, 1425, 1555, 1685, 1815)
+            slots = [(i, int(values.get("FLTMODE%u" % (i + 1), -1))) for i in range(6)]
+            usable = [(i, m) for i, m in slots if m >= 0 and m != 3]
+            if not usable:
+                raise NotAchievedException("no FLTMODEn in the file selects a mode without a mission")
+            slot, mode = usable[0]
+            self.progress("mode switch RC%u to slot %u (%u us): mode %u" % (mode_ch, slot + 1, slot_pwm[slot], mode))
+            self.set_rc(mode_ch, slot_pwm[slot])
+            self.wait_mode(mode)
+
             self.progress("pre-arm passes with the pinned script set and a signing key")
             self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
             self.wait_ready_to_arm()
@@ -13798,6 +13813,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.set_parameter("VDCA_ENABLE", 0)
         finally:
             self.vortex_set_signing_key(bytes(32))
+            self.set_rc_default()
             self.context_pop()
             self.reboot_sitl()
 
