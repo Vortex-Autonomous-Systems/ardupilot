@@ -192,7 +192,18 @@ void InertialLabs::update(void)
     const uint32_t us_between_packets = 5000; // 200Hz
     const uint32_t now = AP_HAL::micros();
     if (now - last_pkt_us >= us_between_packets) {
-        last_pkt_us = now;
+        // keep a fixed 200 Hz grid: add the period, do not take "now".
+        // SITL time moves in whole physics steps, so with "now" each
+        // period grows to the next step, and the GNSS data (one packet
+        // in gnss_frequency) comes later and later. AP_GPS then counts
+        // lagged samples and reports the GPS not healthy (CI failure
+        // InertialLabsEAHRS "GPS status bits did not become good").
+        // After a long gap (the first packet), start the grid again
+        if (now - last_pkt_us >= 10 * us_between_packets) {
+            last_pkt_us = now;
+        } else {
+            last_pkt_us += us_between_packets;
+        }
         send_packet();
     }
 
