@@ -14028,51 +14028,105 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.clear_fence()
             self.reboot_sitl()
 
+    def vortex_crash_links(self, params):
+        """set params, with the companion's link on SERIAL2 and the simulator's attitude as the AHRS, and reboot;
+        return the companion's link (SYSTEM_TIME at 10 Hz on it dates each VX_CRASH send) and the station's link
+        (an unmarked link)"""
+        self.set_parameters(dict({
+            "MAV_CC_PORT": 2,
+            "MAV3_OPTIONS": 16385,
+            # the AHRS follows a change of SIM_GND_BEHAV at once, with no
+            # filter to converge, and no reboot is necessary
+            "AHRS_EKF_TYPE": 10,
+        }, **params))
+        self.reboot_sitl()
+        self.vortex_forbid_vx_on_own_link()
+        companion = self.vortex_companion_link()
+        station = self.vortex_station_link(signed=False)
+        companion.mav.command_long_send(
+            self.sysid_thismav(), 1,
+            mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+            mavutil.mavlink.MAVLINK_MSG_ID_SYSTEM_TIME, 100000, 0, 0, 0, 0, 0)
+        return (companion, station)
+
+    def vortex_hold_on_tail(self):
+        """on the ground: SITL holds the frame on its tail (90 degrees of lean) and all four motors give no
+        thrust, so the vehicle stays still while the attitude controller cannot level it; mode STABILIZE"""
+        self.set_parameters({
+            "SIM_GND_BEHAV": 3,
+            "SIM_ENGINE_FAIL": 0b1111,
+            "SIM_ENGINE_MUL": 0,
+        })
+        tstart = self.get_sim_time()
+        while True:
+            if self.get_sim_time_cached() - tstart > 30:
+                raise NotAchievedException("the AHRS does not show the vehicle on its tail")
+            m = self.assert_receive_message("ATTITUDE")
+            if abs(math.degrees(m.pitch)) > 75:
+                break
+        self.change_mode("STABILIZE")
+
+    def vortex_crash_check_disarm(self):
+        """with the vehicle on its tail: force-arm, mid throttle, until the crash check disarms; return the
+        time in ms when the throttle came up"""
+        self.zero_throttle()
+        self.arm_vehicle(force=True)
+        throttle_ms = int(self.get_sim_time() * 1000)
+        self.set_rc(3, 1500)
+        self.wait_statustext("Crash: Disarming: AngErr=", check_context=True, timeout=30)
+        self.wait_disarmed()
+        self.set_rc(3, 1000)
+        return throttle_ms
+
+    def vortex_assert_no_vx_crash_for(self, companion, others, seconds):
+        """for seconds of vehicle time, no VX_CRASH on the companion's link and no VX_ message on the others"""
+        tend = self.get_sim_time() + seconds
+        while self.get_sim_time() < tend:
+            while True:
+                m = companion.recv_match(type="NAMED_VALUE_INT", blocking=False)
+                if m is None:
+                    break
+                if m.name == "VX_CRASH":
+                    raise NotAchievedException("unexpected VX_CRASH %#x (time_boot_ms %u)" %
+                                               (m.value, m.time_boot_ms))
+            self.vortex_drain_no_vx(others)
+
+    def vortex_assert_crash_event(self, companion, others, cause, count, earliest_ms):
+        """exactly one VX_CRASH event on the companion's link, value (cause << 24) | count, at earliest_ms or
+        later: three sends at 1 Hz with the same value and time_boot_ms, then no more; return its time"""
+        sends = self.vortex_companion_messages(companion, "VX_CRASH", 3, others=others)
+        want = (cause << 24) | count
+        event_ms = sends[0][0].time_boot_ms
+        for (m, _) in sends:
+            if m.value != want:
+                raise NotAchievedException("VX_CRASH %#x, want %#x (cause %u, count %u)" %
+                                           (m.value, want, cause, count))
+            if m.time_boot_ms != event_ms:
+                raise NotAchievedException("VX_CRASH time_boot_ms %u, want %u (the time of the event)" %
+                                           (m.time_boot_ms, event_ms))
+        if event_ms < earliest_ms:
+            raise NotAchievedException("VX_CRASH event at %u ms, want %u ms or later" % (event_ms, earliest_ms))
+        first_send_ms = sends[0][1]
+        if first_send_ms is None or first_send_ms + 200 < event_ms or first_send_ms > event_ms + 500:
+            raise NotAchievedException("first VX_CRASH sent at %s ms, event at %u ms" % (first_send_ms, event_ms))
+        for ((_, a), (_, b)) in zip(sends, sends[1:]):
+            if a is None or b is None or b - a < 800 or b - a > 1300:
+                raise NotAchievedException("VX_CRASH sends at %s and %s ms, want 1 Hz" % (a, b))
+        self.progress("VX_CRASH %#x at %u ms, three sends; no fourth" % (want, event_ms))
+        self.vortex_assert_no_vx_crash_for(companion, others, 4)
+        return event_ms
+
     def VortexCompanionCrashEvent(self):
         """F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1, the time of the event) three
         times at 1 Hz, only on the companion's link; with the crash check off there is no event"""
-        mav = mavutil.mavlink
         companion = None
         station = None
         self.context_push()
         self.context_collect("STATUSTEXT")
         try:
-            self.set_parameters({
-                "MAV_CC_PORT": 2,
-                "MAV3_OPTIONS": 16385,
-                "FS_CRASH_CHECK": 0,
-                # SITL holds the frame on its tail while on the ground: the
-                # vehicle leans 90 degrees and stays still
-                "SIM_GND_BEHAV": 3,
-            })
-            self.reboot_sitl()
-            self.vortex_forbid_vx_on_own_link()
-            companion = self.vortex_companion_link()
-            station = self.vortex_station_link(signed=False)
+            (companion, station) = self.vortex_crash_links({"FS_CRASH_CHECK": 0})
             others = (station,)
-            # SYSTEM_TIME at 10 Hz on the companion's link dates each VX_CRASH send
-            companion.mav.command_long_send(
-                self.sysid_thismav(), 1,
-                mav.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
-                mav.MAVLINK_MSG_ID_SYSTEM_TIME, 100000, 0, 0, 0, 0, 0)
-
-            self.progress("wait for the attitude estimate of the vehicle on its tail")
-            tstart = self.get_sim_time()
-            while True:
-                if self.get_sim_time_cached() - tstart > 60:
-                    raise NotAchievedException("the attitude estimate does not show the vehicle on its tail")
-                m = self.assert_receive_message("ATTITUDE")
-                if abs(math.degrees(m.pitch)) > 75:
-                    break
-            self.delay_sim_time(10)
-
-            # all four motors fail: no thrust, so the vehicle stays still
-            # while the attitude controller cannot level it
-            self.set_parameters({
-                "SIM_ENGINE_FAIL": 0b1111,
-                "SIM_ENGINE_MUL": 0,
-            })
-            self.change_mode("STABILIZE")
+            self.vortex_hold_on_tail()
 
             self.progress("crash check off: no event")
             self.zero_throttle()
@@ -14083,56 +14137,68 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 raise NotAchievedException("disarmed with the crash check off")
             self.set_rc(3, 1000)
             self.disarm_vehicle(force=True)
-            seen = []
-            tend = self.get_sim_time() + 3
-            while self.get_sim_time() < tend:
-                m = companion.recv_match(type="NAMED_VALUE_INT", blocking=False)
-                if m is not None and m.name == "VX_CRASH":
-                    seen.append(m)
-            if seen:
-                raise NotAchievedException("VX_CRASH %#x with the crash check off" % seen[0].value)
-            self.vortex_drain_no_vx(others)
+            self.vortex_assert_no_vx_crash_for(companion, others, 3)
 
             self.progress("crash check on: the crash-check disarm gives one event")
             self.set_parameter("FS_CRASH_CHECK", 1)
-            self.zero_throttle()
-            self.arm_vehicle(force=True)
-            throttle_ms = int(self.get_sim_time() * 1000)
-            self.set_rc(3, 1500)
-            self.wait_statustext("Crash: Disarming: AngErr=", check_context=True, timeout=30)
-            self.wait_disarmed()
-            self.set_rc(3, 1000)
-            sends = self.vortex_companion_messages(companion, "VX_CRASH", 3, others=others)
-            want = (1 << 24) | 1
-            event_ms = sends[0][0].time_boot_ms
-            for (m, _) in sends:
-                if m.value != want:
-                    raise NotAchievedException("VX_CRASH %#x, want %#x (cause 1, count 1)" % (m.value, want))
-                if m.time_boot_ms != event_ms:
-                    raise NotAchievedException("VX_CRASH time_boot_ms %u, want %u (the time of the event)" %
-                                               (m.time_boot_ms, event_ms))
-            if event_ms < throttle_ms + 2000:
-                raise NotAchievedException("VX_CRASH at %u ms, before the 2 s of the crash check (%u ms)" %
-                                           (event_ms, throttle_ms))
-            first_send_ms = sends[0][1]
-            if first_send_ms is None or first_send_ms + 200 < event_ms or first_send_ms > event_ms + 500:
-                raise NotAchievedException("first VX_CRASH sent at %s ms, event at %u ms" % (first_send_ms, event_ms))
-            for ((_, a), (_, b)) in zip(sends, sends[1:]):
-                if a is None or b is None or b - a < 800 or b - a > 1300:
-                    raise NotAchievedException("VX_CRASH sends at %s and %s ms, want 1 Hz" % (a, b))
-
-            self.progress("three sends only")
-            tend = self.get_sim_time() + 4
-            while self.get_sim_time() < tend:
-                m = companion.recv_match(type="NAMED_VALUE_INT", blocking=False)
-                if m is not None and m.name == "VX_CRASH":
-                    raise NotAchievedException("a fourth VX_CRASH")
-            self.vortex_drain_no_vx(others)
+            throttle_ms = self.vortex_crash_check_disarm()
+            self.vortex_assert_crash_event(companion, others, cause=1, count=1, earliest_ms=throttle_ms + 2000)
         finally:
             for conn in (companion, station):
                 if conn is not None:
                     conn.close()
             self.set_rc(3, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexCompanionParachuteEvent(self):
+        """F-13: a parachute release in flight gives one VX_CRASH event (cause 2, count 1) three times at 1 Hz,
+        only on the companion's link; a crash-check disarm later in the same boot gives cause 1, count 2"""
+        companion = None
+        station = None
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            # the parachute setup of the upstream Parachute test
+            self.set_rc(9, 1000)
+            (companion, station) = self.vortex_crash_links({
+                "FS_CRASH_CHECK": 1,
+                "CHUTE_ENABLED": 1,
+                "CHUTE_TYPE": 10,
+                "SERVO9_FUNCTION": 27,
+                "SIM_PARA_ENABLE": 1,
+                "SIM_PARA_PIN": 9,
+            })
+            others = (station,)
+            chute_alt_min = self.get_parameter("CHUTE_ALT_MIN")
+
+            self.progress("release the parachute in flight, above CHUTE_ALT_MIN (%.0f m)" % chute_alt_min)
+            self.takeoff(chute_alt_min + 10, mode="LOITER")
+            release_ms = int(self.get_sim_time() * 1000)
+            self.run_cmd(
+                mavutil.mavlink.MAV_CMD_DO_PARACHUTE,
+                p1=mavutil.mavlink.PARACHUTE_RELEASE,
+            )
+            self.wait_statustext("Parachute: Released", check_context=True, timeout=10)
+            self.wait_statustext("BANG", check_context=True, timeout=10)
+            self.wait_disarmed()
+            self.vortex_assert_crash_event(companion, others, cause=2, count=1, earliest_ms=release_ms)
+
+            self.progress("down under the parachute; no reboot, so the count goes on")
+            self.wait_altitude(-5, 1, relative=True, timeout=120, minimum_duration=3)
+            self.vortex_assert_no_vx_crash_for(companion, others, 1)
+
+            self.progress("a later crash-check disarm gets the next count")
+            self.vortex_hold_on_tail()
+            throttle_ms = self.vortex_crash_check_disarm()
+            self.vortex_assert_crash_event(companion, others, cause=1, count=2, earliest_ms=throttle_ms + 2000)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(3, 1000)
+            self.set_rc(9, 1000)
             self.disarm_vehicle(force=True)
             self.context_pop()
             self.reboot_sitl()
@@ -17489,6 +17555,7 @@ return update, 1000
             self.VortexPayloadSignedForward,
             self.VortexCompanionFenceMask,
             self.VortexCompanionCrashEvent,
+            self.VortexCompanionParachuteEvent,
             # real time: the radio bridge paces bytes at 57600 baud in wall
             # time, which a vehicle running at the speedup would outrun
             Test(self.VortexSignedOverRadioBridge, speedup=1),
