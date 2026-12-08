@@ -13652,7 +13652,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         - VORTEX_AIRFRAME_PARM: the file, e.g. vortex-ap-firmware/firmware/autopilot-setup/params/ranger-cube.parm
         - VORTEX_AIRFRAME_SCRIPTS: the SD card scripts of that airframe, separated by commas (may be empty)
         - VORTEX_ADMITTED_SYSID: the MAV_SYSID of the airframe's admission record
-        - VORTEX_S59_ESTOP_EXCEPTION: 1 if the owner has excepted the airframe from an RC motor emergency stop
+        - VORTEX_RC_ESTOP: the airframe's RC emergency-stop policy (S-59, owner 2026-12-08): "switch" (the default)
+          or "none". VORTEX_S59_ESTOP_EXCEPTION=1 (the earlier name) means "none"
         - VORTEX_GRIPPER_RC_RULING: the owner ruling that permits an RC gripper switch (RCx_OPTION 19), if any
         Without VORTEX_AIRFRAME_PARM the test only says so: the airframe files are not in this repository."""
         path = os.environ.get("VORTEX_AIRFRAME_PARM")
@@ -13663,7 +13664,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         admitted = os.environ.get("VORTEX_ADMITTED_SYSID")
         if admitted is None:
             raise NotAchievedException("VORTEX_ADMITTED_SYSID is not set")
-        estop_exception = os.environ.get("VORTEX_S59_ESTOP_EXCEPTION") == "1"
+        estop_policy = os.environ.get("VORTEX_RC_ESTOP", "switch")
+        if os.environ.get("VORTEX_S59_ESTOP_EXCEPTION") == "1":
+            estop_policy = "none"
+        if estop_policy not in ("switch", "none"):
+            raise NotAchievedException("VORTEX_RC_ESTOP is %r, want switch or none" % estop_policy)
         params = self.vortex_airframe_parameters(path)
         values = dict(params)
         self.progress("airframe file %s: %u parameters" % (path, len(params)))
@@ -13683,13 +13688,27 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         if values.get("SCR_RUN_CHECKSUM") != -1:
             raise NotAchievedException("SCR_RUN_CHECKSUM is %s, want -1" % values.get("SCR_RUN_CHECKSUM"))
 
-        self.progress("emergency functions (S-59): stick arming and an RC motor emergency stop")
+        # S-59 (owner 2026-12-08): an airframe has one of two RC emergency-stop policies.
+        # "switch": an RC switch for the motor emergency stop (RCx_OPTION 31, or 165 = arm high, e-stop low).
+        # "none": no RC switch stops the motors or disarms (no 31, 165, 81 Disarm or 153 ArmDisarm), because one
+        #   tap would drop the aircraft; the sticks disarm on the ground (ARMING_RUDDER 2, pinned in the file), and
+        #   the signed station's forced disarm stops the motors in flight.
+        # Both: the sticks arm and disarm under signing with the cloud lock on (checked in SITL below).
+        self.progress("emergency functions (S-59): RC emergency-stop policy %s" % estop_policy)
         if values.get("ARMING_RUDDER", 2) == 0:
             raise NotAchievedException("ARMING_RUDDER 0: the sticks cannot arm or disarm")
-        estop = [n for n, v in params if re.match(r"^RC[0-9]+_OPTION$", n) and v == 31]
-        if not estop and not estop_exception:
-            raise NotAchievedException("no RCx_OPTION 31 (motor emergency stop) and no owner exception")
-        self.progress("motor emergency stop: %s" % (", ".join(estop) if estop else "owner exception (no switch)"))
+        rc_functions = [(n, int(v)) for n, v in params if re.match(r"^RC[0-9]+_OPTION$", n)]
+        estop = ["%s=%u" % (n, v) for n, v in rc_functions if v in (31, 165)]
+        rc_disarm = ["%s=%u" % (n, v) for n, v in rc_functions if v in (31, 81, 153, 165)]
+        if estop_policy == "switch":
+            if not estop:
+                raise NotAchievedException("policy switch: no RCx_OPTION 31 or 165 (motor emergency stop)")
+        else:
+            if rc_disarm:
+                raise NotAchievedException("policy none: an RC switch stops the motors or disarms: %s" % rc_disarm)
+            if values.get("ARMING_RUDDER") != 2:
+                raise NotAchievedException("policy none: pin ARMING_RUDDER 2 in the file (the sticks disarm)")
+        self.progress("RC emergency stop: %s" % (", ".join(estop) if estop else "none (stick disarm, ARMING_RUDDER 2)"))
 
         self.progress("gripper (D-159): no automatic release or grab; an RC gripper switch only by owner ruling")
         if values.get("GRIP_ENABLE", 0) == 1:
@@ -13758,6 +13777,24 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.wait_ready_to_arm(check_prearm_bit=False)
             self.arm_motors_with_rc_input()
             self.disarm_motors_with_rc_input()
+
+            if estop_policy == "none":
+                self.progress("policy none: the signed station's forced disarm stops the motors (the stop in flight)")
+                self.arm_motors_with_rc_input()
+                station = mavutil.mavlink_connection(
+                    "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+                    source_system=255,
+                    source_component=190,
+                    dialect="all",
+                )
+                try:
+                    self.vortex_sign(station)
+                    result = self.vortex_command_result(station, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 21196)
+                finally:
+                    station.close()
+                if result != mavutil.mavlink.MAV_RESULT_ACCEPTED:
+                    raise NotAchievedException("the signed station's forced disarm answered %s" % result)
+                self.wait_disarmed(timeout=10)
             self.set_parameter("VDCA_ENABLE", 0)
         finally:
             self.vortex_set_signing_key(bytes(32))
