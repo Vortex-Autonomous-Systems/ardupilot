@@ -4565,6 +4565,11 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
                 p6=new_home.longitude,
                 p7=new_home.altitude/1000.0, # mm => m
             )
+            # SITL saves the watchdog persistent data (with home) every
+            # 100 ms of sim time (HAL_SITL_Class.cpp).  Let several saves
+            # pass, so that the reset restores the new home, not the
+            # home before DO_SET_HOME
+            self.delay_sim_time(0.5)
             old_bootcount = self.get_parameter('STAT_BOOTCNT')
             self.progress("Forcing watchdog reset")
             os.kill(self.sitl.pid, signal.SIGALRM)
