@@ -84,6 +84,11 @@ private:
     uint32_t last_pkt1_ms;
     uint32_t last_pkt2_ms;
     uint32_t last_pkt3_ms;
+    // time of the last "invalid position rejected" text
+    uint32_t last_bad_pos_warn_ms;
+    // tell the GCS (at most once in 5 s) that a packet with an invalid
+    // position was rejected
+    void report_bad_position();
 
     enum class TYPE {
         VN_INS,  // Full INS mode, requiring GNSS. Used by VN-2X0 and VN-3X0

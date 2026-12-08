@@ -17,6 +17,8 @@
 */
 
 #include "SIM_VectorNav.h"
+
+#include <limits>
 #include <stdio.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -25,8 +27,9 @@
 
 using namespace SITL;
 
-VectorNav::VectorNav(VNModel VN_Name) :
-    SerialDevice::SerialDevice()
+VectorNav::VectorNav(VNModel VN_Name, bool bad_data) :
+    SerialDevice::SerialDevice(),
+    _bad_data(bad_data)
 {
     model = VN_Name;
 }
@@ -151,7 +154,59 @@ void VectorNav::send_imu_packet(void)
     write_to_autopilot((const char *)&crc2, sizeof(crc2));
 }
 
-void VectorNav::send_ins_ekf_packet(void)
+void VectorNav::apply_bad_position(BadData bad, double lla[3])
+{
+    switch (bad) {
+    case BadData::INS_LAT_QNAN:
+        lla[0] = std::numeric_limits<double>::quiet_NaN();
+        break;
+    case BadData::INS_LON_OUT_OF_RANGE:
+        lla[1] = 1000.0;
+        break;
+    case BadData::INS_ALT_INF:
+        lla[2] = std::numeric_limits<double>::infinity();
+        break;
+    case BadData::GNSS_LAT_OUT_OF_RANGE:
+        lla[0] = 1000.0;
+        break;
+    case BadData::GNSS_LON_QNAN:
+        lla[1] = std::numeric_limits<double>::quiet_NaN();
+        break;
+    case BadData::GNSS_ALT_NEG_INF:
+        lla[2] = -std::numeric_limits<double>::infinity();
+        break;
+    case BadData::NONE:
+    case BadData::COUNT:
+        break;
+    }
+}
+
+/*
+  send one more packet with a valid CRC and an invalid position, in a
+  fixed order of the BadData faults
+ */
+void VectorNav::send_bad_packet()
+{
+    const BadData bad = BadData(1 + _bad_index);
+    _bad_index = (_bad_index + 1) % (uint8_t(BadData::COUNT) - 1);
+    switch (bad) {
+    case BadData::INS_LAT_QNAN:
+    case BadData::INS_LON_OUT_OF_RANGE:
+    case BadData::INS_ALT_INF:
+        send_ins_ekf_packet(bad);
+        break;
+    case BadData::GNSS_LAT_OUT_OF_RANGE:
+    case BadData::GNSS_LON_QNAN:
+    case BadData::GNSS_ALT_NEG_INF:
+        send_ins_gnss_packet(bad);
+        break;
+    case BadData::NONE:
+    case BadData::COUNT:
+        break;
+    }
+}
+
+void VectorNav::send_ins_ekf_packet(BadData bad)
 {
     const auto &fdm = _sitl->state;
 
@@ -174,9 +229,11 @@ void VectorNav::send_ins_ekf_packet(void)
 
     pkt.insStatus = 0x0306;
 
-    pkt.posLla[0] = fdm.latitude;
-    pkt.posLla[1] = fdm.longitude;
-    pkt.posLla[2] = fdm.altitude;
+    double lla[3] { fdm.latitude, fdm.longitude, fdm.altitude };
+    apply_bad_position(bad, lla);
+    pkt.posLla[0] = lla[0];
+    pkt.posLla[1] = lla[1];
+    pkt.posLla[2] = lla[2];
     pkt.velNed[0] = fdm.speedN;
     pkt.velNed[1] = fdm.speedE;
     pkt.velNed[2] = fdm.speedD;
@@ -197,7 +254,7 @@ void VectorNav::send_ins_ekf_packet(void)
     write_to_autopilot((const char *)&crc2, sizeof(crc2));
 }
 
-void VectorNav::send_ins_gnss_packet(void)
+void VectorNav::send_ins_gnss_packet(BadData bad)
 {
     const auto &fdm = _sitl->state;
 
@@ -212,9 +269,11 @@ void VectorNav::send_ins_gnss_packet(void)
 
     pkt.numSats1 = 19;
     pkt.fix1 = 3;
-    pkt.posLla1[0] = fdm.latitude;
-    pkt.posLla1[1] = fdm.longitude;
-    pkt.posLla1[2] = fdm.altitude;
+    double lla[3] { fdm.latitude, fdm.longitude, fdm.altitude };
+    apply_bad_position(bad, lla);
+    pkt.posLla1[0] = lla[0];
+    pkt.posLla1[1] = lla[1];
+    pkt.posLla1[2] = lla[2];
     pkt.velNed1[0] = fdm.speedN;
     pkt.velNed1[1] = fdm.speedE;
     pkt.velNed1[2] = fdm.speedD;
@@ -316,6 +375,10 @@ void VectorNav::update(void)
         if (now - last_gnss_pkt_us >= 200000) {
             last_gnss_pkt_us = now;
             send_ins_gnss_packet();
+        }
+        if (_bad_data && now - last_bad_pkt_us >= 200000) {
+            last_bad_pkt_us = now;
+            send_bad_packet();
         }
     } else {
         if (now - last_ahrs_pkt_us >= 20000) {

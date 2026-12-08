@@ -662,6 +662,8 @@ void AP_ExternalAHRS_VectorNav::process_ins_ekf_packet(const uint8_t *b) {
         state.location = Location{int32_t(pkt.posLla[0] * 1.0e7), int32_t(pkt.posLla[1] * 1.0e7), int32_t(pkt.posLla[2] * 1.0e2), Location::AltFrame::ABSOLUTE};
         state.last_location_update_us = AP_HAL::micros();
         state.have_location           = true;
+    } else {
+        report_bad_position();
     }
 
 #if HAL_LOGGING_ENABLED
@@ -698,6 +700,15 @@ void AP_ExternalAHRS_VectorNav::process_ins_ekf_packet(const uint8_t *b) {
 
 }
 
+void AP_ExternalAHRS_VectorNav::report_bad_position()
+{
+    const uint32_t now_ms = AP_HAL::millis();
+    if (now_ms - last_bad_pos_warn_ms >= 5000) {
+        last_bad_pos_warn_ms = now_ms;
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "VectorNav: invalid position rejected");
+    }
+}
+
 // process INS mode GNSS packet
 void AP_ExternalAHRS_VectorNav::process_ins_gnss_packet(const uint8_t *b) {
     const struct VN_INS_gnss_packet &pkt = *(struct VN_INS_gnss_packet *)b;
@@ -709,6 +720,7 @@ void AP_ExternalAHRS_VectorNav::process_ins_gnss_packet(const uint8_t *b) {
 
     if (!lla_valid(pkt.posLla1[0], pkt.posLla1[1], pkt.posLla1[2])) {
         // a corrupted position: publish no GNSS data from this packet
+        report_bad_position();
         return;
     }
     
