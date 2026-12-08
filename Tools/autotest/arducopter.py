@@ -14150,11 +14150,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
              self.TestLocalHomePosition,
              self.TestGripperMission,
              self.VisionPosition,
-             # speedup 10: in SITL the logger IO thread is a real thread that
-             # drains at most HAL_LOGGER_WRITE_CHUNK_SIZE bytes for each wall-
-             # clock wake-up, so its drain rate in sim time falls as the
-             # speedup rises; at speedup 100 a busy runner drops ANG blocks
-             Test(self.ATTITUDE_FAST, speedup=10),
+             self.ATTITUDE_FAST,
              self.BaseLoggingRates,
              self.BodyFrameOdom,
              self.GPSViconSwitching,
@@ -17102,15 +17098,11 @@ return update, 1000
         '''return list of all tests'''
         ret = ([
             self.MotorVibration,
-            # speedup 10: the batch-sampler log must have no dropped blocks
-            # for the FFT (see ATTITUDE_FAST)
-            Test(self.DynamicNotches, speedup=10),
+            self.DynamicNotches,
             self.PositionWhenGPSIsZero,
             self.DynamicRpmNotches, # Do not add attempts to this - failure is sign of a bug
             self.DynamicRpmNotchesRateThread,
-            # speedup 10: the test logs every gyro sample and fails on a dropped
-            # log block (see ATTITUDE_FAST)
-            Test(self.RateThreadPostFilterGyroLog, speedup=10),
+            self.RateThreadPostFilterGyroLog,
             self.PIDNotches,
             self.mission_NAV_LOITER_TURNS,
             self.mission_NAV_LOITER_TURNS_off_center,
