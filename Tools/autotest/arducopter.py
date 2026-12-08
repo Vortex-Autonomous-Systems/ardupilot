@@ -13653,6 +13653,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         - VORTEX_AIRFRAME_SCRIPTS: the SD card scripts of that airframe, separated by commas (may be empty)
         - VORTEX_ADMITTED_SYSID: the MAV_SYSID of the airframe's admission record
         - VORTEX_S59_ESTOP_EXCEPTION: 1 if the owner has excepted the airframe from an RC motor emergency stop
+        - VORTEX_GRIPPER_RC_RULING: the owner ruling that permits an RC gripper switch (RCx_OPTION 19), if any
         Without VORTEX_AIRFRAME_PARM the test only says so: the airframe files are not in this repository."""
         path = os.environ.get("VORTEX_AIRFRAME_PARM")
         if not path:
@@ -13689,6 +13690,21 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         if not estop and not estop_exception:
             raise NotAchievedException("no RCx_OPTION 31 (motor emergency stop) and no owner exception")
         self.progress("motor emergency stop: %s" % (", ".join(estop) if estop else "owner exception (no switch)"))
+
+        self.progress("gripper (D-159): no automatic release or grab; an RC gripper switch only by owner ruling")
+        if values.get("GRIP_ENABLE", 0) == 1:
+            if values.get("GRIP_AUTOCLOSE") != 0:
+                raise NotAchievedException("GRIP_AUTOCLOSE is %s: pin it to 0 in the file (the Cube would grab by itself)" %
+                                           values.get("GRIP_AUTOCLOSE"))
+            if int(values.get("FS_OPTIONS", 0)) & 32:
+                raise NotAchievedException("FS_OPTIONS bit 5 (32): a failsafe would release the gripper")
+            if int(values.get("FLIGHT_OPTIONS", 0)) & 4:
+                raise NotAchievedException("FLIGHT_OPTIONS bit 2 (4): a thrust loss would release the gripper")
+            switches = [n for n, v in params if re.match(r"^RC[0-9]+_OPTION$", n) and v == 19]
+            ruling = os.environ.get("VORTEX_GRIPPER_RC_RULING")
+            if switches and not ruling:
+                raise NotAchievedException("RC gripper switch %s without an owner ruling" % ", ".join(switches))
+            self.progress("RC gripper switch: %s" % (("%s (%s)" % (", ".join(switches), ruling)) if switches else "none"))
 
         self.context_push()
         self.context_collect("STATUSTEXT")
