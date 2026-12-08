@@ -17110,8 +17110,28 @@ switch value'''
                     raise NotAchievedException("want the grab, then the release at the board, got %s" % sent)
                 return acks, got
 
-            def check_replaced(acks):
-                check(acks, [(IN_PROGRESS, 0), (FAILED, 2)], "grab replaced by the RC release")
+            def replace_release_by_rc_grab():
+                """the reverse of replace_grab_by_rc_release: a release from the station that the
+                board holds unanswered, replaced by the RC switch's grab (high: AP_Gripper::grab()).
+                Returns (acks, the board's received messages) when the grab is at the board"""
+                request(RELEASE)
+                acks, got = self.vortex_pump_with_station(board, station, 0.6, answer_gripper=False)
+                # the switch goes high, well inside the 3 s answer time of the release
+                self.rc_queue.put({RC_GRIPPER_CHANNEL: 2000})
+                tstart = self.get_sim_time()
+                while not self.vortex_gripper_commands(got, GRAB):
+                    if self.get_sim_time_cached() - tstart > 2:
+                        raise NotAchievedException("the RC grab did not reach the board")
+                    more_acks, more_got = self.vortex_pump_with_station(board, station, 0.2, answer_gripper=False)
+                    acks += more_acks
+                    got += more_got
+                sent = [int(m.param2) for m in self.vortex_gripper_commands(got)]
+                if sent != [RELEASE, GRAB]:
+                    raise NotAchievedException("want the release, then the grab at the board, got %s" % sent)
+                return acks, got
+
+            def check_replaced(acks, what="grab replaced by the RC release"):
+                check(acks, [(IN_PROGRESS, 0), (FAILED, 2)], what)
                 dt = acks[-1]._vortex_t - acks[0]._vortex_t
                 self.progress("replaced: final ACK %.1f s after IN_PROGRESS" % dt)
                 if dt > self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE:
@@ -17197,6 +17217,32 @@ switch value'''
             if len(self.vortex_gripper_commands(got, RELEASE)) != 1:
                 raise NotAchievedException("(d) the next release did not reach the board one time")
             self.vortex_assert_gripper_report("released", "Gripper load released")
+
+            self.progress("(e) the reverse of (a): an RC grab replaces a waiting release; late ACCEPTED, then DENIED")
+            # a grab first, so that the release of this case is sent (a release while released sends nothing)
+            request(GRAB)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "(e) the grab before the case")
+            self.context_clear_collection("STATUSTEXT")
+            acks, got = replace_release_by_rc_grab()
+            board_ack(ACCEPTED)                 # the late answer to the replaced release
+            board_ack(mav.MAV_RESULT_DENIED)    # the answer to the grab
+            more_acks, more_got = self.vortex_pump_with_station(board, station, 1, answer_gripper=False)
+            check_replaced(acks + more_acks, "(e) release replaced by the RC grab")
+            self.vortex_assert_gripper_report("releasing", "Gripper load releasing")
+            self.vortex_assert_gripper_report("grabbing", "Gripper load grabbing")
+            self.wait_statustext("Gripper: payload board refused (%u)" % mav.MAV_RESULT_DENIED,
+                                 check_context=True, timeout=5)
+            for text in ("Gripper load grabbed", "Gripper load released"):
+                if texts(text):
+                    raise NotAchievedException("(e) the late answer of the replaced release gave %r" % text)
+            rc_middle()
+            self.progress("(e) the state is not grabbed: a grab from the station is sent (not 'already')")
+            request(GRAB)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "(e) grab after the refused grab")
+            if len(self.vortex_gripper_commands(got, GRAB)) != 1:
+                raise NotAchievedException("(e) the grab did not reach the board one time")
 
             self.progress("nothing more")
             acks, got = self.vortex_pump_with_station(board, station, 4)
