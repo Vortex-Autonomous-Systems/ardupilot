@@ -40,8 +40,10 @@ uint8_t AP_Gripper_MAVLink::send_command(uint8_t action)
     }
 
     // a new command replaces one that still waits for its answer: its
-    // MAVLink requester gets its final answer now
-    finish(MAV_RESULT_CANCELLED);
+    // MAVLink requester gets its final answer now. The MAVLink pin of the
+    // fleet (288b907c) has no MAV_RESULT_CANCELLED, so it is FAILED with
+    // result_param2 2 ("replaced"): the result is not known
+    finish(MAV_RESULT_FAILED, 2);
 
     mavlink_command_long_t pkt {};
     pkt.target_system = mavlink_system.sysid;
@@ -146,7 +148,7 @@ uint8_t AP_Gripper_MAVLink::command_from(uint8_t action, uint8_t channel, uint8_
   send the final COMMAND_ACK to the MAVLink requester of the command, if
   there is one, one time. progress and result_param2 are 0
  */
-void AP_Gripper_MAVLink::finish(uint8_t result)
+void AP_Gripper_MAVLink::finish(uint8_t result, int32_t result_param2)
 {
     if (!has_requester) {
         return;
@@ -157,7 +159,7 @@ void AP_Gripper_MAVLink::finish(uint8_t result)
         // the STATUSTEXT report is the second source
         return;
     }
-    mavlink_msg_command_ack_send(link->get_chan(), MAV_CMD_DO_GRIPPER, result, 0, 0,
+    mavlink_msg_command_ack_send(link->get_chan(), MAV_CMD_DO_GRIPPER, result, 0, result_param2,
                                  requester_sysid, requester_compid);
 }
 

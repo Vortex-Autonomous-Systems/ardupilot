@@ -82,7 +82,9 @@ private:
     uint8_t request(uint8_t action, bool &already);
 
     // the final COMMAND_ACK to the MAVLink requester, if there is one
-    void finish(uint8_t result);
+    // result_param2: 0, or 2 when a request with no MAVLink requester
+    // replaced the waiting one (payload-mcu-mavlink SPEC 8.1)
+    void finish(uint8_t result, int32_t result_param2 = 0);
 
     // the action sent last, and whether its answer is still expected
     uint8_t pending_action = 0;  // GRIPPER_ACTION_RELEASE
