@@ -17002,7 +17002,8 @@ switch value'''
         check. No route to the board: FAILED and the no_link text, nothing sent. No TX space on the board's link
         (the link locked by SERIAL_CONTROL EXCLUSIVE): TEMPORARILY_REJECTED and the link_busy text, nothing sent.
         A request with no MAVLink requester (the RC switch) replaces a waiting request: the waiting requester gets
-        IN_PROGRESS, then one final FAILED with result_param2 2, and the new command goes to the board"""
+        IN_PROGRESS, then one final FAILED with result_param2 2, and the new command goes to the board. An answer to a
+        replaced or timed-out command changes no state (the Cube pairs answers with commands by order)"""
         mav = mavutil.mavlink
         target = self.sysid_thismav()
         RELEASE = mav.GRIPPER_ACTION_RELEASE
@@ -17077,36 +17078,131 @@ switch value'''
                 raise NotAchievedException("the release did not reach the board one time")
             self.vortex_assert_gripper_report("released", "Gripper load released")
 
-            self.progress("a waiting grab replaced by the RC switch's release: IN_PROGRESS, then FAILED with 2")
+            def board_ack(result):
+                # the board's answer, sent by the test at the time it chooses
+                board.mav.command_ack_send(mav.MAV_CMD_DO_GRIPPER, result, 0, 0, target, 1)
+
+            def texts(text):
+                return [m for m in self.context_collection("STATUSTEXT") if m.text == text]
+
+            def rc_middle():
+                # the switch back to the middle: no action; the debounce is complete before the next case
+                self.rc_queue.put({RC_GRIPPER_CHANNEL: 1500})
+                self.vortex_payload_pump(board, 1, answer_gripper=False)
+
+            def replace_grab_by_rc_release():
+                """a grab from the station that the board holds unanswered, replaced by the RC
+                switch's release (no MAVLink requester). Returns (acks, the board's received
+                messages) when the release is at the board"""
+                request(GRAB)
+                acks, got = self.vortex_pump_with_station(board, station, 0.6, answer_gripper=False)
+                # the switch goes low, well inside the 3 s answer time of the grab
+                self.rc_queue.put({RC_GRIPPER_CHANNEL: 1000})
+                tstart = self.get_sim_time()
+                while not self.vortex_gripper_commands(got, RELEASE):
+                    if self.get_sim_time_cached() - tstart > 2:
+                        raise NotAchievedException("the RC release did not reach the board")
+                    more_acks, more_got = self.vortex_pump_with_station(board, station, 0.2, answer_gripper=False)
+                    acks += more_acks
+                    got += more_got
+                sent = [int(m.param2) for m in self.vortex_gripper_commands(got)]
+                if sent != [GRAB, RELEASE]:
+                    raise NotAchievedException("want the grab, then the release at the board, got %s" % sent)
+                return acks, got
+
+            def check_replaced(acks):
+                check(acks, [(IN_PROGRESS, 0), (FAILED, 2)], "grab replaced by the RC release")
+                dt = acks[-1]._vortex_t - acks[0]._vortex_t
+                self.progress("replaced: final ACK %.1f s after IN_PROGRESS" % dt)
+                if dt > self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE:
+                    raise NotAchievedException("replaced: final ACK %.1f s after IN_PROGRESS, deadline %.1f s" %
+                                               (dt, self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE))
+
+            # The board answers each command at once and in order, and its ACK does not give the action, so the Cube
+            # pairs each answer with its command by order. An answer to a replaced or timed-out command changes nothing
+            self.progress("(a) replaced; the late ACCEPTED of the old grab, then DENIED for the release: refused")
             self.context_clear_collection("STATUSTEXT")
-            request(GRAB)
-            # the board does not answer the grab: it waits
-            acks, got = self.vortex_pump_with_station(board, station, 0.6, answer_gripper=False)
-            # the switch goes low: a release with no MAVLink requester (well inside the 3 s answer time)
-            self.rc_queue.put({RC_GRIPPER_CHANNEL: 1000})
-            more_acks, more_got = self.vortex_pump_with_station(board, station, 2.4)
-            acks += more_acks
-            got += more_got
-            check(acks, [(IN_PROGRESS, 0), (FAILED, 2)], "grab replaced by the RC release")
-            dt = acks[-1]._vortex_t - acks[0]._vortex_t
-            self.progress("replaced: final ACK %.1f s after IN_PROGRESS" % dt)
-            if dt > self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE:
-                raise NotAchievedException("replaced: final ACK %.1f s after IN_PROGRESS, deadline %.1f s" %
-                                           (dt, self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE))
-            sent = [int(m.param2) for m in self.vortex_gripper_commands(got)]
-            if sent != [GRAB, RELEASE]:
-                raise NotAchievedException("want the grab, then the release at the board, got %s" % sent)
+            acks, got = replace_grab_by_rc_release()
+            board_ack(ACCEPTED)                 # the late answer to the replaced grab
+            board_ack(mav.MAV_RESULT_DENIED)    # the answer to the release
+            more_acks, more_got = self.vortex_pump_with_station(board, station, 1, answer_gripper=False)
+            check_replaced(acks + more_acks)
             self.vortex_assert_gripper_report("grabbing", "Gripper load grabbing")
             self.vortex_assert_gripper_report("releasing", "Gripper load releasing")
-            self.vortex_assert_gripper_report("released", "Gripper load released")
-            if self.statustext_in_collections("Gripper: no answer from payload board"):
-                raise NotAchievedException("the replaced grab also reported no answer")
+            self.wait_statustext("Gripper: payload board refused (%u)" % mav.MAV_RESULT_DENIED,
+                                 check_context=True, timeout=5)
+            for text in ("Gripper load grabbed", "Gripper load released"):
+                if texts(text):
+                    raise NotAchievedException("(a) the late answer of the replaced grab gave %r" % text)
+            self.progress("(a) the state is not released: a release from the station is sent (not 'already')")
+            request(RELEASE)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "(a) release after the refused release")
+            if len(self.vortex_gripper_commands(got, RELEASE)) != 1:
+                raise NotAchievedException("(a) the release did not reach the board one time")
+            rc_middle()
 
-            self.progress("the replaced requester gets nothing more")
-            acks, got = self.vortex_pump_with_station(board, station, 4)
-            check(acks, [], "after the replaced grab")
+            self.progress("(b) replaced; the late ACCEPTED of the old grab, then ACCEPTED for the release: released")
+            self.context_clear_collection("STATUSTEXT")
+            acks, got = replace_grab_by_rc_release()
+            board_ack(ACCEPTED)                 # the late answer to the replaced grab
+            board_ack(ACCEPTED)                 # the answer to the release
+            more_acks, more_got = self.vortex_pump_with_station(board, station, 1, answer_gripper=False)
+            check_replaced(acks + more_acks)
+            self.vortex_assert_gripper_report("released", "Gripper load released")
+            if len(texts("Gripper load released")) != 1:
+                raise NotAchievedException("(b) want 'Gripper load released' one time, got %u" %
+                                           len(texts("Gripper load released")))
+            if texts("Gripper load grabbed"):
+                raise NotAchievedException("(b) the late answer of the replaced grab gave 'Gripper load grabbed'")
+            rc_middle()
+
+            # (c) The board never answers the grab: a lost frame, out of contract. The release's ACK then pairs with
+            # the grab's entry and is ignored, so the release times out: "no answer", the state is not known. This is
+            # the conservative result: the Cube cannot know which command the one ACK answers, so it never reports
+            # a success that it cannot prove. The station reads D_STATE
+            self.progress("(c) replaced; the board never answers the old grab: the release ends with no answer")
+            self.context_clear_collection("STATUSTEXT")
+            acks, got = replace_grab_by_rc_release()
+            board_ack(ACCEPTED)                 # the answer to the release only
+            more_acks, more_got = self.vortex_pump_with_station(board, station, 4, answer_gripper=False)
+            check_replaced(acks + more_acks)
+            self.vortex_assert_gripper_report(
+                "no_answer", "Gripper: no answer from payload board %u" % self.VORTEX_PAYLOAD_COMPID)
+            if texts("Gripper load released"):
+                raise NotAchievedException("(c) an answer that may be the grab's gave 'Gripper load released'")
+            rc_middle()
+            # the release's entry expires 5 s after it was sent; nothing is sent meanwhile
+            got = self.vortex_payload_pump(board, 3, answer_gripper=False)
             if self.vortex_gripper_commands(got):
-                raise NotAchievedException("a gripper command was sent again after the replaced grab")
+                raise NotAchievedException("(c) a gripper command was sent again")
+
+            self.progress("(d) a late answer after the timeout changes nothing; the next command works")
+            self.context_clear_collection("STATUSTEXT")
+            request(RELEASE)
+            # 3.8 s: the 3 s timeout, its 10 Hz check and the 0.2 s pump step, with a margin
+            acks, got = self.vortex_pump_with_station(board, station, 3.8, answer_gripper=False)
+            check(acks, [(IN_PROGRESS, 0), (FAILED, 0)], "(d) release with no answer in 3 s")
+            self.vortex_assert_gripper_report(
+                "no_answer", "Gripper: no answer from payload board %u" % self.VORTEX_PAYLOAD_COMPID)
+            board_ack(ACCEPTED)                 # late: after the 3 s timeout, before the 5 s expiry
+            more_acks, got = self.vortex_pump_with_station(board, station, 1, answer_gripper=False)
+            check(more_acks, [], "(d) after the late answer")
+            if texts("Gripper load released"):
+                raise NotAchievedException("(d) the late answer gave 'Gripper load released'")
+            self.progress("(d) the state is not released: a new release is sent, and its answer counts")
+            request(RELEASE)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "(d) the next release")
+            if len(self.vortex_gripper_commands(got, RELEASE)) != 1:
+                raise NotAchievedException("(d) the next release did not reach the board one time")
+            self.vortex_assert_gripper_report("released", "Gripper load released")
+
+            self.progress("nothing more")
+            acks, got = self.vortex_pump_with_station(board, station, 4)
+            check(acks, [], "at the end")
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("a gripper command was sent again at the end")
         finally:
             for conn in (board, station):
                 if conn is not None:
