@@ -279,7 +279,10 @@ def companion_cannot_write_the_fence_on_the_ground(flight):
         _assert_companion_cannot_write_the_fence(flight, link, "on the ground")
     finally:
         link.close()
-        companion.release_authority()
+        released = companion.release_authority()
+    # the next scenario starts with authority released: wait until the Cube reports it
+    check(not released.granted, f"the companion could not release authority: reason {released.reason}")
+    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 3, ControlStatus.REASON_RELEASED_BY_COMPANION)
     return "fence read back; with authority held, upload, clear and fence parameter writes refused over MAVLink and DDS"
 
 
