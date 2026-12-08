@@ -35,6 +35,7 @@ import time
 from launch import LaunchDescription
 
 from launch_pytest.tools import process as process_tools
+from ros_helpers import ros_node
 
 from rclpy.qos import QoSProfile
 from rclpy.qos import QoSReliabilityPolicy
@@ -50,6 +51,20 @@ WAIT_FOR_START_TIMEOUT = 5.0
 PARAMETER_NOT_SET = 0
 PARAMETER_INTEGER = 2
 PARAMETER_DOUBLE = 3
+
+
+# Vortex: the limits for a service and for its reply (s)
+SERVICE_WAIT_TIMEOUT = 30.0
+RESPONSE_WAIT_TIMEOUT = 30.0
+
+
+def wait_for_future(node, future, what):
+    """Wait for the reply of a service call, with a limit."""
+    deadline = time.monotonic() + RESPONSE_WAIT_TIMEOUT
+    while not future.done():
+        assert time.monotonic() < deadline, f"No {what} service response in {RESPONSE_WAIT_TIMEOUT} s"
+        node.get_logger().info(f"Waiting for {what} service response...")
+        time.sleep(0.1)
 
 
 class ParameterClient(rclpy.node.Node):
@@ -71,26 +86,20 @@ class ParameterClient(rclpy.node.Node):
         )
 
         # Define clients for getting and setting parameter
+        # Vortex: each wait has a limit, so a missing service or a lost reply
+        # fails the test with a clear message instead of a CI hang
         self.get_cli = self.create_client(GetParameters, 'ap/get_parameters')
-        while not self.get_cli.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('GetParameters service not available, waiting again...')
+        assert self.get_cli.wait_for_service(timeout_sec=SERVICE_WAIT_TIMEOUT),             "GetParameters service not available"
 
         self.set_cli = self.create_client(SetParameters, 'ap/set_parameters')
-        while not self.set_cli.wait_for_service(timeout_sec=1.0):
-            self.get_logger().info('SetParameters service not available, waiting again...')
-
-        # Add a spin thread
-        self.ros_spin_thread = threading.Thread(target=lambda node: rclpy.spin(node), args=(self,))
-        self.ros_spin_thread.start()
+        assert self.set_cli.wait_for_service(timeout_sec=SERVICE_WAIT_TIMEOUT),             "SetParameters service not available"
 
     def send_get_param_req(self, param_name):
         self.get_req = GetParameters.Request()
         self.get_req.names.append(param_name)
 
         self.get_future = self.get_cli.call_async(self.get_req)
-        while not self.get_future.done():
-            self.get_logger().info("Waiting for GetParameters service response...")
-            time.sleep(0.1)
+        wait_for_future(self, self.get_future, "GetParameters")
 
         resp = self.get_future.result()
         value = resp.values[0]
@@ -122,10 +131,7 @@ class ParameterClient(rclpy.node.Node):
             self.param_value = 'nan'
 
         self.set_future = self.set_cli.call_async(self.set_req)
-
-        while not self.set_future.done():
-            self.get_logger().info("Waiting for SetParameters service response...")
-            time.sleep(0.1)
+        wait_for_future(self, self.set_future, "SetParameters")
 
         if self.set_future.done():
             response = self.set_future.result()
@@ -179,9 +185,7 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
     process_tools.wait_for_start_sync(launch_context, mavproxy, timeout=WAIT_FOR_START_TIMEOUT)
     process_tools.wait_for_start_sync(launch_context, sitl, timeout=WAIT_FOR_START_TIMEOUT)
 
-    rclpy.init()
-    try:
-        node = ParameterClient()
+    with ros_node(ParameterClient) as node:
         node.start_client()
         parameter_name = "LOIT_SPEED_MS"
         param_change_value = 12.50
@@ -195,7 +199,4 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
         node.check_param_change()
         set_param_changed_flag = node.set_correct_object.wait(timeout=10.0)
         assert set_param_changed_flag, f"Did not confirm '{parameter_name}' value change"
-
-    finally:
-        rclpy.shutdown()
     yield
