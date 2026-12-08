@@ -14212,6 +14212,139 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     raise NotAchievedException("%s: the crash check disarmed, not the land detector" % final_mode)
                 self.set_rc(3, 1000)
                 self.set_rc(2, 1500)
+
+            self.start_subtest("stop way 1: the sticks disarm once the landing is detected (no auto-disarm)")
+            self.set_parameters({
+                "DISARM_DELAY": 0,      # auto-disarm off, so only the sticks can disarm
+                "ARMING_RUDDER": 2,     # RANGER: arm and disarm with the sticks
+            })
+            self.vortex_fast_touchdown_while_moving("LOITER")
+            self.wait_extended_sys_state(mavutil.mavlink.MAV_VTOL_STATE_MC,
+                                         mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND, timeout=15)
+            self.disarm_motors_with_rc_input()
+            self.set_rc(3, 1000)
+            self.set_rc(2, 1500)
+
+            self.start_subtest("stop way 2: the signed station's forced disarm (21196) right after the touchdown")
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            station = self.vortex_signed_station()
+            try:
+                self.vortex_fast_touchdown_while_moving("LOITER")
+                station.mav.command_long_send(self.sysid_thismav(), 1,
+                                              mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+                                              0, 21196, 0, 0, 0, 0, 0)
+                # the forced disarm does not wait for the land detector
+                self.wait_disarmed(timeout=3)
+            finally:
+                station.close()
+                self.vortex_set_signing_key(bytes(32))
+        finally:
+            self.set_rc(2, 1500)
+            self.set_rc(3, 1000)
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.reboot_sitl()
+
+    # LDET flag bit of Copter::LandDetectorLoggingFlag::GROUND_CONTACT_MAYBE (Vortex)
+    VORTEX_LDET_GROUND_CONTACT_MAYBE = 1 << 11
+
+    def vortex_ground_contact_in_flight(self, min_alt_m):
+        """the LDET records in the current onboard log with
+        GROUND_CONTACT_MAYBE set while CTUN.Alt was above min_alt_m, as a
+        list of (TimeUS, Alt)"""
+        dfreader = self.dfreader_for_current_onboard_log()
+        alt = None
+        found = []
+        while True:
+            m = dfreader.recv_match(type=["CTUN", "LDET"])
+            if m is None:
+                return found
+            if m.get_type() == "CTUN":
+                alt = m.Alt
+            elif alt is not None and alt > min_alt_m and m.Flags & self.VORTEX_LDET_GROUND_CONTACT_MAYBE:
+                found.append((m.TimeUS, alt))
+
+    def vortex_assert_in_air_for(self, seconds, what):
+        """for seconds of sim time the land detector reports in the air"""
+        tend = self.get_sim_time() + seconds
+        while self.get_sim_time() < tend:
+            m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+            if m.landed_state != mavutil.mavlink.MAV_LANDED_STATE_IN_AIR:
+                raise NotAchievedException("%s: landed_state %s in flight" %
+                                           (what, self.landed_state_name(m.landed_state)))
+            if not self.armed():
+                raise NotAchievedException("%s: disarmed in flight" % what)
+
+    def VortexLandDetectorNoFalseGroundContact(self):
+        """Vortex: the ground-contact relax (land detector deadlock fix) must not act in flight. In flight states
+        with the motors near the lower limit (a strong updraft while holding, a strong updraft while the pilot
+        demands a descent, a full-rate descent with a large lean, a hard brake near the ground) the land detector
+        stays in the air, and GROUND_CONTACT_MAYBE (LDET bit 11) is not set above 2 m. Where the relax can act in
+        flight (an updraft as strong as the demanded descent), the horizontal drift stays under a bound"""
+        self.context_push()
+        try:
+            self.set_parameters({
+                "PILOT_SPD_DN": 3,
+                "LOIT_ANG_MAX": 25,
+                "RNGFND1_TYPE": 0,
+                "SIM_WIND_T": 1,        # the same wind at every altitude
+            })
+            self.takeoff(40, mode="LOITER")
+
+            self.start_subtest("strong updraft while holding (no descent demanded): no relax")
+            self.set_parameters({"SIM_WIND_SPD": 8, "SIM_WIND_DIR_Z": 90})
+            self.vortex_assert_in_air_for(20, "updraft hold")
+
+            self.start_subtest("updraft with horizontal wind while the pilot demands the full descent: drift bound")
+            # SIM_WIND_DIR_Z 60: vertical 0.87 and horizontal 0.5 of the speed
+            self.set_parameters({"SIM_WIND_SPD": 4, "SIM_WIND_DIR_Z": 60})
+            self.delay_sim_time(5)
+            start = self.mav.location()
+            self.set_rc(3, 1000)
+            max_drift_m = 0
+            tend = self.get_sim_time() + 15
+            while self.get_sim_time() < tend:
+                m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+                if m.landed_state != mavutil.mavlink.MAV_LANDED_STATE_IN_AIR:
+                    raise NotAchievedException("updraft descent: landed_state %s in flight" %
+                                               self.landed_state_name(m.landed_state))
+                max_drift_m = max(max_drift_m, self.get_distance(start, self.mav.location()))
+                if self.get_altitude(relative=True) < 10:
+                    break
+            self.set_rc(3, 1500)
+            self.progress("updraft descent: maximum horizontal drift %.2f m" % max_drift_m)
+            # LOITER holds its position in a steady wind; the relax decays the
+            # velocity I term (0.5 s time constant) only while the motors are at
+            # the lower limit with no vertical speed, so the drift must stay
+            # under a few metres. 5 m is the bound
+            if max_drift_m > 5:
+                raise NotAchievedException("updraft descent: horizontal drift %.2f m, want 5 m or less" % max_drift_m)
+            self.set_parameters({"SIM_WIND_SPD": 0, "SIM_WIND_DIR_Z": 0})
+            self.wait_altitude(15, 45, relative=True, timeout=60)
+
+            self.start_subtest("full-rate descent with a full forward lean: no relax, no landing")
+            self.set_rc(2, 1000)
+            self.set_rc(3, 1000)
+            self.wait_altitude(-10, 8, relative=True, timeout=60)
+            self.set_rc(3, 1500)
+            self.set_rc(2, 1500)
+            self.vortex_assert_in_air_for(3, "lean descent")
+
+            self.start_subtest("hard brake near the ground: no relax, no landing")
+            self.set_rc(3, 1300)
+            self.wait_altitude(-10, 3, relative=True, timeout=60)
+            self.set_rc(3, 1500)
+            self.set_rc(2, 1000)
+            self.wait_groundspeed(6, 100, timeout=60)
+            self.set_rc(2, 1500)    # LOITER brakes hard
+            self.vortex_assert_in_air_for(5, "hard brake")
+
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=60)
+            found = self.vortex_ground_contact_in_flight(2.0)
+            if found:
+                raise NotAchievedException("GROUND_CONTACT_MAYBE in flight above 2 m: %s" % found[:5])
         finally:
             self.set_rc(2, 1500)
             self.set_rc(3, 1000)
@@ -17216,6 +17349,7 @@ return update, 1000
             self.VortexSimImuSaturation,
             self.VortexSimGpsFixType,
             self.VortexLandDetectorGroundWindup,
+            self.VortexLandDetectorNoFalseGroundContact,
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
             self.VortexPayloadPort,

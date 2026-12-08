@@ -161,7 +161,13 @@ void Copter::update_land_detector()
         // LAND_DETECTOR_MAYBE_TRIGGER_SEC, the modes relax the horizontal
         // controller (ground_contact_maybe); the lean demand then decays and
         // the full checks below can detect the landing.
-        ground_contact_signs = motor_at_lower_limit && accel_stationary && descent_rate_low && rangefinder_check && WoW_check;
+        // A descent must also be demanded (or the mode is landing), as in
+        // update_throttle_mix(): a vehicle that holds its altitude in a
+        // strong updraft can have the motors at the lower limit with no
+        // acceleration and no vertical speed, and must not relax.
+        const bool descent_demanded = flightmode->is_landing() || pos_control->get_vel_desired_U_ms() < 0.0f;
+        ground_contact_signs = motor_at_lower_limit && accel_stationary && descent_rate_low && rangefinder_check &&
+                               WoW_check && descent_demanded;
 
         if (motor_at_lower_limit && throttle_mix_at_min && !large_angle_request && !large_angle_error && accel_stationary && descent_rate_low && rangefinder_check && WoW_check) {
             // landed criteria met - increment the counter and check if we've triggered
