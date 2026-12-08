@@ -4404,6 +4404,46 @@ class TestSuite(abc.ABC):
         #     raise NotAchievedException("Size delta: actual=%u vs downloaded=%u" %
         #                                (len(actual_bytes), len(backwards_data_downloaded)))
 
+    def TestLogDownloadOldestRemoved(self):
+        """Vortex: the log list is correct after the oldest logs are removed (Prep_MinSpace, a user, or the
+        autotest's log move after a failed test): no entry for a log that does not exist"""
+        if self.is_tracker():
+            # tracker starts armed, which is annoying
+            return
+        self.set_parameter("LOG_FILE_DSRMROT", 1)
+        self.set_parameter("LOG_DISARMED", 0)
+        self.reboot_sitl()
+        for i in range(0, 6):
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.delay_sim_time(1)
+            self.disarm_vehicle()
+        logs = self.log_list()
+        if len(logs) < 6:
+            raise NotAchievedException("Expected at least 6 logs, got %s" % str(logs))
+
+        # remove every log below the fourth new log, but keep LASTLOG.TXT:
+        # the log numbers then start above 1
+        keep = logs[-3:]
+        for log in logs[:-3]:
+            os.unlink(log)
+        self.progress("Removed the oldest logs; kept %s" % str(keep))
+
+        entries = self.download_full_log_list()
+        if len(entries) != len(keep):
+            raise NotAchievedException("Log list has %u entries, %u logs exist (%s)" %
+                                       (len(entries), len(keep), str(keep)))
+        for (list_id, log) in zip(sorted(entries.keys()), keep):
+            entry = entries[list_id]
+            if entry.num_logs != len(keep):
+                raise NotAchievedException("num_logs=%u, want %u" % (entry.num_logs, len(keep)))
+            if list_id == entry.num_logs:
+                # the last log can still be open for writing
+                continue
+            if entry.size != os.path.getsize(log):
+                raise NotAchievedException("List entry %u size %u, want %u (%s)" %
+                                           (list_id, entry.size, os.path.getsize(log), log))
+
     def download_log(self, log_id, timeout=360):
         tstart = self.get_sim_time()
         data_downloaded = []

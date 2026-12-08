@@ -3183,6 +3183,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             self.ParameterChecks,
             self.QAUTOTUNE,
             self.TestLogDownload,
+            self.TestLogDownloadOldestRemoved,
             self.TestLogDownloadWrap,
             self.EXTENDED_SYS_STATE,
             self.Mission,
