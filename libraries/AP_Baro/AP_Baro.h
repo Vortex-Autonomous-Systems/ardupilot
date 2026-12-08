@@ -94,6 +94,12 @@ public:
     // be used for incremental preflight update of baro
     void update_calibration(void);
 
+#ifndef HAL_BUILD_AP_PERIPH
+    // calibrate, while disarmed, a sensor that gave no data during the
+    // boot calibration (called from update())
+    void update_late_calibration(void);
+#endif
+
     // get current altitude in meters relative to altitude at the time
     // of the last calibrate() call
     float get_altitude(void) const { return get_altitude(_primary); }
@@ -297,6 +303,7 @@ private:
         bool healthy;                   // true if sensor is healthy
         bool alt_ok;                    // true if calculated altitude is ok
         bool calibrated;                // true if calculated calibrated successfully
+        uint32_t late_cal_start_ms;     // start of healthy data of a sensor not calibrated at boot (0: none)
         AP_Int32 bus_id;
 #if HAL_BARO_WIND_COMP_ENABLED
         WindCoeff wind_coeff;
@@ -312,6 +319,9 @@ private:
 
     AP_Float                            _alt_offset;
     float                               _alt_offset_active;
+    // true when calibrate() has run and left a sensor uncalibrated, so
+    // update() may calibrate that sensor later (see update())
+    bool                                _late_cal_allowed = false;
     AP_Float                            _field_elevation;       // field elevation in meters
     float                               _field_elevation_active;
     uint32_t                            _field_elevation_last_ms;

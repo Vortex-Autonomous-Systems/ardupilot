@@ -356,6 +356,8 @@ void AP_Baro::calibrate(bool save)
     for (uint8_t i=0; i<_num_sensors; i++) {
         if (count[i] == 0) {
             sensors[i].calibrated = false;
+            sensors[i].late_cal_start_ms = 0;
+            _late_cal_allowed = true;
         } else {
             if (save) {
                 float p0_sealevel = get_sealevel_pressure(sum_pressure[i] / count[i], _field_elevation_active);
@@ -379,6 +381,46 @@ void AP_Baro::calibrate(bool save)
     }
     AP_BoardConfig::config_error("Baro: all sensors uncalibrated");
 }
+
+#ifndef HAL_BUILD_AP_PERIPH
+/*
+  calibrate a sensor that calibrate() left uncalibrated because it gave
+  no healthy sample during the boot calibration, for example the baro of
+  an external AHRS that starts after the autopilot. Without this the
+  sensor is never healthy, and arming is refused ("Baro: not healthy")
+  until a reboot. Only while disarmed, and only after the sensor gives
+  healthy data for one second. The ground pressure is set in the same way
+  as update_calibration() does it.
+*/
+void AP_Baro::update_late_calibration()
+{
+    if (!_late_cal_allowed || hal.util->get_soft_armed()) {
+        return;
+    }
+    const uint32_t now_ms = AP_HAL::millis();
+    for (uint8_t i=0; i<_num_sensors; i++) {
+        if (sensors[i].calibrated) {
+            continue;
+        }
+        if (!sensors[i].healthy || !sensors[i].alt_ok) {
+            sensors[i].late_cal_start_ms = 0;
+            continue;
+        }
+        if (sensors[i].late_cal_start_ms == 0) {
+            sensors[i].late_cal_start_ms = MAX(now_ms, 1U);
+            continue;
+        }
+        if (now_ms - sensors[i].late_cal_start_ms < 1000) {
+            continue;
+        }
+        const float corrected_pressure = get_sealevel_pressure(get_pressure(i) + sensors[i].p_correction, _field_elevation_active);
+        sensors[i].ground_pressure.set(corrected_pressure);
+        sensors[i].calibrated = true;
+        sensors[i].late_cal_start_ms = 0;
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Barometer %u calibration complete", unsigned(i+1));
+    }
+}
+#endif  // HAL_BUILD_AP_PERIPH
 
 /*
    update the barometer calibration
@@ -932,6 +974,10 @@ void AP_Baro::update(void)
             }
         }
     }
+
+#ifndef HAL_BUILD_AP_PERIPH
+    update_late_calibration();
+#endif
 
     // ensure the climb rate filter is updated
     if (healthy()) {

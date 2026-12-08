@@ -3240,6 +3240,42 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         '''Test VectorNav EAHRS support'''
         self.fly_external_AHRS("VectorNav", 1)
 
+    def VortexBaroLateCalibration(self):
+        '''a baro that gives no data during the boot calibration is calibrated when its data starts, only while
+        disarmed (the cause of the VectorNavEAHRS "PreArm: Baro: not healthy" failure)'''
+        # An external AHRS baro (VectorNav) can start after the boot baro
+        # calibration. Before the fix the sensor stayed uncalibrated, and
+        # arming was refused until a reboot. SIM_BAR2_DISABLE gives the
+        # same condition every run: baro 2 is registered but has no data
+        # during the boot calibration
+        LATE = "Barometer 2 calibration complete"
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        try:
+            self.set_parameter("SIM_BAR2_DISABLE", 1)
+            self.reboot_sitl()
+            self.delay_sim_time(5)
+            self.progress("baro 2 had no data during the boot calibration: not healthy")
+            self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
+
+            self.progress("armed: the data starts, but no late calibration")
+            self.arm_vehicle(force=True)
+            self.context_clear_collection('STATUSTEXT')
+            self.set_parameter("SIM_BAR2_DISABLE", 0)
+            self.delay_sim_time(3)
+            if self.statustext_in_collections(LATE):
+                raise NotAchievedException("baro 2 was calibrated while armed")
+
+            self.progress("disarmed: baro 2 is calibrated after 1 s of good data, and the vehicle can arm")
+            self.disarm_vehicle(force=True)
+            self.wait_statustext(LATE, check_context=True, timeout=10)
+            self.wait_ready_to_arm()
+        finally:
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
     def MicroStrainEAHRS5(self):
         '''Test MicroStrain EAHRS series 5 support'''
         self.fly_external_AHRS("MicroStrain5", 2)
@@ -8072,6 +8108,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         return [
             self.TerrainLoiter,
             self.VectorNavEAHRS,
+            self.VortexBaroLateCalibration,
             self.MicroStrainEAHRS5,
             self.MicroStrainEAHRS7,
             self.InertialLabsEAHRS,
