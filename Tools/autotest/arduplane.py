@@ -3306,6 +3306,48 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         '''Test AeronPlx3 EAHRS support'''
         self.fly_external_AHRS("Aeron-PLX3", 10)
 
+    def AeronEAHRSInvalidData(self):
+        '''Aeron PLX3: CRC-valid frames with invalid values are rejected'''
+        # The "baddata" option makes the simulator send one more frame
+        # every 200 ms. Each frame has a valid XOR checksum and one bad
+        # value (NaN, infinity, signalling NaN or out of range), in a fixed
+        # order of 10 faults. Without the driver value checks, the
+        # NAV_PARA1 frame with lon=1000 deg crashes SITL with a floating
+        # point exception at the int32_t conversion.
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.customise_SITL_commandline(["--serial4=sim:Aeron-PLX3:baddata"])
+        self.set_parameters({
+            "EAHRS_TYPE": 10,
+            "SERIAL4_PROTOCOL": 36,
+            "SERIAL4_BAUD": 230400,
+            "GPS1_TYPE": 21,
+            "AHRS_EKF_TYPE": 11,
+            "INS_GYR_CAL": 1,
+        })
+        self.reboot_sitl()
+        self.delay_sim_time(5)
+        self.progress("Running accelcal")
+        self.run_cmd(
+            mavutil.mavlink.MAV_CMD_PREFLIGHT_CALIBRATION,
+            p5=4,
+            timeout=5,
+        )
+        self.wait_ready_to_arm()
+        self.wait_statustext("Aeron: invalid data rejected", check_context=True)
+
+        # A bad value must never reach the published position. The
+        # external AHRS position follows the simulator state closely.
+        self.install_message_hook_context(
+            vehicle_test_suite.TestSuite.ValidateGlobalPositionIntAgainstSimState(self, max_allowed_divergence=50)
+        )
+        self.arm_vehicle()
+        self.fly_generic_mission("externalahrs.txt")
+
+        # The bad frames continued for all of the flight (5 s throttle).
+        self.wait_statustext("Aeron: invalid data rejected", timeout=10)
+        self.context_pop()
+
     def GpsSensorPreArmEAHRS(self):
         '''Test pre-arm checks related to EAHRS_SENSORS using the MicroStrain7 driver'''
         self.customise_SITL_commandline(["--serial4=sim:MicroStrain7"])
@@ -8062,6 +8104,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.KebniSensAItionExternalINS,
             self.KebniSensAItionExternalIMU,
             self.AeronEAHRS,
+            self.AeronEAHRSInvalidData,
             self.GpsSensorPreArmEAHRS,
             self.Deadreckoning,
             self.EKFlaneswitch,
