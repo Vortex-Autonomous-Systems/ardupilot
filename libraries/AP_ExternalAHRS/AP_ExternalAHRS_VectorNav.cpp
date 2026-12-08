@@ -46,8 +46,11 @@ extern const AP_HAL::HAL &hal;
   value to int32_t is undefined. The finite test reads the bits, so a
   signalling NaN raises no floating point trap here
  */
-static bool lla_valid(const double lla[3])
+static bool lla_valid(const double lat, const double lon, const double alt)
 {
+    // the values come by copy: the packet structs are packed, so a pointer
+    // into them can be unaligned
+    const double lla[3] { lat, lon, alt };
     for (uint8_t i = 0; i < 3; i++) {
         uint64_t bits;
         memcpy(&bits, &lla[i], sizeof(bits));
@@ -55,9 +58,9 @@ static bool lla_valid(const double lla[3])
             return false;
         }
     }
-    return lla[0] >= -90.0 && lla[0] <= 90.0 &&
-           lla[1] >= -180.0 && lla[1] <= 180.0 &&
-           lla[2] >= -1000.0 && lla[2] <= 100000.0;
+    return lat >= -90.0 && lat <= 90.0 &&
+           lon >= -180.0 && lon <= 180.0 &&
+           alt >= -1000.0 && alt <= 100000.0;
 }
 
 
@@ -655,7 +658,7 @@ void AP_ExternalAHRS_VectorNav::process_ins_ekf_packet(const uint8_t *b) {
     state.velocity      = Vector3f{pkt.velNed[0], pkt.velNed[1], pkt.velNed[2]};
     state.have_velocity = true;
 
-    if (lla_valid(pkt.posLla)) {
+    if (lla_valid(pkt.posLla[0], pkt.posLla[1], pkt.posLla[2])) {
         state.location = Location{int32_t(pkt.posLla[0] * 1.0e7), int32_t(pkt.posLla[1] * 1.0e7), int32_t(pkt.posLla[2] * 1.0e2), Location::AltFrame::ABSOLUTE};
         state.last_location_update_us = AP_HAL::micros();
         state.have_location           = true;
@@ -704,7 +707,7 @@ void AP_ExternalAHRS_VectorNav::process_ins_gnss_packet(const uint8_t *b) {
     last_pkt3_ms          = AP_HAL::millis();
     *latest_ins_gnss_packet = pkt;
 
-    if (!lla_valid(pkt.posLla1)) {
+    if (!lla_valid(pkt.posLla1[0], pkt.posLla1[1], pkt.posLla1[2])) {
         // a corrupted position: publish no GNSS data from this packet
         return;
     }
