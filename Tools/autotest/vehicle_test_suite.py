@@ -16573,6 +16573,8 @@ switch value'''
                 if m is None:
                     break
                 if m.command == mavutil.mavlink.MAV_CMD_DO_GRIPPER:
+                    # the arrival time, for the final-ACK deadline (0.2 s resolution)
+                    m._vortex_t = self.get_sim_time_cached()
                     acks.append(m)
         return acks, got
 
@@ -16649,6 +16651,11 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    # payload-mcu-mavlink SPEC 5 and 8.1 (P1-11): the final COMMAND_ACK of a
+    # MAV_CMD_DO_GRIPPER follows IN_PROGRESS within this time (s): the board's
+    # 3 s answer time, the 0.1 s gripper update period, and a 0.4 s margin
+    VORTEX_GRIPPER_FINAL_ACK_DEADLINE = 3.5
+
     def VortexPayloadGripperAcks(self):
         """F-9 (payload-mcu-mavlink SPEC 8.1): MAV_CMD_DO_GRIPPER from a MAVLink requester with GRIP_TYPE 3 is a
         long-running command: IN_PROGRESS at once, then one final COMMAND_ACK with the board's answer, or FAILED after
@@ -16678,6 +16685,13 @@ switch value'''
                 got = [(int(a.result), int(a.result_param2)) for a in acks]
                 if got != want:
                     raise NotAchievedException("%s: want ACKs %s, got %s" % (what, want, got))
+                # SPEC 8.1 (P1-11): the final ACK follows IN_PROGRESS within the deadline
+                if len(acks) > 1 and int(acks[0].result) == IN_PROGRESS:
+                    dt = acks[-1]._vortex_t - acks[0]._vortex_t
+                    self.progress("%s: final ACK %.1f s after IN_PROGRESS" % (what, dt))
+                    if dt > self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE:
+                        raise NotAchievedException("%s: final ACK %.1f s after IN_PROGRESS, deadline %.1f s" %
+                                                   (what, dt, self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE))
 
             self.progress("a release: IN_PROGRESS, then one final ACCEPTED; one command at the board")
             self.context_clear_collection("STATUSTEXT")
