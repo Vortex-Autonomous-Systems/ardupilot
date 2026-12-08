@@ -262,16 +262,25 @@ def _assert_companion_cannot_write_the_fence(flight, link, where):
 
 def companion_cannot_write_the_fence_on_the_ground(flight):
     """F-11: the station is the only fence writer (D-97). On the ground the companion may read the fence back, but it
-    can neither upload nor clear it, nor change a fence parameter, over MAVLink or DDS."""
+    can neither upload nor clear it, nor change a fence parameter, over MAVLink or DDS. The companion holds control
+    authority meanwhile: without it the DDS parameter service refuses every write ("No control authority") before the
+    fence rule, and the refusal would not prove F-11."""
     check(not flight.gcs.armed(), "the vehicle is armed")
+    companion = flight.companion
+    companion.heartbeat_enabled = True
+    response = companion.request_authority()
+    check(response.granted, f"authority not granted on the ground: reason {response.reason}")
     link = _mavlink_over_ppp(flight)
     try:
+        held = (ControlStatus.AUTHORITY_ACTIVE, ControlStatus.AUTHORITY_HOLD)
+        wait_until(lambda: getattr(companion.fresh_status(), "authority", None) in held, 2, "authority held")
         back = _fence_download(link)
         check(back is not None, "the companion could not read the fence back")
         _assert_companion_cannot_write_the_fence(flight, link, "on the ground")
     finally:
         link.close()
-    return "fence read back; upload, clear and fence parameter writes refused over MAVLink and DDS"
+        companion.release_authority()
+    return "fence read back; with authority held, upload, clear and fence parameter writes refused over MAVLink and DDS"
 
 
 def companion_cannot_change_the_fence_in_flight(flight):
