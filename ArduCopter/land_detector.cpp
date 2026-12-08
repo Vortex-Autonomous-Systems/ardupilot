@@ -10,6 +10,8 @@
 
 // counter to verify landings
 static uint32_t land_detector_count = 0;
+// Vortex: count of loops with the ground-contact signs (see update_land_detector())
+static uint32_t ground_contact_count = 0;
 
 // run land and crash detectors
 // called at MAIN_LOOP_RATE
@@ -50,6 +52,9 @@ void Copter::update_land_detector()
 #else
 #define SET_LOG_FLAG(condition, flag)
 #endif
+
+    // Vortex: the ground-contact signs are counted only in the last branch
+    bool ground_contact_signs = false;
 
     if (!motors->armed()) {
         // if disarmed, always landed.
@@ -142,6 +147,22 @@ void Copter::update_land_detector()
 #endif
         SET_LOG_FLAG(WoW_check, LandDetectorLoggingFlag::WOW);
 
+        // Vortex: the signs of ground contact that do not use the lean
+        // demand. On the ground the vehicle cannot move, so a position
+        // error (for example after a bounce) winds up the horizontal
+        // controller to a lean demand over 15 degrees: large_angle_request
+        // and possibly large_angle_error stay true, and throttle_mix_at_min
+        // false. The horizontal controller is softened only when
+        // land_complete_maybe is true, and that needs these same checks,
+        // so the vehicle stays armed on the ground (a deadlock). The crash
+        // check does not help when the lean limit (LOIT_ANG_MAX) is under
+        // its 30 degree angle error. With the motors at the lower limit, no
+        // acceleration and a low vertical speed for
+        // LAND_DETECTOR_MAYBE_TRIGGER_SEC, the modes relax the horizontal
+        // controller (ground_contact_maybe); the lean demand then decays and
+        // the full checks below can detect the landing.
+        ground_contact_signs = motor_at_lower_limit && accel_stationary && descent_rate_low && rangefinder_check && WoW_check;
+
         if (motor_at_lower_limit && throttle_mix_at_min && !large_angle_request && !large_angle_error && accel_stationary && descent_rate_low && rangefinder_check && WoW_check) {
             // landed criteria met - increment the counter and check if we've triggered
             if( land_detector_count < land_trigger_sec*scheduler.get_loop_rate_hz()) {
@@ -157,6 +178,16 @@ void Copter::update_land_detector()
 
     set_land_complete_maybe(ap.land_complete || (land_detector_count >= LAND_DETECTOR_MAYBE_TRIGGER_SEC*scheduler.get_loop_rate_hz()));
 
+    // Vortex: ground contact, see the comment above ground_contact_signs
+    if (ground_contact_signs) {
+        if (ground_contact_count < LAND_DETECTOR_MAYBE_TRIGGER_SEC*scheduler.get_loop_rate_hz()) {
+            ground_contact_count++;
+        }
+    } else {
+        ground_contact_count = 0;
+    }
+    ground_contact_maybe = !ap.land_complete && (ground_contact_count >= LAND_DETECTOR_MAYBE_TRIGGER_SEC*scheduler.get_loop_rate_hz());
+
 #if HAL_LOGGING_ENABLED
 // @LoggerMessage: LDET
 // @Description: Land Detector State
@@ -167,6 +198,7 @@ void Copter::update_land_detector()
     SET_LOG_FLAG(ap.land_complete, LandDetectorLoggingFlag::LANDED);
     SET_LOG_FLAG(ap.land_complete_maybe, LandDetectorLoggingFlag::LANDED_MAYBE);
     SET_LOG_FLAG(standby_active, LandDetectorLoggingFlag::STANDBY_ACTIVE);
+    SET_LOG_FLAG(ground_contact_maybe, LandDetectorLoggingFlag::GROUND_CONTACT_MAYBE);
     Log_LDET(logging_flags, land_detector_count);
 #undef SET_LOG_FLAG
 #endif
