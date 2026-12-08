@@ -16961,6 +16961,161 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    # payload-mcu-mavlink registry/gripper_reports.yaml: the pattern of each
+    # report text that VortexPayloadGripperResults checks (a whole-text match)
+    VORTEX_GRIPPER_REPORT_PATTERNS = {
+        "releasing": r'^Gripper load releasing$',
+        "grabbing": r'^Gripper load grabbing$',
+        "released": r'^Gripper load released$',
+        "no_answer": r'^Gripper: no answer from payload board (\d+)$',
+        "no_link": r'^Gripper: no link to payload board (\d+)$',
+        "link_busy": r'^Gripper: payload board (\d+) link busy$',
+    }
+
+    def vortex_station_acks(self, station, seconds):
+        """run sim time forward for seconds with no payload board, and keep
+        the MAV_CMD_DO_GRIPPER COMMAND_ACKs that the station receives"""
+        acks = []
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < seconds:
+            self.delay_sim_time(0.2)
+            while True:
+                m = station.recv_match(type="COMMAND_ACK", blocking=False)
+                if m is None:
+                    break
+                if m.command == mavutil.mavlink.MAV_CMD_DO_GRIPPER:
+                    acks.append(m)
+        return acks
+
+    def vortex_assert_gripper_report(self, code, text):
+        """the report text was received, and it matches the registry pattern
+        of code (and its number, if the pattern has one, is GRIP_MAV_COMPID)"""
+        match = re.match(self.VORTEX_GRIPPER_REPORT_PATTERNS[code], text)
+        if match is None:
+            raise NotAchievedException("text %r does not match the registry pattern of %s" % (text, code))
+        if match.groups() and int(match.group(1)) != self.VORTEX_PAYLOAD_COMPID:
+            raise NotAchievedException("text %r has the wrong board component id" % text)
+        self.wait_statustext(text, check_context=True, timeout=5)
+
+    def VortexPayloadGripperResults(self):
+        """F-9 (payload-mcu-mavlink SPEC 8.1): the three results of the MAVLink gripper that the other tests do not
+        check. No route to the board: FAILED and the no_link text, nothing sent. No TX space on the board's link
+        (the link locked by SERIAL_CONTROL EXCLUSIVE): TEMPORARILY_REJECTED and the link_busy text, nothing sent.
+        A request with no MAVLink requester (the RC switch) replaces a waiting request: the waiting requester gets
+        IN_PROGRESS, then one final FAILED with result_param2 2, and the new command goes to the board"""
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        RELEASE = mav.GRIPPER_ACTION_RELEASE
+        GRAB = mav.GRIPPER_ACTION_GRAB
+        IN_PROGRESS = mav.MAV_RESULT_IN_PROGRESS
+        ACCEPTED = mav.MAV_RESULT_ACCEPTED
+        FAILED = mav.MAV_RESULT_FAILED
+        RC_GRIPPER_CHANNEL = 9
+        SERIAL2 = mav.SERIAL_CONTROL_SERIAL0 + 2  # the payload port (VORTEX_PAYLOAD_PORT)
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        board = None
+        station = None
+        try:
+            # the RC auxiliary function 19 (Gripper) is a source with no MAVLink requester.
+            # The switch is in the middle at boot: no action
+            self.set_rc(RC_GRIPPER_CHANNEL, 1500)
+            self.set_parameter("RC%u_OPTION" % RC_GRIPPER_CHANNEL, 19)
+            self.vortex_payload_setup(gripper=True)
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            station = self.vortex_signed_station()
+
+            def request(action):
+                station.mav.command_long_send(target, 1, mav.MAV_CMD_DO_GRIPPER, 0, 1, action, 0, 0, 0, 0, 0)
+
+            def check(acks, want, what):
+                got = [(int(a.result), int(a.result_param2)) for a in acks]
+                if got != want:
+                    raise NotAchievedException("%s: want ACKs %s, got %s" % (what, want, got))
+
+            def lock_payload_link(exclusive):
+                # sent on the station's link, so that it is processed before the next request on that link
+                flags = mav.SERIAL_CONTROL_FLAG_EXCLUSIVE if exclusive else 0
+                station.mav.serial_control_send(SERIAL2, flags, 0, 0, 0, [0] * 70)
+
+            self.progress("no route to the board (no HEARTBEAT from it since boot): FAILED, no_link, nothing sent")
+            self.context_clear_collection("STATUSTEXT")
+            request(RELEASE)
+            check(self.vortex_station_acks(station, 3), [(FAILED, 0)], "release with no link")
+            self.vortex_assert_gripper_report(
+                "no_link", "Gripper: no link to payload board %u" % self.VORTEX_PAYLOAD_COMPID)
+            if self.statustext_in_collections("Gripper load releasing"):
+                raise NotAchievedException("a release with no link reported releasing")
+
+            self.progress("the board connects; its HEARTBEAT makes the route")
+            board = self.vortex_payload_board()
+            got = self.vortex_payload_pump(board, 5)
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("the release with no link reached the board later")
+
+            self.progress("no TX space on the board's link: TEMPORARILY_REJECTED, link_busy, nothing sent")
+            self.context_clear_collection("STATUSTEXT")
+            lock_payload_link(True)
+            request(RELEASE)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(mav.MAV_RESULT_TEMPORARILY_REJECTED, 0)], "release with the link busy")
+            self.vortex_assert_gripper_report(
+                "link_busy", "Gripper: payload board %u link busy" % self.VORTEX_PAYLOAD_COMPID)
+            if self.statustext_in_collections("Gripper load releasing"):
+                raise NotAchievedException("a release with the link busy reported releasing")
+            lock_payload_link(False)
+            got += self.vortex_payload_pump(board, 2)
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("the release with the link busy reached the board later")
+
+            self.progress("positive control: with the link free again, the release works")
+            self.context_clear_collection("STATUSTEXT")
+            request(RELEASE)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "release with the link free")
+            if len(self.vortex_gripper_commands(got, RELEASE)) != 1:
+                raise NotAchievedException("the release did not reach the board one time")
+            self.vortex_assert_gripper_report("released", "Gripper load released")
+
+            self.progress("a waiting grab replaced by the RC switch's release: IN_PROGRESS, then FAILED with 2")
+            self.context_clear_collection("STATUSTEXT")
+            request(GRAB)
+            # the board does not answer the grab: it waits
+            acks, got = self.vortex_pump_with_station(board, station, 0.6, answer_gripper=False)
+            # the switch goes low: a release with no MAVLink requester (well inside the 3 s answer time)
+            self.rc_queue.put({RC_GRIPPER_CHANNEL: 1000})
+            more_acks, more_got = self.vortex_pump_with_station(board, station, 2.4)
+            acks += more_acks
+            got += more_got
+            check(acks, [(IN_PROGRESS, 0), (FAILED, 2)], "grab replaced by the RC release")
+            dt = acks[-1]._vortex_t - acks[0]._vortex_t
+            self.progress("replaced: final ACK %.1f s after IN_PROGRESS" % dt)
+            if dt > self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE:
+                raise NotAchievedException("replaced: final ACK %.1f s after IN_PROGRESS, deadline %.1f s" %
+                                           (dt, self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE))
+            sent = [int(m.param2) for m in self.vortex_gripper_commands(got)]
+            if sent != [GRAB, RELEASE]:
+                raise NotAchievedException("want the grab, then the release at the board, got %s" % sent)
+            self.vortex_assert_gripper_report("grabbing", "Gripper load grabbing")
+            self.vortex_assert_gripper_report("releasing", "Gripper load releasing")
+            self.vortex_assert_gripper_report("released", "Gripper load released")
+            if self.statustext_in_collections("Gripper: no answer from payload board"):
+                raise NotAchievedException("the replaced grab also reported no answer")
+
+            self.progress("the replaced requester gets nothing more")
+            acks, got = self.vortex_pump_with_station(board, station, 4)
+            check(acks, [], "after the replaced grab")
+            if self.vortex_gripper_commands(got):
+                raise NotAchievedException("a gripper command was sent again after the replaced grab")
+        finally:
+            for conn in (board, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(RC_GRIPPER_CHANNEL, 1500)
+            self.vortex_set_signing_key(bytes(32))
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexCloudArmAuthPilotOnly(self):
         """only the physical receiver outranks the cloud arming lock: DO_AUX_FUNCTION and RC overrides do not"""
         NOT_AUTHORISED = "Cloud: launch not authorised"
