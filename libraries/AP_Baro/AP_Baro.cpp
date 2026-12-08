@@ -417,7 +417,9 @@ void AP_Baro::update_late_calibration()
         sensors[i].ground_pressure.set(corrected_pressure);
         sensors[i].calibrated = true;
         sensors[i].late_cal_start_ms = 0;
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Barometer %u calibration complete", unsigned(i+1));
+        // a text of its own, so a GCS and a test can tell a late
+        // calibration from the boot calibration
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Baro%u: late calibration", unsigned(i+1));
     }
 }
 #endif  // HAL_BUILD_AP_PERIPH

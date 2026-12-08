@@ -3242,13 +3242,18 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
 
     def VortexBaroLateCalibration(self):
         '''a baro that gives no data during the boot calibration is calibrated when its data starts, only while
-        disarmed (the cause of the VectorNavEAHRS "PreArm: Baro: not healthy" failure)'''
+        disarmed (the cause of the VectorNavEAHRS "PreArm: Baro: not healthy" failure); a baro that is never
+        healthy still blocks arming'''
         # An external AHRS baro (VectorNav) can start after the boot baro
         # calibration. Before the fix the sensor stayed uncalibrated, and
         # arming was refused until a reboot. SIM_BAR2_DISABLE gives the
         # same condition every run: baro 2 is registered but has no data
         # during the boot calibration
-        LATE = "Barometer 2 calibration complete"
+        LATE = "Baro2: late calibration"
+
+        def late_count():
+            return len([m for m in self.context_collection('STATUSTEXT') if m.text == LATE])
+
         self.context_push()
         self.context_collect('STATUSTEXT')
         try:
@@ -3258,23 +3263,78 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.progress("baro 2 had no data during the boot calibration: not healthy")
             self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
 
-            self.progress("armed: the data starts, but no late calibration")
+            self.progress("a baro that is never healthy: no late calibration, and arming stays blocked")
+            self.context_clear_collection('STATUSTEXT')
+            self.delay_sim_time(10)  # ten times the 1 s of good data that a late calibration needs
+            if late_count() != 0:
+                raise NotAchievedException("a baro with no data was calibrated")
+            self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
+
+            self.progress("armed: the data starts, but no late calibration and no text")
             self.arm_vehicle(force=True)
             self.context_clear_collection('STATUSTEXT')
             self.set_parameter("SIM_BAR2_DISABLE", 0)
             self.delay_sim_time(3)
-            if self.statustext_in_collections(LATE):
+            if late_count() != 0:
                 raise NotAchievedException("baro 2 was calibrated while armed")
 
-            self.progress("disarmed: baro 2 is calibrated after 1 s of good data, and the vehicle can arm")
+            self.progress("disarmed: baro 2 is calibrated after 1 s of good data, the text comes once, and the "
+                          "vehicle can arm")
             self.disarm_vehicle(force=True)
             self.wait_statustext(LATE, check_context=True, timeout=10)
+            self.delay_sim_time(5)
+            if late_count() != 1:
+                raise NotAchievedException("want the late calibration text exactly once, got %u" % late_count())
             self.wait_ready_to_arm()
         finally:
             if self.armed():
                 self.disarm_vehicle(force=True)
             self.context_pop()
             self.reboot_sitl()
+
+    def VectorNavEAHRSInvalidData(self):
+        '''VectorNav: CRC-valid INS and GNSS packets with an invalid position are rejected'''
+        # The "baddata" option makes the simulator send one more packet
+        # every 200 ms. Each packet has a valid CRC-16 and one bad position
+        # value (NaN, infinity or out of range), in a fixed order of 6
+        # faults. Without the driver position check, the int32_t
+        # conversion of such a value stops SITL with a floating point
+        # exception, as in the Aeron PLX3 driver (F-12)
+        REJECTED = "VectorNav: invalid position rejected"
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.customise_SITL_commandline(["--serial4=sim:VectorNav:baddata"])
+        self.set_parameters({
+            "EAHRS_TYPE": 1,
+            "SERIAL4_PROTOCOL": 36,
+            "SERIAL4_BAUD": 230400,
+            "GPS1_TYPE": 21,
+            "AHRS_EKF_TYPE": 11,
+            "INS_GYR_CAL": 1,
+        })
+        self.reboot_sitl()
+        self.delay_sim_time(5)
+        self.progress("Running accelcal")
+        self.run_cmd(
+            mavutil.mavlink.MAV_CMD_PREFLIGHT_CALIBRATION,
+            p5=4,
+            timeout=5,
+        )
+        self.wait_ready_to_arm()
+        self.wait_statustext(REJECTED, check_context=True)
+
+        # A bad value must never reach the published position. The
+        # external AHRS position follows the simulator state closely.
+        self.install_message_hook_context(
+            vehicle_test_suite.TestSuite.ValidateGlobalPositionIntAgainstSimState(self, max_allowed_divergence=50)
+        )
+        self.arm_vehicle()
+        self.fly_generic_mission("externalahrs.txt")
+
+        # The bad packets continued for all of the flight (5 s throttle).
+        self.context_clear_collection('STATUSTEXT')
+        self.wait_statustext(REJECTED, check_context=True, timeout=10)
+        self.context_pop()
 
     def MicroStrainEAHRS5(self):
         '''Test MicroStrain EAHRS series 5 support'''
@@ -4602,7 +4662,9 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
                 p7=new_home.altitude/1000.0, # mm => m
             )
             # SITL saves the watchdog persistent data (with home) every
-            # 100 ms of sim time (HAL_SITL_Class.cpp).  Let several saves
+            # 100 ms of sim time: HAL_SITL::run() in HAL_SITL_Class.cpp,
+            # "if (now - last_watchdog_save >= 100 && using_watchdog)",
+            # with now = AP_HAL::millis() (sim time).  Let five saves
             # pass, so that the reset restores the new home, not the
             # home before DO_SET_HOME
             self.delay_sim_time(0.5)
@@ -8123,6 +8185,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.TerrainLoiter,
             self.VectorNavEAHRS,
             self.VortexBaroLateCalibration,
+            self.VectorNavEAHRSInvalidData,
             self.MicroStrainEAHRS5,
             self.MicroStrainEAHRS7,
             self.InertialLabsEAHRS,
