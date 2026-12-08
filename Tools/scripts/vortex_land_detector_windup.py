@@ -24,6 +24,12 @@ on the owner's PC (M-50):
   python3 Tools/scripts/vortex_land_detector_windup.py 00000004.BIN \\
       --impact-us 1225193893 \\
       --sha256 9c7988b6a8a32024d96eec236eec56431e76e1ed658331e236038a7d9af6123f
+
+With --descent-window it prints only the descent before the impact (default
+-20 s to 0 s, every 0.5 s): the signals that show if the motor mixer cut
+the roll/pitch authority at the low throttle of a fast descent (MOTB, RATE,
+CTUN, RCOU, the PIDR/PIDP/PIDA LIMIT flags, LDET bits 9 and 10, ATT). Add
+--descent-window to the command above.
 """
 
 import argparse
@@ -70,6 +76,196 @@ def accel_to_lean_deg(accel_mss):
     return math.degrees(math.atan2(accel_mss, GRAVITY_MSS))
 
 
+DESCENT_TYPES = ["PARM", "ATT", "RATE", "MOTB", "CTUN", "RCOU", "PIDR", "PIDP", "PIDA", "LDET", "MODE"]
+DESCENT_PARAMS = ["FRAME_CLASS", "FRAME_TYPE", "MOT_PWM_MIN", "MOT_PWM_MAX", "MOT_SPIN_MIN", "MOT_SPIN_MAX",
+                  "MOT_THST_HOVER", "MOT_THST_EXPO", "MOT_HOVER_LEARN", "ATC_THR_MIX_MIN", "ATC_THR_MIX_MAX",
+                  "ATC_ANGLE_MAX", "PSC_NE_ANGLE_MAX", "LOIT_ANG_MAX", "PILOT_SPD_DN", "PILOT_ACCEL_Z", "LOG_BITMASK",
+                  "SERVO1_FUNCTION", "SERVO2_FUNCTION", "SERVO3_FUNCTION", "SERVO4_FUNCTION"]
+PID_FLAG_LIMIT = 1 << 0           # AP_Logger LogFile.cpp log_PID_Flags::LIMIT (AP_PIDInfo.limit)
+LDET_MOTOR_AT_LOWER_LIMIT = 1 << 9    # motors->limit.throttle_lower (land_detector.cpp)
+LDET_THROTTLE_MIX_AT_MIN = 1 << 10    # attitude_control->is_throttle_mix_min()
+
+
+def rp_need(frame_type, r_out, p_out):
+    """The lowest roll+pitch motor term (as a positive number) that AP_MotorsMatrix gives for a quad
+    (FRAME_CLASS 1; the caller gives None for other classes).
+    The roll and pitch factors are normalised to +/-0.5. Quad X (FRAME_TYPE 1) and H (3) have all four
+    sign pairs, so the lowest motor gets -0.5*(|r|+|p|). Quad plus (0) has one axis on each motor. Other
+    frame types: None (not computed)."""
+    if frame_type in (1, 3):
+        return 0.5 * (abs(r_out) + abs(p_out))
+    if frame_type == 0:
+        return 0.5 * max(abs(r_out), abs(p_out))
+    return None
+
+
+def descent_window(path, t0, before_s, step_s):
+    """Prints the descent before the impact: the signals that show if the mixer cut roll/pitch authority.
+
+    AP_MotorsMatrix::output_armed_stabilizing() cuts roll/pitch (rpy_scale < 1, limit.roll/pitch true)
+    when throttle_avg_max + rpy_low < 0. throttle_avg_max (MOTB ThrAvMx) comes from
+    AC_AttitudeControl_Multi::get_throttle_avg_max(): throttle_in*(1-mix) + hover*mix, and
+    Copter::update_throttle_mix() selects ATC_THR_MIX_MIN in a descent with a lean request under 15 deg.
+    The mixer first sets throttle_avg_max to at least the filtered throttle (CTUN ThO,
+    AP_MotorsMatrix.cpp:247). The compensation gain multiplies both sides, so the sign of
+    max(ThrAvMx, ThO) - rp_need does not depend on it. rp_need has no yaw term, so this headroom is an upper
+    bound: a negative value proves a cut, a positive value does not exclude a cut from yaw. The PIDR/PIDP
+    LIMIT flag (limit.roll/pitch, set at AP_MotorsMatrix.cpp:375) is the direct signal."""
+    log = DFReader.DFReader_binary(path, zero_time_base=False)
+    w_start = t0 - int(before_s * 1e6)
+    step_us = int(step_s * 1e6)
+    params = {}
+    last = {}
+    seen = set()
+
+    def new_bin():
+        return {"pidr": 0, "pidr_lim": 0, "pidp": 0, "pidp_lim": 0, "pida": 0, "pida_lim": 0,
+                "need_n": 0, "need_neg": 0, "headroom_min": None, "pwm_min": None, "pwm_spread_max": None,
+                "raise_max": None}
+    cur = new_bin()
+    totals = new_bin()
+    first_lim = None
+    first_neg = None
+    floor_pwm = None
+
+    def p(name):
+        v = params.get(name)
+        return None if v is None else v[1]
+
+    def fmt(v, spec="%.3f"):
+        return "-" if v is None else spec % v
+
+    def acc(b, key, v, fn):
+        b[key] = v if b[key] is None else fn(b[key], v)
+
+    print("\n== descent window: %.0f s before the impact to the impact, every %.1f s ==" % (before_s, step_s))
+    print("legend: ATT DesRoll/Roll DesPitch/Pitch deg; RATE RDes/R PDes/P deg/s, ROut/POut/YOut;")
+    print("  CTUN ThI ThO ThH DCRt CRt; MOTB LiftMax BatVolt ThLimit ThrAvMx ThrOut FailFlags;")
+    print("  mix = (ThrAvMx-ThO)/(ThH-ThO), approximate (ThrAvMx uses the unfiltered boosted throttle);")
+    print("  hdrm, pwmMin, lim: over the step that ends at the row; the other values: the last sample;")
+    print("  hdrm = lowest max(ThrAvMx, ThO) - rp_need, no yaw term (negative: the mixer cuts roll/pitch);")
+    print("  RCOU C1-C4 PWM (motors 1-4 if SERVO1-4_FUNCTION are 33-36), pwmMin = lowest motor PWM;")
+    print("  lim = PIDR/PIDP/PIDA samples with the LIMIT flag / samples;")
+    print("  LDET b9 = limit.throttle_lower, b10 = throttle mix at min")
+    next_print = w_start
+    while True:
+        m = log.recv_match(type=DESCENT_TYPES)
+        if m is None:
+            break
+        mtype = m.get_type()
+        seen.add(mtype)
+        now = getattr(m, "TimeUS", None)
+        if now is None:
+            continue
+        if mtype == "PARM":
+            if now <= t0 and m.Name in DESCENT_PARAMS:
+                params[m.Name] = (now, m.Value)
+            continue
+        if now > t0:
+            break
+        last[mtype] = m
+        if now < w_start:
+            continue
+        if floor_pwm is None and p("MOT_PWM_MIN") and p("MOT_PWM_MAX") and p("MOT_SPIN_MIN") is not None:
+            floor_pwm = p("MOT_PWM_MIN") + p("MOT_SPIN_MIN") * (p("MOT_PWM_MAX") - p("MOT_PWM_MIN"))
+
+        for (t, key) in (("PIDR", "pidr"), ("PIDP", "pidp"), ("PIDA", "pida")):
+            if mtype == t:
+                flags = getattr(m, "Flags", None)
+                for b in (cur, totals):
+                    b[key] += 1
+                    if flags is not None and flags & PID_FLAG_LIMIT:
+                        b[key + "_lim"] += 1
+                if t != "PIDA" and flags is not None and flags & PID_FLAG_LIMIT and first_lim is None:
+                    first_lim = (now, t)
+        if mtype == "RATE" and "MOTB" in last:
+            quad = p("FRAME_CLASS") is not None and int(p("FRAME_CLASS")) == 1
+            need = rp_need(int(p("FRAME_TYPE")) if quad and p("FRAME_TYPE") is not None else None, m.ROut, m.POut)
+            if need is not None:
+                thr_avg = last["MOTB"].ThrAvMx
+                if "CTUN" in last:
+                    thr_avg = max(thr_avg, last["CTUN"].ThO)
+                hdrm = thr_avg - need
+                for b in (cur, totals):
+                    b["need_n"] += 1
+                    if hdrm < 0:
+                        b["need_neg"] += 1
+                    acc(b, "headroom_min", hdrm, min)
+                if hdrm < 0 and first_neg is None:
+                    first_neg = now
+        if mtype == "RCOU":
+            pwms = [m.C1, m.C2, m.C3, m.C4]
+            for b in (cur, totals):
+                acc(b, "pwm_min", min(pwms), min)
+                acc(b, "pwm_spread_max", max(pwms) - min(pwms), max)
+        if mtype == "MOTB" and "CTUN" in last:
+            for b in (cur, totals):
+                acc(b, "raise_max", m.ThrOut - last["CTUN"].ThO, max)
+
+        if now >= next_print:
+            next_print = now + step_us
+            parts = ["%+6.1fs" % ((now - t0) / 1e6)]
+            att, rate, ctun = last.get("ATT"), last.get("RATE"), last.get("CTUN")
+            motb, rcou, ldet = last.get("MOTB"), last.get("RCOU"), last.get("LDET")
+            if att is not None:
+                parts.append("ATT %5.1f/%5.1f %5.1f/%5.1f" % (att.DesRoll, att.Roll, att.DesPitch, att.Pitch))
+            if rate is not None:
+                parts.append("RATE %6.1f/%6.1f %6.1f/%6.1f out %+.3f %+.3f %+.3f" %
+                             (rate.RDes, rate.R, rate.PDes, rate.P, rate.ROut, rate.POut, rate.YOut))
+            if ctun is not None:
+                parts.append("CTUN %.3f %.3f %.3f %+.2f %+.2f" % (ctun.ThI, ctun.ThO, ctun.ThH, ctun.DCRt, ctun.CRt))
+            if motb is not None:
+                parts.append("MOTB %.3f %.2f %.3f %.3f %.3f %u" % (
+                    motb.LiftMax, motb.BatVolt, motb.ThLimit, motb.ThrAvMx, motb.ThrOut, motb.FailFlags))
+                if ctun is not None and ctun.ThH - ctun.ThO > 0.01:
+                    parts.append("mix %.2f" % ((motb.ThrAvMx - ctun.ThO) / (ctun.ThH - ctun.ThO)))
+            parts.append("hdrm %s" % fmt(cur["headroom_min"], "%+.3f"))
+            if rcou is not None:
+                parts.append("RCOU %u %u %u %u pwmMin %s" % (rcou.C1, rcou.C2, rcou.C3, rcou.C4,
+                                                             fmt(cur["pwm_min"], "%u")))
+            parts.append("lim R %u/%u P %u/%u A %u/%u" % (
+                cur["pidr_lim"], cur["pidr"], cur["pidp_lim"], cur["pidp"], cur["pida_lim"], cur["pida"]))
+            if ldet is not None:
+                parts.append("LDET b9 %u b10 %u" % (
+                    bool(ldet.Flags & LDET_MOTOR_AT_LOWER_LIMIT), bool(ldet.Flags & LDET_THROTTLE_MIX_AT_MIN)))
+            print("  ".join(parts))
+            cur = new_bin()
+
+    print("\n== descent window summary ==")
+    print("message types found: %s" % ", ".join(sorted(seen)))
+    for t in DESCENT_TYPES:
+        if t not in seen:
+            print("NOTE: no %s messages in the log (see LOG_BITMASK)" % t)
+    print("parameters (last PARM value at or before the impact; a profile can change them at run time):")
+    for name in DESCENT_PARAMS:
+        if name in params:
+            print("  %-16s %g (logged at %+.1f s)" % (name, params[name][1], (params[name][0] - t0) / 1e6))
+        else:
+            print("  %-16s not logged" % name)
+    if floor_pwm is not None:
+        print("motor PWM floor (MOT_PWM_MIN + MOT_SPIN_MIN * range): %.0f" % floor_pwm)
+    print("PIDR LIMIT samples %u/%u, PIDP LIMIT samples %u/%u, PIDA LIMIT samples %u/%u" %
+          (totals["pidr_lim"], totals["pidr"], totals["pidp_lim"], totals["pidp"], totals["pida_lim"], totals["pida"]))
+    if first_lim is not None:
+        print("first roll/pitch LIMIT: %s at %+.2f s" % (first_lim[1], (first_lim[0] - t0) / 1e6))
+    print("RATE samples with max(ThrAvMx, ThO) - rp_need < 0: %u/%u, lowest %s" %
+          (totals["need_neg"], totals["need_n"], fmt(totals["headroom_min"], "%+.3f")))
+    if first_neg is not None:
+        print("first negative headroom at %+.2f s" % ((first_neg - t0) / 1e6))
+    print("lowest motor PWM %s, largest motor PWM spread %s, largest ThrOut - ThO %s" %
+          (fmt(totals["pwm_min"], "%u"), fmt(totals["pwm_spread_max"], "%u"), fmt(totals["raise_max"], "%+.3f")))
+    lim_seen = totals["pidr_lim"] + totals["pidp_lim"] > 0
+    if totals["pidr"] + totals["pidp"] == 0:
+        print("READ: no PIDR/PIDP messages, so the LIMIT flag is not available; use hdrm and RCOU only")
+    elif lim_seen:
+        print("READ: the mixer cut roll/pitch (limit.roll/pitch true, rpy_scale < 1) in the descent: "
+              "this supports the hypothesis")
+    else:
+        print("READ: the mixer did not cut roll/pitch in the descent: this does not support the hypothesis; "
+              "compare RATE R/RDes and P/PDes (rate loop) and ATT (angle loop)")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("log", help="dataflash .BIN log")
@@ -78,6 +274,11 @@ def main():
     ap.add_argument("--after-s", type=float, default=60.0)
     ap.add_argument("--rate-hz", type=float, default=2.0, help="print rate of the periodic rows in the window")
     ap.add_argument("--sha256", help="expected sha256 of the log; the script stops if it differs")
+    ap.add_argument("--descent-window", action="store_true",
+                    help="print only the descent before the impact: mixer authority signals (MOTB, RATE, CTUN, "
+                         "RCOU, PIDR/PIDP/PIDA flags, LDET, ATT)")
+    ap.add_argument("--descent-before-s", type=float, default=20.0)
+    ap.add_argument("--descent-step-s", type=float, default=0.5)
     args = ap.parse_args()
 
     with open(args.log, "rb") as f:
@@ -86,6 +287,8 @@ def main():
     if args.sha256 and digest != args.sha256.lower():
         print("sha256 differs from the expected %s" % args.sha256)
         return 1
+    if args.descent_window:
+        return descent_window(args.log, args.impact_us, args.descent_before_s, args.descent_step_s)
 
     log = DFReader.DFReader_binary(args.log, zero_time_base=False)
     t0 = args.impact_us
