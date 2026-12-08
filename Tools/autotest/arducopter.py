@@ -14164,6 +14164,62 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         ])
         return ret
 
+    def vortex_fast_touchdown_while_moving(self, final_mode):
+        """from LOITER at 20 m: fly forward at full pitch, descend at the
+        full pilot rate, then at 1.5 m centre the pitch stick and, if
+        final_mode is not LOITER, change to final_mode. The vehicle touches
+        down while it still moves; the SITL multicopter ground model stops
+        it at contact, so the horizontal position target stays ahead of the
+        vehicle and the horizontal controller winds up. Return the sim time
+        of the touchdown altitude"""
+        self.takeoff(20, mode="LOITER")
+        self.set_rc(2, 1000)    # full forward pitch
+        self.wait_groundspeed(6, 100, timeout=60)
+        self.set_rc(3, 1000)    # full descent rate (PILOT_SPD_DN)
+        self.wait_altitude(-10, 1.5, relative=True, timeout=60)
+        self.set_rc(2, 1500)    # sticks centred just before touchdown
+        if final_mode != "LOITER":
+            self.change_mode(final_mode)
+        return self.get_sim_time()
+
+    def VortexLandDetectorGroundWindup(self):
+        """Vortex: a fast touchdown while moving winds up the horizontal controller to a lean demand between the
+        land detector's 15 degree limit and the crash check's 30 degree limit (LOIT_ANG_MAX 25, as on RANGER). The
+        land detector must still detect the landing, and the vehicle must disarm by itself, in LOITER, POSHOLD and
+        LAND. Before the fix the vehicle stayed armed on the ground (companion SITL run
+        sitl-20261208T163527Z-102f8e5b)"""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.set_parameters({
+                "PILOT_SPD_DN": 3,      # RANGER: 3 m/s
+                "LOIT_ANG_MAX": 25,     # RANGER: inside the 15-30 degree window
+                "LAND_SPD_MS": 2,       # LAND touches down before the horizontal braking ends
+                "DISARM_DELAY": 2,
+                "RNGFND1_TYPE": 0,      # no rangefinder, as on the companion's run
+            })
+            for final_mode in ("LOITER", "POSHOLD", "LAND"):
+                self.start_subtest("fast touchdown while moving, then %s" % final_mode)
+                touchdown_s = self.vortex_fast_touchdown_while_moving(final_mode)
+                # the land detector needs 1 s, the ground-contact relax about
+                # 1.5 s (0.2 s trigger and the 0.5 s I-term decay to under a
+                # third), and DISARM_DELAY 2 s: 15 s is a wide margin, and
+                # the old code stayed armed for more than 20 minutes
+                self.wait_disarmed(timeout=15)
+                self.progress("%s: disarmed %.1f s after the touchdown altitude" %
+                              (final_mode, self.get_sim_time() - touchdown_s))
+                if self.statustext_in_collections("Crash: Disarming"):
+                    raise NotAchievedException("%s: the crash check disarmed, not the land detector" % final_mode)
+                self.set_rc(3, 1000)
+                self.set_rc(2, 1500)
+        finally:
+            self.set_rc(2, 1500)
+            self.set_rc(3, 1000)
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.reboot_sitl()
+
     def tests1e(self):
         '''return list of all tests'''
         ret = ([
@@ -17159,6 +17215,7 @@ return update, 1000
             self.VortexSimJSONRpmAndMag,
             self.VortexSimImuSaturation,
             self.VortexSimGpsFixType,
+            self.VortexLandDetectorGroundWindup,
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
             self.VortexPayloadPort,
