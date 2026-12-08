@@ -232,13 +232,14 @@ bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const
 
   - VX_FENCE: bits 0-7 are the enabled fences (AC_Fence::get_enabled_fences),
     bits 8-15 the fences present (AC_Fence::present), in the AC_FENCE_TYPE_*
-    bits; 0 when the vehicle has no fence. Sent at 1 Hz in each state, and
-    at once when the value changes.
+    bits; 0 when the vehicle has no fence. Sent at 1 Hz always, and at
+    once when the value changes, with at least 100 ms between two sends.
   - VX_CRASH: (cause << 24) | count, see GCS::VortexCrashCause. The count
     is 0 at boot and goes up by one at each event, so the first event has
     count 1. time_boot_ms is the time of the event. Each event is sent
-    three times at 1 Hz; a newer event replaces an older one that is still
-    being sent.
+    three times at 1 Hz, then again every 10 s until the next boot, each
+    time with the same value and time_boot_ms. A newer event replaces an
+    older one.
 
   Names are NUL-filled to the 10 bytes of the field.
  */
@@ -304,7 +305,12 @@ void GCS_MAVLINK::send_vortex_companion_events()
         fence_value = int32_t(fence->get_enabled_fences()) | (int32_t(fence->present()) << 8);
     }
 #endif
-    if ((fence_value != vortex_events.fence_last_value || now_ms - vortex_events.fence_last_ms >= 1000) &&
+    // 1 Hz always, and at once on a change, but not more often than once
+    // in 100 ms, so that a burst of fence changes (an upload) cannot flood
+    // the link (R-3). A change inside the 100 ms is sent when it ends
+    const uint32_t fence_since_ms = now_ms - vortex_events.fence_last_ms;
+    const bool fence_changed = fence_value != vortex_events.fence_last_value;
+    if (((fence_changed && fence_since_ms >= 100) || fence_since_ms >= 1000) &&
         HAVE_PAYLOAD_SPACE(chan, NAMED_VALUE_INT)) {
         send_vortex_named_int("VX_FENCE", now_ms, fence_value);
         vortex_events.fence_last_value = fence_value;
@@ -323,12 +329,18 @@ void GCS_MAVLINK::send_vortex_companion_events()
         vortex_events.crash_sends_left = 3;
         vortex_events.crash_last_ms = now_ms - 1000;
     }
-    if (vortex_events.crash_sends_left > 0 &&
-        now_ms - vortex_events.crash_last_ms >= 1000 &&
+    // after the three 1 Hz sends, the last event is sent again every 10 s
+    // until the next boot (owner ruling R-5): a companion that was down or
+    // restarted during the first sends still learns of the crash. Each send
+    // has the same value and the same time_boot_ms
+    const uint32_t crash_interval_ms = vortex_events.crash_sends_left > 0 ? 1000 : 10000;
+    if (now_ms - vortex_events.crash_last_ms >= crash_interval_ms &&
         HAVE_PAYLOAD_SPACE(chan, NAMED_VALUE_INT)) {
         const int32_t value = int32_t((uint32_t(cause & 0x7F) << 24) | (count & 0xFFFFFF));
         send_vortex_named_int("VX_CRASH", event_ms, value);
-        vortex_events.crash_sends_left--;
+        if (vortex_events.crash_sends_left > 0) {
+            vortex_events.crash_sends_left--;
+        }
         vortex_events.crash_last_ms = now_ms;
     }
 }

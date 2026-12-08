@@ -1389,7 +1389,8 @@ public:
         OTHER = 3,              // reserved: no source sends it yet
     };
     // Vortex (F-13): record a crash event. The companion's link sends it
-    // as VX_CRASH, three times at 1 Hz. Any thread may call this.
+    // as VX_CRASH, three times at 1 Hz, then every 10 s until the next boot.
+    // Any thread may call this.
     void vortex_crash_event(VortexCrashCause cause);
     // Vortex (F-13): the last crash event; false if there was none since
     // boot. count is 1 for the first event.

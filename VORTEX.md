@@ -113,11 +113,13 @@ Release signing is deferred and will be added to this process later.
   - `VX_FENCE`: bits 0-7 are the enabled fences
     (`AC_Fence::get_enabled_fences()`), bits 8-15 the fences present
     (`AC_Fence::present()`), as `FENCE_TYPE` bits; 0 with no fence. It is
-    sent at 1 Hz in each state, and at once when the value changes.
+    sent at 1 Hz always, and at once when the value changes, with at least
+    100 ms between two sends.
   - `VX_CRASH`: `(cause << 24) | count`. Cause 1 is a crash-check disarm,
     2 a parachute release, 3 other (reserved). The count is 0 at boot and
     the first event has count 1. `time_boot_ms` is the time of the event.
-    Each event is sent three times at 1 Hz. With the crash check off
+    Each event is sent three times at 1 Hz, then every 10 s until the next
+    boot, with the same value and `time_boot_ms`. With the crash check off
     (`FS_CRASH_CHECK` 0) a crash gives no event. The `Crash: Disarming`
     text does not change.
 

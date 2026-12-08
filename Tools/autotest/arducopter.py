@@ -13861,9 +13861,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.vortex_drain_no_vx(conns, since_ms)
         self.vortex_drain_no_vx(conns, since_ms)
 
-    def vortex_companion_messages(self, conn, name, count, others=(), timeout=60):
+    def vortex_companion_messages(self, conn, name, count, others=(), timeout=60, skip=None):
         """the next count NAMED_VALUE_INT called name on conn, each as (message, time in ms of the last
-        SYSTEM_TIME before it on conn); the other links must carry no VX_ message meanwhile"""
+        SYSTEM_TIME before it on conn); a message for which skip(message) is true is not counted; the other
+        links must carry no VX_ message meanwhile"""
         got = []
         system_time_ms = None
         tstart = time.time()
@@ -13878,7 +13879,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             if m.get_type() == "SYSTEM_TIME":
                 system_time_ms = m.time_boot_ms
                 continue
-            if m.name == name:
+            if m.name == name and (skip is None or not skip(m)):
                 got.append((m, system_time_ms))
         return got
 
@@ -13987,6 +13988,33 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.vortex_fence_change(companion, PRESENT | ALL, others, fence_cmd(1, 0))
             self.vortex_fence_change(companion, PRESENT, others, fence_cmd(0, 0))
 
+            self.progress("a burst of fence changes: VX_FENCE sends stay at least 100 ms apart (R-3)")
+            burst_ms = int(self.get_sim_time() * 1000)
+            for n in range(11):
+                # 11 changes 20 ms apart, the last one enables all fences
+                self.mav.mav.command_long_send(self.sysid_thismav(), 1, mav.MAV_CMD_DO_FENCE_ENABLE, 0,
+                                               (n + 1) % 2, 0, 0, 0, 0, 0, 0)
+                self.delay_sim_time(0.02)
+            burst = []
+            while True:
+                (m, _) = self.vortex_companion_messages(companion, "VX_FENCE", 1, others=others)[0]
+                if m.time_boot_ms < burst_ms:
+                    continue
+                burst.append(m)
+                if m.value == PRESENT | ALL and m.time_boot_ms - burst_ms > 300:
+                    break
+                if m.time_boot_ms - burst_ms > 2000:
+                    raise NotAchievedException("VX_FENCE %#06x 2 s after the burst, want %#06x" %
+                                               (m.value, PRESENT | ALL))
+            for (x, y) in zip(burst, burst[1:]):
+                if y.time_boot_ms - x.time_boot_ms < 100:
+                    raise NotAchievedException("VX_FENCE sends %u ms apart in a burst, want 100 ms or more" %
+                                               (y.time_boot_ms - x.time_boot_ms))
+            self.progress("burst: %u VX_FENCE sends, gaps %s ms" %
+                          (len(burst), [y.time_boot_ms - x.time_boot_ms for (x, y) in zip(burst, burst[1:])]))
+            self.drain_mav()
+            self.vortex_fence_change(companion, PRESENT, others, fence_cmd(0, 0))
+
             self.progress("the RC fence switch, disarmed")
             self.vortex_fence_change(companion, PRESENT | ALL, others, lambda: self.set_rc(9, 2000))
             self.vortex_fence_change(companion, PRESENT, others, lambda: self.set_rc(9, 1000))
@@ -14078,23 +14106,33 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.set_rc(3, 1000)
         return throttle_ms
 
-    def vortex_assert_no_vx_crash_for(self, companion, others, seconds):
-        """for seconds of vehicle time, no VX_CRASH on the companion's link and no VX_ message on the others"""
+    def vortex_assert_no_vx_crash_for(self, companion, others, seconds, allowed=None):
+        """for seconds of vehicle time, no VX_CRASH on the companion's link (except a repeat of the event
+        allowed = (value, time_boot_ms)) and no VX_ message on the others"""
         tend = self.get_sim_time() + seconds
         while self.get_sim_time() < tend:
             while True:
                 m = companion.recv_match(type="NAMED_VALUE_INT", blocking=False)
                 if m is None:
                     break
-                if m.name == "VX_CRASH":
+                if m.name == "VX_CRASH" and (m.value, m.time_boot_ms) != allowed:
                     raise NotAchievedException("unexpected VX_CRASH %#x (time_boot_ms %u)" %
                                                (m.value, m.time_boot_ms))
             self.vortex_drain_no_vx(others)
 
-    def vortex_assert_crash_event(self, companion, others, cause, count, earliest_ms):
+    # owner ruling R-5 (autopilot-mavlink-profile 4.5.2): after
+    # the three 1 Hz sends, the last event is sent again every 10 s
+    VX_CRASH_REPEAT_MIN_MS = 9500
+    VX_CRASH_REPEAT_MAX_MS = 11500
+
+    def vortex_assert_crash_event(self, companion, others, cause, count, earliest_ms, previous=None, repeats=0):
         """exactly one VX_CRASH event on the companion's link, value (cause << 24) | count, at earliest_ms or
-        later: three sends at 1 Hz with the same value and time_boot_ms, then no more; return its time"""
-        sends = self.vortex_companion_messages(companion, "VX_CRASH", 3, others=others)
+        later: three sends at 1 Hz with the same value and time_boot_ms, no other send for 4 s, then (if
+        repeats) that many repeats about 10 s apart with the same value and time_boot_ms (R-5). Repeats of
+        the event previous = (value, time_boot_ms) before the new event are skipped. Return (time, value)"""
+        sends = self.vortex_companion_messages(
+            companion, "VX_CRASH", 3, others=others,
+            skip=lambda m: previous is not None and (m.value, m.time_boot_ms) == previous)
         want = (cause << 24) | count
         event_ms = sends[0][0].time_boot_ms
         for (m, _) in sends:
@@ -14112,9 +14150,23 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         for ((_, a), (_, b)) in zip(sends, sends[1:]):
             if a is None or b is None or b - a < 800 or b - a > 1300:
                 raise NotAchievedException("VX_CRASH sends at %s and %s ms, want 1 Hz" % (a, b))
-        self.progress("VX_CRASH %#x at %u ms, three sends; no fourth" % (want, event_ms))
+        self.progress("VX_CRASH %#x at %u ms, three sends; no fourth within 4 s" % (want, event_ms))
         self.vortex_assert_no_vx_crash_for(companion, others, 4)
-        return event_ms
+        last_ms = sends[-1][1]
+        for n in range(repeats):
+            (m, sent_ms) = self.vortex_companion_messages(companion, "VX_CRASH", 1, others=others)[0]
+            if m.value != want or m.time_boot_ms != event_ms:
+                raise NotAchievedException("VX_CRASH repeat %u: %#x at %u ms, want %#x at %u ms (the same event)" %
+                                           (n + 1, m.value, m.time_boot_ms, want, event_ms))
+            if sent_ms is None or last_ms is None:
+                raise NotAchievedException("VX_CRASH repeat %u: no SYSTEM_TIME before it" % (n + 1))
+            gap = sent_ms - last_ms
+            if gap < self.VX_CRASH_REPEAT_MIN_MS or gap > self.VX_CRASH_REPEAT_MAX_MS:
+                raise NotAchievedException("VX_CRASH repeat %u %u ms after the last send, want about 10 s" %
+                                           (n + 1, gap))
+            self.progress("VX_CRASH repeat %u: %#x, %u ms after the last send" % (n + 1, want, gap))
+            last_ms = sent_ms
+        return (event_ms, want)
 
     def VortexCompanionCrashEvent(self):
         """F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1, the time of the event) three
@@ -14146,7 +14198,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.progress("crash check on: the crash-check disarm gives one event")
             self.set_parameter("FS_CRASH_CHECK", 1)
             throttle_ms = self.vortex_crash_check_disarm()
-            self.vortex_assert_crash_event(companion, others, cause=1, count=1, earliest_ms=throttle_ms + 2000)
+            self.progress("then the event is sent again every 10 s, the same value and time_boot_ms (R-5)")
+            self.vortex_assert_crash_event(companion, others, cause=1, count=1, earliest_ms=throttle_ms + 2000,
+                                           repeats=2)
         finally:
             for conn in (companion, station):
                 if conn is not None:
@@ -14187,16 +14241,19 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.wait_statustext("Parachute: Released", check_context=True, timeout=10)
             self.wait_statustext("BANG", check_context=True, timeout=10)
             self.wait_disarmed()
-            self.vortex_assert_crash_event(companion, others, cause=2, count=1, earliest_ms=release_ms)
+            first = self.vortex_assert_crash_event(companion, others, cause=2, count=1, earliest_ms=release_ms)
 
             self.progress("down under the parachute; no reboot, so the count goes on")
             self.wait_altitude(-5, 1, relative=True, timeout=120, minimum_duration=3)
-            self.vortex_assert_no_vx_crash_for(companion, others, 1)
+            # the parachute event is sent again every 10 s meanwhile (R-5)
+            self.vortex_assert_no_vx_crash_for(companion, others, 1, allowed=first)
 
             self.progress("a later crash-check disarm gets the next count")
             self.vortex_hold_on_tail()
             throttle_ms = self.vortex_crash_check_disarm()
-            self.vortex_assert_crash_event(companion, others, cause=1, count=2, earliest_ms=throttle_ms + 2000)
+            self.progress("the newer event replaces the repeated one (R-5)")
+            self.vortex_assert_crash_event(companion, others, cause=1, count=2, earliest_ms=throttle_ms + 2000,
+                                           previous=first, repeats=1)
         finally:
             for conn in (companion, station):
                 if conn is not None:
