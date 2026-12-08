@@ -683,6 +683,8 @@ uint16_t AP_Logger_File::get_num_logs()
     uint16_t high = find_last_log();
     uint16_t ret = high;
     uint16_t smallest_above_last = 0;
+    // the lowest log number that exists at or below the last log
+    uint16_t lowest_up_to_last = 0;
 
     EXPECT_DELAY_MS(2000);
     for (struct dirent *de=AP::FS().readdir(d); de; de=AP::FS().readdir(d)) {
@@ -693,14 +695,36 @@ uint16_t AP_Logger_File::get_num_logs()
             continue;
         }
 
-        if (thisnum > high && (smallest_above_last == 0 || thisnum < smallest_above_last)) {
-            smallest_above_last = thisnum;
+        if (thisnum > high) {
+            if (smallest_above_last == 0 || thisnum < smallest_above_last) {
+                smallest_above_last = thisnum;
+            }
+        } else if (lowest_up_to_last == 0 || thisnum < lowest_up_to_last) {
+            lowest_up_to_last = thisnum;
         }
     }
     AP::FS().closedir(d);
     if (smallest_above_last != 0) {
         // we have wrapped, add in the logs with high numbers
         ret += (_front.get_max_num_logs() - smallest_above_last) + 1;
+        if (high != 0) {
+            // the oldest log is the lowest number above the last log
+            _cached_oldest_log = smallest_above_last;
+        }
+    } else if (high != 0) {
+        // Vortex: the oldest logs can be gone (Prep_MinSpace removes
+        // them, or a user removes the files). Count from the lowest log
+        // that exists, not from 1: else the list has entries for logs
+        // that do not exist (size 0, time 0). Keep the cached oldest log
+        // the same as this count, so that log_num_from_list_entry() maps
+        // each list entry to a log that exists
+        if (lowest_up_to_last == 0) {
+            ret = 0;
+            _cached_oldest_log = 0;
+        } else {
+            ret = high - lowest_up_to_last + 1;
+            _cached_oldest_log = lowest_up_to_last;
+        }
     }
 
     return ret;
