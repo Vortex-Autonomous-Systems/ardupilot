@@ -228,10 +228,9 @@ def main():
             if v is None:
                 return " " * (width - 1) + "-"
             return "%*.*f" % (width, prec, conv(v) if conv else v)
-        print("%+6.1f  %7.1f  %s  %s  %s  %s" % ((t - t0) / 1e6, req, fmt(perr, width=8),
-                                                  fmt(ta, accel_to_lean_deg, 7, 1),
-                                                  fmt(i_ne, accel_to_lean_deg, 7, 1),
-                                                  fmt(p_ne, accel_to_lean_deg, 7, 1)))
+        cells = (fmt(perr, width=8), fmt(ta, accel_to_lean_deg, 7, 1),
+                 fmt(i_ne, accel_to_lean_deg, 7, 1), fmt(p_ne, accel_to_lean_deg, 7, 1))
+        print("%+6.1f  %7.1f  %s  %s  %s  %s" % (((t - t0) / 1e6, req) + cells))
     late = [r for r in post_rows if r[0] >= t0 + 10e6]
     if late:
         n = len(late)
@@ -241,7 +240,8 @@ def main():
         tas = [r[3] for r in late if r[3] is not None]
         print("\nfrom +10 s to the end: mean attitude target %.1f deg" % mean_req)
         if perrs:
-            print("  mean position error %.2f m (the vehicle cannot remove it on the ground)" % (sum(perrs) / len(perrs)))
+            print("  mean position error %.2f m (the vehicle cannot remove it on the ground)" %
+                  (sum(perrs) / len(perrs)))
         if tas:
             print("  mean NE acceleration target %.1f deg" % accel_to_lean_deg(sum(tas) / len(tas)))
         if is_ and tas:
@@ -253,7 +253,8 @@ def main():
             if share > 0.5:
                 print("  READ: the demand is mostly I-term windup (the vehicle cannot move on the ground)")
             else:
-                print("  READ: the demand is mostly the position/velocity error path (a target the vehicle cannot reach)")
+                print("  READ: the demand is mostly the position/velocity error path "
+                      "(a target the vehicle cannot reach)")
         if mean_req > LARGE_ANGLE_DEG and mean_req < CRASH_ANGLE_ERROR_DEG:
             print("  the demand stays between the land detector's %.0f deg and the crash check's %.0f deg: deadlock" %
                   (LARGE_ANGLE_DEG, CRASH_ANGLE_ERROR_DEG))
