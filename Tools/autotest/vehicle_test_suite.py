@@ -4075,7 +4075,7 @@ class TestSuite(abc.ABC):
         if ex is not None:
             raise ex
 
-    def download_full_log_list(self, print_logs=True):
+    def download_full_log_list(self, print_logs=True, LOG_ENTRY_sanity_check=True):
         tstart = self.get_sim_time()
         self.mav.mav.log_request_list_send(self.sysid_thismav(),
                                            1, # target component
@@ -4117,7 +4117,8 @@ class TestSuite(abc.ABC):
                 break
 
         # ensure we don't get any extras:
-        self.assert_not_receiving_message('LOG_ENTRY', timeout=2)
+        if LOG_ENTRY_sanity_check:
+            self.assert_not_receiving_message('LOG_ENTRY', timeout=2)
 
         return logs
 
@@ -4406,7 +4407,8 @@ class TestSuite(abc.ABC):
 
     def TestLogDownloadOldestRemoved(self):
         """Vortex: the log list is correct after the oldest logs are removed (Prep_MinSpace, a user, or the
-        autotest's log move after a failed test): no entry for a log that does not exist"""
+        autotest's log move after a failed test): no entry for a log that does not exist. Then after a
+        LOG_ERASE the new logs start at 1 and the list has exactly them"""
         if self.is_tracker():
             # tracker starts armed, which is annoying
             return
@@ -4443,6 +4445,29 @@ class TestSuite(abc.ABC):
             if entry.size != os.path.getsize(log):
                 raise NotAchievedException("List entry %u size %u, want %u (%s)" %
                                            (list_id, entry.size, os.path.getsize(log), log))
+
+        self.start_subtest("an erase, then new logs, then the log list")
+        self.mav.mav.log_erase_send(self.sysid_thismav(), 1)
+        tstart = self.get_sim_time()
+        while len(self.log_list()) != 0 or os.path.exists(os.path.join("logs", "LASTLOG.TXT")):
+            if self.get_sim_time_cached() - tstart > 60:
+                raise NotAchievedException("LOG_ERASE did not remove the logs: %s" % str(self.log_list()))
+            self.delay_sim_time(1)
+        for i in range(0, 2):
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.delay_sim_time(1)
+            self.disarm_vehicle()
+        logs = self.log_list()
+        want = [os.path.join("logs", "00000001.BIN"), os.path.join("logs", "00000002.BIN")]
+        if [os.path.normpath(x) for x in logs] != [os.path.normpath(x) for x in want]:
+            raise NotAchievedException("After an erase and 2 logs, want %s, got %s" % (str(want), str(logs)))
+        entries = self.download_full_log_list()
+        if sorted(entries.keys()) != [1, 2] or entries[1].num_logs != 2:
+            raise NotAchievedException("After an erase and 2 logs, want list entries 1 and 2, got %s" %
+                                       str(entries))
+        if entries[1].size != os.path.getsize(logs[0]):
+            raise NotAchievedException("List entry 1 size %u, want %u" % (entries[1].size, os.path.getsize(logs[0])))
 
     def download_log(self, log_id, timeout=360):
         tstart = self.get_sim_time()
@@ -11151,87 +11176,111 @@ Also, ignores heartbeats not from our target system'''
         if herrors > header_errors:
             raise NotAchievedException("Error parsing log file %s, %d header errors" % (logname, herrors))
 
+    def dataflash_log_sizes(self):
+        """{list entry: size} of the onboard logs (LOG_ENTRY); each entry must have a log behind it"""
+        entries = self.download_full_log_list(print_logs=False, LOG_ENTRY_sanity_check=False)
+        sizes = {list_id: m.size for (list_id, m) in entries.items()}
+        self.progress("Onboard log sizes: %s" % str(sizes))
+        return sizes
+
     def DataFlashErase(self):
         """Test that erasing the dataflash chip and creating a new log is error free"""
-        mavproxy = self.start_mavproxy()
-
-        ex = None
+        # The simulated dataflash chip (SIM_JEDEC_MX25L3206E) is 4 MB. The
+        # old version of this test wrote about 17 MB with LOG_BITMASK
+        # 131071 and expected 3 logs; it passed only while the SITL HAL
+        # dropped most log blocks at speedup 100. Without drops (upstream
+        # ec488ac50e) the chip holds only the newest log. As upstream
+        # (d853f1bc27, 628ef34c0c), the small logs use LOG_BITMASK 14 and
+        # the large log fills the chip. SIM_SPEEDUP 1: the block backend
+        # has a thread that runs in wall-clock time
+        mavproxy = None
         self.context_push()
+        self.context_collect('STATUSTEXT')
         try:
-            self.set_parameter("LOG_BACKEND_TYPE", 4)
+            self.set_parameters({
+                "LOG_DISARMED": 0,
+                "LOG_BACKEND_TYPE": 4,
+                "LOG_BITMASK": 14,
+                "SIM_SPEEDUP": 1,
+            })
             self.reboot_sitl()
+            mavproxy = self.start_mavproxy()
             mavproxy.send("module load log\n")
             mavproxy.send("log erase\n")
             mavproxy.expect("Chip erase complete")
-            self.set_parameter("LOG_DISARMED", 1)
-            self.delay_sim_time(3)
-            self.set_parameter("LOG_DISARMED", 0)
+
+            self.set_autodisarm_delay(0)
+
+            self.start_subtest("an erase, then one short log")
+            self.wait_ready_to_arm()
+            self.set_parameter("DISARM_DELAY", 1)
+            self.arm_vehicle()
+            self.wait_disarmed()
+            self.delay_sim_time(15, reason="Allow log persistence to finish")
             mavproxy.send("log download 1 logs/dataflash-log-erase.BIN\n")
             mavproxy.expect("Finished downloading", timeout=120)
-            # read the downloaded log - it must parse without error
+            # the downloaded log must parse with no error and no dropped block
             self.validate_log_file("logs/dataflash-log-erase.BIN")
+            self.assert_log_has_no_dropped_blocks("logs/dataflash-log-erase.BIN")
+            sizes = self.dataflash_log_sizes()
+            if list(sizes.keys()) != [1] or sizes[1] == 0:
+                raise NotAchievedException("After an erase and one log, want log 1 only, got %s" % str(sizes))
+            short_size = sizes[1]
 
-            self.start_subtest("Test file wrapping results in a valid file")
-            # roughly 4mb
+            self.start_subtest("a second arm appends to log 1")
             self.set_parameter("LOG_FILE_DSRMROT", 1)
-            self.set_parameter("LOG_BITMASK", 131071)
-            self.wait_ready_to_arm()
-            if self.is_copter() or self.is_plane():
-                self.set_autodisarm_delay(0)
             self.arm_vehicle()
-            self.delay_sim_time(30)
-            self.disarm_vehicle()
-            # roughly 4mb
-            self.arm_vehicle()
-            self.delay_sim_time(30)
-            self.disarm_vehicle()
-            # roughly 9mb, should wrap around
-            self.arm_vehicle()
-            self.delay_sim_time(50)
-            self.disarm_vehicle()
-            # make sure we have finished logging
-            self.delay_sim_time(15)
-            mavproxy.send("log list\n")
-            try:
-                mavproxy.expect("Log ([0-9]+)  numLogs ([0-9]+) lastLog ([0-9]+) size ([0-9]+)", timeout=120)
-            except pexpect.TIMEOUT as e:
-                if self.sitl_is_running():
-                    self.progress("SITL is running")
-                else:
-                    self.progress("SITL is NOT running")
-                raise NotAchievedException("Received %s" % str(e))
-            if int(mavproxy.match.group(2)) != 3:
-                raise NotAchievedException("Expected 3 logs got %s" % (mavproxy.match.group(2)))
+            self.wait_disarmed()
+            self.delay_sim_time(15, reason="Allow log persistence to finish")
+            sizes = self.dataflash_log_sizes()
+            if list(sizes.keys()) != [1] or sizes[1] <= short_size:
+                raise NotAchievedException("After the append, want log 1 only and larger than %u, got %s" %
+                                           (short_size, str(sizes)))
+            appended_size = sizes[1]
 
+            self.start_subtest("a third arm makes log 2; log 1 does not change")
+            self.arm_vehicle()
+            self.wait_disarmed()
+            self.delay_sim_time(15, reason="Allow log persistence to finish")
+            sizes = self.dataflash_log_sizes()
+            if list(sizes.keys()) != [1, 2]:
+                raise NotAchievedException("Want logs 1 and 2, got %s" % str(sizes))
+            if sizes[1] != appended_size:
+                raise NotAchievedException("Log 1 changed from %u to %u" % (appended_size, sizes[1]))
+            # log 2 has the same arm pattern as the first short log
+            if sizes[2] < short_size * 0.8 or sizes[2] > short_size * 1.25:
+                raise NotAchievedException("Log 2 size %u, want about %u (the first short log)" %
+                                           (sizes[2], short_size))
+
+            self.start_subtest("a very large log fills the chip and removes the other logs")
+            self.set_parameter("LOG_BITMASK", 131071)
+            self.set_parameter("DISARM_DELAY", 0)  # disabled
+            self.arm_vehicle()
+            self.wait_statustext('Chip full, logging stopped', check_context=True, timeout=60)
+            self.disarm_vehicle()
+            self.delay_sim_time(15, reason="logging to finish")
+            sizes = self.dataflash_log_sizes()
+            # the chip is 4194304 bytes; the window is upstream's
+            if list(sizes.keys()) != [1] or not (3809996 <= sizes[1] <= 4109996):
+                raise NotAchievedException("Want one log of about 4 MB, got %s" % str(sizes))
+            mavproxy.send("log list\n")
+            mavproxy.expect("Log ([0-9]+)  numLogs ([0-9]+) lastLog ([0-9]+) size ([0-9]+)", timeout=120)
+            if int(mavproxy.match.group(2)) != 1:
+                raise NotAchievedException("MAVProxy: expected 1 log got %s" % (mavproxy.match.group(2)))
             mavproxy.send("log download 1 logs/dataflash-log-erase2.BIN\n")
             mavproxy.expect("Finished downloading", timeout=120)
-            self.validate_log_file("logs/dataflash-log-erase2.BIN", 1)
-
-            mavproxy.send("log download latest logs/dataflash-log-erase3.BIN\n")
-            mavproxy.expect("Finished downloading", timeout=120)
-            self.validate_log_file("logs/dataflash-log-erase3.BIN", 1)
+            self.validate_log_file("logs/dataflash-log-erase2.BIN", header_errors=1)
 
             # clean up
             mavproxy.send("log erase\n")
             mavproxy.expect("Chip erase complete")
-
-            # clean up
-            mavproxy.send("log erase\n")
-            mavproxy.expect("Chip erase complete")
-
-        except Exception as e:
-            self.print_exception_caught(e)
-            ex = e
-
-        mavproxy.send("module unload log\n")
-
-        self.context_pop()
-        self.reboot_sitl()
-
-        self.stop_mavproxy(mavproxy)
-
-        if ex is not None:
-            raise ex
+        finally:
+            if mavproxy is not None:
+                mavproxy.send("module unload log\n")
+            self.context_pop()
+            self.reboot_sitl()
+            if mavproxy is not None:
+                self.stop_mavproxy(mavproxy)
 
     def ArmFeatures(self):
         '''Arm features'''
