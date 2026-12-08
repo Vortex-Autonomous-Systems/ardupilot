@@ -14118,7 +14118,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
     def VortexCompanionCrashEvent(self):
         """F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1, the time of the event) three
-        times at 1 Hz, only on the companion's link; with the crash check off there is no event"""
+        times at 1 Hz, only on the companion's link; with the crash check off there is no event.
+
+        LIMIT: this test proves the event emission only, not the crash detection. It uses AHRS_EKF_TYPE 10 (the
+        simulator's true attitude) and holds the vehicle on its tail (SIM_GND_BEHAV 3), so the crash check fires
+        every run. It does not prove that the crash check detects a crash with the EKF"""
         companion = None
         station = None
         self.context_push()
