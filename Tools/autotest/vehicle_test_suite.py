@@ -15892,6 +15892,221 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    def vortex_nav_guided_segments(self, quadplane):
+        """Vortex F-10: companion segments in AUTO on Plane and QuadPlane.
+
+        One mission has four segments. Each segment is a DO_GUIDED_LIMITS
+        item with one limit, a NAV_GUIDED_ENABLE item and its on_loss item:
+          A  time limit       -> NAV_LOITER_UNLIM
+          B  highest height   -> NAV_RETURN_TO_LAUNCH
+          C  lowest height    -> DO_JUMP (repeat forever) to the loiter block
+          D  distance limit   -> NAV_LAND
+        The test also proves that:
+          - a station DO_REPOSITION (COMMAND_INT, change-mode flag clear) is
+            refused outside a segment and accepted inside it, and the vehicle
+            stays in AUTO (P-9);
+          - a jump to the DO_GUIDED_LIMITS index applies the limits, and two
+            segments in a row keep their own limits (P-2);
+          - MAV_CMD_DO_SET_MISSION_CURRENT hands control back (P-7);
+          - a segment with no companion holds until its limit trips (P-5);
+          - a jump to the segment again moves the centre of the distance
+            limit (P-3);
+          - QuadPlane: a hovering segment refuses MAV_CMD_DO_VTOL_TRANSITION
+            and stays in VTOL flight.
+        Heights are above the EKF origin, which is at home in SITL."""
+        m = mavutil.mavlink
+        ACCEPTED = m.MAV_RESULT_ACCEPTED
+        FAILED = m.MAV_RESULT_FAILED
+        DENIED = m.MAV_RESULT_DENIED
+        REL_ALT = m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+
+        if quadplane:
+            alt = 30
+            timeout_a = 20
+            alt_max_b, climb_b = 40, 55
+            alt_min_c, descend_c = 8, 4
+            horiz_d, near_d = 60, 5
+            out_1, out_2, out_far = 40, 45, 200
+            started = "Guided segment started (VTOL)"
+        else:
+            alt = 60
+            timeout_a = 30
+            alt_max_b, climb_b = 80, 110
+            alt_min_c, descend_c = 45, 35
+            horiz_d, near_d = 500, 100
+            out_1, out_2, out_far = 350, 350, 2000
+            started = "Guided segment started (fixed wing)"
+
+        def limits(timeout=0, alt_min=0, alt_max=0, horiz=0):
+            return self.create_MISSION_ITEM_INT(m.MAV_CMD_DO_GUIDED_LIMITS, p1=timeout, p2=alt_min, p3=alt_max, p4=horiz)
+
+        enable = (m.MAV_CMD_NAV_GUIDED_ENABLE, 0, 0, alt, {"p1": 1})
+
+        if quadplane:
+            items = [
+                (m.MAV_CMD_NAV_VTOL_TAKEOFF, 0, 0, alt),                        # 1
+                limits(timeout=timeout_a),                                       # 2  segment A
+                enable,                                                          # 3
+                self.create_MISSION_ITEM_INT(m.MAV_CMD_DO_VTOL_TRANSITION,
+                                             p1=m.MAV_VTOL_STATE_MC),           # 4  the loiter block
+                (m.MAV_CMD_NAV_LOITER_UNLIM, 0, 0, alt),                         # 5
+            ]
+            limits_a, enable_a, loiter_block, before_a = 2, 3, 4, 1
+        else:
+            items = [
+                (m.MAV_CMD_NAV_TAKEOFF, 0, 0, alt),                              # 1
+                (m.MAV_CMD_NAV_WAYPOINT, 400, 0, alt),                           # 2
+                limits(timeout=timeout_a),                                       # 3  segment A
+                enable,                                                          # 4
+                (m.MAV_CMD_NAV_LOITER_UNLIM, 0, 0, alt),                         # 5  the loiter block
+            ]
+            limits_a, enable_a, loiter_block, before_a = 3, 4, 5, 2
+        items.extend([
+            limits(alt_max=alt_max_b),                                           # 6  segment B
+            enable,                                                              # 7
+            (m.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0, 0, 0),                           # 8
+            limits(alt_min=alt_min_c),                                           # 9  segment C
+            enable,                                                              # 10
+            self.create_MISSION_ITEM_INT(m.MAV_CMD_DO_JUMP, p1=loiter_block, p2=-1),  # 11
+            limits(horiz=horiz_d),                                               # 12 segment D
+            enable,                                                              # 13
+            (m.MAV_CMD_NAV_LAND, 1, 0, 0),                                       # 14
+        ])
+
+        def reposition(loc, height, want_result=ACCEPTED):
+            # a station "goto": COMMAND_INT with the change-mode flag clear
+            self.run_cmd_int(
+                m.MAV_CMD_DO_REPOSITION,
+                p1=-1,
+                p2=0,
+                p5=int(loc.lat * 1e7),
+                p6=int(loc.lng * 1e7),
+                p7=height,
+                frame=REL_ALT,
+                want_result=want_result,
+            )
+
+        def expect_text(text, timeout):
+            self.wait_statustext(text, timeout=timeout, check_context=True)
+            self.context_clear_collection('STATUSTEXT')
+
+        def in_segment(enable_index):
+            self.wait_current_waypoint(enable_index, timeout=30)
+            self.assert_mode_is('AUTO')
+
+        def assert_vtol():
+            if quadplane:
+                self.wait_extended_sys_state(m.MAV_VTOL_STATE_MC, m.MAV_LANDED_STATE_IN_AIR)
+
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        if quadplane:
+            self.set_parameter("Q_RTL_MODE", 3)  # an RTL item hovers home (QRTL)
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 5)
+
+        self.upload_simple_relhome_mission(items)
+        self.change_mode('AUTO')
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+
+        self.start_subtest("a station target outside a segment is refused")
+        self.wait_current_waypoint(before_a, timeout=60)
+        reposition(self.mav.location(), alt, want_result=FAILED)
+        self.assert_mode_is('AUTO')
+
+        self.start_subtest("segment A: no companion, hold, time limit, NAV_LOITER_UNLIM")
+        expect_text(started, timeout=180)
+        in_segment(enable_a)
+        assert_vtol()
+        if quadplane:
+            self.run_cmd_int(m.MAV_CMD_DO_VTOL_TRANSITION, p1=m.MAV_VTOL_STATE_FW, want_result=DENIED)
+            self.delay_sim_time(3)
+            assert_vtol()
+        target = self.offset_location_ne(self.mav.location(), out_1 / 2, 0)
+        reposition(target, alt)
+        self.delay_sim_time(3)
+        self.assert_mode_is('AUTO')
+        self.wait_current_waypoint(enable_a)
+        expect_text("Guided segment: time limit", timeout=timeout_a + 10)
+        self.wait_current_waypoint(5, timeout=10)  # NAV_LOITER_UNLIM
+        self.assert_mode_is('AUTO')
+        reposition(self.mav.location(), alt, want_result=FAILED)
+
+        self.start_subtest("a jump to the limits item starts segment A again; hand-back to segment B")
+        # MISSION_CURRENT gives the NAV item, so do not wait for limits_a
+        self.set_current_waypoint(limits_a, check_afterwards=False)
+        expect_text("Guided segment started", timeout=20)
+        in_segment(enable_a)
+        assert_vtol()
+        self.set_current_waypoint_using_mav_cmd_do_set_mission_current(6)
+        expect_text("Guided segment started", timeout=20)
+        in_segment(7)
+
+        self.start_subtest("segment B keeps its own limits: no time limit")
+        self.delay_sim_time(timeout_a + 10)
+        self.wait_current_waypoint(7, timeout=1)
+        self.assert_mode_is('AUTO')
+
+        self.start_subtest("segment B: highest height, NAV_RETURN_TO_LAUNCH")
+        reposition(self.mav.location(), climb_b)
+        expect_text("Guided segment: highest height", timeout=120)
+        self.wait_mode('QRTL' if quadplane else 'RTL', timeout=20)
+
+        self.start_subtest("segment C: lowest height, DO_JUMP to the loiter block")
+        self.set_current_waypoint(9, check_afterwards=False)
+        self.change_mode('AUTO')
+        expect_text("Guided segment started", timeout=20)
+        in_segment(10)
+        assert_vtol()
+        self.mav.mav.set_position_target_global_int_send(
+            0, 1, 1, REL_ALT,
+            (m.POSITION_TARGET_TYPEMASK_VX_IGNORE | m.POSITION_TARGET_TYPEMASK_VY_IGNORE |
+             m.POSITION_TARGET_TYPEMASK_VZ_IGNORE | m.POSITION_TARGET_TYPEMASK_AX_IGNORE |
+             m.POSITION_TARGET_TYPEMASK_AY_IGNORE | m.POSITION_TARGET_TYPEMASK_AZ_IGNORE |
+             m.POSITION_TARGET_TYPEMASK_YAW_IGNORE | m.POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE),
+            0, 0, descend_c,
+            0, 0, 0, 0, 0, 0, 0, 0)
+        expect_text("Guided segment: lowest height", timeout=120)
+        self.wait_current_waypoint(5, timeout=20)
+        self.assert_mode_is('AUTO')
+
+        self.start_subtest("segment D: a re-arm moves the distance limit centre")
+        self.set_current_waypoint(12, check_afterwards=False)
+        expect_text("Guided segment started", timeout=20)
+        in_segment(13)
+        assert_vtol()
+        start = self.mav.location()
+        target = self.offset_location_ne(start, out_1, 0)
+        reposition(target, alt)
+        self.wait_distance_to_location(target, 0, near_d, timeout=120)
+        assert_vtol()
+        self.set_current_waypoint(12, check_afterwards=False)
+        expect_text("Guided segment started", timeout=20)
+        in_segment(13)
+        centre = self.mav.location()
+        target = self.offset_location_ne(centre, out_2, 0)
+        if self.get_distance(start, target) - near_d <= horiz_d:
+            raise NotAchievedException("test setup: the second target does not prove a moved centre")
+        reposition(target, alt)
+        self.wait_distance_to_location(target, 0, near_d, timeout=120)
+        self.wait_current_waypoint(13, timeout=1)
+
+        self.start_subtest("segment D: distance limit, NAV_LAND")
+        target = self.offset_location_ne(centre, out_far, 0)
+        reposition(target, alt)
+        expect_text("Guided segment: distance limit", timeout=180)
+        self.wait_current_waypoint(14, timeout=20)
+        self.assert_mode_is('AUTO')
+        if quadplane:
+            # NAV_LAND is a VTOL landing on a QuadPlane
+            self.wait_disarmed(timeout=300)
+        else:
+            # a fixed wing NAV_LAND needs an approach: use the standard one
+            self.fly_home_land_and_disarm()
+
+        self.context_pop()
+        self.reboot_sitl()
+
     def VortexCloudArmAuth(self):
         """vortex_cloud_arm_auth.lua: a cloud launch arms only after a valid 3001 from a signed link"""
         ACCEPTED = mavutil.mavlink.MAV_RESULT_ACCEPTED

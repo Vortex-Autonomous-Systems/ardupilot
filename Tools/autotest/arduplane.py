@@ -6513,6 +6513,10 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         self._MAV_CMD_DO_FLIGHTTERMINATION(self.run_cmd)
         self._MAV_CMD_DO_FLIGHTTERMINATION(self.run_cmd_int)
 
+    def VortexPlaneNavGuided(self):
+        '''Vortex F-10: companion segments in AUTO (NAV_GUIDED_ENABLE, DO_GUIDED_LIMITS) on Plane'''
+        self.vortex_nav_guided_segments(quadplane=False)
+
     def MAV_CMD_DO_LAND_START(self):
         '''test MAV_CMD_DO_LAND_START as mavlink command'''
         self.set_parameters({
@@ -8094,6 +8098,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.VortexCloudArmAuthFailOpen,
             self.VortexCloudArmAuthPilotScope,
             self.VortexCloudArmAuthPilotOnly,
+            self.VortexPlaneNavGuided,
             self.AUTOTUNE,
             self.AutotuneFiltering,
             self.MegaSquirt,

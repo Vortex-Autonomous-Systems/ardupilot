@@ -105,6 +105,11 @@ Release signing is deferred and will be added to this process later.
   companion cannot change them. The other topics keep upstream's rates.
   The Cube Orange+ Copter build with DDS, as flown, is built by the `test
   dds` CI workflow (`cube`), which keeps the images and their SHA-256.
+- Companion segments in AUTO for Plane and QuadPlane (Vortex F-10, owner
+  decision D-114): `MAV_CMD_NAV_GUIDED_ENABLE` and `MAV_CMD_DO_GUIDED_LIMITS`
+  with the Copter meanings of the limits. A segment keeps the flight type of
+  its start, and a VTOL transition inside it is refused
+  (`libraries/AP_DDS/COMPANION_CONTROL.md`).
 - Cloud arming lock script, `vortex_cloud_arm_auth.lua`
   (`libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md`). It is off
   until `VDCA_ENABLE` is set. The pilot's physical sticks and switches always

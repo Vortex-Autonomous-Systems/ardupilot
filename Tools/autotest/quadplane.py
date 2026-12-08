@@ -782,6 +782,10 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
         self.set_rc(4, 1500)
         self.do_RTL()
 
+    def VortexQuadPlaneNavGuided(self):
+        '''Vortex F-10: hovering companion segments in AUTO on QuadPlane, no transition inside a segment'''
+        self.vortex_nav_guided_segments(quadplane=True)
+
     def FwdThrInVTOL(self):
         '''test use of fwd motor throttle into wind'''
         self.set_parameters({"SIM_WIND_SPD": 25, # need very strong wind for this test
@@ -3175,6 +3179,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             self.TestMotorMask,
             self.PilotYaw,
             self.VortexCloudArmAuth,
+            self.VortexQuadPlaneNavGuided,
             self.ParameterChecks,
             self.QAUTOTUNE,
             self.TestLogDownload,

@@ -559,6 +559,25 @@ private:
         bool rotation_complete;
     } auto_state;
 
+    /*
+      Vortex F-10: a companion segment in AUTO. MAV_CMD_NAV_GUIDED_ENABLE
+      gives control to the companion, inside the limits of the last
+      MAV_CMD_DO_GUIDED_LIMITS. The limits have the Copter meanings:
+      heights above the EKF origin, horizontal distance from the start of
+      the segment. A value of zero disables a limit.
+     */
+    struct {
+        bool started;           // the current NAV_GUIDED_ENABLE item has started
+        bool vtol;              // a QuadPlane segment that hovers; fixed wing if false
+        uint16_t index;         // the mission index of the NAV_GUIDED_ENABLE item
+        uint32_t start_ms;      // the start of the segment
+        Vector2f start_ne_m;    // the horizontal start position from the EKF origin
+        uint32_t timeout_ms;    // the time limit
+        float alt_min_m;        // the lowest height above the EKF origin
+        float alt_max_m;        // the highest height above the EKF origin
+        float horiz_max_m;      // the largest distance from the start position
+    } nav_guided;
+
 #if AP_SCRIPTING_ENABLED
     // support for scripting nav commands, with verify
     struct {
@@ -1000,6 +1019,13 @@ private:
     void do_loiter_time(const AP_Mission::Mission_Command& cmd);
     void do_continue_and_change_alt(const AP_Mission::Mission_Command& cmd);
     void do_altitude_wait(const AP_Mission::Mission_Command& cmd);
+    // Vortex F-10: the companion segment in AUTO
+    void do_guided_limits(const AP_Mission::Mission_Command& cmd);
+    void do_nav_guided_enable(const AP_Mission::Mission_Command& cmd);
+    bool verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd);
+    bool nav_guided_limit_tripped(void);
+    void nav_guided_clear_limits(void);
+    void nav_guided_set_target(const Location &target);
     void do_loiter_to_alt(const AP_Mission::Mission_Command& cmd);
     void do_vtol_takeoff(const AP_Mission::Mission_Command& cmd);
     void do_vtol_land(const AP_Mission::Mission_Command& cmd);
@@ -1310,6 +1336,8 @@ private:
     int32_t tecs_target_alt_cm;
 
 public:
+    // Vortex F-10: true in AUTO while a NAV_GUIDED_ENABLE segment runs
+    bool nav_guided_active(void) const;
     void failsafe_check(void);
     bool is_landing() const override;
     bool is_taking_off() const override;
