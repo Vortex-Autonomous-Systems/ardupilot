@@ -135,10 +135,11 @@ public:
     void NE_soften_for_landing();
 
     // Vortex: relaxes the NE controller on suspected ground contact. As
-    // NE_soften_for_landing(), and it also decays the NE velocity I term to
-    // zero. On the ground the vehicle cannot move, so the position error
-    // and the I term wind up; the lean demand that results blocks the land
-    // detector. See Copter::update_land_detector().
+    // NE_soften_for_landing() (the position target moves to the vehicle,
+    // so the P term goes), and it also decays the NE velocity I term to
+    // zero. On the ground the vehicle cannot move, so a position error
+    // stays and the I term winds up; the lean demand that results blocks
+    // the land detector. See Copter::update_land_detector().
     void NE_relax_for_ground_contact();
 
     // Vortex: time constant (s) of the NE velocity I-term decay in

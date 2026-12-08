@@ -35,7 +35,8 @@ from pymavlink import DFReader
 
 GRAVITY_MSS = 9.80665
 LARGE_ANGLE_DEG = 15.0          # land_detector.cpp LAND_CHECK_LARGE_ANGLE_RAD
-CRASH_ANGLE_ERROR_DEG = 30.0    # land_detector.cpp LAND_CHECK_ANGLE_ERROR_DEG and the crash check
+CRASH_ANGLE_ERROR_DEG = 30.0    # land_detector.cpp LAND_CHECK_ANGLE_ERROR_DEG, crash_check.cpp CRASH_CHECK_ANGLE_DEVIATION_DEG
+CRASH_LEAN_MIN_DEG = 15.0       # crash_check.cpp CRASH_CHECK_ANGLE_MIN_DEG: the ACTUAL lean must be over this
 
 # ArduCopter/Copter.h LandDetectorLoggingFlag (bit 8 is shared, see above)
 LDET_FLAGS = [
@@ -166,7 +167,7 @@ def main():
             if now >= t0 and len(post_rows) < 100000:
                 pn, pe = last.get("PSCN"), last.get("PSCE")
                 pidn, pide = last.get("PIDN"), last.get("PIDE")
-                post_rows.append((now, req,
+                post_rows.append((now, req, lean_deg(m.Roll, m.Pitch),
                                   None if pn is None or pe is None else math.hypot(pn.TPN - pn.PN, pe.TPE - pe.PE),
                                   None if pn is None or pe is None else math.hypot(pn.TAN, pe.TAE),
                                   None if pidn is None or pide is None else math.hypot(pidn.I, pide.I),
@@ -219,7 +220,7 @@ def main():
     print("  t_s    req_deg  posErr_m  TA(deg)  I(deg)   P(deg)")
     step_us = 1000000
     next_t = t0
-    for (t, req, perr, ta, i_ne, p_ne) in post_rows:
+    for (t, req, _lean, perr, ta, i_ne, p_ne) in post_rows:
         if t < next_t:
             continue
         next_t = t + step_us
@@ -235,10 +236,12 @@ def main():
     if late:
         n = len(late)
         mean_req = sum(r[1] for r in late) / n
-        perrs = [r[2] for r in late if r[2] is not None]
-        is_ = [r[4] for r in late if r[4] is not None]
-        tas = [r[3] for r in late if r[3] is not None]
-        print("\nfrom +10 s to the end: mean attitude target %.1f deg" % mean_req)
+        mean_lean = sum(r[2] for r in late) / n
+        perrs = [r[3] for r in late if r[3] is not None]
+        is_ = [r[5] for r in late if r[5] is not None]
+        tas = [r[4] for r in late if r[4] is not None]
+        print("\nfrom +10 s to the end: mean attitude target %.1f deg, mean actual lean %.1f deg" %
+              (mean_req, mean_lean))
         if perrs:
             print("  mean position error %.2f m (the vehicle cannot remove it on the ground)" %
                   (sum(perrs) / len(perrs)))
@@ -255,9 +258,13 @@ def main():
             else:
                 print("  READ: the demand is mostly the position/velocity error path "
                       "(a target the vehicle cannot reach)")
-        if mean_req > LARGE_ANGLE_DEG and mean_req < CRASH_ANGLE_ERROR_DEG:
-            print("  the demand stays between the land detector's %.0f deg and the crash check's %.0f deg: deadlock" %
-                  (LARGE_ANGLE_DEG, CRASH_ANGLE_ERROR_DEG))
+        if mean_req > LARGE_ANGLE_DEG:
+            print("  the demand stays over the land detector's %.0f deg: the land detector is blocked" %
+                  LARGE_ANGLE_DEG)
+        if mean_lean <= CRASH_LEAN_MIN_DEG:
+            print("  the actual lean stays at or under %.0f deg, so the crash check cannot fire "
+                  "(it needs an actual lean over %.0f deg and an angle error over %.0f deg)" %
+                  (CRASH_LEAN_MIN_DEG, CRASH_LEAN_MIN_DEG, CRASH_ANGLE_ERROR_DEG))
     return 0
 
 

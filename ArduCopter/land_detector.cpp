@@ -148,19 +148,26 @@ void Copter::update_land_detector()
         SET_LOG_FLAG(WoW_check, LandDetectorLoggingFlag::WOW);
 
         // Vortex: the signs of ground contact that do not use the lean
-        // demand. On the ground the vehicle cannot move, so a position
-        // error (for example after a bounce) winds up the horizontal
-        // controller to a lean demand over 15 degrees: large_angle_request
-        // and possibly large_angle_error stay true, and throttle_mix_at_min
-        // false. The horizontal controller is softened only when
-        // land_complete_maybe is true, and that needs these same checks,
-        // so the vehicle stays armed on the ground (a deadlock). The crash
-        // check does not help when the lean limit (LOIT_ANG_MAX) is under
-        // its 30 degree angle error. With the motors at the lower limit, no
-        // acceleration and a low vertical speed for
-        // LAND_DETECTOR_MAYBE_TRIGGER_SEC, the modes relax the horizontal
-        // controller (ground_contact_maybe); the lean demand then decays and
-        // the full checks below can detect the landing.
+        // demand. In a fast descent close to the ground the horizontal
+        // position error can grow, so the vehicle can touch down with a
+        // lean demand over 15 degrees. On the ground the vehicle cannot
+        // move: the error stays (the P term of the position and velocity
+        // controller) and the velocity I term winds up, until the demand
+        // is at the position controller lean limit (ATC_ANGLE_MAX, 30
+        // degrees by default; LOIT_ANG_MAX limits only the pilot
+        // acceleration). large_angle_request (and large_angle_error) then
+        // stay true and throttle_mix_at_min false. The horizontal
+        // controller is softened only when land_complete_maybe is true, and
+        // that needs these same checks, so the vehicle stays armed on the
+        // ground (a deadlock). The crash check does not help: it needs an
+        // actual lean over 15 degrees (crash_check.cpp
+        // CRASH_CHECK_ANGLE_MIN_DEG), and the vehicle is level on the
+        // ground. With the motors at the lower limit, no acceleration and a
+        // low vertical speed for LAND_DETECTOR_MAYBE_TRIGGER_SEC, the modes
+        // relax the horizontal controller (ground_contact_maybe): the soften
+        // moves the position target to the vehicle (the P term goes) and
+        // the I term decays, so the demand decays and the full checks below
+        // can detect the landing.
         // A descent must also be demanded (or the mode is landing), as in
         // update_throttle_mix(): a vehicle that holds its altitude in a
         // strong updraft can have the motors at the lower limit with no

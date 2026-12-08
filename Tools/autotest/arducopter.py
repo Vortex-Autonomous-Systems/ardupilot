@@ -14183,17 +14183,19 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         return self.get_sim_time()
 
     def VortexLandDetectorGroundWindup(self):
-        """Vortex: a fast touchdown while moving winds up the horizontal controller to a lean demand between the
-        land detector's 15 degree limit and the crash check's 30 degree limit (LOIT_ANG_MAX 25, as on RANGER). The
-        land detector must still detect the landing, and the vehicle must disarm by itself, in LOITER, POSHOLD and
-        LAND. Before the fix the vehicle stayed armed on the ground (companion SITL run
-        sitl-20261208T163527Z-102f8e5b)"""
+        """Vortex: a fast touchdown while moving leaves a lean demand over the land detector's 15 degree limit,
+        and on the ground the horizontal controller winds up to the position controller lean limit (ATC_ANGLE_MAX,
+        30 degrees by default, as on RANGER; LOIT_ANG_MAX limits only the pilot acceleration). The crash check does
+        not fire, because the vehicle is level (it needs an actual lean over 15 degrees). The land detector must
+        still detect the landing, and the vehicle must disarm by itself, in LOITER, POSHOLD and LAND.
+        Before the fix the vehicle stayed armed on the ground (companion SITL run sitl-20261208T163527Z-102f8e5b;
+        this test failed on the old code: fwe2e-f16-repro-20261208T232122Z)"""
         self.context_push()
         self.context_collect("STATUSTEXT")
         try:
             self.set_parameters({
                 "PILOT_SPD_DN": 3,      # RANGER: 3 m/s
-                "LOIT_ANG_MAX": 25,     # RANGER: inside the 15-30 degree window
+                "LOIT_ANG_MAX": 25,     # RANGER: the pilot acceleration limit (the speed before the touchdown)
                 "LAND_SPD_MS": 2,       # LAND touches down before the horizontal braking ends
                 "DISARM_DELAY": 2,
                 "RNGFND1_TYPE": 0,      # no rangefinder, as on the companion's run
