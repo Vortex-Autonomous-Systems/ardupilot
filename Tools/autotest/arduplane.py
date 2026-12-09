@@ -7674,11 +7674,18 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         failed_pos = []      # CSRV Id 0: the failed aileron
         steady = []          # (TimeUS, message) of ATT, PIDR and CSRV
         end_us = None
+        # Read without a type filter: DFReader_binary.skip_to_type() keeps
+        # the type set of the FIRST filtered recv_match() (type_nums) until
+        # a rewind, and that was ['MSG'] above. A filter here is ignored,
+        # and the reader skips every ATT, PIDR and CSRV message
+        wanted_types = frozenset(['MSG', 'ATT', 'PIDR', 'CSRV'])
         while True:
-            m = dfreader.recv_match(type=['MSG', 'ATT', 'PIDR', 'CSRV'])
+            m = dfreader.recv_match()
             if m is None:
                 raise NotAchievedException("Did not see failure_end_text")
             mtype = m.get_type()
+            if mtype not in wanted_types:
+                continue
             if mtype == 'MSG':
                 if m.Message == "SRC=250/250:" + failure_end_text:
                     end_us = m.TimeUS
