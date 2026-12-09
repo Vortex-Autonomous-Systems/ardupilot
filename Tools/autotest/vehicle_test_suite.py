@@ -11211,11 +11211,18 @@ Also, ignores heartbeats not from our target system'''
 
             self.set_autodisarm_delay(0)
 
+            def short_arm():
+                # Arm for 1 s, then disarm with a command. Upstream uses
+                # DISARM_DELAY 1: the armed time (0.98 s) is shorter than the
+                # 1 Hz HEARTBEAT period, so wait_armed() can miss it (it
+                # did in Copter run 48184024139)
+                self.arm_vehicle()
+                self.delay_sim_time(1)
+                self.disarm_vehicle()
+
             self.start_subtest("an erase, then one short log")
             self.wait_ready_to_arm()
-            self.set_parameter("DISARM_DELAY", 1)
-            self.arm_vehicle()
-            self.wait_disarmed()
+            short_arm()
             self.delay_sim_time(15, reason="Allow log persistence to finish")
             mavproxy.send("log download 1 logs/dataflash-log-erase.BIN\n")
             mavproxy.expect("Finished downloading", timeout=120)
@@ -11229,8 +11236,7 @@ Also, ignores heartbeats not from our target system'''
 
             self.start_subtest("a second arm appends to log 1")
             self.set_parameter("LOG_FILE_DSRMROT", 1)
-            self.arm_vehicle()
-            self.wait_disarmed()
+            short_arm()
             self.delay_sim_time(15, reason="Allow log persistence to finish")
             sizes = self.dataflash_log_sizes()
             if list(sizes.keys()) != [1] or sizes[1] <= short_size:
@@ -11239,8 +11245,7 @@ Also, ignores heartbeats not from our target system'''
             appended_size = sizes[1]
 
             self.start_subtest("a third arm makes log 2; log 1 does not change")
-            self.arm_vehicle()
-            self.wait_disarmed()
+            short_arm()
             self.delay_sim_time(15, reason="Allow log persistence to finish")
             sizes = self.dataflash_log_sizes()
             if list(sizes.keys()) != [1, 2]:
@@ -11254,7 +11259,6 @@ Also, ignores heartbeats not from our target system'''
 
             self.start_subtest("a very large log fills the chip and removes the other logs")
             self.set_parameter("LOG_BITMASK", 131071)
-            self.set_parameter("DISARM_DELAY", 0)  # disabled
             self.arm_vehicle()
             self.wait_statustext('Chip full, logging stopped', check_context=True, timeout=60)
             self.disarm_vehicle()
