@@ -13674,8 +13674,22 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
     VORTEX_SITL_HARDWARE = {
         "GPS1_TYPE": 1,           # the simulated GPS, not a DroneCAN receiver
         "SERIAL3_PROTOCOL": 5,    # SITL's GPS is on SERIAL3
-        "SIM_BATT_VOLTAGE": 25.2,  # a full 6S pack, so the airframe's battery thresholds apply
+        # owner ruling S-77: no SITL run sets SIM_BATT_VOLTAGE above the
+        # model's maximum. The generic quad model is 3S (maxVoltage 4.2*3,
+        # libraries/SITL/SIM_Frame.h:102), and SIM_Motor.cpp:38 scales the
+        # thrust by voltage / maxVoltage: 25.2 V gave about 4 times the thrust
+        "SIM_BATT_VOLTAGE": 12.6,
     }
+
+    # S-77: the airframe's battery voltage parameters (a 6S pack) scaled for
+    # the 3S SITL model, in the test only. The airframe file is not changed,
+    # and the test reports the real and the scaled values
+    VORTEX_SITL_BATT_SCALE = 12.6 / 25.2
+    VORTEX_SITL_BATT_VOLT_PARAMS = (
+        "BATT_ARM_VOLT", "BATT_LOW_VOLT", "BATT_CRT_VOLT",
+        "BATT2_ARM_VOLT", "BATT2_LOW_VOLT", "BATT2_CRT_VOLT",
+        "MOT_BAT_VOLT_MAX", "MOT_BAT_VOLT_MIN",
+    )
 
     def vortex_airframe_parameters(self, path):
         """the NAME VALUE lines of a .parm file, in order"""
@@ -13817,6 +13831,14 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
             self.progress("SITL hardware replacements: %s" % self.VORTEX_SITL_HARDWARE)
             self.set_parameters(self.VORTEX_SITL_HARDWARE)
+            scaled = {}
+            for name in self.VORTEX_SITL_BATT_VOLT_PARAMS:
+                if name in values and float(values[name]) > 0:
+                    scaled[name] = float(values[name]) * self.VORTEX_SITL_BATT_SCALE
+            for name in sorted(scaled):
+                self.progress("S-77 SITL battery scale %.3f: %s real %.2f V, SITL %.2f V" %
+                              (self.VORTEX_SITL_BATT_SCALE, name, float(values[name]), scaled[name]))
+            self.set_parameters(scaled)
             self.vortex_install_cloud_arm_auth()
             for script in scripts:
                 self.install_script(script, os.path.basename(script))
