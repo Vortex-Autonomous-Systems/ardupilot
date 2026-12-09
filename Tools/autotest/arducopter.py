@@ -13845,6 +13845,16 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.context_get().installed_scripts.append(os.path.basename(script))
             self.reboot_sitl()
             self.vortex_wait_cloud_arm_auth_loaded()
+            if any(os.path.basename(script) == "batt_soc.lua" for script in scripts):
+                # S-77: batt_soc.lua counts the cells (BSOC_NCELL, default 6);
+                # the 3S SITL model needs the same 12.6/25.2 scale, or 12.6 V
+                # reads as an empty 6S pack. The script makes the parameter
+                # when it loads, so it is set after the reboot
+                ncell = int(float(values.get("BSOC_NCELL", 6)))
+                sitl_ncell = max(1, int(round(ncell * self.VORTEX_SITL_BATT_SCALE)))
+                self.progress("S-77 SITL battery scale %.3f: BSOC_NCELL real %u, SITL %u" %
+                              (self.VORTEX_SITL_BATT_SCALE, ncell, sitl_ncell))
+                self.set_parameter("BSOC_NCELL", sitl_ncell)
 
             # The airframe's mode switch (FLTMODE_CH): the SITL default PWM of
             # that channel can select a slot whose mode needs a mission (Ranger:
