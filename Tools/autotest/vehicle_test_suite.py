@@ -14401,7 +14401,14 @@ switch value'''
         self.customise_SITL_commandline([
             "--serial5=tcp:%u" % port # serial5 spews to localhost port
         ])
-        frsky = FRSkyPassThrough(("127.0.0.1", port))
+        # The re-poll must use sim time, as the read timeouts do. The
+        # passthrough WFQ scheduler gives no answer to a poll when all
+        # ready entries are in their minimum period (25 ms and more), and
+        # the test polls faster than that. With wall time (the default) the
+        # helper polls again only after 5 wall seconds: at about 30x that
+        # is about 150 sim seconds for each such poll.
+        frsky = FRSkyPassThrough(("127.0.0.1", port),
+                                 get_time=self.get_sim_time_cached)
         frsky.connect()
 
         sport_to_mavlite = SPortToMAVlite()
