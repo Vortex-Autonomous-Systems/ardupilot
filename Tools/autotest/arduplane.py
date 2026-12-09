@@ -7624,6 +7624,8 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         aileron_failed_text = "aileron has been failed"
         self.send_statustext(aileron_failed_text)
         self.delay_sim_time(15)
+        failure_end_text = "aileron failure ends"
+        self.send_statustext(failure_end_text)
         self.set_parameter('SIM_VOLZ_FMASK', 0)
 
         log_filepath = self.current_onboard_log_filepath()
@@ -7661,63 +7663,72 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             if m.Message == "SRC=250/250:" + aileron_failed_text:
                 break
 
-        self.progress("Checking servo9 is deflected")
+        # The checks below use the steady flight at the end of the
+        # failure, not the recovery. When FBWA engages, the stuck
+        # aileron has rolled the aircraft in MANUAL for a time that the
+        # MAVLink round trips set (in CI up to 160 degrees of roll), so
+        # the size of the recovery overshoot is not repeatable. In
+        # steady flight the working aileron (chan9) cancels the stuck
+        # one; it does not exceed it (about 17 degrees against 16).
+        self.progress("Collecting the log data of the aileron failure")
+        failed_pos = []      # CSRV Id 0: the failed aileron
+        steady = []          # (TimeUS, message) of ATT, PIDR and CSRV
+        end_us = None
         while True:
-            # m = dfreader.recv_match(type=['CSRV'])
-            m = dfreader.recv_match()
+            m = dfreader.recv_match(type=['MSG', 'ATT', 'PIDR', 'CSRV'])
             if m is None:
-                raise NotAchievedException("Did not see chan9 deflection")
-            if m.get_type() != 'CSRV':
+                raise NotAchievedException("Did not see failure_end_text")
+            mtype = m.get_type()
+            if mtype == 'MSG':
+                if m.Message == "SRC=250/250:" + failure_end_text:
+                    end_us = m.TimeUS
+                    break
                 continue
-            if m.Id != 8:
-                continue
-            if m.Pos < 20:
-                continue
-            self.progress(f"Chan9 is deflected ({m})")
-            break
-
-        self.progress("Ensuring the vehicle stabilised with a single aileron")
-        attitude_good_count = 0
-        while attitude_good_count < 5:
-            m = dfreader.recv_match()
-            if m is None:
-                raise NotAchievedException("Did not see good attitude")
-            if m.get_type() != 'ATT':
-                continue
-            if abs(m.Roll) >= 5:
-                attitude_good_count = 0
-                continue
-            attitude_good_count += 1
-        self.progress(f"Attitude is stabilised ({m})")
-
-        self.progress("Ensure the roll integrator is wound up")
-        while True:
-            m = dfreader.recv_match()
-            if m is None:
-                raise NotAchievedException("Did not see wound-up roll integrator")
-            if m.get_type() != 'PIDR':
-                continue
-            if m.I > 5:
-                self.progress(f"Roll integrator is wound up ({m})")
-                break
+            if mtype == 'CSRV' and m.Id == 0:
+                failed_pos.append(m.Pos)
+            steady.append((m.TimeUS, m))
+        window_us = 5e6
+        steady = [m for (t, m) in steady if t >= end_us - window_us]
 
         self.progress("Checking that aileron is stuck at some deflection")
-        good_count = 0
-        while good_count < 5:
-            m = dfreader.recv_match()
-            if m is None:
-                raise NotAchievedException("Did not see csrv Pos/PosCmd discrepancy")
-            if m.get_type() != 'CSRV':
-                continue
-            if m.Id != 0:
-                continue
+        if len(failed_pos) == 0:
+            raise NotAchievedException("No CSRV for the failed aileron")
+        stuck = failed_pos[0]
+        if max(failed_pos) - min(failed_pos) > 1:
+            raise NotAchievedException("Failed aileron moved (%.2f to %.2f)" % (min(failed_pos), max(failed_pos)))
+        if abs(stuck) < 10:
+            raise NotAchievedException("Failed aileron is stuck at %.2f, want at least 10 degrees" % stuck)
+        self.progress("Failed aileron is stuck at %.2f" % stuck)
+
+        def window(mtype, csrv_id=None):
+            ret = [m for m in steady if m.get_type() == mtype and (csrv_id is None or m.Id == csrv_id)]
+            if len(ret) < 10:
+                raise NotAchievedException("Only %u %s samples in the last %.0f s of the failure" %
+                                           (len(ret), mtype, window_us * 1e-6))
+            return ret
+
+        self.progress("Ensuring the vehicle stabilised with a single aileron")
+        for m in window('ATT'):
+            if abs(m.Roll) >= 5:
+                raise NotAchievedException(f"Attitude not stabilised ({m})")
+
+        self.progress("Checking servo9 is deflected against the failed aileron")
+        # same function (aileron) and direction, so opposite sign cancels
+        want = 0.75 * abs(stuck)
+        for m in window('CSRV', csrv_id=8):
+            if -m.Pos * math.copysign(1, stuck) < want:
+                raise NotAchievedException(f"Chan9 not deflected {want:.1f} against {stuck:.2f} ({m})")
+
+        self.progress("Ensure the roll integrator is wound up")
+        for m in window('PIDR'):
+            if m.I <= 5:
+                raise NotAchievedException(f"Roll integrator not wound up ({m})")
+
+        self.progress("Checking the failed aileron's position against its command")
+        for m in window('CSRV', csrv_id=0):
             delta = abs(m.Pos - m.PosCmd)
             if delta <= 20:
-                self.progress(f"CSRV Pos/PosCmd {delta=:.2f} BAD {m}")
-                good_count = 0
-                continue
-            self.progress(f"CSRV Pos/PosCmd {delta=:.2f} OK {m}")
-            good_count += 1
+                raise NotAchievedException(f"CSRV Pos/PosCmd {delta=:.2f} BAD {m}")
 
     def MAV_CMD_NAV_LOITER_TURNS_zero_turn(self):
         '''Ensure air vehicle achieves loiter target before exiting'''
