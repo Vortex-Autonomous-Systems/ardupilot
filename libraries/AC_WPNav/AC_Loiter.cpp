@@ -160,6 +160,12 @@ void AC_Loiter::soften_for_landing()
     _pos_control.NE_soften_for_landing();
 }
 
+// Vortex: relaxes the horizontal controller on suspected ground contact
+void AC_Loiter::relax_for_ground_contact()
+{
+    _pos_control.NE_relax_for_ground_contact();
+}
+
 // Sets pilot desired acceleration using Euler angles in centidegrees.
 // See set_pilot_desired_acceleration_rad() for full details.
 void AC_Loiter::set_pilot_desired_acceleration_cd(float euler_roll_angle_cd, float euler_pitch_angle_cd)

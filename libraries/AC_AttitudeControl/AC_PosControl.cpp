@@ -538,6 +538,21 @@ void AC_PosControl::NE_soften_for_landing()
     NE_set_externally_limited();
 }
 
+// Vortex: relaxes the NE controller on suspected ground contact. The
+// position error decays as in NE_soften_for_landing(), and the NE velocity
+// I term decays to zero with time constant POSCONTROL_GROUND_CONTACT_I_TC.
+// The I term is limited only by its IMAX (10 m/s/s by default, about 45
+// degrees of lean), so without this decay a wound-up I term holds a lean
+// demand on the ground after the position error is gone.
+void AC_PosControl::NE_relax_for_ground_contact()
+{
+    NE_soften_for_landing();
+    if (is_positive(_dt_s)) {
+        const float i_decay = 1.0f - _dt_s / (_dt_s + POSCONTROL_GROUND_CONTACT_I_TC);
+        _pid_vel_ne_m.set_integrator(_pid_vel_ne_m.get_i() * i_decay);
+    }
+}
+
 // Fully initializes the NE controller with current position, velocity, acceleration, and attitude.
 // Intended for normal startup when the full state is known.
 // Private function shared by other NE initializers.

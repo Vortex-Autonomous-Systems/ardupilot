@@ -1302,6 +1302,13 @@ void PayloadPlace::run()
     const float thrust_level = attitude_control->get_throttle_in();
     const uint32_t now_ms = AP_HAL::millis();
 
+    // Vortex: on the ground the lean demand can wind up and block the land
+    // detector (see Copter::update_land_detector()); the release below
+    // still needs land_complete_maybe
+    if (!copter.ap.land_complete && !copter.ap.land_complete_maybe && copter.ground_contact_maybe) {
+        pos_control->NE_relax_for_ground_contact();
+    }
+
     // relax position target if we might be landed
     // if we discover we've landed then immediately release the load:
     if (copter.ap.land_complete || copter.ap.land_complete_maybe) {
