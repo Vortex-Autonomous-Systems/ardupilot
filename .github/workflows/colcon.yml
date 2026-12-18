@@ -178,6 +178,9 @@ jobs:
           apt update
           rosdep update
           python3 -m pip install flake8
+          # Vortex: a per-test time limit for the DDS tests (2.1.0 supports
+          # the pytest of ROS 2 Humble)
+          python3 -m pip install pytest-timeout==2.1.0
           source /opt/ros/humble/setup.bash
           rosdep install --from-paths src --ignore-src --default-yes --skip-keys microxrcedds_agent
       - name: Install MAVProxy
@@ -204,12 +207,18 @@ jobs:
           colcon build --packages-up-to ardupilot_dds_tests --cmake-args -DBUILD_TESTING=ON
       - name: Test with colcon
         shell: 'bash'
+        # Vortex: the tests take about 3 minutes; a hang fails here, not at
+        # the 60 minute job limit
+        timeout-minutes: 20
         run: |
           # force on debugging so we can see ros2 launch internal errors
           sed -i'' "s|debug: bool = False|debug: bool = True|g" /opt/ros/humble/lib/python3.10/site-packages/launch/launch_service.py
 
           source install/setup.bash
-          colcon test --python-testing "pytest" --pytest-args " --verbose" " --stepwise" --executor sequential --parallel-workers 0 --base-paths src/ardupilot --event-handlers=console_cohesion+
+          # Vortex: each test has 300 s; on a timeout pytest-timeout dumps the
+          # stack of every thread and stops pytest. console_direct+ shows the
+          # output at once, so the log shows the test that did not end
+          colcon test --python-testing "pytest" --pytest-args " --verbose" " --stepwise" " --timeout=300" " --timeout-method=thread" --executor sequential --parallel-workers 0 --base-paths src/ardupilot --event-handlers=console_direct+
       - name: Report colcon test results
         run: |
           colcon test-result --all --verbose

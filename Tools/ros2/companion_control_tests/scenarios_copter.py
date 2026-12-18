@@ -848,7 +848,7 @@ def heartbeat_loss_returns_home(flight):
         or companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_HEARTBEAT_TIMEOUT) >= 0,
         "authority not released for heartbeat loss",
     )
-    check(flight.gcs.saw_text("companion lost, returning", died), "operator was not told the vehicle is returning")
+    flight.gcs.wait_text("companion lost, returning", died, "operator was not told the vehicle is returning")
     return f"returning {took:.2f}s after the companion died (mode {flight.gcs.mode()})"
 
 
@@ -881,7 +881,7 @@ def heartbeat_loss_lands(flight):
     companion.heartbeat_enabled = False
     wait_until(lambda: flight.gcs.mode() == LAND, 4, "land mode")
     took = time.monotonic() - died
-    check(flight.gcs.saw_text("companion lost, landing", died), "operator was not told the vehicle is landing")
+    flight.gcs.wait_text("companion lost, landing", died, "operator was not told the vehicle is landing")
 
     # take it back before it reaches the ground so the flight can continue
     _ensure_control(flight)

@@ -592,6 +592,24 @@ class GroundStation(threading.Thread):
         with self.lock:
             return any(fragment in text for t, text in self.texts if t >= since)
 
+    def wait_text(self, fragment, since, description, timeout=3.0):
+        """Wait for a message to the operator that contains a fragment.
+
+        The autopilot puts a STATUSTEXT in a queue (GCS_SEND_TEXT), and each
+        channel sends it at its next update. A reply (an ACK or a
+        PARAM_VALUE) goes out at once, also on another link. So the text can
+        arrive after the reply, and a single check after the reply is a race.
+        A text that does not come in the time still fails, with the texts
+        seen since the start of the check as evidence."""
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            if self.saw_text(fragment, since):
+                return time.monotonic() - start
+            time.sleep(0.05)
+        with self.lock:
+            seen = [text for t, text in self.texts if t >= since]
+        raise CheckFailed(f"{description}: no text with '{fragment}' in {timeout:.1f}s; texts seen: {seen}")
+
     def count_text(self, fragment, since):
         """How many messages to the operator since a moment contain a fragment."""
         with self.lock:
