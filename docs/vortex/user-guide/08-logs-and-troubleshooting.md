@@ -30,6 +30,10 @@ this build, the log list starts at the oldest log that exists.
 | Message | Contents | More information |
 |---|---|---|
 | `VBLD` | The build identity: dirty flag, hash state, image size, full commit, image SHA-256 | [Chapter 2](02-versions-and-build-identity.md#the-vbld-log-message) |
+| `LDET` | The upstream land detector message. This build adds the flag GROUND_CONTACT_MAYBE, bit 11 (2048) of the field `Flags`. It is set while the autopilot relaxes the horizontal controller after a ground contact | [Chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16) |
+
+In upstream 4.7, bit 8 of `LDET` `Flags` has two uses: a large angle error
+or a large lean demand. This build does not change bit 8.
 
 The MAVLink gripper writes the upstream gripper events (grab and release)
 when it sends a command to the board.
@@ -123,7 +127,7 @@ use Fast DDS. The node must use `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`.
 | `Gripper load releasing` or `Gripper load grabbing` | The command went to the board | Wait for the answer |
 | `Gripper load released` or `Gripper load grabbed` | The board accepted, or the state was already correct | Nothing |
 | `Gripper: payload board refused (<n>)` | The board did not accept | Examine the board. The state is unknown |
-| `Gripper: no answer from payload board <n>` | No answer in 3 seconds | Examine the board and its link. Do not assume a release |
+| `Gripper: no answer from payload board <n>` | No answer to the command in 3 seconds, or an earlier answer was lost. Refer to [chapter 6](06-payload-and-plane-guided.md#how-the-autopilot-pairs-the-answers-f-9b) | Examine the board and its link. Do not assume a release |
 | `Gripper: no link to payload board <n>` | No heartbeat from the board since boot | Examine the wiring, `MAV_PAY_PORTS`, `GRIP_MAV_COMPID` and the board's system ID |
 | `Gripper: payload board <n> link busy` | No space on the link | Send the command again |
 
@@ -136,6 +140,7 @@ Refer to [chapter 6](06-payload-and-plane-guided.md#segment-messages).
 | Message | Cause | Remedy |
 |---|---|---|
 | `VectorNav: invalid position rejected` | A VectorNav external AHRS sent a bad position. The autopilot ignored it. The message comes at most one time in 5 seconds | Examine the VectorNav unit and its wiring |
+| `Aeron: invalid data rejected` | An Aeron external AHRS sent a frame with a correct checksum and a value that is not finite or is out of range. The autopilot dropped the full frame. The message comes at most one time in 5 seconds | Examine the Aeron unit and its wiring |
 | `Min Alt fence enabled (auto enable)` | A fence floor is set. The aircraft climbed above it | Do not descend below the floor by hand. Land with LAND or RTL. Then remove the floor. Refer to [chapter 7](07-safety-and-operating-rules.md#the-fence-floor-rule) |
 
 ## Common problems
@@ -149,7 +154,9 @@ Refer to [chapter 6](06-payload-and-plane-guided.md#segment-messages).
 
 ### The aircraft does not disarm after the landing
 
-Refer to [chapter 7](07-safety-and-operating-rules.md#the-land-detector-problem-f-16).
+Refer to [chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16).
+Give the log to the firmware team. In the `LDET` messages, look at bit 11
+(the ground contact) and at bit 1 (a possible landing).
 
 ### The build identity is not the admitted build
 

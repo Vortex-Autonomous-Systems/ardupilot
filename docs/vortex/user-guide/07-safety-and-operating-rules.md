@@ -75,12 +75,12 @@ Two other disarm methods also need a detected landing:
 - The automatic disarm after `DISARM_DELAY` seconds (default 10) on the
   ground with the throttle low.
 
-## The land detector problem (F-16)
+## The land detector after a fast touchdown (F-16)
 
-This build has a known problem in the upstream land detector. The fix is on
-the branch vortex/land-detector-windup. The fix is not in this build.
+Upstream ArduPilot 4.7.3 has a problem in the land detector. This build has
+the Vortex fix (item F-16).
 
-### What occurs
+### The upstream problem
 
 After a fast descent to a touchdown in LOITER, the aircraft can sit level on
 the ground with a large lean demand. The commit messages give the cause:
@@ -96,14 +96,58 @@ the ground with a large lean demand. The commit messages give the cause:
 - The crash check does not operate, because the real lean of the aircraft
   stays below 15 degrees.
 
-The result: the aircraft stays armed on the ground, and the motors turn.
-The stick disarm, a normal ground station disarm and the automatic disarm
-do not operate. Only a forced disarm stops the motors.
+The result in upstream code: the aircraft stays armed on the ground, and
+the motors turn. Only a forced disarm stops the motors. A simulated run with
+SENTINEL parameters showed this problem. A test on the standard simulator
+model also showed it.
 
-A simulated run with SENTINEL parameters showed this problem. A test on the
-standard simulator model also showed it. The commit messages state that this
-can also occur on a real aircraft, for example in a gust. A lean demand that
-starts in the air can also make a real aircraft tip at touchdown.
+### What this build does
+
+The autopilot also monitors signs of ground contact that do not use the
+lean demand. All these signs must be true for 0.2 seconds:
+
+- The motors are at their lower limit.
+- The acceleration is 1 m/s/s or less.
+- The vertical speed is less than 1 m/s.
+- The rangefinder check and the weight-on-wheels check pass, as for the
+  land detector.
+- The pilot or the mode demands a descent, or the mode lands the aircraft.
+
+Then these modes relax the horizontal controller: LOITER, POSHOLD, BRAKE,
+ZIGZAG, SYSTEMID, LAND, RTL and AUTO (landing and payload place). The
+controller moves its position target to the aircraft, and its lean demand
+decays. Then the normal land detector checks detect the landing.
+
+### What the pilot sees after a fast touchdown
+
+- The autopilot detects the landing. The test code estimates that the relax
+  takes approximately 1.5 seconds, and that the land detector then needs
+  1 second.
+- The automatic disarm operates after `DISARM_DELAY` seconds.
+- The stick disarm operates after the autopilot detects the landing.
+- The disarm comes from the land detector, not from the crash check.
+- The onboard log shows the ground contact in the `LDET` message. Refer to
+  [chapter 8](08-logs-and-troubleshooting.md#vortex-log-messages).
+
+The autotest `VortexLandDetectorGroundWindup` flies this touchdown in LOITER,
+POSHOLD and LAND. The autotest `VortexLandDetectorNoFalseGroundContact`
+flies cases in the air with the motors near their lower limit. In these
+cases, the land detector must not detect a landing.
+
+### Limits that stay
+
+- In flight, the stick disarm does nothing. On SENTINEL and Ranger in
+  flight, only the forced disarm from the signed ground station stops the
+  motors. Refer to
+  [The forced disarm from the ground station](#the-forced-disarm-from-the-ground-station).
+- GUIDED does not relax the horizontal controller. GUIDED sets its position
+  target from the external command in each loop. After a touchdown in
+  GUIDED, the companion or the station must select LAND, or the station must
+  send the forced disarm.
+- A lean demand that starts in the air can make a real aircraft tip at
+  touchdown. The fix does not change this. The simulator cannot show a tip.
+- The simulator results are for a generic quad only (owner decision S-77).
+  The records show that no aircraft flies this build.
 
 ### Interim rule (owner, 2026-12-09)
 
@@ -113,11 +157,12 @@ The owner ordered a lower descent speed until the fix is in a release:
 - SENTINEL has `PILOT_SPD_DN` 1.5 m/s. In profiles.lua, the Sport profile
   descent is 1.5 m/s (it was 2.5 m/s).
 
-Do not change these values without the approval of the owner.
+This build does not change these values. The parameter files set them. Do
+not change these values without the approval of the owner.
 
 ### What the pilot does
 
-To prevent the problem, do these steps:
+For a safe touchdown, do these steps:
 
 1. Descend slowly near the ground.
 2. Stop the horizontal movement before the touchdown.

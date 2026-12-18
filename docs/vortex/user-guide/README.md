@@ -24,17 +24,21 @@ real aircraft without the approval of the owner.
 | [4. Arming](04-arming.md) | Each Vortex pre-arm and arming check, its message and the remedy |
 | [5. Companion computer control](05-companion-control.md) | What the companion can and cannot do, authority, the watchdog, how the pilot gets control again |
 | [6. Payload, gripper and Plane guided segments](06-payload-and-plane-guided.md) | Payload boards, the MAVLink gripper, companion segments in AUTO for Plane and QuadPlane |
-| [7. Safety and operating rules](07-safety-and-operating-rules.md) | Emergency stop, stick disarm, the land detector problem, the fence floor rule, failsafes |
+| [7. Safety and operating rules](07-safety-and-operating-rules.md) | Emergency stop, stick disarm, the land detector after a fast touchdown, the fence floor rule, failsafes |
 | [8. Logs and troubleshooting](08-logs-and-troubleshooting.md) | Where the logs are, Vortex log messages, a table of Vortex messages and remedies |
 | [9. Parameter reference](09-parameter-reference.md) | Each parameter that the Vortex commits add or change |
 | [10. Limits and pending changes](10-limits-and-pending-changes.md) | Known problems, work that is not in this build, the status of the test evidence |
 
 ## Scope of this book
 
-- Firmware: the branch `vortex/fleet-4.7`. This is ArduPilot `Copter-4.7.3`
-  plus approximately 140 Vortex commits. The book describes the fleet tree
-  after the merge of the CI determinism work (item F-14), fleet commit
-  5f161d6fe5 of 2026-12-18.
+- Firmware: the integration head `vortex/fleet-4.7-rc`. This is ArduPilot
+  `Copter-4.7.3` plus approximately 170 Vortex commits. The integration head
+  is fleet commit 34a2c2af50 (items F-8, F-9, F-10, F-12 and F-14) plus
+  more merges. These merges add items F-9b, F-13 and F-16, test fixes and
+  these books.
+- The integration head becomes the branch `vortex/fleet-4.7` when its gate
+  is green. At the date of this book, it is not in `vortex/fleet-4.7`. In
+  this book, "this build" is the integration head.
 - Aircraft: SENTINEL and Ranger. Both have a Cube Orange+ flight controller
   with a microSD card for the logs.
 - Vehicle: Copter. The Plane and QuadPlane parts apply only to a later Plane

@@ -7,19 +7,25 @@ state is from the commit messages and the vortex-sim coordination log, on
 2026-12-18. F-14 and F-12 merged into fleet on 2026-12-18. The fleet head
 is then `34a2c2af50` (F-8, F-9, F-10, F-14 and F-12 merged).
 
-> **CAUTION:** The test names on these branches are not defined in the
-> fleet tree yet. This chapter writes them in plain text, so that the docs
-> check does not read them.
+This book is on the integration head `vortex/fleet-4.7-rc`. Its tree has
+the merges of ci-determinism-2, F-9b, F-13 and F-16. To see them, use
+`git log --first-parent -8`. So the tests of these items are defined in
+this tree, and this chapter writes their names in backticks. The gate
+result on the rc head is not in this tree.
+
+> **CAUTION:** The test names of F-11 are not defined in this tree. This
+> chapter writes them in plain text, so that the docs check does not read
+> them.
 
 ## 8.1 Summary
 
 | Branch | Item | Head | Base | On both remotes | State |
 |---|---|---|---|---|---|
-| `vortex/ci-determinism-2` | CI | `6b0818080d` | `5f161d6fe5` | Yes | Test fixes: ScriptStats and the Plane takeoff altitude bands. In the integration head |
-| `vortex/f9b-gripper-gap-tests` | F-9b | `9b4af2b9a4` | `5f161d6fe5` | Yes | In the integration head |
-| `vortex/f13-companion-events` | F-13 | `2adab9d7c7` | `5f161d6fe5` | Yes | fw-e2e green on this head. In the integration head |
+| `vortex/ci-determinism-2` | CI | `4826bb488b` | `5f161d6fe5` | Yes | Test fixes: ScriptStats, the Plane takeoff altitude bands, MISSION_OPTION_CLEAR_MISSION_AT_BOOT and DynamicNotches. In the integration head |
+| `vortex/f9b-gripper-gap-tests` | F-9b | `9b4af2b9a4` | `5f161d6fe5` | Yes | In the integration head (`aa4715c75e`) |
+| `vortex/f13-companion-events` | F-13 | `2adab9d7c7` | `5f161d6fe5` | Yes | In the integration head (`82ae66adbd`) |
 | `vortex/f11-no-companion-fence` | F-11 | `be9e2a27c5` | `0aea5453ee` | Yes | Proof run green. Merges last, with the companion's change |
-| `vortex/land-detector-windup` | F-16 | `1aa050a69a` | `5f161d6fe5` | Yes | Flight code fix with tests. In the integration head |
+| `vortex/land-detector-windup` | F-16 | `4ae4de9682` | `5f161d6fe5` | Yes | Flight code fix with tests. In the integration head |
 | `vortex/f16-repro` | F-16 | `b616fe8620` | `e6b86ec658` | Yes | Fleet plus the reproduction test only |
 | None | F-15 | | | | Proposed: pin the colcon CI inputs |
 
@@ -29,12 +35,20 @@ F-11 merges last.
 
 The merged fleet tree must equal a tested head. So the other items go into
 one integration head, `vortex/fleet-4.7-rc`, from fleet `34a2c2af50`, with
-one merge commit for each item, in this order: ci-determinism-2, F-9b,
-F-13, F-16 and the docs books. The gate runs one time on the rc head: the
+one merge commit for each item. The order is: ci-determinism-2
+(`e466e3b056`), F-9b (`aa4715c75e`), F-13 (`82ae66adbd`), F-16
+(`a9ed4594a2`) and the docs books (`7bcdec4e49`). The gate runs one time on the rc head: the
 first CI attempt of every workflow, the full fw-e2e, every item test, the
 Ranger airframe job and the docs check. When it is green, fleet
 fast-forwards to the rc head. A failure is fixed at its root cause on its
 item branch, merged into rc again, and the gate starts again.
+
+The first rc head `7bcdec4e49` was not the last. A Copter CI run of F-16
+(50295020385) found three test faults: in the F-16 test
+VortexLandDetectorNoFalseGroundContact, in DynamicNotches and in
+MISSION_OPTION_CLEAR_MISSION_AT_BOOT. None was a flight code fault
+(chapter 7, sections 7.17 to 7.19). The fixes merged into rc again, so
+the gate runs on a later rc head.
 
 ## 8.2 F-14: CI determinism (merged)
 
@@ -81,9 +95,10 @@ logger buffer), `b889f00d6f` (RngfndQuality stale reads, upstream
 ## 8.3 F-9b: gripper answer pairing (`vortex/f9b-gripper-gap-tests`)
 
 **Purpose.** A fault in F-9 that code review found
-([section 3.5](03-5-payload-and-gripper.md)). On fleet, the Cube applies the
-next DO_GRIPPER answer from the board to the command that waits now. A late
-answer to a replaced or timed-out command can give a false "released".
+([section 3.5](03-5-payload-and-gripper.md#answer-pairing-f-9b)). On fleet
+`34a2c2af50`, the Cube applies the next DO_GRIPPER answer from the board to
+the command that waits now. A late answer to a replaced or timed-out command
+can give a false "released".
 
 **Content.**
 
@@ -92,14 +107,18 @@ answer to a replaced or timed-out command can give a false "released".
   oldest. An answer to a replaced or timed-out command changes no state and
   sends no text. An entry older than 5 s is dropped. No wire change.
 - `4f11aaa267`: a rename that fixed a `-Werror=shadow` build failure.
-- Tests: VortexPayloadGripperResults, with the results no_link,
+- Tests: `VortexPayloadGripperResults`, with the results no_link,
   link_busy and replaced, and the answer orders (a)-(e). Case (e): an RC
   grab replaces a release that waits for its answer.
 
-**State.** CI green on the first attempt of `3cbc11f1ca`. The early AWS
-proof is green (item tests, P1-10 capture and extraction, vectors
-unchanged). The merge gate is the full suite on the merge head after F-14.
-F-9b blocks every release of a fleet that contains F-9.
+**State.** In the integration head as `aa4715c75e`. The branch head
+`9b4af2b9a4` merges fleet `5f161d6fe5` into the branch. The coordination
+log recorded CI green on the first attempt of `3cbc11f1ca` and a green early
+AWS proof. CI run 50284304054 on `9b4af2b9a4` failed the Plane test
+ScriptStats; ci-determinism-2 fixes that test (`ebdfa1478a`). The merge
+gate is the gate of the rc head. F-9b blocked every release of a fleet that
+contains F-9. With F-9b in the rc head, that block ends when fleet takes
+the rc head.
 
 ## 8.4 F-12: Aeron EAHRS finite values (merged)
 
@@ -143,11 +162,14 @@ With the crash check off, there is no crash-check event. The text "Crash:
 Disarming" does not change.
 
 **Content.** `0da10bf4e3`, `fcbae0c11c`, `b95be4198e`, `bf0aa7acae`,
-`3b6b2f05a0`. Tests: VortexCompanionFenceMask, VortexCompanionCrashEvent
-and VortexCompanionParachuteEvent.
+`3b6b2f05a0`. Tests: `VortexCompanionFenceMask`, `VortexCompanionCrashEvent`
+and `VortexCompanionParachuteEvent`. The design is in
+[section 3.9](03-9-companion-events.md).
 
-**State.** The gate head is `3b6b2f05a0`. The coordination log says that its
-other CI failures are F-14 causes.
+**State.** In the integration head as `82ae66adbd`. The branch head
+`2adab9d7c7` merges fleet `5f161d6fe5` into the branch. The coordination log
+said that the CI failures of `3b6b2f05a0` other than F-13 are F-14 causes.
+The merge gate is the gate of the rc head.
 
 ## 8.6 F-11: the companion cannot write the fence (`vortex/f11-no-companion-fence`)
 
@@ -188,20 +210,34 @@ stays armed until a forced disarm.
   `AC_PosControl::NE_relax_for_ground_contact()`. LOITER, POSHOLD, BRAKE,
   ZIGZAG, SYSTEMID, AUTO payload place and the landing control call it. GUIDED
   does not. LDET bit 11 records it.
-- Tests: VortexLandDetectorGroundWindup and
-  VortexLandDetectorNoFalseGroundContact.
-- The script Tools/scripts/vortex_land_detector_windup.py, on that branch
-  only: log analysis of the deadlock.
+- Tests: `VortexLandDetectorGroundWindup` and
+  `VortexLandDetectorNoFalseGroundContact`.
+- The script `Tools/scripts/vortex_land_detector_windup.py`: log analysis
+  of the deadlock.
+- `1aa050a69a`: both tests set the EXTENDED_SYS_STATE rate
+  ([chapter 7](07-debug-lessons.md)).
+- `4ae4de9682`: the updraft subtest climbs back before the next subtest
+  ([chapter 7](07-debug-lessons.md)).
+
+The design is in [section 3.10](03-10-land-detector.md).
 - `f1ce89340a`, `d0d56d27ba`: corrections from the log analysis. The
   divergence in the air in that run came mostly from the SITL model fault
   S-77 ([chapter 7](07-debug-lessons.md)). The deadlock is real and
   independent of it.
 
-**State.** The branch is not pushed. The reproduction test alone is on
-`vortex/f16-repro` (`b616fe8620`, fleet plus the test). It fails on the old
-code with "Failed to DISARM within 15.000000s". The owner's interim order
-sets `PILOT_SPD_DN` 1.5 m/s in the airframe files. The Sport profile choice
-goes to the owner with the result.
+**State.** In the integration head as `a9ed4594a2`. The branch head
+`1aa050a69a` follows the merge of fleet `5f161d6fe5` (`4c3d37c1b1`). The
+first CI run of the branch (50284363942 on `4c3d37c1b1`) failed both F-16
+tests because Copter does not stream EXTENDED_SYS_STATE by default.
+`1aa050a69a` fixes the tests. The CI run 50295020385 on `1aa050a69a` then
+found a fault in the updraft subtest, fixed by `4ae4de9682`. The F-16
+relax did not act in that flight. The merge gate is the gate of the rc
+head.
+
+The reproduction test alone is on `vortex/f16-repro` (`b616fe8620`, fleet
+plus the test). It fails on the old code with "Failed to DISARM within
+15.000000s". The owner's interim order sets `PILOT_SPD_DN` 1.5 m/s in the
+airframe files. The Sport profile choice goes to the owner with the result.
 
 ## 8.8 F-15: pin the colcon CI inputs (proposed)
 

@@ -237,6 +237,54 @@ used. Refer to [chapter 7](07-safety-and-operating-rules.md#the-fence-floor-rule
 The branch that removes the D-49 right is not in this build. Refer to
 [chapter 10](10-limits-and-pending-changes.md).
 
+## Companion events (F-13)
+
+The autopilot tells the companion the fence state and each crash event.
+Thus the companion does not have to read the text messages. The autopilot
+sends two NAMED_VALUE_INT messages, with the names VX_FENCE and VX_CRASH.
+
+### Which link gets the events
+
+Only the companion link gets the events. The companion link is one of these:
+
+- the link on the port in `MAV_CC_PORT`;
+- a link with bit 14 of `MAVn_OPTIONS` set.
+
+A payload board's link is never the companion link. The ground station, USB
+and the other links do not get the events. Thus the ground station sees no
+change.
+
+### VX_FENCE
+
+| Item | Description |
+|---|---|
+| Value, bits 0 to 7 | The fences that are enabled |
+| Value, bits 8 to 15 | The fences that are present |
+| Bit values | The `FENCE_TYPE` bits: 1 maximum altitude, 2 circle, 4 polygon, 8 minimum altitude |
+| Value 0 | The aircraft has no fence |
+| Rate | 1 Hz at all times. Also at once when the value changes, but the time between two messages is minimum 100 ms |
+
+For example, the value 0x0707 tells the companion that the maximum altitude,
+circle and polygon fences are present and enabled.
+
+### VX_CRASH
+
+| Item | Description |
+|---|---|
+| Value, bits 24 to 30 | The cause: 1 is a disarm by the crash check, 2 is a parachute release, 3 is reserved (no source sends it) |
+| Value, bits 0 to 23 | The count of crash events since boot. The first event has the count 1 |
+| `time_boot_ms` | The time of the event, not the time of the message |
+| Rate | Three times at 1 Hz. Then the last event again every 10 seconds until the next boot |
+
+- Each message of one event has the same value and the same `time_boot_ms`.
+  Thus the companion can find a repeated event.
+- A newer event replaces the older event.
+- A companion that starts after the event still gets it from the 10-second
+  messages.
+- With `FS_CRASH_CHECK` 0, the crash check does not operate. Thus there is
+  no crash-check event.
+- The text `Crash: Disarming` to the ground station does not change.
+
 ## What the pilot sees
 
 The autopilot sends these messages about the companion:

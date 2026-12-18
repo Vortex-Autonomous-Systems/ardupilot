@@ -23,6 +23,7 @@ protected against force pushes on both hosts.
 | Branch | Contents | How it moves |
 |---|---|---|
 | `vortex/fleet-4.7` | The firmware of every Vortex drone: `Copter-4.7.3` plus the Vortex commits | Merge commit or fast-forward from a topic branch, after the merge gate ([chapter 5](05-change-workflow.md)) |
+| `vortex/fleet-4.7-rc` | The integration head: fleet `34a2c2af50` plus one merge commit for each item that waits for the gate. This book is on it | Takes item merges. Fleet fast-forwards to it when its gate is green ([chapter 8](08-open-work.md)) |
 | `vortex/model/<name>` | A model that needs firmware changes. None exists today | Takes fleet changes by a merge, never by a rebase |
 | `vortex/<topic>` | Work in progress | Merges into fleet, then is deleted |
 | `ArduPilot-4.7` | Unmodified upstream stable 4.7 | Fast-forward from upstream `ArduPilot-4.7` only |
