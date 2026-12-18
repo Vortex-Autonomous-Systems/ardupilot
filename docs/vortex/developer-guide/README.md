@@ -43,8 +43,8 @@ to write a page that passes it.
 
 ## Rules that apply to all chapters
 
-- Do not build or test the firmware on a developer PC. Use GitHub CI or the
-  vortex-sim AWS account.
+- Only GitHub CI and the vortex-sim AWS account give evidence for the merge
+  gate. Do not build or test on the owner's PC (decision M-50).
 - Do not rebase, squash or force-push `vortex/fleet-4.7`.
 - Push each fleet change to GitHub and GitLab together.
 - Write all text (documents, commit messages, comments) in ASD-STE100.

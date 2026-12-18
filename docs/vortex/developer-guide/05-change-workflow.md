@@ -13,9 +13,9 @@ owner's process decisions and the coordination log of vortex-sim.
 - Read the item text and its gate in the coordination log.
 - Find the decisions that the item refers to (D-n, S-n).
 
-> **WARNING:** Do not build the firmware or run a firmware test on a
-> developer PC (decision M-50). Use GitHub CI or the vortex-sim AWS account.
-> A local result is not evidence.
+> **WARNING:** Only GitHub CI and the vortex-sim AWS account give evidence
+> for the merge gate. A local result is not evidence. Do not build or test on
+> the owner's PC (decision M-50).
 
 ## 5.2 Make the branch
 

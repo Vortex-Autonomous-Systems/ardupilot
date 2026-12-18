@@ -181,7 +181,7 @@ tests.
 
 ## 7.9 CI compilers are stricter than you expect
 
-You do not build on your PC, so CI finds compiler errors. Recent cases:
+The CI builds use `-Werror` ("Enabling -Werror : yes" in the configure step), so a warning stops the build. Recent cases:
 
 | Error | Commit |
 |---|---|

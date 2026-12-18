@@ -2,9 +2,10 @@
 
 [Back to the contents](README.md)
 
-> **CAUTION:** Do not build the firmware or run a firmware test on a
-> developer PC. Use GitHub CI or the vortex-sim AWS account. The commands in
-> this chapter show what CI and the AWS job run.
+> **CAUTION:** Only GitHub CI and the vortex-sim AWS account give test
+> evidence for the merge gate. A local result is not evidence. Do not build or
+> test on the owner's PC (decision M-50). The commands in this chapter show
+> what CI and the AWS job run.
 
 ## 4.1 The test layers
 
