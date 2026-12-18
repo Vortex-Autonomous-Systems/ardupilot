@@ -116,20 +116,52 @@ class AutoTestBlimp(TestSuite):
         bl  = self.mav.location()
         tl  = self.offset_location_ne(location=bl, metres_north=2, metres_east=0)
         ttl = self.offset_location_ne(location=bl, metres_north=4, metres_east=0)
-        tr  = self.offset_location_ne(location=bl, metres_north=4, metres_east=2)
-        ttr = self.offset_location_ne(location=bl, metres_north=4, metres_east=4)
 
         if self.mavproxy is not None:
             self.mavproxy.send(f"map icon {bl.lat} {bl.lng} flag\n")
             self.mavproxy.send(f"map icon {tl.lat} {tl.lng} flag\n")
             self.mavproxy.send(f"map icon {ttl.lat} {ttl.lng} flag\n")
-            self.mavproxy.send(f"map icon {tr.lat} {tr.lng} flag\n")
-            self.mavproxy.send(f"map icon {ttr.lat} {ttr.lng} flag\n")
 
         self.set_rc(2, 2000)
         self.wait_distance_to_location(tl, 0, acc, timeout=10)
         self.set_rc(2, 1500)
         self.wait_distance_to_location(ttl, 0, acc, timeout=15)
+
+        # Vortex (F-17): the right leg starts from rest, and its two points
+        # are to the right of the blimp at that moment.
+        #
+        # The only drag in SIM_Blimp.cpp is quadratic (0.05 * speed^2 on a
+        # mass of 0.07 kg), so a coast in MANUAL never ends: from the stick
+        # release of the forward leg (1.8 m, 0.376 m/s) the blimp is still at
+        # 0.11 m/s when the 4 m check passes, and it moves about 1 m more in
+        # the next 20 s. The right leg came directly after that check, and
+        # its 2D checks against fixed points (4 m north) then included this
+        # coast: the north error at the last point was 0.43 m in a run that
+        # passed and 0.64 m in a run that failed, against the 0.5 m limit
+        # (CI run 50326409268, positions from the logs). The yaw of the
+        # blimp in the coast is different in each run, so the result was
+        # not repeatable.
+        #
+        # So the blimp first goes back to the start point in RTL, and waits
+        # there for a ground speed of 0.03 m/s or less for 2 s (the RTL
+        # position controller of the 5 s hold alone leaves about 0.05 m/s).
+        # The stick acts in the body frame, so the 2 m and 4 m points of the
+        # right leg come from the position and the heading at its start.
+        # The cross error is then at most the residual speed (0.03 m/s for
+        # the 2 s before the drag of the push acts, then a decay at
+        # 0.714 * speed per second: about 0.2 m) plus the heading change in
+        # the push (2 degrees at 4.4 m: 0.15 m). The limit stays 0.5 m.
+        self.change_mode('RTL')
+        self.wait_distance_to_location(bl, 0, 0.5, timeout=30, minimum_duration=5)
+        self.wait_groundspeed(0, 0.03, timeout=60, minimum_duration=2)
+        self.change_mode('MANUAL')
+        start = self.mav.location()
+        heading = self.get_heading()
+        bearing_right = (heading + 90) % 360
+        self.progress("Right leg: start heading %u deg" % heading)
+        tr = self.offset_location_heading_distance(start, bearing_right, 2)
+        ttr = self.offset_location_heading_distance(start, bearing_right, 4)
+
         self.set_rc(1, 2000)
         self.wait_distance_to_location(tr, 0, acc, timeout=10)
         self.set_rc(1, 1500)
