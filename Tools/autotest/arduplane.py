@@ -6910,6 +6910,14 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         self.set_parameters({
             'SCR_ENABLE': 1,
             'SCR_DEBUG_OPTS': 8,  # runtime memory usage and time
+            # SCR is a streaming message, and the logger limits a streaming
+            # message type, not each script: with the autotest default
+            # LOG_DARM_RATEMAX 5 only one SCR row passes in 200 ms while
+            # disarmed.  simple_loop.lua and strings.lua both run every
+            # 1000 ms, a few ms apart, so only the script that runs first
+            # (by load order) got its rows.  Log every run:
+            'LOG_DARM_RATEMAX': 0,
+            'LOG_FILE_RATEMAX': 0,
         })
         self.install_test_scripts_context([
             "math.lua",
