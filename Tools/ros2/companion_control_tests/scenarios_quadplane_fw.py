@@ -82,7 +82,7 @@ def lost_companion_leaves_the_aircraft_hovering(flight):
     died = time.monotonic()
     companion.heartbeat_enabled = False
     companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 4, ControlStatus.REASON_HEARTBEAT_TIMEOUT)
-    check(flight.gcs.saw_text("companion lost, holding", died), "operator was not told the companion was lost")
+    flight.gcs.wait_text("companion lost, holding", died, "operator was not told the companion was lost")
     stays_true(lambda: _hovering(flight), 12, "aircraft keeps hovering after the companion died", period=0.2)
     local = flight.gcs.local()
     drift = math.hypot(local.x - start.x, local.y - start.y)

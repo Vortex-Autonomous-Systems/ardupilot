@@ -265,7 +265,11 @@ SITL::SerialDevice *SITL_State_Common::create_serial_sim(const char *name, const
         if (vectornav != nullptr) {
             AP_HAL::panic("Only one VectorNav at a time");
         }
-        vectornav = NEW_NOTHROW SITL::VectorNav(SITL::VectorNav::VNModel::VN300);
+        const bool bad_data = (arg != nullptr) && streq(arg, "baddata");
+        if ((arg != nullptr) && !bad_data) {
+            AP_HAL::panic("VectorNav: unknown option %s", arg);
+        }
+        vectornav = NEW_NOTHROW SITL::VectorNav(SITL::VectorNav::VNModel::VN300, bad_data);
         return vectornav;
     } else if (streq(name, "VectorNav_VN100")) {
         if (vectornav != nullptr) {
