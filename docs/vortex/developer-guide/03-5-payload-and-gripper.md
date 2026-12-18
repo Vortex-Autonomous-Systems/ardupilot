@@ -98,7 +98,7 @@ with `GRIP_ENABLE` 1 if:
 
 ## Known fault (F-9b)
 
-The fleet head `e6b86ec658` has a fault that was found by code review.
+The fleet (`5f161d6fe5` on 2026-12-18) has a fault that was found by code review.
 `AP_Gripper_MAVLink::handle_command_ack()` takes the next DO_GRIPPER ACK
 from the board as the answer to the command that waits now. A late ACK of a
 replaced or timed-out command can thus give a false "released". No fielded

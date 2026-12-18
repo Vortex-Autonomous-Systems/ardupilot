@@ -4,7 +4,8 @@
 
 This chapter lists the work that is not merged into `vortex/fleet-4.7`. The
 state is from the commit messages and the vortex-sim coordination log, on
-2026-12-18. The fleet head was then `e6b86ec658` (F-8, F-9 and F-10 merged).
+2026-12-18. F-14 merged into fleet on 2026-12-18. The fleet head is then
+`5f161d6fe5` (F-8, F-9, F-10 and F-14 merged).
 
 > **CAUTION:** The test names on these branches are not defined in the
 > fleet tree yet. This chapter writes them in plain text, so that the docs
@@ -14,19 +15,18 @@ state is from the commit messages and the vortex-sim coordination log, on
 
 | Branch | Item | Head | Base | On both remotes | State |
 |---|---|---|---|---|---|
-| `vortex/ci-determinism` | F-14 | `c281920d78` | `e6b86ec658` | Yes | Merges first. Gate in progress |
-| `vortex/f9b-gripper-gap-tests` | F-9b | `3cbc11f1ca` | `e6b86ec658` | Yes | CI green on the first attempt. AWS proof green. Merge gate after F-14 |
-| `vortex/f12-aeron-finite` | F-12 | `d5925194e1` | `e6b86ec658` | Yes | Own tests pass in CI. Two other jobs failed with F-14 causes |
-| `vortex/f13-companion-events` | F-13 | `3b6b2f05a0` | `e6b86ec658` | Yes | Gate head. Other failures are F-14 causes |
+| `vortex/f9b-gripper-gap-tests` | F-9b | `9b4af2b9a4` | `5f161d6fe5` | Yes | Fleet with F-14 merged in. Its gate runs on this head |
+| `vortex/f12-aeron-finite` | F-12 | `79461f0f2f` | `5f161d6fe5` | Yes | Fleet with F-14 merged in. Its gate runs on this head |
+| `vortex/f13-companion-events` | F-13 | `2adab9d7c7` | `5f161d6fe5` | Yes | Fleet with F-14 merged in. Its gate runs on this head |
 | `vortex/f11-no-companion-fence` | F-11 | `be9e2a27c5` | `0aea5453ee` | Yes | Proof run green. Merges last, with the companion's change |
-| `vortex/land-detector-windup` | F-16 | `d0d56d27ba` | `e6b86ec658` | No (local only) | Flight code fix with tests. Not pushed |
+| `vortex/land-detector-windup` | F-16 | `4c3d37c1b1` | `5f161d6fe5` | Yes | Flight code fix with tests. Fleet with F-14 merged in. Its gate runs on this head |
 | `vortex/f16-repro` | F-16 | `b616fe8620` | `e6b86ec658` | Yes | Fleet plus the reproduction test only |
 | None | F-15 | | | | Proposed: pin the colcon CI inputs |
 
 The order from the coordination log: F-14 merges into fleet before the item
-branches. F-11 merges last.
+branches (done, `5f161d6fe5`). F-11 merges last.
 
-## 8.2 F-14: CI determinism (`vortex/ci-determinism`)
+## 8.2 F-14: CI determinism (merged)
 
 **Purpose.** The owner ordered a root-cause fix for each CI failure that
 occurs again and again. The list: Plane autotune, TestLogDownload,
@@ -42,18 +42,31 @@ changes are named for the gate record ([section 3.7](03-7-other-changes.md)):
 - (C) AP_Baro late calibration, only while disarmed, with the owner's two
   conditions;
 - (D) the VectorNav position check;
-- `c281920d78`, the block logger buffer size (upstream a602d9a75c).
+- (E) `c281920d78`, the block logger buffer size (upstream a602d9a75c).
+
+These letters are the letters of the coordination log. The fleet merge
+commit `5f161d6fe5` uses other letters for three items: its (B) is AP_Baro,
+its (C) is VectorNav and its (D) is `AP_Logger_File`. Each item in that
+message also gives its commit, so use the commit to identify an item.
 
 The rest are test, SITL and CI fixes ([chapter 7](07-debug-lessons.md)).
 
-**State.** The coordination session accepted a first-attempt gate across
-two heads for `13262a2d2f` (2026-12-09). The head then moved to
-`c281920d78`. The coordination log records no CI or fw-e2e result for
-`c281920d78`. The merge needs a green first attempt on all jobs, the full
-fw-e2e on the merge head, the F-14 flight code tests and the Ranger airframe
-job.
+**State.** Merged into fleet on 2026-12-18 as `5f161d6fe5`, a merge commit
+of fleet `e6b86ec658` and the F-14 head `85b91d15ab`, on both remotes. The
+evidence in the merge message:
 
-The branch of this book starts from this head.
+- GitHub CI, first attempt on `85b91d15ab`: 20 workflows, 19 green and
+  QURT skipped. The test scripting workflow did not start on that head
+  (path filter); its first attempt on `ff2cdd268f` is green.
+- vortex-sim fw-e2e on `85b91d15ab`: the Ranger airframe job passed, and
+  the item job passed with the suite at 224 of 224 and each F-14 test at
+  exit 0.
+
+The last four heads fixed the failures of the earlier first attempts at the
+root cause ([chapter 7](07-debug-lessons.md)): `c281920d78` (the block
+logger buffer), `b889f00d6f` (RngfndQuality stale reads, upstream
+5810830961), `ff2cdd268f` (FenceMargin geometry, upstream 01c7a42ae7) and
+`85b91d15ab` (the companion suite waits for the operator's text).
 
 ## 8.3 F-9b: gripper answer pairing (`vortex/f9b-gripper-gap-tests`)
 

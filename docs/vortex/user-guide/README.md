@@ -32,9 +32,9 @@ real aircraft without the approval of the owner.
 ## Scope of this book
 
 - Firmware: the branch `vortex/fleet-4.7`. This is ArduPilot `Copter-4.7.3`
-  plus approximately 140 Vortex commits. The book describes the tree after
-  the merge of the CI determinism work (branch vortex/ci-determinism, item
-  F-14).
+  plus approximately 140 Vortex commits. The book describes the fleet tree
+  after the merge of the CI determinism work (item F-14), fleet commit
+  5f161d6fe5 of 2026-12-18.
 - Aircraft: SENTINEL and Ranger. Both have a Cube Orange+ flight controller
   with a microSD card for the logs.
 - Vehicle: Copter. The Plane and QuadPlane parts apply only to a later Plane

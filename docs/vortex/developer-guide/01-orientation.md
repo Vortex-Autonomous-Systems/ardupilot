@@ -50,8 +50,9 @@ On the branch of this book, `git diff --dirstat Copter-4.7.3 HEAD` gives:
 
 The diff has 181 files, about 18200 added lines and 625 removed lines. The
 branch has 139 commits that are not merges and 16 merge commits after
-`Copter-4.7.3`. The fleet head `e6b86ec658` has 102 commits that are not
-merges; the other commits are F-14 (chapter 8) and the docs check.
+`Copter-4.7.3`. Before F-14, the fleet head `e6b86ec658` had 102 commits
+that are not merges; F-14 (merged as `5f161d6fe5`, chapter 8) and the docs
+books add the others.
 
 More than half of the added lines are tests: autotests, unit tests and the
 companion control flights. The flight code changes are smaller.

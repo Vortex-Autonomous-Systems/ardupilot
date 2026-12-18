@@ -13,8 +13,9 @@ is for pilots, operators and the staff who prepare and admit an aircraft.
 
 The book describes the tree of the branch that it is on. It was written on
 2026-12-18 on a branch that starts from `vortex/ci-determinism` (request
-F-14). F-14 is not merged into `vortex/fleet-4.7` yet: at that date the
-fleet head was `e6b86ec658`. Chapter 8 lists the work that is not merged.
+F-14). F-14 merged into `vortex/fleet-4.7` on 2026-12-18 (`5f161d6fe5`),
+and the book branch then took that fleet. Chapter 8 lists the work that is
+not merged.
 
 The book is in ASD-STE100 Simplified Technical English. The `vortex docs
 check` CI workflow compares each page with the code. Chapter 6 tells you how
