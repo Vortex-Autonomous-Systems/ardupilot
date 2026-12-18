@@ -14297,6 +14297,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 "DISARM_DELAY": 2,
                 "RNGFND1_TYPE": 0,      # no rangefinder, as on the companion's run
             })
+            # Copter has EXTENDED_SYS_STATE in no default stream, so set
+            # its rate (on the ground, before the flight); the reboot at
+            # the end puts the default back
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
             for final_mode in ("LOITER", "POSHOLD", "LAND"):
                 self.start_subtest("fast touchdown while moving, then %s" % final_mode)
                 touchdown_s = self.vortex_fast_touchdown_while_moving(final_mode)
@@ -14389,6 +14393,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 "RNGFND1_TYPE": 0,
                 "SIM_WIND_T": 1,        # the same wind at every altitude
             })
+            # Copter has EXTENDED_SYS_STATE in no default stream, so set
+            # its rate (on the ground, before the flight); the reboot at
+            # the end puts the default back
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
             self.takeoff(40, mode="LOITER")
 
             self.start_subtest("strong updraft while holding (no descent demanded): no relax")
