@@ -16569,8 +16569,15 @@ RTL_ALT_M 111
         })
         self.reboot_sitl()
 
-        if len(self.download_using_mission_protocol(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)) != 0:
-            raise NotAchievedException("Mission did not clear after reboot with option set")
+        # The option clears the mission at boot (MIS_TOTAL 0).  When the EKF
+        # then sets home, AP_AHRS::set_home() calls
+        # AP_Mission::write_home_to_storage(), which writes the home item 0
+        # (MIS_TOTAL 1).  The download comes before or after the home set,
+        # depending on the host speed, so a cleared mission has 0 items or
+        # the home item only.  The mission above has 4 items.
+        items = self.download_using_mission_protocol(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+        if len(items) > 1:
+            raise NotAchievedException("Mission did not clear after reboot with option set (%u items)" % len(items))
 
     def IgnorePilotYaw(self):
         '''test RTL_OPTIONS bit 2, "IgnorePilotYaw"'''
