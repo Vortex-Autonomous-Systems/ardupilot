@@ -8,7 +8,8 @@ from here onto a drone.
 
 | Branch | What it is | How it moves |
 |---|---|---|
-| `vortex/fleet-4.7` (default) | The firmware for every Vortex drone (SENTINEL, Ranger and later models): ArduPilot `Copter-4.7.3` plus the Vortex commits | Topic branches merge into it after CI passes, by fast-forward or merge commit. It is never rebased, squashed or force-pushed |
+| `vortex/fleet-4.7` (default) | The firmware for every Vortex drone (SENTINEL, Ranger and later models): ArduPilot `Copter-4.7.3` plus the Vortex commits | It takes a candidate head by fast-forward, only after the gate of that head is green and the owner approves. It is never rebased, squashed or force-pushed |
+| `vortex/fleet-4.7-rc` | The integration branch: fleet plus one merge commit for each item of a step. Do not fly it | Topic branches merge into it with a merge commit. Its head is a candidate for fleet |
 | `vortex/model/<name>` | Only for a specialised model that needs firmware changes (features added or removed). Branched from fleet | Takes fleet's changes by merging, never by rebasing |
 | `vortex/<topic>` | Work in progress | Merged into fleet, then deleted. An `archive/<topic>` tag keeps any history that matters |
 | `ArduPilot-4.7` | Unmodified upstream ArduPilot stable 4.7, kept for comparison and fallback | Fast-forwarded from upstream `ArduPilot-4.7` only |
@@ -26,6 +27,28 @@ Fleet is what flies, so it changes only like this:
   tests) also needs a passing end-to-end run on the vortex-sim AWS account
   (`Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh`: companion, PPP
   and arming-lock phases) before it merges.
+- Since 2026-12-18 the changes go into fleet in gated steps (owner ruling
+  S-87). The items of one step merge into one candidate head. The gate runs
+  on that head. Then fleet takes that head with a fast-forward, so the
+  fleet tree is the tree that the gate tested.
+- The gate rule since 2026-12-18:
+  - Every GitHub Actions run on the candidate commit counts, on all
+    branches and for all events.
+  - Only attempt 1 of each run counts. One red or cancelled attempt 1
+    blocks the commit for ever. A rerun does not repair it.
+  - Each expected workflow must have a run on the candidate commit itself.
+    A person starts a workflow that did not start, with workflow_dispatch.
+  - The runs that the push to fleet starts on the same commit are a part
+    of the gate. The gate record of a head is final only when these runs
+    have ended. Until then the gate is pending. A red result after the
+    move opens an item and blocks the next gate.
+- A tool makes the gate record of a commit:
+  `Tools/scripts/vortex_fleet_gate.py` (item F-23). The workflow "vortex
+  fleet gate" runs it, posts the commit status `vortex fleet gate` and
+  keeps the record as `<sha>.json` on the branch `gate-records`. The
+  developer guide gives the procedure
+  ([chapter 5](docs/vortex/developer-guide/05-change-workflow.md)).
+- A green gate is not a release (owner ruling S-78). See [Tags](#tags).
 - Merges fast-forward fleet or add a merge commit. Fleet is never rebased,
   squashed or force-pushed, and it is protected against force pushes.
 - Fleet is pushed to GitHub and GitLab together, so both always show the
@@ -46,12 +69,26 @@ switches, scripts) is applied to the drone, not compiled into the firmware.
 - `archive/<topic>`: the head of a branch that has been deleted because its
   work was superseded or merged.
 
+A merge into fleet is not a release, and a green gate is not a release. The
+owner rulings S-74 and S-27a set the release rules. The autopilot firmware
+is released only as a part of a system version, when every gate of that
+system version is green and the system version is signed. Aircraft fly
+only a signed system version. At this time no release tag exists, no
+release signature exists, and the HIL, bench and flight gates do not exist
+yet. The developer guide gives the full text
+([section 2.8](docs/vortex/developer-guide/02-branches-and-releases.md#a-merge-is-not-a-release)).
+
 ## From build to drone
 
 The firmware does not decide whether it is trusted; Vortex staff do, in the
 Vortex staff console:
 
 1. Build the firmware for the drone model (fleet, or the model's branch).
+   The Cube Orange+ image for an aircraft comes from the CI workflow
+   "vortex release image" (owner ruling S-83, item F-23). It builds the
+   image two times in a pinned container and compares the two builds. Do
+   not take an image from the `cube` job of the `test dds` workflow: that
+   build has placeholder values for the git version.
 2. Set the drone up: parameters, behaviours, RC switches and scripts.
 3. Record what the cloud needs to recognise the build: the build identity
    (`@SYS/build.json`, see `libraries/AP_BuildIdentity/README.md`), script
@@ -127,8 +164,9 @@ Release signing is deferred and will be added to this process later.
   `AP_MAVLINK_FAILURE_CREATION_ENABLED` is 0 on ChibiOS boards, so no ground
   station can lock up, panic or wipe the parameters of a flown autopilot
   through the reboot command's magic sequences. SITL keeps them for fault
-  tests. The `test dds` CI `cube` build checks the image carries none of
-  their code.
+  tests. The `test dds` CI `cube` build and the "vortex release image"
+  workflow check the image carries none of their code
+  (`Tools/scripts/vortex_check_cube_image.sh`).
 - DDS IMU, time and clock topics at 10 Hz, not upstream's 200/100/100 Hz
   (owner decision D-50). This deliberately departs from upstream and applies
   to every airframe and to SITL. At upstream's rates DDS alone used 59 of the
@@ -136,8 +174,10 @@ Release signing is deferred and will be added to this process later.
   21 %. `DDS_IMU_MS`, `DDS_TIME_MS` and `DDS_CLK_MS` change the periods per
   airframe without a separate build, never faster than upstream, and the
   companion cannot change them. The other topics keep upstream's rates.
-  The Cube Orange+ Copter build with DDS, as flown, is built by the `test
-  dds` CI workflow (`cube`), which keeps the images and their SHA-256.
+  The Cube Orange+ Copter image with DDS, as flown, is built by the CI
+  workflow "vortex release image", which keeps the images and their
+  SHA-256 for 90 days. The `cube` job of the `test dds` workflow proves
+  only that the image builds. It keeps no image.
 - Companion segments in AUTO for Plane and QuadPlane (Vortex F-10, owner
   decision D-114): `MAV_CMD_NAV_GUIDED_ENABLE` and `MAV_CMD_DO_GUIDED_LIMITS`
   with the Copter meanings of the limits. A segment keeps the flight type of
@@ -151,5 +191,10 @@ Release signing is deferred and will be added to this process later.
 - End-to-end companion flight tests
   (`Tools/ros2/companion_control_tests/README.md`), plus the SITL autotests
   named `Vortex*`.
+- Gate tools (item F-23, owner rulings S-78, S-83 and S-87): the gate
+  record tool `Tools/scripts/vortex_fleet_gate.py`, the workflows "vortex
+  fleet gate" and "vortex release image", and the verdict of the fw-e2e
+  job (`Tools/ros2/companion_control_tests/aws/fw_e2e_verdict.py`). They
+  change no flight code.
 
 For the full list, run `git log Copter-4.7.3..vortex/fleet-4.7`.
