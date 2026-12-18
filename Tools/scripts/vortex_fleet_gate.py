@@ -29,7 +29,9 @@ The GitHub rules (coordination rule of 2026-12-18)
     the "not_expected" list. If one is in neither list, the tool stops with
     exit status 4. Thus a new workflow cannot be forgotten.
  f. The runs of the workflow that runs this tool do not count
-    ("runs_count": false in the "not_expected" list).
+    ("runs_count": false in the "not_expected" list), if their event is
+    workflow_dispatch. A run of that workflow file with a different event
+    counts as each other run.
 
 The AWS record (--aws-record)
 
@@ -444,7 +446,7 @@ def evaluate_github(sha, lists, files, runs, api):
     for run in sorted(runs, key=lambda item: (item.get("created_at") or "", item.get("id") or 0)):
         entry = run_entry(run, api)
         path = entry["path"]
-        if path in ignored:
+        if path in ignored and entry["event"] == "workflow_dispatch":
             # the runs of the gate tool itself: recorded, not counted
             gate_tool_runs.append(entry)
             continue
