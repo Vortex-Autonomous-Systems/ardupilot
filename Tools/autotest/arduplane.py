@@ -3240,6 +3240,102 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         '''Test VectorNav EAHRS support'''
         self.fly_external_AHRS("VectorNav", 1)
 
+    def VortexBaroLateCalibration(self):
+        '''a baro that gives no data during the boot calibration is calibrated when its data starts, only while
+        disarmed (the cause of the VectorNavEAHRS "PreArm: Baro: not healthy" failure); a baro that is never
+        healthy still blocks arming'''
+        # An external AHRS baro (VectorNav) can start after the boot baro
+        # calibration. Before the fix the sensor stayed uncalibrated, and
+        # arming was refused until a reboot. SIM_BAR2_DISABLE gives the
+        # same condition every run: baro 2 is registered but has no data
+        # during the boot calibration
+        LATE = "Baro2: late calibration"
+
+        def late_count():
+            return len([m for m in self.context_collection('STATUSTEXT') if m.text == LATE])
+
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        try:
+            self.set_parameter("SIM_BAR2_DISABLE", 1)
+            self.reboot_sitl()
+            self.delay_sim_time(5)
+            self.progress("baro 2 had no data during the boot calibration: not healthy")
+            self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
+
+            self.progress("a baro that is never healthy: no late calibration, and arming stays blocked")
+            self.context_clear_collection('STATUSTEXT')
+            self.delay_sim_time(10)  # ten times the 1 s of good data that a late calibration needs
+            if late_count() != 0:
+                raise NotAchievedException("a baro with no data was calibrated")
+            self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
+
+            self.progress("armed: the data starts, but no late calibration and no text")
+            self.arm_vehicle(force=True)
+            self.context_clear_collection('STATUSTEXT')
+            self.set_parameter("SIM_BAR2_DISABLE", 0)
+            self.delay_sim_time(3)
+            if late_count() != 0:
+                raise NotAchievedException("baro 2 was calibrated while armed")
+
+            self.progress("disarmed: baro 2 is calibrated after 1 s of good data, the text comes once, and the "
+                          "vehicle can arm")
+            self.disarm_vehicle(force=True)
+            self.wait_statustext(LATE, check_context=True, timeout=10)
+            self.delay_sim_time(5)
+            if late_count() != 1:
+                raise NotAchievedException("want the late calibration text exactly once, got %u" % late_count())
+            self.wait_ready_to_arm()
+        finally:
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VectorNavEAHRSInvalidData(self):
+        '''VectorNav: CRC-valid INS and GNSS packets with an invalid position are rejected'''
+        # The "baddata" option makes the simulator send one more packet
+        # every 200 ms. Each packet has a valid CRC-16 and one bad position
+        # value (NaN, infinity or out of range), in a fixed order of 6
+        # faults. Without the driver position check, the int32_t
+        # conversion of such a value stops SITL with a floating point
+        # exception, as in the Aeron PLX3 driver (F-12)
+        REJECTED = "VectorNav: invalid position rejected"
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.customise_SITL_commandline(["--serial4=sim:VectorNav:baddata"])
+        self.set_parameters({
+            "EAHRS_TYPE": 1,
+            "SERIAL4_PROTOCOL": 36,
+            "SERIAL4_BAUD": 230400,
+            "GPS1_TYPE": 21,
+            "AHRS_EKF_TYPE": 11,
+            "INS_GYR_CAL": 1,
+        })
+        self.reboot_sitl()
+        self.delay_sim_time(5)
+        self.progress("Running accelcal")
+        self.run_cmd(
+            mavutil.mavlink.MAV_CMD_PREFLIGHT_CALIBRATION,
+            p5=4,
+            timeout=5,
+        )
+        self.wait_ready_to_arm()
+        self.wait_statustext(REJECTED, check_context=True)
+
+        # A bad value must never reach the published position. The
+        # external AHRS position follows the simulator state closely.
+        self.install_message_hook_context(
+            vehicle_test_suite.TestSuite.ValidateGlobalPositionIntAgainstSimState(self, max_allowed_divergence=50)
+        )
+        self.arm_vehicle()
+        self.fly_generic_mission("externalahrs.txt")
+
+        # The bad packets continued for all of the flight (5 s throttle).
+        self.context_clear_collection('STATUSTEXT')
+        self.wait_statustext(REJECTED, check_context=True, timeout=10)
+        self.context_pop()
+
     def MicroStrainEAHRS5(self):
         '''Test MicroStrain EAHRS series 5 support'''
         self.fly_external_AHRS("MicroStrain5", 2)
@@ -4607,6 +4703,13 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
                 p6=new_home.longitude,
                 p7=new_home.altitude/1000.0, # mm => m
             )
+            # SITL saves the watchdog persistent data (with home) every
+            # 100 ms of sim time: HAL_SITL::run() in HAL_SITL_Class.cpp,
+            # "if (now - last_watchdog_save >= 100 && using_watchdog)",
+            # with now = AP_HAL::millis() (sim time).  Let five saves
+            # pass, so that the reset restores the new home, not the
+            # home before DO_SET_HOME
+            self.delay_sim_time(0.5)
             old_bootcount = self.get_parameter('STAT_BOOTCNT')
             self.progress("Forcing watchdog reset")
             os.kill(self.sitl.pid, signal.SIGALRM)
@@ -4625,7 +4728,18 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.print_exception_caught(e)
             ex = e
 
-        self.reboot_sitl()
+        # The SIGALRM above makes SITL putenv("SITL_WATCHDOG_RESET=1")
+        # and exec itself, and reboot_sitl() execs too, so that variable
+        # - and the internal error every boot then raises because of it -
+        # follows this process for as long as it lives.  Whatever runs
+        # next on this SITL cannot become armable:
+        #     PreArm: Internal errors 0x800 l:243 watchdog_rst
+        # Rebooting does not shake it off; only a new process does.
+        # customise_SITL_commandline() starts one, and tells the
+        # framework it did, so the tidy-up afterwards knows the SITL has
+        # been replaced - doing the stop/start by hand here left the
+        # next test with no vehicle at all.
+        self.customise_SITL_commandline([])
 
         if ex is not None:
             raise ex
@@ -4756,6 +4870,20 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         self.set_rc(2, 1500)
 
         self.change_mode('FBWA')
+
+        # AUTOTUNE leaves the plane at a height that depends on the run
+        # (seen 535 m to 615 m above home in CI). The landing mission then
+        # has about 3 km to lose it, and a run that ends high arrives at the
+        # land point too high: it flares 110 m up and does not disarm in
+        # time (CI run 47974061912, "Landing approach start at 165.0m").
+        # Descend to a fixed height first, so that the landing does not
+        # depend on the result of the tune
+        if self.get_altitude(relative=True) > 120:
+            self.set_rc(2, 2000)  # nose down in FBWA
+            self.wait_altitude(80, 120, relative=True, timeout=300)
+            self.set_rc(2, 1500)
+            self.wait_level_flight()
+
         self.fly_home_land_and_disarm(timeout=tdelta+240)
 
     def AutotuneFiltering(self):
@@ -7538,6 +7666,8 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         aileron_failed_text = "aileron has been failed"
         self.send_statustext(aileron_failed_text)
         self.delay_sim_time(15)
+        failure_end_text = "aileron failure ends"
+        self.send_statustext(failure_end_text)
         self.set_parameter('SIM_VOLZ_FMASK', 0)
 
         log_filepath = self.current_onboard_log_filepath()
@@ -7575,63 +7705,79 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             if m.Message == "SRC=250/250:" + aileron_failed_text:
                 break
 
-        self.progress("Checking servo9 is deflected")
-        while True:
-            # m = dfreader.recv_match(type=['CSRV'])
-            m = dfreader.recv_match()
-            if m is None:
-                raise NotAchievedException("Did not see chan9 deflection")
-            if m.get_type() != 'CSRV':
-                continue
-            if m.Id != 8:
-                continue
-            if m.Pos < 20:
-                continue
-            self.progress(f"Chan9 is deflected ({m})")
-            break
-
-        self.progress("Ensuring the vehicle stabilised with a single aileron")
-        attitude_good_count = 0
-        while attitude_good_count < 5:
-            m = dfreader.recv_match()
-            if m is None:
-                raise NotAchievedException("Did not see good attitude")
-            if m.get_type() != 'ATT':
-                continue
-            if abs(m.Roll) >= 5:
-                attitude_good_count = 0
-                continue
-            attitude_good_count += 1
-        self.progress(f"Attitude is stabilised ({m})")
-
-        self.progress("Ensure the roll integrator is wound up")
+        # The checks below use the steady flight at the end of the
+        # failure, not the recovery. When FBWA engages, the stuck
+        # aileron has rolled the aircraft in MANUAL for a time that the
+        # MAVLink round trips set (in CI up to 160 degrees of roll), so
+        # the size of the recovery overshoot is not repeatable. In
+        # steady flight the working aileron (chan9) cancels the stuck
+        # one; it does not exceed it (about 17 degrees against 16).
+        self.progress("Collecting the log data of the aileron failure")
+        failed_pos = []      # CSRV Id 0: the failed aileron
+        steady = []          # (TimeUS, message) of ATT, PIDR and CSRV
+        end_us = None
+        # Read without a type filter: DFReader_binary.skip_to_type() keeps
+        # the type set of the FIRST filtered recv_match() (type_nums) until
+        # a rewind, and that was ['MSG'] above. A filter here is ignored,
+        # and the reader skips every ATT, PIDR and CSRV message
+        wanted_types = frozenset(['MSG', 'ATT', 'PIDR', 'CSRV'])
         while True:
             m = dfreader.recv_match()
             if m is None:
-                raise NotAchievedException("Did not see wound-up roll integrator")
-            if m.get_type() != 'PIDR':
+                raise NotAchievedException("Did not see failure_end_text")
+            mtype = m.get_type()
+            if mtype not in wanted_types:
                 continue
-            if m.I > 5:
-                self.progress(f"Roll integrator is wound up ({m})")
-                break
+            if mtype == 'MSG':
+                if m.Message == "SRC=250/250:" + failure_end_text:
+                    end_us = m.TimeUS
+                    break
+                continue
+            if mtype == 'CSRV' and m.Id == 0:
+                failed_pos.append(m.Pos)
+            steady.append((m.TimeUS, m))
+        window_us = 5e6
+        steady = [m for (t, m) in steady if t >= end_us - window_us]
 
         self.progress("Checking that aileron is stuck at some deflection")
-        good_count = 0
-        while good_count < 5:
-            m = dfreader.recv_match()
-            if m is None:
-                raise NotAchievedException("Did not see csrv Pos/PosCmd discrepancy")
-            if m.get_type() != 'CSRV':
-                continue
-            if m.Id != 0:
-                continue
+        if len(failed_pos) == 0:
+            raise NotAchievedException("No CSRV for the failed aileron")
+        stuck = failed_pos[0]
+        if max(failed_pos) - min(failed_pos) > 1:
+            raise NotAchievedException("Failed aileron moved (%.2f to %.2f)" % (min(failed_pos), max(failed_pos)))
+        if abs(stuck) < 10:
+            raise NotAchievedException("Failed aileron is stuck at %.2f, want at least 10 degrees" % stuck)
+        self.progress("Failed aileron is stuck at %.2f" % stuck)
+
+        def window(mtype, csrv_id=None):
+            ret = [m for m in steady if m.get_type() == mtype and (csrv_id is None or m.Id == csrv_id)]
+            if len(ret) < 10:
+                raise NotAchievedException("Only %u %s samples in the last %.0f s of the failure" %
+                                           (len(ret), mtype, window_us * 1e-6))
+            return ret
+
+        self.progress("Ensuring the vehicle stabilised with a single aileron")
+        for m in window('ATT'):
+            if abs(m.Roll) >= 5:
+                raise NotAchievedException(f"Attitude not stabilised ({m})")
+
+        self.progress("Checking servo9 is deflected against the failed aileron")
+        # same function (aileron) and direction, so opposite sign cancels
+        want = 0.75 * abs(stuck)
+        for m in window('CSRV', csrv_id=8):
+            if -m.Pos * math.copysign(1, stuck) < want:
+                raise NotAchievedException(f"Chan9 not deflected {want:.1f} against {stuck:.2f} ({m})")
+
+        self.progress("Ensure the roll integrator is wound up")
+        for m in window('PIDR'):
+            if m.I <= 5:
+                raise NotAchievedException(f"Roll integrator not wound up ({m})")
+
+        self.progress("Checking the failed aileron's position against its command")
+        for m in window('CSRV', csrv_id=0):
             delta = abs(m.Pos - m.PosCmd)
             if delta <= 20:
-                self.progress(f"CSRV Pos/PosCmd {delta=:.2f} BAD {m}")
-                good_count = 0
-                continue
-            self.progress(f"CSRV Pos/PosCmd {delta=:.2f} OK {m}")
-            good_count += 1
+                raise NotAchievedException(f"CSRV Pos/PosCmd {delta=:.2f} BAD {m}")
 
     def MAV_CMD_NAV_LOITER_TURNS_zero_turn(self):
         '''Ensure air vehicle achieves loiter target before exiting'''
@@ -8098,6 +8244,8 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         return [
             self.TerrainLoiter,
             self.VectorNavEAHRS,
+            self.VortexBaroLateCalibration,
+            self.VectorNavEAHRSInvalidData,
             self.MicroStrainEAHRS5,
             self.MicroStrainEAHRS7,
             self.InertialLabsEAHRS,

@@ -2483,10 +2483,17 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
     def FenceMargin(self, timeout=180):
         '''Test warning on crossing fence margin'''
         # enable fence, disable avoidance
+        # margin must be large enough that the circle margin ring
+        # (FENCE_RADIUS-FENCE_MARGIN from home) is reached before the
+        # polygon edge (~117m from home on this test's track) so both
+        # margins are breached simultaneously before any fence is: the
+        # combined "Circle and Polygon fences in ..." warning this test
+        # expects is only emitted while both margin breaches are active,
+        # and an actual fence breach clears that fence's margin state
         self.set_parameters({
             "FENCE_ENABLE": 1,
             "FENCE_TYPE": 6,    # polygon and circle fences
-            "FENCE_MARGIN" : 30,
+            "FENCE_MARGIN" : 45,
             "FENCE_RADIUS" : 150,
             "AVOID_ENABLE": 0,
             "FENCE_OPTIONS": 4
@@ -7562,6 +7569,68 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 (expected, instance, count))
         self.progress("Notch %u has %u filters" % (instance, count))
 
+    def assert_psd_bins_match(self, a, b):
+        """the two PSDs must have the same frequency bins (the same sample rate and FFT length), so that a
+        difference per bin is a gain"""
+        fa = numpy.array(a["F"])
+        fb = numpy.array(b["F"])
+        if len(fa) != len(fb) or not numpy.allclose(fa, fb):
+            raise NotAchievedException("PSD bins differ: %u bins to %fHz and %u bins to %fHz" %
+                                       (len(fa), fa[-1], len(fb), fb[-1]))
+
+    def notch_worst_gain_db(self, notched, unnotched, line_hz, half_width_hz):
+        """the worst (highest) transfer gain in dB, the notched PSD minus the un-notched PSD per bin, over the
+        bins within half_width_hz of line_hz; and the number of those bins"""
+        self.assert_psd_bins_match(notched, unnotched)
+        f = numpy.array(unnotched["F"])
+        sel = numpy.abs(f - line_hz) <= half_width_hz
+        count = int(numpy.count_nonzero(sel))
+        if count == 0:
+            raise NotAchievedException("No PSD bin within %fHz of %fHz" % (half_width_hz, line_hz))
+        gain = numpy.array(notched["X"])[sel] - numpy.array(unnotched["X"])[sel]
+        return float(numpy.amax(gain)), count
+
+    def assert_notch_adds_no_gain(self, name, notched, unnotched, lo_hz, hi_hz, band_hz, margin_db):
+        """a notch filter chain never has a gain above 0 dB, so the notched PSD may not be above the
+        un-notched PSD by more than margin_db (the PSD estimate error) in any band_hz band from lo_hz to
+        hi_hz. Each band is the mean power of its bins"""
+        self.assert_psd_bins_match(notched, unnotched)
+        f = numpy.array(unnotched["F"])
+        notched_lin = numpy.power(10.0, numpy.array(notched["X"]) / 10.0)
+        unnotched_lin = numpy.power(10.0, numpy.array(unnotched["X"]) / 10.0)
+        worst = None
+        for start in numpy.arange(lo_hz, hi_hz, band_hz):
+            sel = (f >= start) & (f < start + band_hz)
+            if not numpy.any(sel):
+                continue
+            change_db = 10 * numpy.log10(numpy.mean(notched_lin[sel]) / numpy.mean(unnotched_lin[sel]))
+            if worst is None or change_db > worst[1]:
+                worst = (start, change_db)
+            if change_db > margin_db:
+                raise NotAchievedException("%s notch raised the %u-%uHz band by %fdB (limit %fdB)" %
+                                           (name, start, start + band_hz, change_db, margin_db))
+        self.progress("%s notch: largest band change %fdB at %u-%uHz (limit %fdB)" %
+                      (name, worst[1], worst[0], worst[0] + band_hz, margin_db))
+
+    # DynamicNotches: the window around the motor line for the transfer gain.
+    # The composite sub-notches are spread by +/- BW/32 of the centre
+    # (HarmonicNotchFilter.cpp _notch_spread: +/-3.0 Hz at 191.7 Hz); the
+    # 2 Hz more allow for the motor line movement and the per-motor tracking
+    # error in hover. With the filter math, every composite notch is deeper
+    # than the single notch over +/-4, +/-5 and +/-6 Hz (worst gains, dB:
+    # single -20.7/-18.8/-17.2, double -33.1/-28.4/-24.1, triple
+    # -39.1/-30.6/-25.1, quintuple -41.5/-38.9/-38.9), so a small change of
+    # the window does not change the result. The SITL gyro (sensor A) runs at
+    # 1000 Hz and a batch has 1024 samples: 0.977 Hz bins, 11 bins in +/-5 Hz
+    NOTCH_LINE_HALF_WIDTH_HZ = 5
+    # the no-added-gain check: above 100 Hz the gyro noise is the open-loop
+    # vibration, which the rate loop does not change. A notch never has a gain
+    # above 0 dB; 3 dB is the margin for the PSD estimate error of a 10 Hz band
+    NOTCH_NO_GAIN_LO_HZ = 100
+    NOTCH_NO_GAIN_HI_HZ = 350
+    NOTCH_NO_GAIN_BAND_HZ = 10
+    NOTCH_NO_GAIN_MARGIN_DB = 3
+
     def DynamicNotches(self):
         """Use dynamic harmonic notch to control motor noise."""
         self.progress("Flying with dynamic notches")
@@ -7569,7 +7638,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.set_parameters({
             "AHRS_EKF_TYPE": 10,
             "INS_LOG_BAT_MASK": 3,
-            "INS_LOG_BAT_OPT": 0,
+            "INS_LOG_BAT_OPT": 0,   # batch samples before the filters: the un-notched gyro
             "INS_GYRO_FILTER": 100, # set the gyro filter high so we can observe behaviour
             "LOG_BITMASK": 958,
             "LOG_DISARMED": 0,
@@ -7580,77 +7649,71 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         self.takeoff(10, mode="ALT_HOLD")
 
-        # find a motor peak
-        freq, hover_throttle, peakdb = self.hover_and_check_matched_frequency_with_fft(-15, 200, 300)
+        # find a motor peak, in the un-notched (pre-filter) gyro
+        motor_hz, hover_throttle, peakdb, unnotched = \
+            self.hover_and_check_matched_frequency_with_fft_and_psd(-15, 200, 300)
+        # the motor line in the PSD's own bins (the bin the helper found)
+        line_bin = int(numpy.argmax(unnotched["X"][200:300])) + 200
+        line_hz = float(unnotched["F"][line_bin])
+        half_width = self.NOTCH_LINE_HALF_WIDTH_HZ
+        f = numpy.array(unnotched["F"])
+        self.progress("un-notched motor line %fHz (bin %u), %fdB; PSD bin width %fHz, %u bins in +/-%uHz" %
+                      (line_hz, line_bin, peakdb, f[1] - f[0],
+                       int(numpy.count_nonzero(numpy.abs(f - line_hz) <= half_width)), half_width))
 
-        # now add a dynamic notch and check that the peak is squashed
-        self.set_parameters({
-            "INS_LOG_BAT_OPT": 2,
-            "INS_HNTCH_ENABLE": 1,
-            "INS_HNTCH_FREQ": freq,
-            "INS_HNTCH_REF": hover_throttle/100.,
-            "INS_HNTCH_HMNCS": 5, # first and third harmonic
-            "INS_HNTCH_ATT": 50,
-            "INS_HNTCH_BW": freq/2,
-        })
-        self.reboot_sitl()
-
-        freq, hover_throttle, peakdb1 = \
-            self.hover_and_check_matched_frequency_with_fft(-10, 20, 350, reverse=True)
-
-        # a peak check alone cannot tell a quintuple notch from a triple one, so
-        # notch-per-motor is enabled for the composite notch runs below.  That
-        # makes the number of allocated filters visible in the NF field of FCN,
-        # which is only logged for a multi-source notch.  Note this also moves
-        # throttle tracking onto per-motor thrust, so the runs below fly a notch
-        # per motor rather than a single throttle-derived notch.
+        # Every notch run enables notch-per-motor (INS_HNTCH_OPTS bit 1), also
+        # the single-notch reference, so that the runs differ only in the
+        # composite count, not in the frequency tracking. With notch-per-motor
+        # the number of allocated filters is visible in the NF field of FCN
+        # (FCN is only logged for a multi-source notch). The runs after this
+        # one log the gyro after the filters (INS_LOG_BAT_OPT 2), so notched
+        # PSD minus un-notched PSD is the transfer gain of the filter chain.
         motors = 4      # the default frame is a quad
         harmonics = 2   # INS_HNTCH_HMNCS is 5, the first and third harmonic
 
-        # now add double dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 3)  # double-notch, notch-per-motor
+        self.set_parameters({
+            "INS_LOG_BAT_OPT": 2,
+            "INS_HNTCH_ENABLE": 1,
+            "INS_HNTCH_FREQ": motor_hz,
+            "INS_HNTCH_REF": hover_throttle/100.,
+            "INS_HNTCH_HMNCS": 5, # first and third harmonic
+            "INS_HNTCH_ATT": 50,
+            "INS_HNTCH_BW": motor_hz/2,
+            "INS_HNTCH_OPTS": 2,  # notch-per-motor, as for the composite runs
+        })
         self.reboot_sitl()
 
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
+        # the single notch: the motor peak is squashed in the whole window
+        _, _, _, psd = self.hover_and_check_matched_frequency_with_fft_and_psd(-10, 20, 350, reverse=True)
+        self.assert_notch_filter_count(motors * harmonics)
+        single_db, bins = self.notch_worst_gain_db(psd, unnotched, line_hz, half_width)
+        self.progress("single notch: worst gain %fdB over %u bins at %fHz +/-%uHz" %
+                      (single_db, bins, line_hz, half_width))
+        self.assert_notch_adds_no_gain("single", psd, unnotched,
+                                       self.NOTCH_NO_GAIN_LO_HZ, self.NOTCH_NO_GAIN_HI_HZ,
+                                       self.NOTCH_NO_GAIN_BAND_HZ, self.NOTCH_NO_GAIN_MARGIN_DB)
 
-        self.assert_notch_filter_count(motors * harmonics * 2)
+        for (name, opts, count) in (("Double", 3, 2),       # double-notch, notch-per-motor
+                                    ("Triple", 18, 3),      # triple-notch, notch-per-motor
+                                    ("Quintuple", 66, 5)):  # quintuple-notch, notch-per-motor
+            self.set_parameter("INS_HNTCH_OPTS", opts)
+            self.reboot_sitl()
 
-        # double-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Double-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
+            _, _, _, psd = self.hover_and_check_matched_frequency_with_fft_and_psd(-15, 20, 350, reverse=True)
+            self.assert_notch_filter_count(motors * harmonics * count)
+            composite_db, bins = self.notch_worst_gain_db(psd, unnotched, line_hz, half_width)
+            self.progress("%s notch: worst gain %fdB over %u bins at %fHz +/-%uHz (single %fdB)" %
+                          (name.lower(), composite_db, bins, line_hz, half_width, single_db))
+            self.assert_notch_adds_no_gain(name.lower(), psd, unnotched,
+                                           self.NOTCH_NO_GAIN_LO_HZ, self.NOTCH_NO_GAIN_HI_HZ,
+                                           self.NOTCH_NO_GAIN_BAND_HZ, self.NOTCH_NO_GAIN_MARGIN_DB)
 
-        # now add triple dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 18)  # triple-notch, notch-per-motor
-        self.reboot_sitl()
-
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
-
-        self.assert_notch_filter_count(motors * harmonics * 3)
-
-        # triple-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Triple-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
-
-        # now add quintuple dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 66)  # quintuple-notch, notch-per-motor
-        self.reboot_sitl()
-
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
-
-        self.assert_notch_filter_count(motors * harmonics * 5)
-
-        # quintuple-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Quintuple-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
+            # the composite notch must attenuate the motor line region more than the single notch, with the
+            # same comparison form as before: a failure if composite * 1.05 > single
+            if composite_db * 1.05 > single_db:
+                raise NotAchievedException(
+                    "%s-notch worst gain near the motor line was higher than the single notch's %fdB > %fdB" %
+                    (name, composite_db, single_db))
 
     def DynamicRpmNotches(self):
         """Use dynamic harmonic notch to control motor noise via ESC telemetry."""
@@ -13618,8 +13681,22 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
     VORTEX_SITL_HARDWARE = {
         "GPS1_TYPE": 1,           # the simulated GPS, not a DroneCAN receiver
         "SERIAL3_PROTOCOL": 5,    # SITL's GPS is on SERIAL3
-        "SIM_BATT_VOLTAGE": 25.2,  # a full 6S pack, so the airframe's battery thresholds apply
+        # owner ruling S-77: no SITL run sets SIM_BATT_VOLTAGE above the
+        # model's maximum. The generic quad model is 3S (maxVoltage 4.2*3,
+        # libraries/SITL/SIM_Frame.h:102), and SIM_Motor.cpp:38 scales the
+        # thrust by voltage / maxVoltage: 25.2 V gave about 4 times the thrust
+        "SIM_BATT_VOLTAGE": 12.6,
     }
+
+    # S-77: the airframe's battery voltage parameters (a 6S pack) scaled for
+    # the 3S SITL model, in the test only. The airframe file is not changed,
+    # and the test reports the real and the scaled values
+    VORTEX_SITL_BATT_SCALE = 12.6 / 25.2
+    VORTEX_SITL_BATT_VOLT_PARAMS = (
+        "BATT_ARM_VOLT", "BATT_LOW_VOLT", "BATT_CRT_VOLT",
+        "BATT2_ARM_VOLT", "BATT2_LOW_VOLT", "BATT2_CRT_VOLT",
+        "MOT_BAT_VOLT_MAX", "MOT_BAT_VOLT_MIN",
+    )
 
     def vortex_airframe_parameters(self, path):
         """the NAME VALUE lines of a .parm file, in order"""
@@ -13761,12 +13838,30 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
             self.progress("SITL hardware replacements: %s" % self.VORTEX_SITL_HARDWARE)
             self.set_parameters(self.VORTEX_SITL_HARDWARE)
+            scaled = {}
+            for name in self.VORTEX_SITL_BATT_VOLT_PARAMS:
+                if name in values and float(values[name]) > 0:
+                    scaled[name] = float(values[name]) * self.VORTEX_SITL_BATT_SCALE
+            for name in sorted(scaled):
+                self.progress("S-77 SITL battery scale %.3f: %s real %.2f V, SITL %.2f V" %
+                              (self.VORTEX_SITL_BATT_SCALE, name, float(values[name]), scaled[name]))
+            self.set_parameters(scaled)
             self.vortex_install_cloud_arm_auth()
             for script in scripts:
                 self.install_script(script, os.path.basename(script))
                 self.context_get().installed_scripts.append(os.path.basename(script))
             self.reboot_sitl()
             self.vortex_wait_cloud_arm_auth_loaded()
+            if any(os.path.basename(script) == "batt_soc.lua" for script in scripts):
+                # S-77: batt_soc.lua counts the cells (BSOC_NCELL, default 6);
+                # the 3S SITL model needs the same 12.6/25.2 scale, or 12.6 V
+                # reads as an empty 6S pack. The script makes the parameter
+                # when it loads, so it is set after the reboot
+                ncell = int(float(values.get("BSOC_NCELL", 6)))
+                sitl_ncell = max(1, int(round(ncell * self.VORTEX_SITL_BATT_SCALE)))
+                self.progress("S-77 SITL battery scale %.3f: BSOC_NCELL real %u, SITL %u" %
+                              (self.VORTEX_SITL_BATT_SCALE, ncell, sitl_ncell))
+                self.set_parameter("BSOC_NCELL", sitl_ncell)
 
             # The airframe's mode switch (FLTMODE_CH): the SITL default PWM of
             # that channel can select a slot whose mode needs a mission (Ranger:
@@ -17105,7 +17200,7 @@ return update, 1000
         '''return list of all tests'''
         ret = ([
             self.MotorVibration,
-            Test(self.DynamicNotches, attempts=4),
+            self.DynamicNotches,
             self.PositionWhenGPSIsZero,
             self.DynamicRpmNotches, # Do not add attempts to this - failure is sign of a bug
             self.DynamicRpmNotchesRateThread,
@@ -17146,7 +17241,7 @@ return update, 1000
             self.GPSBlendingLog,
             self.GPSBlendingAffinity,
             self.DataFlash,
-            Test(self.DataFlashErase, attempts=8),
+            self.DataFlashErase,
             self.Callisto,
             self.PerfInfo,
             self.BuildIdentity,

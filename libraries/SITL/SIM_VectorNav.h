@@ -40,7 +40,9 @@ public:
       VN300
     };
 
-    VectorNav(VNModel VN_Name);
+    // bad_data: also send CRC-valid INS packets with an invalid position
+    // (--serialN=sim:VectorNav:baddata, VN-300 only)
+    VectorNav(VNModel VN_Name, bool bad_data = false);
 
     // update state
     void update(void);
@@ -54,8 +56,30 @@ private:
     uint32_t last_ahrs_pkt_us;
 
     void send_imu_packet();
-    void send_ins_ekf_packet();
-    void send_ins_gnss_packet();
+    // Position faults for the bad_data option. Each packet has a valid
+    // CRC, so only the driver's value check can stop it. The order is
+    // fixed, so a test run is deterministic.
+    enum class BadData : uint8_t {
+        NONE = 0,
+        INS_LAT_QNAN,
+        INS_LON_OUT_OF_RANGE,      // int32_t overflow at lon * 1e7
+        INS_ALT_INF,
+        GNSS_LAT_OUT_OF_RANGE,     // int32_t overflow at lat * 1e7
+        GNSS_LON_QNAN,
+        GNSS_ALT_NEG_INF,
+        COUNT
+    };
+
+    void send_ins_ekf_packet(BadData bad = BadData::NONE);
+    void send_ins_gnss_packet(BadData bad = BadData::NONE);
+    // send the next bad packet in the fixed order
+    void send_bad_packet();
+    // put the fault of bad into lla (deg, deg, m)
+    static void apply_bad_position(BadData bad, double lla[3]);
+
+    const bool _bad_data;
+    uint8_t _bad_index;
+    uint32_t last_bad_pkt_us;
 
     void send_ahrs_packet(); // for VN-100
 
