@@ -21,6 +21,7 @@
 #define AUTOTUNE_LEVEL_RATE_Y_CD            750         // rate which qualifies as level for yaw
 #define AUTOTUNE_REQUIRED_LEVEL_TIME_MS     250         // time we require the aircraft to be level before starting next test
 #define AUTOTUNE_LEVEL_TIMEOUT_MS           2000        // time out for level
+#define AUTOTUNE_LEVEL_DEFER_MAX_MS         20000       // longest a yaw slew may postpone the level time out
 #define AUTOTUNE_LEVEL_WARNING_INTERVAL_MS  5000        // level failure warning messages sent at this interval to users
 
 AC_AutoTune::AC_AutoTune()
@@ -68,6 +69,7 @@ bool AC_AutoTune::init_internals(bool _use_poshold,
         step = Step::WAITING_FOR_LEVEL;
         step_start_time_ms = now_ms;
         level_start_time_ms = now_ms;
+        level_wait_start_ms = now_ms;
         // Reload gains with low I-term and restart logging
         LOGGER_WRITE_EVENT(LogEvent::AUTOTUNE_RESTART);
         update_gcs(AUTOTUNE_MESSAGE_STARTED);
@@ -275,6 +277,7 @@ void AC_AutoTune::run()
                 step = Step::WAITING_FOR_LEVEL;
                 step_start_time_ms = now_ms;
                 level_start_time_ms = now_ms;
+                level_wait_start_ms = now_ms;
                 // TODO: Consider using our current target.
                 desired_yaw_rad = ahrs_view->get_yaw_rad(); // Reset yaw reference
             }
@@ -328,9 +331,30 @@ bool AC_AutoTune::currently_level()
 {
     // abort AutoTune if we pass 2 * AUTOTUNE_LEVEL_TIMEOUT_MS
     const uint32_t now_ms = AP_HAL::millis();
-    if (fabsf(attitude_control->get_rate_ef_target_rads().z) > 0.5 * attitude_control->get_slew_yaw_max_rads()) {
+    // bound the deferrals below: a yaw target which never settles must
+    // not postpone the abort forever
+    const bool may_defer_timeout = now_ms - level_wait_start_ms < AUTOTUNE_LEVEL_DEFER_MAX_MS;
+    if (may_defer_timeout && fabsf(attitude_control->get_rate_ef_target_rads().z) > 0.5 * attitude_control->get_slew_yaw_max_rads()) {
         // reset if the target yaw rate is above half the slew rate
         level_start_time_ms = now_ms;
+    }
+    if (may_defer_timeout && fabsf(wrap_PI(attitude_control->get_att_target_euler_rad().z - desired_yaw_rad)) > cd_to_rad(AUTOTUNE_LEVEL_ANGLE_CD)) {
+        // the vehicle cannot be at the desired yaw before the target it
+        // is slewing towards arrives there; the rate check above does
+        // not cover a shaped re-point's slow tails
+        level_start_time_ms = now_ms;
+        last_yaw_slew_ms = now_ms;
+    }
+    // the airframe lags its target, so a re-point overshoots desired
+    // yaw and swings back: allow the time to arrest a full-rate yaw
+    // before the timeout starts counting
+    const float yaw_accel_radss = attitude_control->get_accel_yaw_max_radss();
+    if (may_defer_timeout && is_positive(yaw_accel_radss)) {
+        const uint32_t settle_ms = MIN(1000.0 * attitude_control->get_slew_yaw_max_rads() / yaw_accel_radss,
+                                       (float)AUTOTUNE_LEVEL_DEFER_MAX_MS);
+        if (now_ms - last_yaw_slew_ms < settle_ms) {
+            level_start_time_ms = now_ms;
+        }
     }
     if (now_ms - level_start_time_ms > 3 * AUTOTUNE_LEVEL_TIMEOUT_MS) {
         GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "AutoTune: Failed to level, please tune manually");
@@ -351,13 +375,13 @@ bool AC_AutoTune::currently_level()
     if (fabsf(wrap_PI(ahrs_view->get_yaw_rad() - desired_yaw_rad)) > threshold_mul * cd_to_rad(AUTOTUNE_LEVEL_ANGLE_CD)) {
         return false;
     }
-    if (ahrs_view->get_gyro().x > threshold_mul * cd_to_rad(AUTOTUNE_LEVEL_RATE_RP_CD)) {
+    if (fabsf(ahrs_view->get_gyro().x) > threshold_mul * cd_to_rad(AUTOTUNE_LEVEL_RATE_RP_CD)) {
         return false;
     }
-    if (ahrs_view->get_gyro().y > threshold_mul * cd_to_rad(AUTOTUNE_LEVEL_RATE_RP_CD)) {
+    if (fabsf(ahrs_view->get_gyro().y) > threshold_mul * cd_to_rad(AUTOTUNE_LEVEL_RATE_RP_CD)) {
         return false;
     }
-    if (ahrs_view->get_gyro().z > threshold_mul * cd_to_rad(AUTOTUNE_LEVEL_RATE_Y_CD)) {
+    if (fabsf(ahrs_view->get_gyro().z) > threshold_mul * cd_to_rad(AUTOTUNE_LEVEL_RATE_Y_CD)) {
         return false;
     }
     return true;
@@ -553,6 +577,7 @@ void AC_AutoTune::control_attitude()
         positive_direction = reverse_test_direction();
         step_start_time_ms = now_ms;
         level_start_time_ms = now_ms;
+        level_wait_start_ms = now_ms;
         step_timeout_ms = AUTOTUNE_REQUIRED_LEVEL_TIME_MS;
         break;
     }
@@ -587,6 +612,7 @@ void AC_AutoTune::backup_gains_and_initialise()
     positive_direction = false;
     step_start_time_ms = now_ms;
     level_start_time_ms = now_ms;
+    level_wait_start_ms = now_ms;
     step_scaler = 1.0f;
 
     desired_yaw_rad = ahrs_view->get_yaw_rad();
