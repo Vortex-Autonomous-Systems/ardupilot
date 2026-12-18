@@ -108,6 +108,13 @@ void AP_Parachute::release()
     GCS_SEND_TEXT(MAV_SEVERITY_INFO,"Parachute: Released");
     LOGGER_WRITE_EVENT(LogEvent::PARACHUTE_RELEASED);
 
+#if HAL_GCS_ENABLED
+    if (!_release_initiated) {
+        // Vortex (F-13): tell the companion (VX_CRASH), once per release
+        gcs().vortex_crash_event(GCS::VortexCrashCause::PARACHUTE_RELEASE);
+    }
+#endif
+
     bool need_disarm = (_options.get() & uint32_t(Options::SkipDisarmBeforeParachuteRelease)) == 0;
     if (need_disarm) {
         // stop motors to avoid parachute tangling

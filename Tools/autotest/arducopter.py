@@ -13912,6 +13912,454 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.context_pop()
             self.reboot_sitl()
 
+    # Vortex (F-13): companion events (VX_FENCE, VX_CRASH)
+    VX_FENCE_ALT_MAX = 1
+    VX_FENCE_CIRCLE = 2
+    VX_FENCE_POLYGON = 4
+    VX_FENCE_ALT_MIN = 8
+
+    def vortex_companion_link(self):
+        """SERIAL2 (TCP 5763, MAV3): the companion's link"""
+        conn = mavutil.mavlink_connection(
+            "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5763),
+            source_system=250,
+            source_component=191,
+            dialect="all",
+        )
+        conn.wait_heartbeat(timeout=10)
+        return conn
+
+    def vortex_forbid_vx_on_own_link(self):
+        """fail the test if a VX_ message reaches the autotest's own link (channel 0)"""
+        def hook(mav, m):
+            if m.get_type() == "NAMED_VALUE_INT" and m.name.startswith("VX_"):
+                raise NotAchievedException("%s on the autotest's own link (channel 0)" % m.name)
+        self.install_message_hook_context(hook)
+
+    def vortex_drain_no_vx(self, conns, since_ms=0):
+        """read what conns hold; fail on a VX_ message sent after since_ms"""
+        for conn in conns:
+            while True:
+                m = conn.recv_match(blocking=False)
+                if m is None:
+                    break
+                if m.get_type() != "NAMED_VALUE_INT" or not m.name.startswith("VX_"):
+                    continue
+                if m.time_boot_ms > since_ms:
+                    raise NotAchievedException("%s=%#x at %u ms on a link that is not the companion's" %
+                                               (m.name, m.value, m.time_boot_ms))
+
+    def vortex_assert_no_vx_for(self, conns, seconds, since_ms):
+        """for seconds of vehicle time, no VX_ message sent after since_ms on conns"""
+        tend = self.get_sim_time() + seconds
+        while self.get_sim_time() < tend:
+            self.vortex_drain_no_vx(conns, since_ms)
+        self.vortex_drain_no_vx(conns, since_ms)
+
+    def vortex_companion_messages(self, conn, name, count, others=(), timeout=60, skip=None):
+        """the next count NAMED_VALUE_INT called name on conn, each as (message, time in ms of the last
+        SYSTEM_TIME before it on conn); a message for which skip(message) is true is not counted; the other
+        links must carry no VX_ message meanwhile"""
+        got = []
+        system_time_ms = None
+        tstart = time.time()
+        while len(got) < count:
+            if time.time() - tstart > timeout:
+                raise NotAchievedException("%u of %u %s on the companion's link" % (len(got), count, name))
+            m = conn.recv_match(type=["NAMED_VALUE_INT", "SYSTEM_TIME"], blocking=True, timeout=0.2)
+            self.vortex_drain_no_vx(others)
+            self.drain_mav()
+            if m is None:
+                continue
+            if m.get_type() == "SYSTEM_TIME":
+                system_time_ms = m.time_boot_ms
+                continue
+            if m.name == name and (skip is None or not skip(m)):
+                got.append((m, system_time_ms))
+        return got
+
+    def vortex_wait_vx_fence(self, conn, value, change_ms, within_ms=1000, others=()):
+        """wait for VX_FENCE == value on conn, sent within within_ms of change_ms (vehicle time)"""
+        while True:
+            (m, _) = self.vortex_companion_messages(conn, "VX_FENCE", 1, others=others)[0]
+            if m.time_boot_ms < change_ms:
+                continue
+            if m.value == value:
+                self.progress("VX_FENCE %#06x after %u ms" % (m.value, m.time_boot_ms - change_ms))
+                if m.time_boot_ms - change_ms > within_ms:
+                    raise NotAchievedException("VX_FENCE %#06x after %u ms, want %u ms or less" %
+                                               (value, m.time_boot_ms - change_ms, within_ms))
+                return m
+            if m.time_boot_ms - change_ms > within_ms:
+                raise NotAchievedException("VX_FENCE %#06x %u ms after the change, want %#06x" %
+                                           (m.value, m.time_boot_ms - change_ms, value))
+
+    def vortex_assert_vx_fence_stream(self, conn, value, others=(), count=4):
+        """count VX_FENCE == value on conn at 1 Hz"""
+        msgs = [m for (m, _) in self.vortex_companion_messages(conn, "VX_FENCE", count, others=others)]
+        for m in msgs:
+            if m.value != value:
+                raise NotAchievedException("VX_FENCE %#06x, want %#06x" % (m.value, value))
+        for (a, b) in zip(msgs, msgs[1:]):
+            gap = b.time_boot_ms - a.time_boot_ms
+            if gap < 950 or gap > 1200:
+                raise NotAchievedException("VX_FENCE %u ms after the last one, want 1 Hz" % gap)
+
+    def vortex_fence_change(self, conn, value, others, change, within_ms=1000):
+        """do change (a callable), then wait for VX_FENCE == value within within_ms"""
+        change_ms = int(self.get_sim_time() * 1000)
+        change()
+        self.vortex_wait_vx_fence(conn, value, change_ms, within_ms=within_ms, others=others)
+
+    def VortexCompanionFenceMask(self):
+        """F-13: VX_FENCE (bits 0-7 the enabled fences, bits 8-15 the fences present) reaches only the companion's
+        link, at 1 Hz in each state, and within 1 s of a change by each DO_FENCE_ENABLE type mask or the RC fence
+        switch"""
+        mav = mavutil.mavlink
+        ALT_MAX = self.VX_FENCE_ALT_MAX
+        CIRCLE = self.VX_FENCE_CIRCLE
+        POLYGON = self.VX_FENCE_POLYGON
+        ALT_MIN = self.VX_FENCE_ALT_MIN
+        ALL = ALT_MAX | CIRCLE | POLYGON | ALT_MIN
+        NO_POLYGON = (ALT_MAX | CIRCLE | ALT_MIN) << 8
+        PRESENT = ALL << 8
+
+        def fence_cmd(enable, mask, want_result=mav.MAV_RESULT_ACCEPTED):
+            return lambda: self.run_cmd(
+                mav.MAV_CMD_DO_FENCE_ENABLE,
+                p1=enable,
+                p2=mask,
+                want_result=want_result,
+            )
+
+        companion = None
+        station = None
+        self.context_push()
+        try:
+            # SERIAL2 (TCP 5763, MAV3) is the companion's link: MAV_CC_PORT
+            # and MAVn_OPTIONS bit 14; SERIAL1 (TCP 5762, MAV2) the station's
+            self.set_parameters({
+                "MAV_CC_PORT": 2,
+                "MAV3_OPTIONS": 16385,
+                "FENCE_ENABLE": 0,
+                "FENCE_TYPE": ALL,
+                "FENCE_AUTOENABLE": 0,
+                "RC9_OPTION": 11,  # fence enable switch
+            })
+            self.set_rc(9, 1000)
+            self.reboot_sitl()
+            self.clear_fence()
+            self.vortex_forbid_vx_on_own_link()
+            companion = self.vortex_companion_link()
+            station = self.vortex_station_link(signed=False)
+            others = (station,)
+
+            self.progress("disarmed, no polygon: the fences present without the polygon, none enabled, at 1 Hz")
+            self.vortex_assert_vx_fence_stream(companion, NO_POLYGON, others)
+
+            self.progress("each DO_FENCE_ENABLE type mask, seen within 1 s")
+            for mask in (ALT_MAX, CIRCLE, ALT_MIN):
+                self.vortex_fence_change(companion, NO_POLYGON | mask, others, fence_cmd(1, mask))
+                self.vortex_fence_change(companion, NO_POLYGON, others, fence_cmd(0, mask))
+            self.progress("the polygon type mask fails while there is no polygon, and VX_FENCE does not change")
+            self.vortex_fence_change(companion, NO_POLYGON, others,
+                                     fence_cmd(1, POLYGON, want_result=mav.MAV_RESULT_FAILED))
+            self.vortex_assert_vx_fence_stream(companion, NO_POLYGON, others, count=2)
+
+            self.progress("a polygon upload sets the polygon's present bit (the window includes the upload)")
+            self.wait_ready_to_arm()
+            home = self.home_position_as_mav_location()
+            self.vortex_fence_change(companion, PRESENT, others, lambda: self.upload_fences_from_locations([
+                (mav.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION, [
+                    self.offset_location_ne(home, -110, -110),
+                    self.offset_location_ne(home, 110, -110),
+                    self.offset_location_ne(home, 110, 110),
+                    self.offset_location_ne(home, -110, 110),
+                ]),
+            ]), within_ms=5000)
+            self.vortex_fence_change(companion, PRESENT | POLYGON, others, fence_cmd(1, POLYGON))
+            self.vortex_fence_change(companion, PRESENT, others, fence_cmd(0, POLYGON))
+            self.progress("type mask 0 means all fences")
+            self.vortex_fence_change(companion, PRESENT | ALL, others, fence_cmd(1, 0))
+            self.vortex_fence_change(companion, PRESENT, others, fence_cmd(0, 0))
+
+            self.progress("a burst of fence changes: VX_FENCE sends stay at least 100 ms apart (R-3)")
+            burst_ms = int(self.get_sim_time() * 1000)
+            for n in range(11):
+                # 11 changes 20 ms apart, the last one enables all fences
+                self.mav.mav.command_long_send(self.sysid_thismav(), 1, mav.MAV_CMD_DO_FENCE_ENABLE, 0,
+                                               (n + 1) % 2, 0, 0, 0, 0, 0, 0)
+                self.delay_sim_time(0.02)
+            burst = []
+            while True:
+                (m, _) = self.vortex_companion_messages(companion, "VX_FENCE", 1, others=others)[0]
+                if m.time_boot_ms < burst_ms:
+                    continue
+                burst.append(m)
+                if m.value == PRESENT | ALL and m.time_boot_ms - burst_ms > 300:
+                    break
+                if m.time_boot_ms - burst_ms > 2000:
+                    raise NotAchievedException("VX_FENCE %#06x 2 s after the burst, want %#06x" %
+                                               (m.value, PRESENT | ALL))
+            for (x, y) in zip(burst, burst[1:]):
+                if y.time_boot_ms - x.time_boot_ms < 100:
+                    raise NotAchievedException("VX_FENCE sends %u ms apart in a burst, want 100 ms or more" %
+                                               (y.time_boot_ms - x.time_boot_ms))
+            self.progress("burst: %u VX_FENCE sends, gaps %s ms" %
+                          (len(burst), [y.time_boot_ms - x.time_boot_ms for (x, y) in zip(burst, burst[1:])]))
+            self.drain_mav()
+            self.vortex_fence_change(companion, PRESENT, others, fence_cmd(0, 0))
+
+            self.progress("the RC fence switch, disarmed")
+            self.vortex_fence_change(companion, PRESENT | ALL, others, lambda: self.set_rc(9, 2000))
+            self.vortex_fence_change(companion, PRESENT, others, lambda: self.set_rc(9, 1000))
+
+            self.progress("armed on the ground")
+            self.change_mode("LOITER")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            # three messages (2 s) stay inside DISARM_DELAY
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=3)
+
+            self.progress("in flight, with the RC fence switch")
+            self.takeoff(10, mode="LOITER")
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others)
+            self.vortex_fence_change(companion, PRESENT | ALL, others, lambda: self.set_rc(9, 2000))
+            self.vortex_assert_vx_fence_stream(companion, PRESENT | ALL, others)
+            self.vortex_fence_change(companion, PRESENT, others, lambda: self.set_rc(9, 1000))
+
+            self.progress("landed and disarmed")
+            self.change_mode("LAND")
+            self.wait_disarmed()
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others)
+
+            self.progress("the companion's link is MAV_CC_PORT or bit 14; with neither it gets no VX_FENCE")
+            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 1})
+            change_ms = int(self.get_sim_time() * 1000)
+            self.vortex_assert_no_vx_for((companion, station), 4, change_ms + 100)
+            self.set_parameters({"MAV_CC_PORT": 2, "MAV3_OPTIONS": 1})
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=2)
+            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 16385})
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=2)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(9, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.clear_fence()
+            self.reboot_sitl()
+
+    def vortex_crash_links(self, params):
+        """set params, with the companion's link on SERIAL2 and the simulator's attitude as the AHRS, and reboot;
+        return the companion's link (SYSTEM_TIME at 10 Hz on it dates each VX_CRASH send) and the station's link
+        (an unmarked link)"""
+        self.set_parameters(dict({
+            "MAV_CC_PORT": 2,
+            "MAV3_OPTIONS": 16385,
+            # the AHRS follows a change of SIM_GND_BEHAV at once, with no
+            # filter to converge, and no reboot is necessary
+            "AHRS_EKF_TYPE": 10,
+        }, **params))
+        self.reboot_sitl()
+        self.vortex_forbid_vx_on_own_link()
+        companion = self.vortex_companion_link()
+        station = self.vortex_station_link(signed=False)
+        companion.mav.command_long_send(
+            self.sysid_thismav(), 1,
+            mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+            mavutil.mavlink.MAVLINK_MSG_ID_SYSTEM_TIME, 100000, 0, 0, 0, 0, 0)
+        return (companion, station)
+
+    def vortex_hold_on_tail(self):
+        """on the ground: SITL holds the frame on its tail (90 degrees of lean) and all four motors give no
+        thrust, so the vehicle stays still while the attitude controller cannot level it; mode STABILIZE"""
+        self.set_parameters({
+            "SIM_GND_BEHAV": 3,
+            "SIM_ENGINE_FAIL": 0b1111,
+            "SIM_ENGINE_MUL": 0,
+        })
+        tstart = self.get_sim_time()
+        while True:
+            if self.get_sim_time_cached() - tstart > 30:
+                raise NotAchievedException("the AHRS does not show the vehicle on its tail")
+            m = self.assert_receive_message("ATTITUDE")
+            if abs(math.degrees(m.pitch)) > 75:
+                break
+        self.change_mode("STABILIZE")
+
+    def vortex_crash_check_disarm(self):
+        """with the vehicle on its tail: force-arm, mid throttle, until the crash check disarms; return the
+        time in ms when the throttle came up"""
+        self.zero_throttle()
+        self.arm_vehicle(force=True)
+        throttle_ms = int(self.get_sim_time() * 1000)
+        self.set_rc(3, 1500)
+        self.wait_statustext("Crash: Disarming: AngErr=", check_context=True, timeout=30)
+        self.wait_disarmed()
+        self.set_rc(3, 1000)
+        return throttle_ms
+
+    def vortex_assert_no_vx_crash_for(self, companion, others, seconds, allowed=None):
+        """for seconds of vehicle time, no VX_CRASH on the companion's link (except a repeat of the event
+        allowed = (value, time_boot_ms)) and no VX_ message on the others"""
+        tend = self.get_sim_time() + seconds
+        while self.get_sim_time() < tend:
+            while True:
+                m = companion.recv_match(type="NAMED_VALUE_INT", blocking=False)
+                if m is None:
+                    break
+                if m.name == "VX_CRASH" and (m.value, m.time_boot_ms) != allowed:
+                    raise NotAchievedException("unexpected VX_CRASH %#x (time_boot_ms %u)" %
+                                               (m.value, m.time_boot_ms))
+            self.vortex_drain_no_vx(others)
+
+    # owner ruling R-5 (autopilot-mavlink-profile 4.5.2): after
+    # the three 1 Hz sends, the last event is sent again every 10 s
+    VX_CRASH_REPEAT_MIN_MS = 9500
+    VX_CRASH_REPEAT_MAX_MS = 11500
+
+    def vortex_assert_crash_event(self, companion, others, cause, count, earliest_ms, previous=None, repeats=0):
+        """exactly one VX_CRASH event on the companion's link, value (cause << 24) | count, at earliest_ms or
+        later: three sends at 1 Hz with the same value and time_boot_ms, no other send for 4 s, then (if
+        repeats) that many repeats about 10 s apart with the same value and time_boot_ms (R-5). Repeats of
+        the event previous = (value, time_boot_ms) before the new event are skipped. Return the event as
+        (value, time_boot_ms), the form that previous and vortex_assert_no_vx_crash_for(allowed=) take"""
+        sends = self.vortex_companion_messages(
+            companion, "VX_CRASH", 3, others=others,
+            skip=lambda m: previous is not None and (m.value, m.time_boot_ms) == previous)
+        want = (cause << 24) | count
+        event_ms = sends[0][0].time_boot_ms
+        for (m, _) in sends:
+            if m.value != want:
+                raise NotAchievedException("VX_CRASH %#x, want %#x (cause %u, count %u)" %
+                                           (m.value, want, cause, count))
+            if m.time_boot_ms != event_ms:
+                raise NotAchievedException("VX_CRASH time_boot_ms %u, want %u (the time of the event)" %
+                                           (m.time_boot_ms, event_ms))
+        if event_ms < earliest_ms:
+            raise NotAchievedException("VX_CRASH event at %u ms, want %u ms or later" % (event_ms, earliest_ms))
+        first_send_ms = sends[0][1]
+        if first_send_ms is None or first_send_ms + 200 < event_ms or first_send_ms > event_ms + 500:
+            raise NotAchievedException("first VX_CRASH sent at %s ms, event at %u ms" % (first_send_ms, event_ms))
+        for ((_, a), (_, b)) in zip(sends, sends[1:]):
+            if a is None or b is None or b - a < 800 or b - a > 1300:
+                raise NotAchievedException("VX_CRASH sends at %s and %s ms, want 1 Hz" % (a, b))
+        self.progress("VX_CRASH %#x at %u ms, three sends; no fourth within 4 s" % (want, event_ms))
+        self.vortex_assert_no_vx_crash_for(companion, others, 4)
+        last_ms = sends[-1][1]
+        for n in range(repeats):
+            (m, sent_ms) = self.vortex_companion_messages(companion, "VX_CRASH", 1, others=others)[0]
+            if m.value != want or m.time_boot_ms != event_ms:
+                raise NotAchievedException("VX_CRASH repeat %u: %#x at %u ms, want %#x at %u ms (the same event)" %
+                                           (n + 1, m.value, m.time_boot_ms, want, event_ms))
+            if sent_ms is None or last_ms is None:
+                raise NotAchievedException("VX_CRASH repeat %u: no SYSTEM_TIME before it" % (n + 1))
+            gap = sent_ms - last_ms
+            if gap < self.VX_CRASH_REPEAT_MIN_MS or gap > self.VX_CRASH_REPEAT_MAX_MS:
+                raise NotAchievedException("VX_CRASH repeat %u %u ms after the last send, want about 10 s" %
+                                           (n + 1, gap))
+            self.progress("VX_CRASH repeat %u: %#x, %u ms after the last send" % (n + 1, want, gap))
+            last_ms = sent_ms
+        return (want, event_ms)
+
+    def VortexCompanionCrashEvent(self):
+        """F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1, the time of the event) three
+        times at 1 Hz, only on the companion's link; with the crash check off there is no event.
+
+        LIMIT: this test proves the event emission only, not the crash detection. It uses AHRS_EKF_TYPE 10 (the
+        simulator's true attitude) and holds the vehicle on its tail (SIM_GND_BEHAV 3), so the crash check fires
+        every run. It does not prove that the crash check detects a crash with the EKF"""
+        companion = None
+        station = None
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            (companion, station) = self.vortex_crash_links({"FS_CRASH_CHECK": 0})
+            others = (station,)
+            self.vortex_hold_on_tail()
+
+            self.progress("crash check off: no event")
+            self.zero_throttle()
+            self.arm_vehicle(force=True)
+            self.set_rc(3, 1500)
+            self.delay_sim_time(6)
+            if not self.armed():
+                raise NotAchievedException("disarmed with the crash check off")
+            self.set_rc(3, 1000)
+            self.disarm_vehicle(force=True)
+            self.vortex_assert_no_vx_crash_for(companion, others, 3)
+
+            self.progress("crash check on: the crash-check disarm gives one event")
+            self.set_parameter("FS_CRASH_CHECK", 1)
+            throttle_ms = self.vortex_crash_check_disarm()
+            self.progress("then the event is sent again every 10 s, the same value and time_boot_ms (R-5)")
+            self.vortex_assert_crash_event(companion, others, cause=1, count=1, earliest_ms=throttle_ms + 2000,
+                                           repeats=2)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(3, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexCompanionParachuteEvent(self):
+        """F-13: a parachute release in flight gives one VX_CRASH event (cause 2, count 1) three times at 1 Hz,
+        only on the companion's link; a crash-check disarm later in the same boot gives cause 1, count 2"""
+        companion = None
+        station = None
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            # the parachute setup of the upstream Parachute test
+            self.set_rc(9, 1000)
+            (companion, station) = self.vortex_crash_links({
+                "FS_CRASH_CHECK": 1,
+                "CHUTE_ENABLED": 1,
+                "CHUTE_TYPE": 10,
+                "SERVO9_FUNCTION": 27,
+                "SIM_PARA_ENABLE": 1,
+                "SIM_PARA_PIN": 9,
+            })
+            others = (station,)
+            chute_alt_min = self.get_parameter("CHUTE_ALT_MIN")
+
+            self.progress("release the parachute in flight, above CHUTE_ALT_MIN (%.0f m)" % chute_alt_min)
+            self.takeoff(chute_alt_min + 10, mode="LOITER")
+            release_ms = int(self.get_sim_time() * 1000)
+            self.run_cmd(
+                mavutil.mavlink.MAV_CMD_DO_PARACHUTE,
+                p1=mavutil.mavlink.PARACHUTE_RELEASE,
+            )
+            self.wait_statustext("Parachute: Released", check_context=True, timeout=10)
+            self.wait_statustext("BANG", check_context=True, timeout=10)
+            self.wait_disarmed()
+            first = self.vortex_assert_crash_event(companion, others, cause=2, count=1, earliest_ms=release_ms)
+
+            self.progress("down under the parachute; no reboot, so the count goes on")
+            self.wait_altitude(-5, 1, relative=True, timeout=120, minimum_duration=3)
+            # the parachute event is sent again every 10 s meanwhile (R-5)
+            self.vortex_assert_no_vx_crash_for(companion, others, 1, allowed=first)
+
+            self.progress("a later crash-check disarm gets the next count")
+            self.vortex_hold_on_tail()
+            throttle_ms = self.vortex_crash_check_disarm()
+            self.progress("the newer event replaces the repeated one (R-5)")
+            self.vortex_assert_crash_event(companion, others, cause=1, count=2, earliest_ms=throttle_ms + 2000,
+                                           previous=first, repeats=1)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(3, 1000)
+            self.set_rc(9, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexCloudArmAuthRestartInFlight(self):
         """restarting vortex_cloud_arm_auth.lua in flight clears VDCA_ENABLE and leaves the flight alone"""
         self.context_push()
@@ -17263,6 +17711,9 @@ return update, 1000
             self.VortexPayloadGripperAcks,
             self.VortexPayloadGripperResults,
             self.VortexPayloadSignedForward,
+            self.VortexCompanionFenceMask,
+            self.VortexCompanionCrashEvent,
+            self.VortexCompanionParachuteEvent,
             # real time: the radio bridge paces bytes at 57600 baud in wall
             # time, which a vehicle running at the speedup would outrun
             Test(self.VortexSignedOverRadioBridge, speedup=1),
