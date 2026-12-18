@@ -7734,8 +7734,13 @@ class TestSuite(abc.ABC):
         m = self.assert_receive_message('TERRAIN_REPORT', very_verbose=True)
         return m.terrain_height
 
-    def get_altitude(self, relative=False, timeout=30, altitude_source=None):
-        '''returns vehicles altitude in metres, possibly relative-to-home'''
+    def get_altitude(self, relative=False, timeout=30, altitude_source=None, poll=True):
+        '''returns vehicles altitude in metres, possibly relative-to-home.
+
+        With poll=False the altitude comes from the next message of the
+        stream, not from a request: the caller sets the stream rate, so the
+        sim time between two samples is fixed and does not depend on the
+        speed of the host.'''
         if altitude_source is None:
             if relative:
                 altitude_source = "GLOBAL_POSITION_INT.relative_alt"
@@ -7746,7 +7751,10 @@ class TestSuite(abc.ABC):
             return terrain.current_height
 
         (msg, field) = altitude_source.split('.')
-        msg = self.poll_message(msg, quiet=True)
+        if poll:
+            msg = self.poll_message(msg, quiet=True)
+        else:
+            msg = self.assert_receive_message(msg, timeout=timeout)
         divisor = 1000.0  # mm is pretty common in mavlink
         if altitude_source == "SIM_STATE.alt":
             divisor = 1.0
@@ -7870,6 +7878,7 @@ class TestSuite(abc.ABC):
                 return False
 
         altitude_source = kwargs.get("altitude_source", None)
+        poll = kwargs.pop("poll", True)
 
         self.wait_and_maintain(
             value_name="Altitude",
@@ -7878,6 +7887,7 @@ class TestSuite(abc.ABC):
                 relative=relative,
                 timeout=timeout,
                 altitude_source=altitude_source,
+                poll=poll,
             ),
             accuracy=(altitude_max - altitude_min)*0.5,
             validator=lambda value2, target2: validator(value2, target2),
