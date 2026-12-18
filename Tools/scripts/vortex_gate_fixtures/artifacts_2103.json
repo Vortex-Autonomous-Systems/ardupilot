@@ -1,0 +1,13 @@
+{
+  "total_count": 2,
+  "artifacts": [
+    {
+      "name": "vortex-cube-orange-plus-release-a",
+      "expired": false
+    },
+    {
+      "name": "vortex-cube-orange-plus-release-b",
+      "expired": true
+    }
+  ]
+}

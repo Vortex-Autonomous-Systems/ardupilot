@@ -27,3 +27,19 @@ jobs:
         run: |
           python -m pip install lxml
           python Tools/scripts/vortex_check_docs.py
+
+  # Vortex F-23 (owner rulings S-78, S-83): the self test of the gate record
+  # tool runs on each push, so that a change to the tool or to its workflow
+  # lists is tested before a gate uses it. It needs no network.
+  gate-tool:
+    name: gate tool self test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - name: Self test of the gate record tool
+        run: python Tools/scripts/vortex_fleet_gate.py --self-test
+      - name: Syntax check of the fw-e2e verdict script
+        run: python -m py_compile Tools/ros2/companion_control_tests/aws/fw_e2e_verdict.py

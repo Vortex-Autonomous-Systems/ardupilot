@@ -1,0 +1,174 @@
+{
+  "description": [
+    "The workflow lists of the Vortex fleet gate (owner rulings S-78, S-83, S-87).",
+    "Tools/scripts/vortex_fleet_gate.py reads this file.",
+    "expected: each workflow must have one run or more on the gated commit. The first attempt of each run must have the conclusion 'success'. With may_skip, the conclusion 'skipped' is also permitted, and skip_reason gives the cause.",
+    "not_expected: the workflows of the repository that are not gate workflows, each with a reason. With runs_count true, a run of such a workflow on the gated commit counts all the same: a first attempt that is not green blocks. With runs_count false, the runs do not count.",
+    "A workflow file that is in neither list stops the gate tool. Add each new workflow file to one of the two lists.",
+    "The expected list comes from the 22 workflows that ran on commit 26000a607193a42c9c3f118e2a12c7d359a821a2, and the workflow 'vortex release image' (ruling S-83).",
+    "role 'release_image': the gate record names the green runs of this workflow and their artifacts. The artifacts have the SHA-256 values of the release image."
+  ],
+  "expected": [
+    {
+      "name": "colcon build/test",
+      "path": ".github/workflows/colcon.yml",
+      "may_skip": false
+    },
+    {
+      "name": "Cygwin Build",
+      "path": ".github/workflows/cygwin_build.yml",
+      "may_skip": false
+    },
+    {
+      "name": "ESP32 Build",
+      "path": ".github/workflows/esp32_build.yml",
+      "may_skip": false
+    },
+    {
+      "name": "Macos Build",
+      "path": ".github/workflows/macos_build.yml",
+      "may_skip": false
+    },
+    {
+      "name": "QURT Build",
+      "path": ".github/workflows/qurt_build.yml",
+      "may_skip": true,
+      "skip_reason": "The only job of qurt_build.yml has the condition \"if: github.repository == 'ArduPilot/ardupilot'\" and the runner 'ardupilot-qurt'. In this repository the job does not start, and the run has the conclusion 'skipped'."
+    },
+    {
+      "name": "test ccache",
+      "path": ".github/workflows/test_ccache.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test chibios",
+      "path": ".github/workflows/test_chibios.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test dds",
+      "path": ".github/workflows/test_dds.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test Linux SBC",
+      "path": ".github/workflows/test_linux_sbc.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test replay",
+      "path": ".github/workflows/test_replay.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test scripting",
+      "path": ".github/workflows/test_scripting.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test scripts",
+      "path": ".github/workflows/test_scripts.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test blimp",
+      "path": ".github/workflows/test_sitl_blimp.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test copter",
+      "path": ".github/workflows/test_sitl_copter.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test ap_periph",
+      "path": ".github/workflows/test_sitl_periph.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test plane",
+      "path": ".github/workflows/test_sitl_plane.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test rover",
+      "path": ".github/workflows/test_sitl_rover.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test sub",
+      "path": ".github/workflows/test_sitl_sub.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test tracker",
+      "path": ".github/workflows/test_sitl_tracker.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test unit tests and sitl building",
+      "path": ".github/workflows/test_unit_tests.yml",
+      "may_skip": false
+    },
+    {
+      "name": "vortex docs check",
+      "path": ".github/workflows/vortex_docs.yml",
+      "may_skip": false
+    },
+    {
+      "name": "vortex release image",
+      "path": ".github/workflows/vortex_release_image.yml",
+      "may_skip": false,
+      "role": "release_image"
+    },
+    {
+      "name": "vortex sim-only check",
+      "path": ".github/workflows/vortex_sim_only.yml",
+      "may_skip": false
+    }
+  ],
+  "not_expected": [
+    {
+      "name": "cleanup caches by a branch",
+      "path": ".github/workflows/cache_cleanup.yml",
+      "reason": "It starts only when a pull request closes, or with workflow_dispatch. It removes caches. It tests nothing.",
+      "runs_count": true
+    },
+    {
+      "name": "pre-commit",
+      "path": ".github/workflows/pre-commit.yml",
+      "reason": "It starts only for a pull request and for a push to 'master'. The branch 'master' is the upstream mirror and takes no Vortex commit.",
+      "runs_count": true
+    },
+    {
+      "name": "Test for Malformed Commits in PR Branch",
+      "path": ".github/workflows/test_branch_conventions.yml",
+      "reason": "It starts only for a pull request. It examines the commits of an upstream pull request.",
+      "runs_count": true
+    },
+    {
+      "name": "test coverage",
+      "path": ".github/workflows/test_coverage.yml",
+      "reason": "It starts only on a schedule (each Sunday) or with workflow_dispatch. It makes the upstream coverage report.",
+      "runs_count": true
+    },
+    {
+      "name": "test environment setup",
+      "path": ".github/workflows/test_environment.yml",
+      "reason": "It starts on a schedule (each Saturday), and for a push only when the push changes Tools/environment_install or the workflow file. It tests the upstream install scripts for developer computers.",
+      "runs_count": true
+    },
+    {
+      "name": "test size",
+      "path": ".github/workflows/test_size.yml",
+      "reason": "It starts only for a pull request, or with workflow_dispatch. It compares the image sizes with the base of a pull request.",
+      "runs_count": true
+    },
+    {
+      "name": "vortex fleet gate",
+      "path": ".github/workflows/vortex_gate.yml",
+      "reason": "It is the workflow that runs the gate tool. A person starts it with workflow_dispatch. Its run is not completed while the tool reads the runs, and a RED verdict fails its job. Thus the gate does not count the runs of this workflow.",
+      "runs_count": false
+    }
+  ]
+}

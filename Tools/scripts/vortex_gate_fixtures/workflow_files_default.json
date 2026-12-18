@@ -1,0 +1,9 @@
+[
+  {"path": ".github/workflows/test_sitl_copter.yml", "type": "file"},
+  {"path": ".github/workflows/test_dds.yml", "type": "file"},
+  {"path": ".github/workflows/qurt_build.yml", "type": "file"},
+  {"path": ".github/workflows/vortex_release_image.yml", "type": "file"},
+  {"path": ".github/workflows/test_coverage.yml", "type": "file"},
+  {"path": ".github/workflows/vortex_gate.yml", "type": "file"},
+  {"path": ".github/workflows/ccache.env", "type": "file"}
+]

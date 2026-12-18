@@ -189,13 +189,12 @@ jobs:
           which microxrceddsgen
           Tools/scripts/build_ci.sh
 
-      - name: Keep the Cube Orange+ images
-        uses: actions/upload-artifact@v6
-        if: success() && matrix.config == 'cube'
-        with:
-           name: vortex-cube-orange-plus-copter-dds
-           path: /tmp/vortex_cube
-           retention-days: 30
+      # Vortex F-23 (owner ruling S-83): this job does not keep the Cube
+      # Orange+ image. build_ci.sh puts placeholder values for the git
+      # version into the build, so this image is not the image for an
+      # aircraft. The workflow "vortex release image" builds and keeps that
+      # image. The cube config here still proves that the image builds, fits
+      # the flash and has no failure-creation handler.
 
       - name: Archive buildlog artifacts
         uses: actions/upload-artifact@v6

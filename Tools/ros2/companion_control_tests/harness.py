@@ -65,6 +65,11 @@ REASON = {
 RESULT = {0: "ACCEPTED", 1: "NO_AUTHORITY", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
 
 
+# Vortex F-23: the name of the result that each flight gets from its stall
+# watch (Flight.stall_result)
+STALL_CHECK = "harness_never_stalled"
+
+
 class CheckFailed(AssertionError):
     """A scenario check did not hold."""
 
@@ -385,7 +390,10 @@ class StallWatch(threading.Thread):
         self.running = True
 
     def run(self):
-        with open(self.path, "a") as fh:
+        # Vortex F-23: "w", not "a". An old stalls.log of an earlier run in
+        # the same directory must not stay: Flight.stall_result() reads the
+        # size of this file.
+        with open(self.path, "w") as fh:
             while self.running:
                 began = time.monotonic()
                 time.sleep(self.period)
@@ -1121,6 +1129,22 @@ class Flight:
             self.cable.stop()
         self.stall_watch.stop()
 
+    def stall_result(self):
+        """The result of the stall watch. Call it after stop().
+
+        Vortex F-23: a stall of the harness voids the timing of the flight.
+        Thus each flight has one more result, STALL_CHECK. It is PASS only
+        when stalls.log exists and is empty.
+        """
+        try:
+            size = os.path.getsize(self.stall_watch.path)
+        except OSError:
+            return (STALL_CHECK, "FAIL", "stalls.log does not exist: the stall watch did not run")
+        if size > 0:
+            note = f"stalls.log has {size} bytes: the harness stalled, and a stall voids the timing of this flight"
+            return (STALL_CHECK, "FAIL", note)
+        return (STALL_CHECK, "PASS", "")
+
     def run(self, scenarios, stop_on_failure=True):
         """Run scenario functions in order, recording the outcome of each."""
         skip = False
@@ -1157,6 +1181,23 @@ def critical(scenario):
     """Mark a scenario that later scenarios depend on."""
     scenario.critical = True
     return scenario
+
+
+def missing_results(expected, results):
+    """One MISSING result for each expected name that has no result.
+
+    Vortex F-23: a flight is complete only when each scenario that was
+    selected gave a result. A MISSING result makes the flight fail, because
+    it is not PASS.
+    """
+    left = [label for label, _, _ in results]
+    missing = []
+    for name in expected:
+        if name in left:
+            left.remove(name)
+        else:
+            missing.append((name, "MISSING", "the flight gave no result for this scenario"))
+    return missing
 
 
 def init_ros():
