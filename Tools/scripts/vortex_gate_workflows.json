@@ -5,7 +5,8 @@
     "expected: each workflow must have one run or more on the gated commit. The first attempt of each run must have the conclusion 'success'. With may_skip, the conclusion 'skipped' is also permitted, and skip_reason gives the cause.",
     "not_expected: the workflows of the repository that are not gate workflows, each with a reason. With runs_count true, a run of such a workflow on the gated commit counts all the same: a first attempt that is not green blocks. With runs_count false, the runs do not count.",
     "A workflow file that is in neither list stops the gate tool. Add each new workflow file to one of the two lists.",
-    "The expected list comes from the 22 workflows that ran on commit 26000a607193a42c9c3f118e2a12c7d359a821a2."
+    "The expected list comes from the 22 workflows that ran on commit 26000a607193a42c9c3f118e2a12c7d359a821a2, and the workflow 'vortex release image' (ruling S-83).",
+    "role 'release_image': the gate record names the green runs of this workflow and their artifacts. The artifacts have the SHA-256 values of the release image."
   ],
   "expected": [
     {
@@ -113,6 +114,12 @@
       "name": "vortex docs check",
       "path": ".github/workflows/vortex_docs.yml",
       "may_skip": false
+    },
+    {
+      "name": "vortex release image",
+      "path": ".github/workflows/vortex_release_image.yml",
+      "may_skip": false,
+      "role": "release_image"
     },
     {
       "name": "vortex sim-only check",

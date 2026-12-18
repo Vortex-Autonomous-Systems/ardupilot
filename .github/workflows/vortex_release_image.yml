@@ -1,0 +1,199 @@
+name: vortex release image
+
+# Vortex (owner ruling S-83): the Cube Orange+ Copter image that goes on an
+# aircraft is a controlled build. This workflow builds it two times from the
+# same commit and requires that the two builds are the same, byte for byte.
+#
+# What is pinned:
+#   - the build container, by its digest;
+#   - Micro-XRCE-DDS-Gen, by its commit;
+#   - the ArduPilot submodules, by the commit that is built.
+# What is not pinned: the versions of the GitHub actions, and the packages
+# that the build of Micro-XRCE-DDS-Gen (gradle) gets from the network.
+#
+# The build uses no ccache and no cache action. It runs "./waf" directly and
+# not Tools/scripts/build_ci.sh: build_ci.sh puts placeholder values for the
+# git version (GIT_VERSION and others) into the environment, and the build
+# system puts those values into the image. This image carries the real
+# commit. It does not use --consistent-builds, which replaces the commit by
+# a placeholder and sets the dirty flag.
+#
+# The two builds use the same workspace path, because the build system
+# gives the source path to the image (AP_BUILD_ROOT in ap_version.h).
+# The image has no build date (no --build-dates).
+#
+# Each build keeps arducopter.apj, arducopter.abin, arducopter.bin,
+# SHA256SUMS and BUILD_INFO.txt as the artifact
+# vortex-cube-orange-plus-release-<a|b> for 90 days.
+#
+# This is a gate workflow (Tools/scripts/vortex_gate_workflows.json). The
+# gate record names its run and its artifacts. A green run is not a release
+# (S-74, S-27a, S-1).
+
+on:
+  push:
+    branches:
+      - 'vortex/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{github.workflow}}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build-${{ matrix.copy }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false  # do not cancel one build if the other fails
+      matrix:
+        copy: [a, b]
+        # The digest of ardupilot/ardupilot-dev-ros:latest on 2026-12-18.
+        # Change it only with a decision: it changes the compiler.
+        image: ['ardupilot/ardupilot-dev-ros@sha256:b9f5984572a0c5a949856d1f3e83a559455e0af9afb1ade87f623be349615b0a']
+    container:
+      image: ${{ matrix.image }}
+      options: --user 1001
+    env:
+      CONTAINER_IMAGE: ${{ matrix.image }}
+      COPY: ${{ matrix.copy }}
+      # Micro-XRCE-DDS-Gen tag v4.7.1
+      GENERATOR_TAG: v4.7.1
+      GENERATOR_COMMIT: f5b96777802bee3b41c3b2a725eeccc8a79dc3f7
+      # outside the workspace: a new file in the workspace sets the dirty
+      # flag of the image
+      OUT: /tmp/vortex_release
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'recursive'
+
+      - name: Install Micro-XRCE-DDS-Gen at the pinned commit
+        shell: bash
+        run: |
+          set -ex
+          cd /tmp
+          git clone --depth 1 --recurse-submodules --branch "$GENERATOR_TAG" https://github.com/ardupilot/Micro-XRCE-DDS-Gen.git
+          cd Micro-XRCE-DDS-Gen
+          found=$(git rev-parse HEAD)
+          if [ "$found" != "$GENERATOR_COMMIT" ]; then
+            echo "::error::Micro-XRCE-DDS-Gen $GENERATOR_TAG is $found, not the pinned commit $GENERATOR_COMMIT"
+            exit 1
+          fi
+          ./gradlew assemble
+
+      - name: Build Copter with DDS for the Cube Orange+
+        shell: bash
+        run: |
+          set -ex
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          PATH="/github/home/.local/bin:$PATH"
+          PATH="/tmp/Micro-XRCE-DDS-Gen/scripts:$PATH"
+          which microxrceddsgen
+          # The build system prefers these variables to the data from git.
+          # They must not be set for this image.
+          unset GIT_VERSION GIT_VERSION_EXTENDED GIT_VERSION_INT GIT_VERSION_FULL GIT_VERSION_DIRTY
+          unset CHIBIOS_GIT_VERSION AP_BUILD_ROOT
+          # the work tree must be the commit as it is
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          changes=$(git status --porcelain --untracked-files=normal --ignore-submodules=untracked)
+          if [ -n "$changes" ]; then
+            echo "::error::The work tree is not clean before the build"
+            echo "$changes"
+            exit 1
+          fi
+          ./waf configure --board CubeOrangePlus --enable-DDS
+          ./waf copter
+
+      - name: Check the image
+        shell: bash
+        run: |
+          set -ex
+          image=build/CubeOrangePlus/bin/arducopter.bin
+          version=build/CubeOrangePlus/ap_version.h
+          # the image carries the real commit, and it is not dirty
+          grep -E "GIT_VERSION|AP_BUILD_ROOT" "$version"
+          grep -q -x -F "#define GIT_VERSION_FULL \"$GITHUB_SHA\"" "$version" \
+            || { echo "::error::$version does not have the commit $GITHUB_SHA"; exit 1; }
+          grep -q -x -F "#define GIT_VERSION_DIRTY 0" "$version" \
+            || { echo "::error::The build has the dirty flag: the work tree was not the commit as it is"; exit 1; }
+          grep -a -q -F "$GITHUB_SHA" "$image" || { echo "::error::The commit $GITHUB_SHA is not in $image"; exit 1; }
+          # the same checks as the target dds-cube of build_ci.sh
+          Tools/scripts/vortex_check_cube_image.sh "$image"
+
+      - name: Write SHA256SUMS and BUILD_INFO.txt
+        shell: bash
+        run: |
+          set -e
+          mkdir -p "$OUT"
+          cp build/CubeOrangePlus/bin/arducopter.apj build/CubeOrangePlus/bin/arducopter.abin build/CubeOrangePlus/bin/arducopter.bin "$OUT/"
+          cd "$OUT"
+          sha256sum arducopter.apj arducopter.abin arducopter.bin | tee SHA256SUMS
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "container: $CONTAINER_IMAGE"
+            echo "compiler: $(arm-none-eabi-gcc --version | sed -n 1p)"
+            echo "generator: Micro-XRCE-DDS-Gen $GENERATOR_COMMIT ($GENERATOR_TAG)"
+            echo "board: CubeOrangePlus"
+            echo "configure: ./waf configure --board CubeOrangePlus --enable-DDS"
+            echo "workspace: $GITHUB_WORKSPACE"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"
+          } | tee BUILD_INFO.txt
+          {
+            echo "Cube Orange+ release image, build $COPY"
+            echo '```'
+            cat BUILD_INFO.txt SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the images
+        uses: actions/upload-artifact@v6
+        with:
+          name: vortex-cube-orange-plus-release-${{ matrix.copy }}
+          path: /tmp/vortex_release
+          if-no-files-found: error
+          retention-days: 90
+
+  compare:
+    name: compare
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vortex-cube-orange-plus-release-*
+          path: images
+
+      - name: Compare the two builds byte for byte
+        shell: bash
+        run: |
+          set -u
+          a=images/vortex-cube-orange-plus-release-a
+          b=images/vortex-cube-orange-plus-release-b
+          (cd "$a" && sha256sum -c SHA256SUMS)
+          (cd "$b" && sha256sum -c SHA256SUMS)
+          different=0
+          for f in arducopter.bin arducopter.apj arducopter.abin; do
+            if cmp -s "$a/$f" "$b/$f"; then
+              echo "the same: $f"
+            else
+              different=1
+              echo "::error::The two builds of $f are different"
+              sha256sum "$a/$f" "$b/$f"
+              echo "The first different bytes (offset from 1, then the byte of a and of b, octal):"
+              cmp -l "$a/$f" "$b/$f" | head -n 20 || true
+            fi
+          done
+          if [ "$different" -ne 0 ]; then
+            echo "::error::The release image is not reproducible. Do not use these images."
+            exit 1
+          fi
+          {
+            echo "The two builds are the same, byte for byte."
+            echo '```'
+            cat "$a/BUILD_INFO.txt" "$a/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

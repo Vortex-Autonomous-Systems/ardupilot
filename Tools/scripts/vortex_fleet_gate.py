@@ -130,6 +130,8 @@ AWS_TOP_KEYS = ("runs", "locks", "accepted_failures", "flight_code_changes", "op
 AWS_RULES = ("fork_commit", "status", "full_run", "phases", "sets", "stalls", "item_tests", "airframe")
 AWS_STATUS_OK = "succeeded"
 RELEASE_IMAGE_FILES = ("arducopter.apj", "arducopter.abin", "arducopter.bin")
+# the artifacts of the workflow "vortex release image" (S-83)
+RELEASE_IMAGE_ARTIFACTS = ("vortex-cube-orange-plus-release-a", "vortex-cube-orange-plus-release-b")
 
 NOT_RELEASED_REASONS = [
     "S-74: the autopilot is released only as a part of a system version",
@@ -484,7 +486,7 @@ def evaluate_github(sha, lists, files, runs, api):
     }
 
 
-def release_image_part(workflows, api, operator_sha256):
+def release_image_part(workflows, api, operator_sha256, warnings):
     """The release image runs (S-83). The tool does not download an artifact."""
     part = {
         "runs": [],
@@ -498,6 +500,10 @@ def release_image_part(workflows, api, operator_sha256):
             if entry["result"] != GREEN:
                 continue
             artifacts = api.artifacts(entry["run_id"])
+            usable = [a.get("name") for a in artifacts if not a.get("expired")]
+            for name in RELEASE_IMAGE_ARTIFACTS:
+                if name not in usable:
+                    warnings.append(f"The release image run {entry['run_id']} has no artifact {name} (or it is expired).")
             part["runs"].append(
                 {
                     "run_id": entry["run_id"],
@@ -508,6 +514,11 @@ def release_image_part(workflows, api, operator_sha256):
                     ),
                 }
             )
+    if part["runs"] and not operator_sha256:
+        warnings.append(
+            "The record does not have the SHA-256 values of the release image. "
+            "They are in the artifacts; the AWS record can give them (release_image_sha256)."
+        )
     return part
 
 
@@ -719,6 +730,7 @@ def make_record(args, api):
     else:
         overall, status = GREEN, EXIT_GREEN
 
+    release_image = release_image_part(github["workflows"], api, operator.get("release_image_sha256"), warnings)
     record = {
         "schema_version": 1,
         "generated_by": generated_by(args.workflows_file),
@@ -732,7 +744,7 @@ def make_record(args, api):
         "workflows": github["workflows"],
         "other_runs": github["other_runs"],
         "gate_tool_runs": github["gate_tool_runs"],
-        "release_image": release_image_part(github["workflows"], api, operator.get("release_image_sha256")),
+        "release_image": release_image,
         "aws": aws,
         "locks": operator.get("locks"),
         "accepted_failures": operator.get("accepted_failures", []),
