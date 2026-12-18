@@ -1,0 +1,41 @@
+{
+  "description": "A small list of workflows for the self test of vortex_fleet_gate.py. It is not the list of the gate.",
+  "expected": [
+    {
+      "name": "test copter",
+      "path": ".github/workflows/test_sitl_copter.yml",
+      "may_skip": false
+    },
+    {
+      "name": "test dds",
+      "path": ".github/workflows/test_dds.yml",
+      "may_skip": false
+    },
+    {
+      "name": "QURT Build",
+      "path": ".github/workflows/qurt_build.yml",
+      "may_skip": true,
+      "skip_reason": "fixture: the job runs only in the upstream repository"
+    },
+    {
+      "name": "vortex release image",
+      "path": ".github/workflows/vortex_release_image.yml",
+      "may_skip": false,
+      "role": "release_image"
+    }
+  ],
+  "not_expected": [
+    {
+      "name": "test coverage",
+      "path": ".github/workflows/test_coverage.yml",
+      "reason": "fixture: schedule only",
+      "runs_count": true
+    },
+    {
+      "name": "vortex fleet gate",
+      "path": ".github/workflows/vortex_gate.yml",
+      "reason": "fixture: the gate tool does not count its own runs",
+      "runs_count": false
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "sha": "fixture",
+  "tree": {
+    "sha": "ffffffffffffffffffffffffffffffffffffffff"
+  },
+  "parents": [
+    {
+      "sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+  ],
+  "committer": {
+    "date": "2026-12-18T11:00:00Z"
+  }
+}

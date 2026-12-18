@@ -1,0 +1,74 @@
+{
+  "operator_note": "An example of the AWS record for Tools/scripts/vortex_fleet_gate.py (rulings S-78, S-83, S-87). Each value is a placeholder. The self test of the tool reads this file.",
+  "runs": [
+    {
+      "run_id": "fwe2e-example-20261218T000000Z",
+      "image_tag": "fw-e2e-0123456789ab",
+      "image_digest": null,
+      "fork_commit": "0123456789abcdef0123456789abcdef01234567",
+      "status": "succeeded",
+      "phases": {"companion": 0, "ppp": 0, "vdca": 0},
+      "sets": {
+        "copter": {"passed": 37, "total": 37},
+        "copter_implicit": {"passed": 9, "total": 9},
+        "rover": {"passed": 14, "total": 14},
+        "quadplane": {"passed": 9, "total": 9},
+        "quadplane_fw": {"passed": 9, "total": 9},
+        "copter_serial": {"passed": 37, "total": 37},
+        "rover_serial": {"passed": 14, "total": 14},
+        "copter_ppp": {"passed": 45, "total": 45},
+        "rover_ppp": {"passed": 14, "total": 14},
+        "quadplane_ppp": {"passed": 9, "total": 9},
+        "copter_vdca": {"passed": 38, "total": 38}
+      },
+      "stalls": {
+        "copter": 0,
+        "copter_implicit": 0,
+        "rover": 0,
+        "quadplane": 0,
+        "quadplane_fw": 0,
+        "copter_serial": 0,
+        "rover_serial": 0,
+        "copter_ppp": 0,
+        "rover_ppp": 0,
+        "quadplane_ppp": 0,
+        "copter_vdca": 0
+      },
+      "item_tests": {}
+    },
+    {
+      "run_id": "airframe-example-20261218T010000Z",
+      "image_tag": "fw-e2e-0123456789ab",
+      "image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "fork_commit": "0123456789abcdef0123456789abcdef01234567",
+      "status": "succeeded",
+      "phases": {},
+      "sets": {},
+      "stalls": {},
+      "item_tests": {"VortexAirframeParameters": 0},
+      "airframe": {
+        "name": "example-airframe",
+        "inputs_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "env": {"VORTEX_ADMITTED_SYSID": "1", "VORTEX_RC_ESTOP": "switch"},
+        "result": "pass"
+      }
+    }
+  ],
+  "locks": {
+    "ardupilot_lock_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "stack_lock_commit": "0000000000000000000000000000000000000000"
+  },
+  "accepted_failures": [],
+  "flight_code_changes": [
+    {
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "summary": "An example of a change to flight code",
+      "test": "The name of the test that fails without the change"
+    }
+  ],
+  "release_image_sha256": {
+    "arducopter.apj": "0000000000000000000000000000000000000000000000000000000000000000",
+    "arducopter.abin": "0000000000000000000000000000000000000000000000000000000000000000",
+    "arducopter.bin": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}
