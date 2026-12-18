@@ -2,7 +2,8 @@
 """
 Vortex: check that the fleet documentation matches the code.
 
-For README.md, VORTEX.md and the Vortex documents listed in DOCS, every
+For README.md, VORTEX.md, the Vortex documents listed in DOCS and every
+Markdown page of the books in docs/vortex, every
 
 - relative link and every path written in backticks must exist in the tree;
 - parameter written in backticks must be a parameter of Copter, Plane or
@@ -40,6 +41,19 @@ DOCS = [
     "Tools/ros2/companion_setup/radio_signing_bench.md",
     "Tools/ros2/companion_control_tests/README.md",
 ]
+
+# the Vortex fleet firmware books: every Markdown file under docs/vortex
+BOOKS = os.path.join("docs", "vortex")
+
+
+def book_pages():
+    pages = []
+    for dirpath, _, files in os.walk(os.path.join(ROOT, BOOKS)):
+        for name in files:
+            if name.endswith(".md"):
+                pages.append(os.path.relpath(os.path.join(dirpath, name), ROOT).replace(os.sep, "/"))
+    return sorted(pages)
+
 
 # upper-case words in backticks that look like parameters but are not
 # (MAVLink messages, commands and enums, C macros, log messages)
@@ -168,8 +182,9 @@ def main():
     topics = dds_names()
     tests = autotest_names()
     problems = []
+    docs = DOCS + book_pages()
 
-    for doc in DOCS:
+    for doc in docs:
         path = os.path.join(ROOT, doc)
         if not os.path.exists(path):
             problems.append("%s: listed in DOCS but missing" % doc)
@@ -214,7 +229,7 @@ def main():
 
     for p in problems:
         print(p)
-    print("%u documents checked, %u problems" % (len(DOCS), len(problems)))
+    print("%u documents checked, %u problems" % (len(docs), len(problems)))
     return 1 if problems else 0
 
 
