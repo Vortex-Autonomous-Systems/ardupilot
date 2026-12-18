@@ -74,9 +74,9 @@ Release signing is deferred and will be added to this process later.
   and only while disarmed (`libraries/AP_BuildIdentity/README.md`).
 - MAVLink signing exemptions only on declared ports: with a signing key
   provisioned, a channel that accepts unsigned messages (`MAVn_OPTIONS` bit
-  0) must be on the companion's port (`MAV_CC_PORT`) or a MAVLink 1 ADS-B
-  receiver's (`MAV_ADSB_PORT`), or arming is refused, forced arming
-  included. The check only gates arming. To clear it, connect over channel
+  0) must be on the companion's port (`MAV_CC_PORT`), a MAVLink 1 ADS-B
+  receiver's (`MAV_ADSB_PORT`) or a payload board's (`MAV_PAY_PORTS`), or
+  arming is refused, forced arming included. The check only gates arming. To clear it, connect over channel
   0 (USB) and fix the port parameter or bit 0, or remove the key. Channel 0
   always accepts unsigned messages, as upstream: physical USB access means
   unsigned control, and on a board whose SERIAL0 is not USB, channel 0 is an
@@ -89,6 +89,40 @@ Release signing is deferred and will be added to this process later.
   parameters, stop the scripts or use the developer reboot sequences
   (`libraries/AP_DDS/COMPANION_CONTROL.md`, `GCS_Companion.cpp`). DDS uses
   the same protected-parameter list.
+- Payload boards (F-9, owner decision D-135): a port in `MAV_PAY_PORTS` is
+  a payload board's. Its frames must carry this vehicle's system id and a
+  component id from 25 to 99, or they are dropped before a route is
+  learned. The vehicle processes only HEARTBEAT, COMMAND_ACK and
+  STATUSTEXT from it, forwards its other messages, and forwards to it only
+  heartbeats and frames addressed to a component on that link
+  (`GCS_Payload.cpp`). `GRIP_TYPE` 3 (MAVLink) sends `MAV_CMD_DO_GRIPPER`
+  to the board (`GRIP_MAV_COMPID`) once for each grab or release, and
+  never by itself (`libraries/AP_Gripper/AP_Gripper_MAVLink.h`). A
+  MAVLink requester gets `MAV_RESULT_IN_PROGRESS` at once and one final
+  `COMMAND_ACK` with the board's answer, or `MAV_RESULT_FAILED` after 3 s
+  with no answer (payload-mcu-mavlink SPEC 8.1). The vehicle signs the
+  board's forwarded frames again for each out link that signs, so a signed
+  station can read them; frames from any other link go out as received
+  (`MAVLink_routing::resend`). Keep the automatic releases off:
+  `FS_OPTIONS` "release gripper" and `FLIGHT_OPTIONS` "release gripper on
+  thrust loss".
+- Companion events (F-13, device decisions D-183 and D-176): the
+  companion's link (`MAV_CC_PORT`, or `MAVn_OPTIONS` bit 14), and no other
+  link, gets two `NAMED_VALUE_INT` messages (`GCS_Companion.cpp`):
+  - `VX_FENCE`: bits 0-7 are the enabled fences
+    (`AC_Fence::get_enabled_fences()`), bits 8-15 the fences present
+    (`AC_Fence::present()`), as `FENCE_TYPE` bits; 0 with no fence. It is
+    sent at 1 Hz always, and at once when the value changes, with at least
+    100 ms between two sends.
+  - `VX_CRASH`: `(cause << 24) | count`. Cause 1 is a crash-check disarm,
+    2 a parachute release, 3 other (reserved). The count is 0 at boot and
+    the first event has count 1. `time_boot_ms` is the time of the event.
+    Each event is sent three times at 1 Hz, then every 10 s until the next
+    boot, with the same value and `time_boot_ms`. With the crash check off
+    (`FS_CRASH_CHECK` 0) a crash gives no event. The `Crash: Disarming`
+    text does not change.
+
+  Both names are NUL-filled to the 10 bytes of the field.
 - No developer failure creation on flight controllers (owner ruling):
   `AP_MAVLINK_FAILURE_CREATION_ENABLED` is 0 on ChibiOS boards, so no ground
   station can lock up, panic or wipe the parameters of a flown autopilot
@@ -104,6 +138,11 @@ Release signing is deferred and will be added to this process later.
   companion cannot change them. The other topics keep upstream's rates.
   The Cube Orange+ Copter build with DDS, as flown, is built by the `test
   dds` CI workflow (`cube`), which keeps the images and their SHA-256.
+- Companion segments in AUTO for Plane and QuadPlane (Vortex F-10, owner
+  decision D-114): `MAV_CMD_NAV_GUIDED_ENABLE` and `MAV_CMD_DO_GUIDED_LIMITS`
+  with the Copter meanings of the limits. A segment keeps the flight type of
+  its start, and a VTOL transition inside it is refused
+  (`libraries/AP_DDS/COMPANION_CONTROL.md`).
 - Cloud arming lock script, `vortex_cloud_arm_auth.lua`
   (`libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md`). It is off
   until `VDCA_ENABLE` is set. The pilot's physical sticks and switches always

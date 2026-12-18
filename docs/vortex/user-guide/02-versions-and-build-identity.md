@@ -1,0 +1,162 @@
+# 2. Versions and build identity
+
+[Contents](README.md) | Previous: [1. Introduction](01-introduction.md) |
+Next: [3. From build to aircraft](03-from-build-to-aircraft.md)
+
+## Branches
+
+| Branch | What it is |
+|---|---|
+| `vortex/fleet-4.7` | The fleet firmware for every Vortex aircraft. It is protected. Nobody rebases it or force-pushes it |
+| `vortex/model/<name>` | The firmware of one model that needs firmware changes. None exists at this time |
+| `vortex/<topic>` | Work in progress. It merges into the fleet branch after review and green CI |
+| `ArduPilot-4.7` | Upstream ArduPilot stable 4.7, with no Vortex change |
+| `master` | Upstream ArduPilot `master`, with no Vortex change |
+
+Fly only a fleet build or a model build. Never fly a topic branch.
+[VORTEX.md](../../../VORTEX.md) gives the full branch rules.
+
+## Tags
+
+| Tag | Description |
+|---|---|
+| `vortex-fleet-<version>-r<n>` | A fleet release. Staff put it on the commit that passed the bench tests and the flight tests |
+| `flown/<drone>-<sha>` | A commit that flew on the named aircraft |
+| `archive/<topic>` | The last commit of a deleted branch |
+| `Copter-4.7.3` | The upstream base of the fleet firmware |
+
+At the date of this book, no `vortex-fleet-` release tag exists. Thus no
+build of the fleet branch is a release.
+
+## Release images
+
+Each push that changes the firmware starts the `test dds` CI workflow. Its
+`cube` job builds Copter with DDS for the Cube Orange+. This is the
+configuration that flies. The job:
+
+- fails if the image is too large for the flash;
+- fails if the image contains the developer failure-creation code;
+- records the SHA-256 of the `.apj`, `.abin` and `.bin` files.
+
+The job keeps the images as the CI artifact
+vortex-cube-orange-plus-copter-dds, with a `SHA256SUMS` file, for 30 days.
+Use these images for aircraft.
+
+To get and check an image, do these steps:
+
+1. Download the artifact of the CI run.
+2. Check the files against `SHA256SUMS`.
+
+```bash
+gh run download <run id> -R Vortex-Autonomous-Systems/ardupilot -n vortex-cube-orange-plus-copter-dds
+sha256sum -c SHA256SUMS
+```
+
+3. Record the SHA-256 of the `.bin` file. The image hash that the aircraft
+   reports must be the same value.
+
+## The build identity
+
+The build identity tells you which source made the firmware and which image
+runs on the aircraft. The staff console uses it to match an aircraft to an
+admitted build. It has three items:
+
+| Item | Source |
+|---|---|
+| Full commit | The 40-character git commit at build time |
+| Dirty flag | 1 if the work tree had a change that was not in the commit, at build time |
+| Image SHA-256 | The autopilot calculates it after boot, from the image in its flash |
+
+On the Cube Orange+, the image is the flash content that is the same as the
+`.bin` file. The `.apj` file contains this `.bin` data. Thus the image
+SHA-256 is the same as the `sha256sum` of the released `.bin` file.
+
+The ground station value `AUTOPILOT_VERSION.flight_custom_version` is not
+sufficient. It has only the first 8 characters of the commit. It does not
+show a dirty build.
+
+The staff console never admits a dirty build. If the dirty flag is 1, do not
+use that build on an aircraft.
+
+### When the autopilot calculates the hash
+
+- The autopilot calculates the hash one time at each boot, at low priority.
+- It calculates the hash only while the aircraft is disarmed. If you arm
+  before the end, the calculation waits. It continues after you disarm.
+- It never calculates the hash in flight, also after a reboot in flight.
+- On a Cube Orange+, the calculation takes approximately one second. This
+  is an estimate. Nobody measured it on hardware at the date of this book.
+
+### The boot message
+
+When the hash is done, the autopilot sends one STATUSTEXT message to the
+ground station:
+
+```
+Build <first 12 characters of the commit>[ dirty] img <first 12 characters of the image SHA-256>
+```
+
+The severity is INFO. A dirty build shows the word `dirty` after the commit.
+If the calculation fails, the text is `Build <commit>[ dirty] img hash
+failed`, with the severity WARNING. The autopilot sends the message within
+one second after the end of the calculation.
+
+This text is for people only. Do not use it in a tool or a script. For a
+check, read `@SYS/build.json` or the `VBLD` log message.
+
+### The file `@SYS/build.json`
+
+The ground station can read this file with MAVLink FTP. It is one JSON
+object:
+
+| Field | Description |
+|---|---|
+| `schema` | Always `"vortex.build-identity/1"` |
+| `source_sha` | The full commit, 40 lowercase hex characters |
+| `dirty` | `true` if the work tree was different from the commit |
+| `image_hash_state` | `"pending"`, `"done"` or `"failed"` |
+| `image_sha256` | 64 lowercase hex characters when the state is `done`, else `null` |
+| `image_size` | The number of bytes in the hash when the state is `done`, else `null` |
+| `board` | The board name, for example `CubeOrangePlus` |
+| `board_id` | The APJ board ID |
+| `vehicle` | For example `ArduCopter` |
+| `version` | `major.minor.patch`, for example `4.7.3` |
+| `fw_string` | The firmware string, as in `AUTOPILOT_VERSION` and in the log |
+| `vendor_line` | `"vortex"` |
+
+If the state is `pending`, read the file again after some seconds. A
+firmware without the Vortex build identity has no `build.json`. Then the FTP
+read fails with "file not found".
+
+### The `VBLD` log message
+
+The autopilot writes `VBLD` at the start of each log. It writes it again
+when the hash is done, if a log is open.
+
+| Field | Description |
+|---|---|
+| `TimeUS` | Time since boot |
+| `Dirty` | 1 if the build is dirty |
+| `HSt` | Hash state: 0 pending, 1 done, 2 failed |
+| `Size` | The number of bytes in the hash, 0 until done |
+| `Src` | The full commit, 40 hex characters |
+| `Img` | The image SHA-256, 64 hex characters, empty until done |
+
+A log that starts before the hash is done has a `VBLD` with `HSt` 0. To get
+the hash in that log, the log must stay open until the hash is done. For
+this, set `LOG_DISARMED` to 1.
+
+## How to identify the build on an aircraft
+
+To find which build runs on an aircraft, do these steps:
+
+1. Connect the ground station to the aircraft. Keep the aircraft disarmed.
+2. Wait for the `Build ... img ...` message.
+3. Read `@SYS/build.json` with MAVLink FTP.
+4. Make sure that `image_hash_state` is `"done"`.
+5. Make sure that `dirty` is `false`.
+6. Compare `source_sha` with the commit of the admitted build.
+7. Compare `image_sha256` with the SHA-256 of the admitted `.bin` file.
+
+If a value is different, the aircraft does not run the admitted build. Do
+not fly. Tell the staff who admit builds.

@@ -14,6 +14,7 @@ import os
 import shutil
 import tempfile
 import time
+import zlib
 import numpy
 import pathlib
 import re
@@ -2482,10 +2483,17 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
     def FenceMargin(self, timeout=180):
         '''Test warning on crossing fence margin'''
         # enable fence, disable avoidance
+        # margin must be large enough that the circle margin ring
+        # (FENCE_RADIUS-FENCE_MARGIN from home) is reached before the
+        # polygon edge (~117m from home on this test's track) so both
+        # margins are breached simultaneously before any fence is: the
+        # combined "Circle and Polygon fences in ..." warning this test
+        # expects is only emitted while both margin breaches are active,
+        # and an actual fence breach clears that fence's margin state
         self.set_parameters({
             "FENCE_ENABLE": 1,
             "FENCE_TYPE": 6,    # polygon and circle fences
-            "FENCE_MARGIN" : 30,
+            "FENCE_MARGIN" : 45,
             "FENCE_RADIUS" : 150,
             "AVOID_ENABLE": 0,
             "FENCE_OPTIONS": 4
@@ -7561,6 +7569,105 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 (expected, instance, count))
         self.progress("Notch %u has %u filters" % (instance, count))
 
+    def assert_psd_bins_match(self, a, b):
+        """the two PSDs must have the same frequency bins (the same sample rate and FFT length), so that a
+        difference per bin is a gain"""
+        fa = numpy.array(a["F"])
+        fb = numpy.array(b["F"])
+        if len(fa) != len(fb) or not numpy.allclose(fa, fb):
+            raise NotAchievedException("PSD bins differ: %u bins to %fHz and %u bins to %fHz" %
+                                       (len(fa), fa[-1], len(fb), fb[-1]))
+
+    def notch_worst_gain_db(self, notched, unnotched, line_hz, half_width_hz):
+        """the worst (highest) transfer gain in dB, the notched PSD minus the un-notched PSD per bin, over the
+        bins within half_width_hz of line_hz; and the number of those bins"""
+        self.assert_psd_bins_match(notched, unnotched)
+        f = numpy.array(unnotched["F"])
+        sel = numpy.abs(f - line_hz) <= half_width_hz
+        count = int(numpy.count_nonzero(sel))
+        if count == 0:
+            raise NotAchievedException("No PSD bin within %fHz of %fHz" % (half_width_hz, line_hz))
+        gain = numpy.array(notched["X"])[sel] - numpy.array(unnotched["X"])[sel]
+        return float(numpy.amax(gain)), count
+
+    # DynamicNotches: the highest permitted worst gain within the window,
+    # for every notch type. The notched PSD is the gyro after the filter
+    # chain (AP_InertialSensor_Backend::apply_gyro_filters(): the notches,
+    # then LowPassFilter2p at INS_GYRO_FILTER 100 Hz), both at the SITL
+    # sensor A rate of 1000 Hz (INS_SITL_SENSOR_A; the PSD bins are
+    # 1000/1024 Hz). The limit is the computed gain of the shallowest chain:
+    # ONE single notch (NotchFilter.cpp: A = 10^(-ATT/40), Q from FREQ and
+    # BW, constant Q when the centre moves; ATT 50, BW = FREQ/2, Q 1.714) and
+    # the low-pass filter (LowPassFilter2p.cpp), with the notch centre
+    # anywhere in the tracking range that the logs show: 187 Hz to the top
+    # of the window. The notch follows the motors, so its centre is not
+    # always in the window: the FTN logs of CI run 50295020385 (AWS read,
+    # vortex-sim ec76142) show 190.5-193.5 Hz in hover and short dips to
+    # 187.2-188.9 Hz between the hover segments; 187 Hz is that minimum,
+    # rounded down. The worst case is a notch at 187 Hz and the top bin
+    # (200.2 Hz): -24.9 dB. A notch centre in the window gives -26.3 dB at
+    # most; 190.5 Hz -27.5 dB, 193.5 Hz -30.6 dB. The per-motor chain adds
+    # notches, so it cannot be higher. A notch that is off or at a wrong
+    # frequency leaves the low-pass filter only: -13.1 to -15.1 dB in the
+    # window, 11.8 dB above the limit, so the check finds it.
+    #
+    # The test does not compare the types with each other. With
+    # notch-per-motor on a quad in hover, four notches at almost the same
+    # frequency are in cascade, so every type is far below the PSD floor in
+    # the window. The measured worst gains are that floor: from -48.9 to
+    # -54.9 dB for all four types in five CI runs (85b91d15ab, 79461f0f2f,
+    # 2adab9d7c7, 9b4af2b9a4, 1aa050a69a), and their order changed between
+    # the runs (the double or the triple notch was above the single notch
+    # in three of the five).
+    NOTCH_LINE_MAX_GAIN_DB = -24.9
+
+    def assert_notch_line_gain(self, name, gain_db):
+        '''the worst gain near the motor line must be at or below NOTCH_LINE_MAX_GAIN_DB'''
+        if gain_db > self.NOTCH_LINE_MAX_GAIN_DB:
+            raise NotAchievedException("%s notch: worst gain near the motor line %fdB, want %fdB or less" %
+                                       (name, gain_db, self.NOTCH_LINE_MAX_GAIN_DB))
+
+    def assert_notch_adds_no_gain(self, name, notched, unnotched, lo_hz, hi_hz, band_hz, margin_db):
+        """a notch filter chain never has a gain above 0 dB, so the notched PSD may not be above the
+        un-notched PSD by more than margin_db (the PSD estimate error) in any band_hz band from lo_hz to
+        hi_hz. Each band is the mean power of its bins"""
+        self.assert_psd_bins_match(notched, unnotched)
+        f = numpy.array(unnotched["F"])
+        notched_lin = numpy.power(10.0, numpy.array(notched["X"]) / 10.0)
+        unnotched_lin = numpy.power(10.0, numpy.array(unnotched["X"]) / 10.0)
+        worst = None
+        for start in numpy.arange(lo_hz, hi_hz, band_hz):
+            sel = (f >= start) & (f < start + band_hz)
+            if not numpy.any(sel):
+                continue
+            change_db = 10 * numpy.log10(numpy.mean(notched_lin[sel]) / numpy.mean(unnotched_lin[sel]))
+            if worst is None or change_db > worst[1]:
+                worst = (start, change_db)
+            if change_db > margin_db:
+                raise NotAchievedException("%s notch raised the %u-%uHz band by %fdB (limit %fdB)" %
+                                           (name, start, start + band_hz, change_db, margin_db))
+        self.progress("%s notch: largest band change %fdB at %u-%uHz (limit %fdB)" %
+                      (name, worst[1], worst[0], worst[0] + band_hz, margin_db))
+
+    # DynamicNotches: the window around the motor line for the transfer gain.
+    # The composite sub-notches are spread by +/- BW/32 of the centre
+    # (HarmonicNotchFilter.cpp _notch_spread: +/-3.0 Hz at 191.7 Hz); the
+    # 2 Hz more allow for the motor line movement and the per-motor tracking
+    # error in hover. With the filter math, every composite notch is deeper
+    # than the single notch over +/-4, +/-5 and +/-6 Hz (worst gains, dB:
+    # single -20.7/-18.8/-17.2, double -33.1/-28.4/-24.1, triple
+    # -39.1/-30.6/-25.1, quintuple -41.5/-38.9/-38.9), so a small change of
+    # the window does not change the result. The SITL gyro (sensor A) runs at
+    # 1000 Hz and a batch has 1024 samples: 0.977 Hz bins, 11 bins in +/-5 Hz
+    NOTCH_LINE_HALF_WIDTH_HZ = 5
+    # the no-added-gain check: above 100 Hz the gyro noise is the open-loop
+    # vibration, which the rate loop does not change. A notch never has a gain
+    # above 0 dB; 3 dB is the margin for the PSD estimate error of a 10 Hz band
+    NOTCH_NO_GAIN_LO_HZ = 100
+    NOTCH_NO_GAIN_HI_HZ = 350
+    NOTCH_NO_GAIN_BAND_HZ = 10
+    NOTCH_NO_GAIN_MARGIN_DB = 3
+
     def DynamicNotches(self):
         """Use dynamic harmonic notch to control motor noise."""
         self.progress("Flying with dynamic notches")
@@ -7568,7 +7675,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.set_parameters({
             "AHRS_EKF_TYPE": 10,
             "INS_LOG_BAT_MASK": 3,
-            "INS_LOG_BAT_OPT": 0,
+            "INS_LOG_BAT_OPT": 0,   # batch samples before the filters: the un-notched gyro
             "INS_GYRO_FILTER": 100, # set the gyro filter high so we can observe behaviour
             "LOG_BITMASK": 958,
             "LOG_DISARMED": 0,
@@ -7579,77 +7686,66 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         self.takeoff(10, mode="ALT_HOLD")
 
-        # find a motor peak
-        freq, hover_throttle, peakdb = self.hover_and_check_matched_frequency_with_fft(-15, 200, 300)
+        # find a motor peak, in the un-notched (pre-filter) gyro
+        motor_hz, hover_throttle, peakdb, unnotched = \
+            self.hover_and_check_matched_frequency_with_fft_and_psd(-15, 200, 300)
+        # the motor line in the PSD's own bins (the bin the helper found)
+        line_bin = int(numpy.argmax(unnotched["X"][200:300])) + 200
+        line_hz = float(unnotched["F"][line_bin])
+        half_width = self.NOTCH_LINE_HALF_WIDTH_HZ
+        f = numpy.array(unnotched["F"])
+        self.progress("un-notched motor line %fHz (bin %u), %fdB; PSD bin width %fHz, %u bins in +/-%uHz" %
+                      (line_hz, line_bin, peakdb, f[1] - f[0],
+                       int(numpy.count_nonzero(numpy.abs(f - line_hz) <= half_width)), half_width))
 
-        # now add a dynamic notch and check that the peak is squashed
-        self.set_parameters({
-            "INS_LOG_BAT_OPT": 2,
-            "INS_HNTCH_ENABLE": 1,
-            "INS_HNTCH_FREQ": freq,
-            "INS_HNTCH_REF": hover_throttle/100.,
-            "INS_HNTCH_HMNCS": 5, # first and third harmonic
-            "INS_HNTCH_ATT": 50,
-            "INS_HNTCH_BW": freq/2,
-        })
-        self.reboot_sitl()
-
-        freq, hover_throttle, peakdb1 = \
-            self.hover_and_check_matched_frequency_with_fft(-10, 20, 350, reverse=True)
-
-        # a peak check alone cannot tell a quintuple notch from a triple one, so
-        # notch-per-motor is enabled for the composite notch runs below.  That
-        # makes the number of allocated filters visible in the NF field of FCN,
-        # which is only logged for a multi-source notch.  Note this also moves
-        # throttle tracking onto per-motor thrust, so the runs below fly a notch
-        # per motor rather than a single throttle-derived notch.
+        # Every notch run enables notch-per-motor (INS_HNTCH_OPTS bit 1), also
+        # the single-notch reference, so that the runs differ only in the
+        # composite count, not in the frequency tracking. With notch-per-motor
+        # the number of allocated filters is visible in the NF field of FCN
+        # (FCN is only logged for a multi-source notch). The runs after this
+        # one log the gyro after the filters (INS_LOG_BAT_OPT 2), so notched
+        # PSD minus un-notched PSD is the transfer gain of the filter chain.
         motors = 4      # the default frame is a quad
         harmonics = 2   # INS_HNTCH_HMNCS is 5, the first and third harmonic
 
-        # now add double dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 3)  # double-notch, notch-per-motor
+        self.set_parameters({
+            "INS_LOG_BAT_OPT": 2,
+            "INS_HNTCH_ENABLE": 1,
+            "INS_HNTCH_FREQ": motor_hz,
+            "INS_HNTCH_REF": hover_throttle/100.,
+            "INS_HNTCH_HMNCS": 5, # first and third harmonic
+            "INS_HNTCH_ATT": 50,
+            "INS_HNTCH_BW": motor_hz/2,
+            "INS_HNTCH_OPTS": 2,  # notch-per-motor, as for the composite runs
+        })
         self.reboot_sitl()
 
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
+        # the single notch: the motor peak is squashed in the whole window
+        _, _, _, psd = self.hover_and_check_matched_frequency_with_fft_and_psd(-10, 20, 350, reverse=True)
+        self.assert_notch_filter_count(motors * harmonics)
+        single_db, bins = self.notch_worst_gain_db(psd, unnotched, line_hz, half_width)
+        self.progress("single notch: worst gain %fdB over %u bins at %fHz +/-%uHz" %
+                      (single_db, bins, line_hz, half_width))
+        self.assert_notch_line_gain("single", single_db)
+        self.assert_notch_adds_no_gain("single", psd, unnotched,
+                                       self.NOTCH_NO_GAIN_LO_HZ, self.NOTCH_NO_GAIN_HI_HZ,
+                                       self.NOTCH_NO_GAIN_BAND_HZ, self.NOTCH_NO_GAIN_MARGIN_DB)
 
-        self.assert_notch_filter_count(motors * harmonics * 2)
+        for (name, opts, count) in (("Double", 3, 2),       # double-notch, notch-per-motor
+                                    ("Triple", 18, 3),      # triple-notch, notch-per-motor
+                                    ("Quintuple", 66, 5)):  # quintuple-notch, notch-per-motor
+            self.set_parameter("INS_HNTCH_OPTS", opts)
+            self.reboot_sitl()
 
-        # double-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Double-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
-
-        # now add triple dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 18)  # triple-notch, notch-per-motor
-        self.reboot_sitl()
-
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
-
-        self.assert_notch_filter_count(motors * harmonics * 3)
-
-        # triple-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Triple-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
-
-        # now add quintuple dynamic notches and check that the peak is squashed
-        self.set_parameter("INS_HNTCH_OPTS", 66)  # quintuple-notch, notch-per-motor
-        self.reboot_sitl()
-
-        freq, hover_throttle, peakdb2 = \
-            self.hover_and_check_matched_frequency_with_fft(-15, 20, 350, reverse=True)
-
-        self.assert_notch_filter_count(motors * harmonics * 5)
-
-        # quintuple-notch should do better, but check for within 5%
-        if peakdb2 * 1.05 > peakdb1:
-            raise NotAchievedException(
-                "Quintuple-notch peak was higher than single-notch peak %fdB > %fdB" %
-                (peakdb2, peakdb1))
+            _, _, _, psd = self.hover_and_check_matched_frequency_with_fft_and_psd(-15, 20, 350, reverse=True)
+            self.assert_notch_filter_count(motors * harmonics * count)
+            composite_db, bins = self.notch_worst_gain_db(psd, unnotched, line_hz, half_width)
+            self.progress("%s notch: worst gain %fdB over %u bins at %fHz +/-%uHz (single %fdB)" %
+                          (name.lower(), composite_db, bins, line_hz, half_width, single_db))
+            self.assert_notch_adds_no_gain(name.lower(), psd, unnotched,
+                                           self.NOTCH_NO_GAIN_LO_HZ, self.NOTCH_NO_GAIN_HI_HZ,
+                                           self.NOTCH_NO_GAIN_BAND_HZ, self.NOTCH_NO_GAIN_MARGIN_DB)
+            self.assert_notch_line_gain(name.lower(), composite_db)
 
     def DynamicRpmNotches(self):
         """Use dynamic harmonic notch to control motor noise via ESC telemetry."""
@@ -13606,6 +13702,696 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         if finished.Dirty != (1 if identity["dirty"] else 0):
             raise NotAchievedException("VBLD Dirty is %u but build.json dirty is %s" % (finished.Dirty, identity["dirty"]))
 
+    # Vortex F-8: names that a Cube airframe file may set but that the SITL
+    # build does not hold (hardware only). They are reported, not failed.
+    # NOT VERIFIED until the first fw-e2e run: extend only with evidence.
+    VORTEX_SITL_ABSENT = (r"^CAN_", r"^BRD_SER[0-9]_RTSCTS$")
+
+    # Vortex F-8: the SITL replacements for the airframe's hardware, applied
+    # after the load check. The airframe values stay checked; only the
+    # simulated vehicle gets these.
+    VORTEX_SITL_HARDWARE = {
+        "GPS1_TYPE": 1,           # the simulated GPS, not a DroneCAN receiver
+        "SERIAL3_PROTOCOL": 5,    # SITL's GPS is on SERIAL3
+        # owner ruling S-77: no SITL run sets SIM_BATT_VOLTAGE above the
+        # model's maximum. The generic quad model is 3S (maxVoltage 4.2*3,
+        # libraries/SITL/SIM_Frame.h:102), and SIM_Motor.cpp:38 scales the
+        # thrust by voltage / maxVoltage: 25.2 V gave about 4 times the thrust
+        "SIM_BATT_VOLTAGE": 12.6,
+    }
+
+    # S-77: the airframe's battery voltage parameters (a 6S pack) scaled for
+    # the 3S SITL model, in the test only. The airframe file is not changed,
+    # and the test reports the real and the scaled values
+    VORTEX_SITL_BATT_SCALE = 12.6 / 25.2
+    VORTEX_SITL_BATT_VOLT_PARAMS = (
+        "BATT_ARM_VOLT", "BATT_LOW_VOLT", "BATT_CRT_VOLT",
+        "BATT2_ARM_VOLT", "BATT2_LOW_VOLT", "BATT2_CRT_VOLT",
+        "MOT_BAT_VOLT_MAX", "MOT_BAT_VOLT_MIN",
+    )
+
+    def vortex_airframe_parameters(self, path):
+        """the NAME VALUE lines of a .parm file, in order"""
+        params = []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                body = line.split("#", 1)[0].strip()
+                if not body:
+                    continue
+                name, value = body.split()[:2]
+                params.append((name, float(value)))
+        return params
+
+    def vortex_script_checksum(self, paths):
+        """SCR_LD_CHECKSUM for a script set: ArduPilot crc_crc32 (initial 0, no
+        final xor) of each file, XOR over the set, masked to 23 bits (S-60)"""
+        checksum = 0
+        for path in paths:
+            with open(path, "rb") as f:
+                checksum ^= zlib.crc32(f.read(), 0xFFFFFFFF) ^ 0xFFFFFFFF
+        return checksum & 0x007FFFFF
+
+    def VortexAirframeParameters(self):
+        """F-8 (S-59, S-60, S-72): an airframe's pinned parameter file loads in SITL with no unknown or refused
+        parameter, pins MAV_GCS_SYSID 255, the admitted MAV_SYSID and its script set's SCR_LD_CHECKSUM, passes
+        the pre-arm checks with that script set and a signing key, and arms and disarms with the sticks under
+        signing with the cloud arming lock on.
+
+        The fw-e2e airframe job sets:
+        - VORTEX_AIRFRAME_PARM: the file, e.g. vortex-ap-firmware/firmware/autopilot-setup/params/ranger-cube.parm
+        - VORTEX_AIRFRAME_SCRIPTS: the SD card scripts of that airframe, separated by commas (may be empty)
+        - VORTEX_ADMITTED_SYSID: the MAV_SYSID of the airframe's admission record
+        - VORTEX_RC_ESTOP: the airframe's RC emergency-stop policy (S-59, owner 2026-12-08): "switch" (the default)
+          or "none". VORTEX_S59_ESTOP_EXCEPTION=1 (the earlier name) means "none"
+        - VORTEX_GRIPPER_RC_RULING: the owner ruling that permits an RC gripper switch (RCx_OPTION 19), if any
+        Without VORTEX_AIRFRAME_PARM the test only says so: the airframe files are not in this repository."""
+        path = os.environ.get("VORTEX_AIRFRAME_PARM")
+        if not path:
+            self.progress("VORTEX_AIRFRAME_PARM is not set: the fw-e2e airframe job runs this check")
+            return
+        scripts = [p for p in os.environ.get("VORTEX_AIRFRAME_SCRIPTS", "").split(",") if p]
+        admitted = os.environ.get("VORTEX_ADMITTED_SYSID")
+        if admitted is None:
+            raise NotAchievedException("VORTEX_ADMITTED_SYSID is not set")
+        estop_policy = os.environ.get("VORTEX_RC_ESTOP", "switch")
+        if os.environ.get("VORTEX_S59_ESTOP_EXCEPTION") == "1":
+            estop_policy = "none"
+        if estop_policy not in ("switch", "none"):
+            raise NotAchievedException("VORTEX_RC_ESTOP is %r, want switch or none" % estop_policy)
+        params = self.vortex_airframe_parameters(path)
+        values = dict(params)
+        self.progress("airframe file %s: %u parameters" % (path, len(params)))
+
+        self.progress("identity (S-72, D-12): MAV_GCS_SYSID 255 and the admitted MAV_SYSID")
+        if values.get("MAV_GCS_SYSID") != 255:
+            raise NotAchievedException("MAV_GCS_SYSID is %s, want 255" % values.get("MAV_GCS_SYSID"))
+        if values.get("MAV_SYSID") != float(admitted):
+            raise NotAchievedException("MAV_SYSID is %s, want the admitted %s" % (values.get("MAV_SYSID"), admitted))
+
+        self.progress("scripts (S-60): SCR_LD_CHECKSUM pins the script set, SCR_RUN_CHECKSUM is -1")
+        script_set = [self.script_applet_source_path("vortex_cloud_arm_auth.lua")] + scripts
+        expected = self.vortex_script_checksum(script_set)
+        if values.get("SCR_LD_CHECKSUM") != expected:
+            raise NotAchievedException("SCR_LD_CHECKSUM is %s, want %u for %s" %
+                                       (values.get("SCR_LD_CHECKSUM"), expected, script_set))
+        if values.get("SCR_RUN_CHECKSUM") != -1:
+            raise NotAchievedException("SCR_RUN_CHECKSUM is %s, want -1" % values.get("SCR_RUN_CHECKSUM"))
+
+        # S-59 (owner 2026-12-08): an airframe has one of two RC emergency-stop policies.
+        # "switch": an RC switch for the motor emergency stop (RCx_OPTION 31, or 165 = arm high, e-stop low).
+        # "none": no RC switch stops the motors or disarms (no 31, 165, 81 Disarm or 153 ArmDisarm), because one
+        #   tap would drop the aircraft; the sticks disarm on the ground (ARMING_RUDDER 2, pinned in the file), and
+        #   the signed station's forced disarm stops the motors in flight.
+        # Both: the sticks arm and disarm under signing with the cloud lock on (checked in SITL below).
+        self.progress("emergency functions (S-59): RC emergency-stop policy %s" % estop_policy)
+        if values.get("ARMING_RUDDER", 2) == 0:
+            raise NotAchievedException("ARMING_RUDDER 0: the sticks cannot arm or disarm")
+        rc_functions = [(n, int(v)) for n, v in params if re.match(r"^RC[0-9]+_OPTION$", n)]
+        estop = ["%s=%u" % (n, v) for n, v in rc_functions if v in (31, 165)]
+        rc_disarm = ["%s=%u" % (n, v) for n, v in rc_functions if v in (31, 81, 153, 165)]
+        if estop_policy == "switch":
+            if not estop:
+                raise NotAchievedException("policy switch: no RCx_OPTION 31 or 165 (motor emergency stop)")
+        else:
+            if rc_disarm:
+                raise NotAchievedException("policy none: an RC switch stops the motors or disarms: %s" % rc_disarm)
+            if values.get("ARMING_RUDDER") != 2:
+                raise NotAchievedException("policy none: pin ARMING_RUDDER 2 in the file (the sticks disarm)")
+        self.progress("RC emergency stop: %s" % (", ".join(estop) if estop else "none (stick disarm, ARMING_RUDDER 2)"))
+
+        self.progress("gripper (D-159): no automatic release or grab; an RC gripper switch only by owner ruling")
+        if values.get("GRIP_ENABLE", 0) == 1:
+            if values.get("GRIP_AUTOCLOSE") != 0:
+                raise NotAchievedException("GRIP_AUTOCLOSE is %s: pin it to 0 in the file (the Cube would grab by itself)" %
+                                           values.get("GRIP_AUTOCLOSE"))
+            if int(values.get("FS_OPTIONS", 0)) & 32:
+                raise NotAchievedException("FS_OPTIONS bit 5 (32): a failsafe would release the gripper")
+            if int(values.get("FLIGHT_OPTIONS", 0)) & 4:
+                raise NotAchievedException("FLIGHT_OPTIONS bit 2 (4): a thrust loss would release the gripper")
+            switches = [n for n, v in params if re.match(r"^RC[0-9]+_OPTION$", n) and v == 19]
+            ruling = os.environ.get("VORTEX_GRIPPER_RC_RULING")
+            if switches and not ruling:
+                raise NotAchievedException("RC gripper switch %s without an owner ruling" % ", ".join(switches))
+            self.progress("RC gripper switch: %s" % (("%s (%s)" % (", ".join(switches), ruling)) if switches else "none"))
+
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            # MAV_SYSID stays 1 in SITL: the test framework addresses system
+            # 1. Its file value was checked above.
+            load = [(n, v) for n, v in params if n != "MAV_SYSID"]
+
+            self.progress("load the file two times, with a reboot between (some groups appear only after a reboot)")
+            for attempt in (1, 2):
+                for name, value in load:
+                    self.send_set_parameter_direct(name, value)
+                    self.delay_sim_time(0.05)
+                self.reboot_sitl()
+
+            self.progress("read every parameter back: none unknown, none refused")
+            unknown = []
+            refused = []
+            absent = []
+            for name, value in load:
+                try:
+                    got = self.get_parameter(name, timeout=5, verbose=False)
+                except Exception:  # noqa: BLE001
+                    if any(re.match(pattern, name) for pattern in self.VORTEX_SITL_ABSENT):
+                        absent.append(name)
+                    else:
+                        unknown.append(name)
+                    continue
+                if abs(got - value) > max(1e-4, abs(value) * 1e-6):
+                    refused.append("%s=%s (want %s)" % (name, got, value))
+            if absent:
+                self.progress("hardware only, not in the SITL build: %s" % ", ".join(absent))
+            if unknown or refused:
+                raise NotAchievedException("unknown: %s; refused: %s" % (unknown, refused))
+
+            self.progress("SITL hardware replacements: %s" % self.VORTEX_SITL_HARDWARE)
+            self.set_parameters(self.VORTEX_SITL_HARDWARE)
+            scaled = {}
+            for name in self.VORTEX_SITL_BATT_VOLT_PARAMS:
+                if name in values and float(values[name]) > 0:
+                    scaled[name] = float(values[name]) * self.VORTEX_SITL_BATT_SCALE
+            for name in sorted(scaled):
+                self.progress("S-77 SITL battery scale %.3f: %s real %.2f V, SITL %.2f V" %
+                              (self.VORTEX_SITL_BATT_SCALE, name, float(values[name]), scaled[name]))
+            self.set_parameters(scaled)
+            self.vortex_install_cloud_arm_auth()
+            for script in scripts:
+                self.install_script(script, os.path.basename(script))
+                self.context_get().installed_scripts.append(os.path.basename(script))
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+            if any(os.path.basename(script) == "batt_soc.lua" for script in scripts):
+                # S-77: batt_soc.lua counts the cells (BSOC_NCELL, default 6);
+                # the 3S SITL model needs the same 12.6/25.2 scale, or 12.6 V
+                # reads as an empty 6S pack. The script makes the parameter
+                # when it loads, so it is set after the reboot
+                ncell = int(float(values.get("BSOC_NCELL", 6)))
+                sitl_ncell = max(1, int(round(ncell * self.VORTEX_SITL_BATT_SCALE)))
+                self.progress("S-77 SITL battery scale %.3f: BSOC_NCELL real %u, SITL %u" %
+                              (self.VORTEX_SITL_BATT_SCALE, ncell, sitl_ncell))
+                self.set_parameter("BSOC_NCELL", sitl_ncell)
+
+            # The airframe's mode switch (FLTMODE_CH): the SITL default PWM of
+            # that channel can select a slot whose mode needs a mission (Ranger:
+            # slot 6 = AUTO, "PreArm: Mode requires mission"). Put the switch on
+            # the first slot whose mode is not AUTO, as a pilot does before arming.
+            mode_ch = int(values.get("FLTMODE_CH", 5))
+            slot_pwm = (1165, 1295, 1425, 1555, 1685, 1815)
+            slots = [(i, int(values.get("FLTMODE%u" % (i + 1), -1))) for i in range(6)]
+            usable = [(i, m) for i, m in slots if m >= 0 and m != 3]
+            if not usable:
+                raise NotAchievedException("no FLTMODEn in the file selects a mode without a mission")
+            slot, mode = usable[0]
+            self.progress("mode switch RC%u to slot %u (%u us): mode %u" % (mode_ch, slot + 1, slot_pwm[slot], mode))
+            self.set_rc(mode_ch, slot_pwm[slot])
+            self.wait_mode(mode)
+
+            self.progress("pre-arm passes with the pinned script set and a signing key")
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            self.wait_ready_to_arm()
+
+            self.progress("S-59: with the cloud lock on, the sticks arm and disarm under signing")
+            self.set_parameter("VDCA_ENABLE", 1)
+            self.wait_ready_to_arm(check_prearm_bit=False)
+            self.arm_motors_with_rc_input()
+            self.disarm_motors_with_rc_input()
+
+            if estop_policy == "none":
+                self.progress("policy none: the signed station's forced disarm stops the motors (the stop in flight)")
+                self.arm_motors_with_rc_input()
+                station = mavutil.mavlink_connection(
+                    "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+                    source_system=255,
+                    source_component=190,
+                    dialect="all",
+                )
+                try:
+                    self.vortex_sign(station)
+                    result = self.vortex_command_result(station, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 21196)
+                finally:
+                    station.close()
+                if result != mavutil.mavlink.MAV_RESULT_ACCEPTED:
+                    raise NotAchievedException("the signed station's forced disarm answered %s" % result)
+                self.wait_disarmed(timeout=10)
+            self.set_parameter("VDCA_ENABLE", 0)
+        finally:
+            self.vortex_set_signing_key(bytes(32))
+            self.set_rc_default()
+            self.context_pop()
+            self.reboot_sitl()
+
+    # Vortex (F-13): companion events (VX_FENCE, VX_CRASH)
+    VX_FENCE_ALT_MAX = 1
+    VX_FENCE_CIRCLE = 2
+    VX_FENCE_POLYGON = 4
+    VX_FENCE_ALT_MIN = 8
+
+    def vortex_companion_link(self):
+        """SERIAL2 (TCP 5763, MAV3): the companion's link"""
+        conn = mavutil.mavlink_connection(
+            "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5763),
+            source_system=250,
+            source_component=191,
+            dialect="all",
+        )
+        conn.wait_heartbeat(timeout=10)
+        return conn
+
+    def vortex_forbid_vx_on_own_link(self):
+        """fail the test if a VX_ message reaches the autotest's own link (channel 0)"""
+        def hook(mav, m):
+            if m.get_type() == "NAMED_VALUE_INT" and m.name.startswith("VX_"):
+                raise NotAchievedException("%s on the autotest's own link (channel 0)" % m.name)
+        self.install_message_hook_context(hook)
+
+    def vortex_drain_no_vx(self, conns, since_ms=0):
+        """read what conns hold; fail on a VX_ message sent after since_ms"""
+        for conn in conns:
+            while True:
+                m = conn.recv_match(blocking=False)
+                if m is None:
+                    break
+                if m.get_type() != "NAMED_VALUE_INT" or not m.name.startswith("VX_"):
+                    continue
+                if m.time_boot_ms > since_ms:
+                    raise NotAchievedException("%s=%#x at %u ms on a link that is not the companion's" %
+                                               (m.name, m.value, m.time_boot_ms))
+
+    def vortex_assert_no_vx_for(self, conns, seconds, since_ms):
+        """for seconds of vehicle time, no VX_ message sent after since_ms on conns"""
+        tend = self.get_sim_time() + seconds
+        while self.get_sim_time() < tend:
+            self.vortex_drain_no_vx(conns, since_ms)
+        self.vortex_drain_no_vx(conns, since_ms)
+
+    def vortex_companion_messages(self, conn, name, count, others=(), timeout=60, skip=None):
+        """the next count NAMED_VALUE_INT called name on conn, each as (message, time in ms of the last
+        SYSTEM_TIME before it on conn); a message for which skip(message) is true is not counted; the other
+        links must carry no VX_ message meanwhile"""
+        got = []
+        system_time_ms = None
+        tstart = time.time()
+        while len(got) < count:
+            if time.time() - tstart > timeout:
+                raise NotAchievedException("%u of %u %s on the companion's link" % (len(got), count, name))
+            m = conn.recv_match(type=["NAMED_VALUE_INT", "SYSTEM_TIME"], blocking=True, timeout=0.2)
+            self.vortex_drain_no_vx(others)
+            self.drain_mav()
+            if m is None:
+                continue
+            if m.get_type() == "SYSTEM_TIME":
+                system_time_ms = m.time_boot_ms
+                continue
+            if m.name == name and (skip is None or not skip(m)):
+                got.append((m, system_time_ms))
+        return got
+
+    def vortex_wait_vx_fence(self, conn, value, change_ms, within_ms=1000, others=()):
+        """wait for VX_FENCE == value on conn, sent within within_ms of change_ms (vehicle time)"""
+        while True:
+            (m, _) = self.vortex_companion_messages(conn, "VX_FENCE", 1, others=others)[0]
+            if m.time_boot_ms < change_ms:
+                continue
+            if m.value == value:
+                self.progress("VX_FENCE %#06x after %u ms" % (m.value, m.time_boot_ms - change_ms))
+                if m.time_boot_ms - change_ms > within_ms:
+                    raise NotAchievedException("VX_FENCE %#06x after %u ms, want %u ms or less" %
+                                               (value, m.time_boot_ms - change_ms, within_ms))
+                return m
+            if m.time_boot_ms - change_ms > within_ms:
+                raise NotAchievedException("VX_FENCE %#06x %u ms after the change, want %#06x" %
+                                           (m.value, m.time_boot_ms - change_ms, value))
+
+    def vortex_assert_vx_fence_stream(self, conn, value, others=(), count=4):
+        """count VX_FENCE == value on conn at 1 Hz"""
+        msgs = [m for (m, _) in self.vortex_companion_messages(conn, "VX_FENCE", count, others=others)]
+        for m in msgs:
+            if m.value != value:
+                raise NotAchievedException("VX_FENCE %#06x, want %#06x" % (m.value, value))
+        for (a, b) in zip(msgs, msgs[1:]):
+            gap = b.time_boot_ms - a.time_boot_ms
+            if gap < 950 or gap > 1200:
+                raise NotAchievedException("VX_FENCE %u ms after the last one, want 1 Hz" % gap)
+
+    def vortex_fence_change(self, conn, value, others, change, within_ms=1000):
+        """do change (a callable), then wait for VX_FENCE == value within within_ms"""
+        change_ms = int(self.get_sim_time() * 1000)
+        change()
+        self.vortex_wait_vx_fence(conn, value, change_ms, within_ms=within_ms, others=others)
+
+    def VortexCompanionFenceMask(self):
+        """F-13: VX_FENCE (bits 0-7 the enabled fences, bits 8-15 the fences present) reaches only the companion's
+        link, at 1 Hz in each state, and within 1 s of a change by each DO_FENCE_ENABLE type mask or the RC fence
+        switch"""
+        mav = mavutil.mavlink
+        ALT_MAX = self.VX_FENCE_ALT_MAX
+        CIRCLE = self.VX_FENCE_CIRCLE
+        POLYGON = self.VX_FENCE_POLYGON
+        ALT_MIN = self.VX_FENCE_ALT_MIN
+        ALL = ALT_MAX | CIRCLE | POLYGON | ALT_MIN
+        NO_POLYGON = (ALT_MAX | CIRCLE | ALT_MIN) << 8
+        PRESENT = ALL << 8
+
+        def fence_cmd(enable, mask, want_result=mav.MAV_RESULT_ACCEPTED):
+            return lambda: self.run_cmd(
+                mav.MAV_CMD_DO_FENCE_ENABLE,
+                p1=enable,
+                p2=mask,
+                want_result=want_result,
+            )
+
+        companion = None
+        station = None
+        self.context_push()
+        try:
+            # SERIAL2 (TCP 5763, MAV3) is the companion's link: MAV_CC_PORT
+            # and MAVn_OPTIONS bit 14; SERIAL1 (TCP 5762, MAV2) the station's
+            self.set_parameters({
+                "MAV_CC_PORT": 2,
+                "MAV3_OPTIONS": 16385,
+                "FENCE_ENABLE": 0,
+                "FENCE_TYPE": ALL,
+                "FENCE_AUTOENABLE": 0,
+                "RC9_OPTION": 11,  # fence enable switch
+            })
+            self.set_rc(9, 1000)
+            self.reboot_sitl()
+            self.clear_fence()
+            self.vortex_forbid_vx_on_own_link()
+            companion = self.vortex_companion_link()
+            station = self.vortex_station_link(signed=False)
+            others = (station,)
+
+            self.progress("disarmed, no polygon: the fences present without the polygon, none enabled, at 1 Hz")
+            self.vortex_assert_vx_fence_stream(companion, NO_POLYGON, others)
+
+            self.progress("each DO_FENCE_ENABLE type mask, seen within 1 s")
+            for mask in (ALT_MAX, CIRCLE, ALT_MIN):
+                self.vortex_fence_change(companion, NO_POLYGON | mask, others, fence_cmd(1, mask))
+                self.vortex_fence_change(companion, NO_POLYGON, others, fence_cmd(0, mask))
+            self.progress("the polygon type mask fails while there is no polygon, and VX_FENCE does not change")
+            self.vortex_fence_change(companion, NO_POLYGON, others,
+                                     fence_cmd(1, POLYGON, want_result=mav.MAV_RESULT_FAILED))
+            self.vortex_assert_vx_fence_stream(companion, NO_POLYGON, others, count=2)
+
+            self.progress("a polygon upload sets the polygon's present bit (the window includes the upload)")
+            self.wait_ready_to_arm()
+            home = self.home_position_as_mav_location()
+            self.vortex_fence_change(companion, PRESENT, others, lambda: self.upload_fences_from_locations([
+                (mav.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION, [
+                    self.offset_location_ne(home, -110, -110),
+                    self.offset_location_ne(home, 110, -110),
+                    self.offset_location_ne(home, 110, 110),
+                    self.offset_location_ne(home, -110, 110),
+                ]),
+            ]), within_ms=5000)
+            self.vortex_fence_change(companion, PRESENT | POLYGON, others, fence_cmd(1, POLYGON))
+            self.vortex_fence_change(companion, PRESENT, others, fence_cmd(0, POLYGON))
+            self.progress("type mask 0 means all fences")
+            self.vortex_fence_change(companion, PRESENT | ALL, others, fence_cmd(1, 0))
+            self.vortex_fence_change(companion, PRESENT, others, fence_cmd(0, 0))
+
+            self.progress("a burst of fence changes: VX_FENCE sends stay at least 100 ms apart (R-3)")
+            burst_ms = int(self.get_sim_time() * 1000)
+            for n in range(11):
+                # 11 changes 20 ms apart, the last one enables all fences
+                self.mav.mav.command_long_send(self.sysid_thismav(), 1, mav.MAV_CMD_DO_FENCE_ENABLE, 0,
+                                               (n + 1) % 2, 0, 0, 0, 0, 0, 0)
+                self.delay_sim_time(0.02)
+            burst = []
+            while True:
+                (m, _) = self.vortex_companion_messages(companion, "VX_FENCE", 1, others=others)[0]
+                if m.time_boot_ms < burst_ms:
+                    continue
+                burst.append(m)
+                if m.value == PRESENT | ALL and m.time_boot_ms - burst_ms > 300:
+                    break
+                if m.time_boot_ms - burst_ms > 2000:
+                    raise NotAchievedException("VX_FENCE %#06x 2 s after the burst, want %#06x" %
+                                               (m.value, PRESENT | ALL))
+            for (x, y) in zip(burst, burst[1:]):
+                if y.time_boot_ms - x.time_boot_ms < 100:
+                    raise NotAchievedException("VX_FENCE sends %u ms apart in a burst, want 100 ms or more" %
+                                               (y.time_boot_ms - x.time_boot_ms))
+            self.progress("burst: %u VX_FENCE sends, gaps %s ms" %
+                          (len(burst), [y.time_boot_ms - x.time_boot_ms for (x, y) in zip(burst, burst[1:])]))
+            self.drain_mav()
+            self.vortex_fence_change(companion, PRESENT, others, fence_cmd(0, 0))
+
+            self.progress("the RC fence switch, disarmed")
+            self.vortex_fence_change(companion, PRESENT | ALL, others, lambda: self.set_rc(9, 2000))
+            self.vortex_fence_change(companion, PRESENT, others, lambda: self.set_rc(9, 1000))
+
+            self.progress("armed on the ground")
+            self.change_mode("LOITER")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            # three messages (2 s) stay inside DISARM_DELAY
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=3)
+
+            self.progress("in flight, with the RC fence switch")
+            self.takeoff(10, mode="LOITER")
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others)
+            self.vortex_fence_change(companion, PRESENT | ALL, others, lambda: self.set_rc(9, 2000))
+            self.vortex_assert_vx_fence_stream(companion, PRESENT | ALL, others)
+            self.vortex_fence_change(companion, PRESENT, others, lambda: self.set_rc(9, 1000))
+
+            self.progress("landed and disarmed")
+            self.change_mode("LAND")
+            self.wait_disarmed()
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others)
+
+            self.progress("the companion's link is MAV_CC_PORT or bit 14; with neither it gets no VX_FENCE")
+            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 1})
+            change_ms = int(self.get_sim_time() * 1000)
+            self.vortex_assert_no_vx_for((companion, station), 4, change_ms + 100)
+            self.set_parameters({"MAV_CC_PORT": 2, "MAV3_OPTIONS": 1})
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=2)
+            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 16385})
+            self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=2)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(9, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.clear_fence()
+            self.reboot_sitl()
+
+    def vortex_crash_links(self, params):
+        """set params, with the companion's link on SERIAL2 and the simulator's attitude as the AHRS, and reboot;
+        return the companion's link (SYSTEM_TIME at 10 Hz on it dates each VX_CRASH send) and the station's link
+        (an unmarked link)"""
+        self.set_parameters(dict({
+            "MAV_CC_PORT": 2,
+            "MAV3_OPTIONS": 16385,
+            # the AHRS follows a change of SIM_GND_BEHAV at once, with no
+            # filter to converge, and no reboot is necessary
+            "AHRS_EKF_TYPE": 10,
+        }, **params))
+        self.reboot_sitl()
+        self.vortex_forbid_vx_on_own_link()
+        companion = self.vortex_companion_link()
+        station = self.vortex_station_link(signed=False)
+        companion.mav.command_long_send(
+            self.sysid_thismav(), 1,
+            mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+            mavutil.mavlink.MAVLINK_MSG_ID_SYSTEM_TIME, 100000, 0, 0, 0, 0, 0)
+        return (companion, station)
+
+    def vortex_hold_on_tail(self):
+        """on the ground: SITL holds the frame on its tail (90 degrees of lean) and all four motors give no
+        thrust, so the vehicle stays still while the attitude controller cannot level it; mode STABILIZE"""
+        self.set_parameters({
+            "SIM_GND_BEHAV": 3,
+            "SIM_ENGINE_FAIL": 0b1111,
+            "SIM_ENGINE_MUL": 0,
+        })
+        tstart = self.get_sim_time()
+        while True:
+            if self.get_sim_time_cached() - tstart > 30:
+                raise NotAchievedException("the AHRS does not show the vehicle on its tail")
+            m = self.assert_receive_message("ATTITUDE")
+            if abs(math.degrees(m.pitch)) > 75:
+                break
+        self.change_mode("STABILIZE")
+
+    def vortex_crash_check_disarm(self):
+        """with the vehicle on its tail: force-arm, mid throttle, until the crash check disarms; return the
+        time in ms when the throttle came up"""
+        self.zero_throttle()
+        self.arm_vehicle(force=True)
+        throttle_ms = int(self.get_sim_time() * 1000)
+        self.set_rc(3, 1500)
+        self.wait_statustext("Crash: Disarming: AngErr=", check_context=True, timeout=30)
+        self.wait_disarmed()
+        self.set_rc(3, 1000)
+        return throttle_ms
+
+    def vortex_assert_no_vx_crash_for(self, companion, others, seconds, allowed=None):
+        """for seconds of vehicle time, no VX_CRASH on the companion's link (except a repeat of the event
+        allowed = (value, time_boot_ms)) and no VX_ message on the others"""
+        tend = self.get_sim_time() + seconds
+        while self.get_sim_time() < tend:
+            while True:
+                m = companion.recv_match(type="NAMED_VALUE_INT", blocking=False)
+                if m is None:
+                    break
+                if m.name == "VX_CRASH" and (m.value, m.time_boot_ms) != allowed:
+                    raise NotAchievedException("unexpected VX_CRASH %#x (time_boot_ms %u)" %
+                                               (m.value, m.time_boot_ms))
+            self.vortex_drain_no_vx(others)
+
+    # owner ruling R-5 (autopilot-mavlink-profile 4.5.2): after
+    # the three 1 Hz sends, the last event is sent again every 10 s
+    VX_CRASH_REPEAT_MIN_MS = 9500
+    VX_CRASH_REPEAT_MAX_MS = 11500
+
+    def vortex_assert_crash_event(self, companion, others, cause, count, earliest_ms, previous=None, repeats=0):
+        """exactly one VX_CRASH event on the companion's link, value (cause << 24) | count, at earliest_ms or
+        later: three sends at 1 Hz with the same value and time_boot_ms, no other send for 4 s, then (if
+        repeats) that many repeats about 10 s apart with the same value and time_boot_ms (R-5). Repeats of
+        the event previous = (value, time_boot_ms) before the new event are skipped. Return the event as
+        (value, time_boot_ms), the form that previous and vortex_assert_no_vx_crash_for(allowed=) take"""
+        sends = self.vortex_companion_messages(
+            companion, "VX_CRASH", 3, others=others,
+            skip=lambda m: previous is not None and (m.value, m.time_boot_ms) == previous)
+        want = (cause << 24) | count
+        event_ms = sends[0][0].time_boot_ms
+        for (m, _) in sends:
+            if m.value != want:
+                raise NotAchievedException("VX_CRASH %#x, want %#x (cause %u, count %u)" %
+                                           (m.value, want, cause, count))
+            if m.time_boot_ms != event_ms:
+                raise NotAchievedException("VX_CRASH time_boot_ms %u, want %u (the time of the event)" %
+                                           (m.time_boot_ms, event_ms))
+        if event_ms < earliest_ms:
+            raise NotAchievedException("VX_CRASH event at %u ms, want %u ms or later" % (event_ms, earliest_ms))
+        first_send_ms = sends[0][1]
+        if first_send_ms is None or first_send_ms + 200 < event_ms or first_send_ms > event_ms + 500:
+            raise NotAchievedException("first VX_CRASH sent at %s ms, event at %u ms" % (first_send_ms, event_ms))
+        for ((_, a), (_, b)) in zip(sends, sends[1:]):
+            if a is None or b is None or b - a < 800 or b - a > 1300:
+                raise NotAchievedException("VX_CRASH sends at %s and %s ms, want 1 Hz" % (a, b))
+        self.progress("VX_CRASH %#x at %u ms, three sends; no fourth within 4 s" % (want, event_ms))
+        self.vortex_assert_no_vx_crash_for(companion, others, 4)
+        last_ms = sends[-1][1]
+        for n in range(repeats):
+            (m, sent_ms) = self.vortex_companion_messages(companion, "VX_CRASH", 1, others=others)[0]
+            if m.value != want or m.time_boot_ms != event_ms:
+                raise NotAchievedException("VX_CRASH repeat %u: %#x at %u ms, want %#x at %u ms (the same event)" %
+                                           (n + 1, m.value, m.time_boot_ms, want, event_ms))
+            if sent_ms is None or last_ms is None:
+                raise NotAchievedException("VX_CRASH repeat %u: no SYSTEM_TIME before it" % (n + 1))
+            gap = sent_ms - last_ms
+            if gap < self.VX_CRASH_REPEAT_MIN_MS or gap > self.VX_CRASH_REPEAT_MAX_MS:
+                raise NotAchievedException("VX_CRASH repeat %u %u ms after the last send, want about 10 s" %
+                                           (n + 1, gap))
+            self.progress("VX_CRASH repeat %u: %#x, %u ms after the last send" % (n + 1, want, gap))
+            last_ms = sent_ms
+        return (want, event_ms)
+
+    def VortexCompanionCrashEvent(self):
+        """F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1, the time of the event) three
+        times at 1 Hz, only on the companion's link; with the crash check off there is no event.
+
+        LIMIT: this test proves the event emission only, not the crash detection. It uses AHRS_EKF_TYPE 10 (the
+        simulator's true attitude) and holds the vehicle on its tail (SIM_GND_BEHAV 3), so the crash check fires
+        every run. It does not prove that the crash check detects a crash with the EKF"""
+        companion = None
+        station = None
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            (companion, station) = self.vortex_crash_links({"FS_CRASH_CHECK": 0})
+            others = (station,)
+            self.vortex_hold_on_tail()
+
+            self.progress("crash check off: no event")
+            self.zero_throttle()
+            self.arm_vehicle(force=True)
+            self.set_rc(3, 1500)
+            self.delay_sim_time(6)
+            if not self.armed():
+                raise NotAchievedException("disarmed with the crash check off")
+            self.set_rc(3, 1000)
+            self.disarm_vehicle(force=True)
+            self.vortex_assert_no_vx_crash_for(companion, others, 3)
+
+            self.progress("crash check on: the crash-check disarm gives one event")
+            self.set_parameter("FS_CRASH_CHECK", 1)
+            throttle_ms = self.vortex_crash_check_disarm()
+            self.progress("then the event is sent again every 10 s, the same value and time_boot_ms (R-5)")
+            self.vortex_assert_crash_event(companion, others, cause=1, count=1, earliest_ms=throttle_ms + 2000,
+                                           repeats=2)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(3, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexCompanionParachuteEvent(self):
+        """F-13: a parachute release in flight gives one VX_CRASH event (cause 2, count 1) three times at 1 Hz,
+        only on the companion's link; a crash-check disarm later in the same boot gives cause 1, count 2"""
+        companion = None
+        station = None
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            # the parachute setup of the upstream Parachute test
+            self.set_rc(9, 1000)
+            (companion, station) = self.vortex_crash_links({
+                "FS_CRASH_CHECK": 1,
+                "CHUTE_ENABLED": 1,
+                "CHUTE_TYPE": 10,
+                "SERVO9_FUNCTION": 27,
+                "SIM_PARA_ENABLE": 1,
+                "SIM_PARA_PIN": 9,
+            })
+            others = (station,)
+            chute_alt_min = self.get_parameter("CHUTE_ALT_MIN")
+
+            self.progress("release the parachute in flight, above CHUTE_ALT_MIN (%.0f m)" % chute_alt_min)
+            self.takeoff(chute_alt_min + 10, mode="LOITER")
+            release_ms = int(self.get_sim_time() * 1000)
+            self.run_cmd(
+                mavutil.mavlink.MAV_CMD_DO_PARACHUTE,
+                p1=mavutil.mavlink.PARACHUTE_RELEASE,
+            )
+            self.wait_statustext("Parachute: Released", check_context=True, timeout=10)
+            self.wait_statustext("BANG", check_context=True, timeout=10)
+            self.wait_disarmed()
+            first = self.vortex_assert_crash_event(companion, others, cause=2, count=1, earliest_ms=release_ms)
+
+            self.progress("down under the parachute; no reboot, so the count goes on")
+            self.wait_altitude(-5, 1, relative=True, timeout=120, minimum_duration=3)
+            # the parachute event is sent again every 10 s meanwhile (R-5)
+            self.vortex_assert_no_vx_crash_for(companion, others, 1, allowed=first)
+
+            self.progress("a later crash-check disarm gets the next count")
+            self.vortex_hold_on_tail()
+            throttle_ms = self.vortex_crash_check_disarm()
+            self.progress("the newer event replaces the repeated one (R-5)")
+            self.vortex_assert_crash_event(companion, others, cause=1, count=2, earliest_ms=throttle_ms + 2000,
+                                           previous=first, repeats=1)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(3, 1000)
+            self.set_rc(9, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexCloudArmAuthRestartInFlight(self):
         """restarting vortex_cloud_arm_auth.lua in flight clears VDCA_ENABLE and leaves the flight alone"""
         self.context_push()
@@ -13952,6 +14738,214 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
              self.GPSViconSwitching,
         ])
         return ret
+
+    def vortex_fast_touchdown_while_moving(self, final_mode):
+        """from LOITER at 20 m: fly forward at full pitch, descend at the
+        full pilot rate, then at 1.5 m centre the pitch stick and, if
+        final_mode is not LOITER, change to final_mode. The vehicle touches
+        down while it still moves; the SITL multicopter ground model stops
+        it at contact, so the horizontal position target stays ahead of the
+        vehicle and the horizontal controller winds up. Return the sim time
+        of the touchdown altitude"""
+        self.takeoff(20, mode="LOITER")
+        self.set_rc(2, 1000)    # full forward pitch
+        self.wait_groundspeed(6, 100, timeout=60)
+        self.set_rc(3, 1000)    # full descent rate (PILOT_SPD_DN)
+        self.wait_altitude(-10, 1.5, relative=True, timeout=60)
+        self.set_rc(2, 1500)    # sticks centred just before touchdown
+        if final_mode != "LOITER":
+            self.change_mode(final_mode)
+        return self.get_sim_time()
+
+    def VortexLandDetectorGroundWindup(self):
+        """Vortex: a fast touchdown while moving leaves a lean demand over the land detector's 15 degree limit,
+        and on the ground the horizontal controller winds up to the position controller lean limit (ATC_ANGLE_MAX,
+        30 degrees by default, as on RANGER; LOIT_ANG_MAX limits only the pilot acceleration). The crash check does
+        not fire, because the vehicle is level (it needs an actual lean over 15 degrees). The land detector must
+        still detect the landing, and the vehicle must disarm by itself, in LOITER, POSHOLD and LAND.
+        Before the fix the vehicle stayed armed on the ground (companion SITL run sitl-20261208T163527Z-102f8e5b;
+        this test failed on the old code: fwe2e-f16-repro-20261208T232122Z). The companion run had a SITL model
+        fault (SIM_BATT_VOLTAGE 25.2 on the 12.6 V generic quad model, about 4 times the thrust for each command).
+        This test does not change SIM_BATT_VOLTAGE or the model, so the deadlock does not need that fault."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.set_parameters({
+                "PILOT_SPD_DN": 3,      # RANGER: 3 m/s
+                "LOIT_ANG_MAX": 25,     # RANGER: the pilot acceleration limit (the speed before the touchdown)
+                "LAND_SPD_MS": 2,       # LAND touches down before the horizontal braking ends
+                "DISARM_DELAY": 2,
+                "RNGFND1_TYPE": 0,      # no rangefinder, as on the companion's run
+            })
+            # Copter has EXTENDED_SYS_STATE in no default stream, so set
+            # its rate (on the ground, before the flight); the reboot at
+            # the end puts the default back
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+            for final_mode in ("LOITER", "POSHOLD", "LAND"):
+                self.start_subtest("fast touchdown while moving, then %s" % final_mode)
+                touchdown_s = self.vortex_fast_touchdown_while_moving(final_mode)
+                # the land detector needs 1 s, the ground-contact relax about
+                # 1.5 s (0.2 s trigger and the 0.5 s I-term decay to under a
+                # third), and DISARM_DELAY 2 s: 15 s is a wide margin, and
+                # the old code stayed armed for more than 20 minutes
+                self.wait_disarmed(timeout=15)
+                self.progress("%s: disarmed %.1f s after the touchdown altitude" %
+                              (final_mode, self.get_sim_time() - touchdown_s))
+                if self.statustext_in_collections("Crash: Disarming"):
+                    raise NotAchievedException("%s: the crash check disarmed, not the land detector" % final_mode)
+                self.set_rc(3, 1000)
+                self.set_rc(2, 1500)
+
+            self.start_subtest("stop way 1: the sticks disarm once the landing is detected (no auto-disarm)")
+            self.set_parameters({
+                "DISARM_DELAY": 0,      # auto-disarm off, so only the sticks can disarm
+                "ARMING_RUDDER": 2,     # RANGER: arm and disarm with the sticks
+            })
+            self.vortex_fast_touchdown_while_moving("LOITER")
+            self.wait_extended_sys_state(mavutil.mavlink.MAV_VTOL_STATE_MC,
+                                         mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND, timeout=15)
+            self.disarm_motors_with_rc_input()
+            self.set_rc(3, 1000)
+            self.set_rc(2, 1500)
+
+            self.start_subtest("stop way 2: the signed station's forced disarm (21196) right after the touchdown")
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            station = self.vortex_signed_station()
+            try:
+                self.vortex_fast_touchdown_while_moving("LOITER")
+                station.mav.command_long_send(self.sysid_thismav(), 1,
+                                              mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+                                              0, 21196, 0, 0, 0, 0, 0)
+                # the forced disarm does not wait for the land detector
+                self.wait_disarmed(timeout=3)
+            finally:
+                station.close()
+                self.vortex_set_signing_key(bytes(32))
+        finally:
+            self.set_rc(2, 1500)
+            self.set_rc(3, 1000)
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.reboot_sitl()
+
+    # LDET flag bit of Copter::LandDetectorLoggingFlag::GROUND_CONTACT_MAYBE (Vortex)
+    VORTEX_LDET_GROUND_CONTACT_MAYBE = 1 << 11
+
+    def vortex_ground_contact_in_flight(self, min_alt_m):
+        """the LDET records in the current onboard log with
+        GROUND_CONTACT_MAYBE set while CTUN.Alt was above min_alt_m, as a
+        list of (TimeUS, Alt)"""
+        dfreader = self.dfreader_for_current_onboard_log()
+        alt = None
+        found = []
+        while True:
+            m = dfreader.recv_match(type=["CTUN", "LDET"])
+            if m is None:
+                return found
+            if m.get_type() == "CTUN":
+                alt = m.Alt
+            elif alt is not None and alt > min_alt_m and m.Flags & self.VORTEX_LDET_GROUND_CONTACT_MAYBE:
+                found.append((m.TimeUS, alt))
+
+    def vortex_assert_in_air_for(self, seconds, what):
+        """for seconds of sim time the land detector reports in the air"""
+        tend = self.get_sim_time() + seconds
+        while self.get_sim_time() < tend:
+            m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+            if m.landed_state != mavutil.mavlink.MAV_LANDED_STATE_IN_AIR:
+                raise NotAchievedException("%s: landed_state %s in flight" %
+                                           (what, self.landed_state_name(m.landed_state)))
+            if not self.armed():
+                raise NotAchievedException("%s: disarmed in flight" % what)
+
+    def VortexLandDetectorNoFalseGroundContact(self):
+        """Vortex: the ground-contact relax (land detector deadlock fix) must not act in flight. In flight states
+        with the motors near the lower limit (a strong updraft while holding, a strong updraft while the pilot
+        demands a descent, a full-rate descent with a large lean, a hard brake near the ground) the land detector
+        stays in the air, and GROUND_CONTACT_MAYBE (LDET bit 11) is not set above 2 m. Where the relax can act in
+        flight (an updraft as strong as the demanded descent), the horizontal drift stays under a bound"""
+        self.context_push()
+        try:
+            self.set_parameters({
+                "PILOT_SPD_DN": 3,
+                "LOIT_ANG_MAX": 25,
+                "RNGFND1_TYPE": 0,
+                "SIM_WIND_T": 1,        # the same wind at every altitude
+            })
+            # Copter has EXTENDED_SYS_STATE in no default stream, so set
+            # its rate (on the ground, before the flight); the reboot at
+            # the end puts the default back
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+            self.takeoff(40, mode="LOITER")
+
+            self.start_subtest("strong updraft while holding (no descent demanded): no relax")
+            self.set_parameters({"SIM_WIND_SPD": 8, "SIM_WIND_DIR_Z": 90})
+            self.vortex_assert_in_air_for(20, "updraft hold")
+
+            self.start_subtest("updraft with horizontal wind while the pilot demands the full descent: drift bound")
+            # SIM_WIND_DIR_Z 60: vertical 0.87 and horizontal 0.5 of the speed
+            self.set_parameters({"SIM_WIND_SPD": 4, "SIM_WIND_DIR_Z": 60})
+            self.delay_sim_time(5)
+            start = self.mav.location()
+            self.set_rc(3, 1000)
+            max_drift_m = 0
+            tend = self.get_sim_time() + 15
+            while self.get_sim_time() < tend:
+                m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+                if m.landed_state != mavutil.mavlink.MAV_LANDED_STATE_IN_AIR:
+                    raise NotAchievedException("updraft descent: landed_state %s in flight" %
+                                               self.landed_state_name(m.landed_state))
+                max_drift_m = max(max_drift_m, self.get_distance(start, self.mav.location()))
+                # stop the descent at 15 m: the vehicle comes down at about
+                # 3 m/s, and the stick and the loop add some metres before it
+                # stops (in run 50295020385 it stopped at 4.6 m from a 10 m limit)
+                if self.get_altitude(relative=True) < 15:
+                    break
+            self.set_rc(3, 1500)
+            self.progress("updraft descent: maximum horizontal drift %.2f m" % max_drift_m)
+            # LOITER holds its position in a steady wind; the relax decays the
+            # velocity I term (0.5 s time constant) only while the motors are at
+            # the lower limit with no vertical speed, so the drift must stay
+            # under a few metres. 5 m is the bound
+            if max_drift_m > 5:
+                raise NotAchievedException("updraft descent: horizontal drift %.2f m, want 5 m or less" % max_drift_m)
+            self.set_parameters({"SIM_WIND_SPD": 0, "SIM_WIND_DIR_Z": 0})
+            # LOITER holds the altitude with the stick at the centre, so
+            # climb back for the next subtest, which needs height to descend
+            self.set_rc(3, 1800)
+            self.wait_altitude(30, 45, relative=True, timeout=60)
+            self.set_rc(3, 1500)
+
+            self.start_subtest("full-rate descent with a full forward lean: no relax, no landing")
+            self.set_rc(2, 1000)
+            self.set_rc(3, 1000)
+            self.wait_altitude(-10, 8, relative=True, timeout=60)
+            self.set_rc(3, 1500)
+            self.set_rc(2, 1500)
+            self.vortex_assert_in_air_for(3, "lean descent")
+
+            self.start_subtest("hard brake near the ground: no relax, no landing")
+            self.set_rc(3, 1300)
+            self.wait_altitude(-10, 3, relative=True, timeout=60)
+            self.set_rc(3, 1500)
+            self.set_rc(2, 1000)
+            self.wait_groundspeed(6, 100, timeout=60)
+            self.set_rc(2, 1500)    # LOITER brakes hard
+            self.vortex_assert_in_air_for(5, "hard brake")
+
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=60)
+            found = self.vortex_ground_contact_in_flight(2.0)
+            if found:
+                raise NotAchievedException("GROUND_CONTACT_MAYBE in flight above 2 m: %s" % found[:5])
+        finally:
+            self.set_rc(2, 1500)
+            self.set_rc(3, 1000)
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.reboot_sitl()
 
     def tests1e(self):
         '''return list of all tests'''
@@ -16263,8 +17257,15 @@ RTL_ALT_M 111
         })
         self.reboot_sitl()
 
-        if len(self.download_using_mission_protocol(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)) != 0:
-            raise NotAchievedException("Mission did not clear after reboot with option set")
+        # The option clears the mission at boot (MIS_TOTAL 0).  When the EKF
+        # then sets home, AP_AHRS::set_home() calls
+        # AP_Mission::write_home_to_storage(), which writes the home item 0
+        # (MIS_TOTAL 1).  The download comes before or after the home set,
+        # depending on the host speed, so a cleared mission has 0 items or
+        # the home item only.  The mission above has 4 items.
+        items = self.download_using_mission_protocol(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+        if len(items) > 1:
+            raise NotAchievedException("Mission did not clear after reboot with option set (%u items)" % len(items))
 
     def IgnorePilotYaw(self):
         '''test RTL_OPTIONS bit 2, "IgnorePilotYaw"'''
@@ -16894,7 +17895,7 @@ return update, 1000
         '''return list of all tests'''
         ret = ([
             self.MotorVibration,
-            Test(self.DynamicNotches, attempts=4),
+            self.DynamicNotches,
             self.PositionWhenGPSIsZero,
             self.DynamicRpmNotches, # Do not add attempts to this - failure is sign of a bug
             self.DynamicRpmNotchesRateThread,
@@ -16935,7 +17936,7 @@ return update, 1000
             self.GPSBlendingLog,
             self.GPSBlendingAffinity,
             self.DataFlash,
-            Test(self.DataFlashErase, attempts=8),
+            self.DataFlashErase,
             self.Callisto,
             self.PerfInfo,
             self.BuildIdentity,
@@ -16948,12 +17949,25 @@ return update, 1000
             self.VortexSimJSONRpmAndMag,
             self.VortexSimImuSaturation,
             self.VortexSimGpsFixType,
+            self.VortexLandDetectorGroundWindup,
+            self.VortexLandDetectorNoFalseGroundContact,
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
+            self.VortexPayloadPort,
+            self.VortexPayloadPortSigning,
+            self.VortexPayloadGripper,
+            self.VortexPayloadGripperLua,
+            self.VortexPayloadGripperAcks,
+            self.VortexPayloadGripperResults,
+            self.VortexPayloadSignedForward,
+            self.VortexCompanionFenceMask,
+            self.VortexCompanionCrashEvent,
+            self.VortexCompanionParachuteEvent,
             # real time: the radio bridge paces bytes at 57600 baud in wall
             # time, which a vehicle running at the speedup would outrun
             Test(self.VortexSignedOverRadioBridge, speedup=1),
             self.VortexCloudArmAuthRestartInFlight,
+            self.VortexAirframeParameters,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,
             self.FETtecESC,

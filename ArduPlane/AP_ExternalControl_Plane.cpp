@@ -15,7 +15,8 @@ bool AP_ExternalControl_Plane::set_global_position(const Location& loc)
 {
 
     // set_target_location already checks if plane is ready for external control.
-    // It doesn't check if flying or armed, just that it's in guided mode.
+    // It doesn't check if flying or armed, just that it's in guided mode or
+    // in a companion segment in AUTO (Vortex F-10).
     return plane.set_target_location(loc);
 }
 
@@ -25,7 +26,9 @@ bool AP_ExternalControl_Plane::set_global_position(const Location& loc)
 bool AP_ExternalControl_Plane::set_airspeed(const float airspeed)
 {
 #if AP_PLANE_OFFBOARD_GUIDED_SLEW_ENABLED
-    // The command is only valid in guided mode.
+    // The command is only valid in guided mode. Vortex F-10: not in a
+    // companion segment either, because AUTO does not use the guided
+    // airspeed slew
     if (plane.control_mode != &plane.mode_guided) {
         return false;
     }
@@ -58,10 +61,16 @@ bool AP_ExternalControl_Plane::set_trajectory(const TrajectorySetpoint &sp)
 }
 
 /*
-  Loiter (or hover) at the current location, staying in guided mode.
+  Loiter (or hover) at the current location, staying in guided mode, or in
+  the companion segment in AUTO (Vortex F-10).
 */
 bool AP_ExternalControl_Plane::hold()
 {
+    if (plane.nav_guided_active()) {
+        // the segment keeps its flight type: a hovering segment hovers
+        plane.nav_guided_set_target(plane.current_loc);
+        return true;
+    }
     if (plane.control_mode != &plane.mode_guided) {
         return false;
     }
@@ -110,9 +119,13 @@ bool AP_ExternalControl_Plane::return_to_launch(bool smart, ModeReason reason)
     return plane.set_mode(plane.mode_rtl, reason);
 }
 
+/*
+  the modes the companion flies: GUIDED, and a companion segment in AUTO
+  (MAV_CMD_NAV_GUIDED_ENABLE, Vortex F-10)
+ */
 bool AP_ExternalControl_Plane::in_external_control_mode() const
 {
-    return plane.control_mode == &plane.mode_guided;
+    return plane.control_mode == &plane.mode_guided || plane.nav_guided_active();
 }
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

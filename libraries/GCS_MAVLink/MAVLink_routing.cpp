@@ -221,6 +221,13 @@ bool MAVLink_routing::forward(GCS_MAVLINK &in_link,
              target_component != routes[i].compid)) {
             continue;
         }
+        // Vortex F-9: to a payload board's link only frames addressed to a
+        // component on it, never a broadcast (GCS_Payload.cpp)
+        if (out_link->is_payload_link() &&
+            (target_system != routes[i].sysid ||
+             target_component != routes[i].compid)) {
+            continue;
+        }
 
         if (broadcast_system || (target_system == routes[i].sysid &&
                                  (broadcast_component || 
@@ -237,7 +244,7 @@ bool MAVLink_routing::forward(GCS_MAVLINK &in_link,
                              (int)target_system,
                              (int)target_component);
 #endif
-                    _mavlink_resend_uart(routes[i].channel, &msg);
+                    resend(in_link, routes[i].channel, msg);
                 }
                 sent_to_chan[routes[i].channel] = true;
                 forwarded = true;
@@ -279,6 +286,12 @@ void MAVLink_routing::send_to_components(const char *pkt, const mavlink_msg_entr
         }
         if (sent_to_chan[routes[i].channel]) {
             // we've already send it on this link
+            continue;
+        }
+        const GCS_MAVLINK *out_link = gcs().chan(routes[i].channel);
+        if (out_link != nullptr && out_link->is_payload_link()) {
+            // Vortex F-9: a broadcast to this vehicle's components is not
+            // for a payload board (GCS_Payload.cpp)
             continue;
         }
         if (comm_get_txspace(routes[i].channel) <
@@ -338,6 +351,71 @@ bool MAVLink_routing::find_by_mavtype_and_compid(uint8_t mavtype, uint8_t compid
     for (uint8_t i=0; i<num_routes; i++) {
         if ((routes[i].mavtype == mavtype) && (routes[i].compid == compid)) {
             sysid = routes[i].sysid;
+            channel = routes[i].channel;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+  Vortex F-9 (payload-mcu-mavlink SPEC 2.1): send a forwarded frame on a
+  channel.
+
+  A frame from any link other than a payload board's goes out as
+  received, with the same bytes and the signature it came with (or none).
+
+  A payload board cannot sign, so its frames arrive unsigned, and a
+  station that requires signing drops them. The vehicle checked their
+  source on the payload port (GCS_Payload.cpp: this system id and a
+  component id from 25 to 99) before it learned a route or forwarded
+  anything. So the vehicle finalizes a copy again for the out channel,
+  with the board's sysid and compid, the out channel's sequence and, if
+  the out channel signs, the out channel's signature. That signature
+  says only "it came from the payload port of this vehicle"; the content
+  stays the board's advice.
+
+  A channel that sends MAVLink 1 cannot sign, and a MAVLink 1 finalize
+  would change the framing, so on such a channel the frame goes out as
+  received. A message that this build does not know (no CRC extra) is
+  not forwarded from a payload board's link.
+ */
+void MAVLink_routing::resend(const GCS_MAVLINK &in_link, mavlink_channel_t out_chan, const mavlink_message_t &msg)
+{
+    if (!in_link.is_payload_link()) {
+        _mavlink_resend_uart(out_chan, &msg);
+        return;
+    }
+    mavlink_status_t *out_status = mavlink_get_channel_status(out_chan);
+    if (out_status == nullptr || (out_status->flags & MAVLINK_STATUS_FLAG_OUT_MAVLINK1) != 0) {
+        _mavlink_resend_uart(out_chan, &msg);
+        return;
+    }
+    const mavlink_msg_entry_t *entry = mavlink_get_msg_entry(msg.msgid);
+    if (entry == nullptr) {
+        return;
+    }
+    mavlink_message_t copy = msg;
+    copy.incompat_flags &= ~MAVLINK_IFLAG_SIGNED;
+    mavlink_finalize_message_buffer(&copy, msg.sysid, msg.compid, out_status,
+                                    entry->min_msg_len, msg.len, entry->crc_extra);
+    _mavlink_resend_uart(out_chan, &copy);
+}
+
+/*
+  Vortex F-9: search for a component of this vehicle's system id that was
+  learned on a payload board's link and retrieve its channel. A component
+  with the same ids on another link (the companion's, for example) does
+  not count.
+ */
+bool MAVLink_routing::find_payload_component(uint8_t compid, mavlink_channel_t &channel) const
+{
+    for (uint8_t i=0; i<num_routes; i++) {
+        if (routes[i].sysid != mavlink_system.sysid || routes[i].compid != compid) {
+            continue;
+        }
+        const GCS_MAVLINK *link = gcs().chan(routes[i].channel);
+        if (link != nullptr && link->is_payload_link()) {
             channel = routes[i].channel;
             return true;
         }
@@ -439,7 +517,7 @@ void MAVLink_routing::handle_heartbeat(GCS_MAVLINK &link, const mavlink_message_
                          (unsigned)msg.sysid,
                          (unsigned)msg.compid);
 #endif
-                _mavlink_resend_uart(channel, &msg);
+                resend(link, channel, msg);
             }
         }
     }

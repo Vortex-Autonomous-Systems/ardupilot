@@ -610,6 +610,17 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_command_int_do_reposition(const mavlink_com
     }
 #endif
 
+    // Vortex F-10: inside a companion segment the target changes and the
+    // vehicle stays in AUTO, whatever the change-mode flag, as on Copter.
+    // The loiter radius (param3) is not used there: WP_LOITER_RAD applies
+    if (plane.nav_guided_active()) {
+        if (!requested_position.terrain_alt) {
+            requested_position.change_alt_frame(Location::AltFrame::ABSOLUTE);
+        }
+        plane.nav_guided_set_target(requested_position);
+        return MAV_RESULT_ACCEPTED;
+    }
+
     // location is valid load and set
     if (((int32_t)packet.param2 & MAV_DO_REPOSITION_FLAGS_CHANGE_MODE) ||
         (plane.control_mode == &plane.mode_guided)) {
@@ -994,6 +1005,13 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_MAV_CMD_DO_MOTOR_TEST(const mavlink_command
 
 MAV_RESULT GCS_MAVLINK_Plane::handle_command_DO_VTOL_TRANSITION(const mavlink_command_int_t &packet)
 {
+        if (plane.nav_guided_active()) {
+            // Vortex F-10: a companion segment keeps the flight type of
+            // its start. A mission item cannot run inside a segment, so
+            // only this command needs the check
+            gcs().send_text(MAV_SEVERITY_NOTICE, "VTOL transition refused in guided segment");
+            return MAV_RESULT_DENIED;
+        }
         if (!plane.quadplane.handle_do_vtol_transition((enum MAV_VTOL_STATE)packet.param1)) {
             return MAV_RESULT_FAILED;
         }
@@ -1132,7 +1150,8 @@ void GCS_MAVLINK_Plane::handle_set_position_target_global_int(const mavlink_mess
         // in modes such as RTL, CIRCLE, etc.  Specifying ONLY one mode
         // for companion computer control is more safe (provided
         // one uses the FENCE_ACTION = 4 (RTL) for geofence failures).
-        if (plane.control_mode != &plane.mode_guided) {
+        // Vortex F-10: a companion segment in AUTO is guided control too
+        if (plane.control_mode != &plane.mode_guided && !plane.nav_guided_active()) {
             //don't screw up failsafes
             return;
         }

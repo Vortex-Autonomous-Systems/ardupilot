@@ -265,7 +265,11 @@ SITL::SerialDevice *SITL_State_Common::create_serial_sim(const char *name, const
         if (vectornav != nullptr) {
             AP_HAL::panic("Only one VectorNav at a time");
         }
-        vectornav = NEW_NOTHROW SITL::VectorNav(SITL::VectorNav::VNModel::VN300);
+        const bool bad_data = (arg != nullptr) && streq(arg, "baddata");
+        if ((arg != nullptr) && !bad_data) {
+            AP_HAL::panic("VectorNav: unknown option %s", arg);
+        }
+        vectornav = NEW_NOTHROW SITL::VectorNav(SITL::VectorNav::VNModel::VN300, bad_data);
         return vectornav;
     } else if (streq(name, "VectorNav_VN100")) {
         if (vectornav != nullptr) {
@@ -312,7 +316,11 @@ SITL::SerialDevice *SITL_State_Common::create_serial_sim(const char *name, const
         if (aeron != nullptr) {
             AP_HAL::panic("Only one Aeron-PLX3 INS at a time");
         }
-        aeron = NEW_NOTHROW SITL::Aeron();
+        const bool bad_data = (arg != nullptr) && streq(arg, "baddata");
+        if ((arg != nullptr) && !bad_data) {
+            AP_HAL::panic("Aeron-PLX3: unknown option %s", arg);
+        }
+        aeron = NEW_NOTHROW SITL::Aeron(bad_data);
         return aeron;
 #endif  // AP_SIM_AERON_ENABLED
 #if AP_SIM_AIS_ENABLED

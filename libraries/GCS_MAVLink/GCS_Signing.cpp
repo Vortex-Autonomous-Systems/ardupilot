@@ -134,8 +134,9 @@ bool GCS_MAVLINK::signing_key_provisioned()
 /*
   Vortex (F-5): with signing provisioned, only the declared ports may
   carry a MAVLink channel that accepts unsigned messages: the companion
-  computer's (MAV_CC_PORT) and a MAVLink 1 ADS-B receiver's
-  (MAV_ADSB_PORT). A channel is exempt if MAVn_OPTIONS bit 0 is set now
+  computer's (MAV_CC_PORT), a MAVLink 1 ADS-B receiver's
+  (MAV_ADSB_PORT) and the payload boards' (MAV_PAY_PORTS, Vortex F-9,
+  restricted in GCS_Payload.cpp). A channel is exempt if MAVn_OPTIONS bit 0 is set now
   (it takes effect at the next boot) or if no key is loaded for it now
   (bit 0 was set at boot). The port, not the channel number, is compared:
   enabling MAVLink on another serial or network port renumbers the
@@ -159,6 +160,10 @@ bool GCS::signing_exemption_prearm_check(char *failure_msg, uint8_t failure_msg_
         }
         const int16_t port = (c->uartstate != nullptr) ? int16_t(c->uartstate->idx) : -1;
         if (port >= 0 && (port == mav_cc_port.get() || port == mav_adsb_port.get())) {
+            continue;
+        }
+        if (c->is_payload_link()) {
+            // Vortex F-9
             continue;
         }
         if (port >= 20) {

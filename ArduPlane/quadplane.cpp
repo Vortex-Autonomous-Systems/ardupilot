@@ -2111,6 +2111,9 @@ bool QuadPlane::in_vtol_auto(void) const
     case MAV_CMD_NAV_LOITER_TURNS:
     case MAV_CMD_NAV_LOITER_TO_ALT:
         return plane.auto_state.vtol_loiter;
+    case MAV_CMD_NAV_GUIDED_ENABLE:
+        // Vortex F-10: a companion segment that started in VTOL flight
+        return plane.nav_guided.started && plane.nav_guided.vtol;
     case MAV_CMD_NAV_TAKEOFF:
         return is_vtol_takeoff(id);
     case MAV_CMD_NAV_VTOL_LAND:
@@ -2849,6 +2852,7 @@ void QuadPlane::vtol_position_controller(void)
             case MAV_CMD_NAV_LOITER_TIME:
             case MAV_CMD_NAV_LOITER_TURNS:
             case MAV_CMD_NAV_LOITER_TO_ALT:
+            case MAV_CMD_NAV_GUIDED_ENABLE:  // Vortex F-10: follow the companion's target height
                 vtol_loiter_auto = true;
                 break;
             }
@@ -3354,7 +3358,8 @@ void QuadPlane::control_auto(void)
     case MAV_CMD_NAV_LOITER_UNLIM:
     case MAV_CMD_NAV_LOITER_TIME:
     case MAV_CMD_NAV_LOITER_TURNS:
-    case MAV_CMD_NAV_LOITER_TO_ALT: {
+    case MAV_CMD_NAV_LOITER_TO_ALT:
+    case MAV_CMD_NAV_GUIDED_ENABLE: {  // Vortex F-10: a hovering companion segment
         const uint32_t now = AP_HAL::millis();
         if (now - poscontrol.last_run_ms > 100) {
             // ensure that poscontrol is reset
@@ -4004,6 +4009,12 @@ bool QuadPlane::guided_mode_enabled(void)
     if (plane.control_mode == &plane.mode_auto &&
         plane.mission.get_current_nav_cmd().id == MAV_CMD_NAV_LOITER_TURNS) {
         // loiter turns is a fixed wing only operation
+        return false;
+    }
+    if (plane.control_mode == &plane.mode_auto &&
+        plane.mission.get_current_nav_cmd().id == MAV_CMD_NAV_GUIDED_ENABLE) {
+        // Vortex F-10: a companion segment keeps the flight type of its
+        // start; a fixed wing segment never becomes a VTOL loiter
         return false;
     }
     return guided_mode != 0;

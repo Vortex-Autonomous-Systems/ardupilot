@@ -134,6 +134,18 @@ public:
     // Used to make descent behavior more stable near ground contact.
     void NE_soften_for_landing();
 
+    // Vortex: relaxes the NE controller on suspected ground contact. As
+    // NE_soften_for_landing() (the position target moves to the vehicle,
+    // so the P term goes), and it also decays the NE velocity I term to
+    // zero. On the ground the vehicle cannot move, so a position error
+    // stays and the I term winds up; the lean demand that results blocks
+    // the land detector. See Copter::update_land_detector().
+    void NE_relax_for_ground_contact();
+
+    // Vortex: time constant (s) of the NE velocity I-term decay in
+    // NE_relax_for_ground_contact()
+    static constexpr float POSCONTROL_GROUND_CONTACT_I_TC = 0.5f;
+
     // Fully initializes the NE controller with current position, velocity, acceleration, and attitude.
     // Intended for normal startup when the full state is known.
     // Private function shared by other NE initializers.

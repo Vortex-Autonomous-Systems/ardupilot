@@ -391,6 +391,14 @@ private:
     AirMode air_mode; // air mode is 0 = not-configured ; 1 = disabled; 2 = enabled;
     bool force_flying; // force flying is enabled when true;
 
+    // Vortex: true while the vehicle may be on the ground, from the
+    // land-detector signs that do not use the lean demand (motors at the
+    // lower limit, no acceleration, low vertical speed). The modes then
+    // relax the horizontal controller, so that a lean demand from
+    // controller windup cannot block the land detector. Never true when
+    // disarmed or land_complete. See update_land_detector()
+    bool ground_contact_maybe;
+
     // This is the state of the flight control system
     // There are multiple states defined such as STABILIZE, ACRO,
     Mode *flightmode;
@@ -870,6 +878,7 @@ private:
         LARGE_ANGLE_REQUEST  = 1U <<  8,
         MOTOR_AT_LOWER_LIMIT = 1U <<  9,
         THROTTLE_MIX_AT_MIN  = 1U << 10,
+        GROUND_CONTACT_MAYBE = 1U << 11,  // Vortex
     };
     struct {
         uint32_t last_logged_ms;

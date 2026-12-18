@@ -24,8 +24,25 @@ bool ModeAuto::_enter()
     plane.auto_state.vtol_mode = false;
 #endif
     plane.next_WP_loc = plane.prev_WP_loc = plane.current_loc;
+    // Vortex F-10: AUTO starts with no companion segment limits, as on
+    // Copter. The mission's DO_GUIDED_LIMITS items set them again
+    const auto interrupted = plane.nav_guided;
+    plane.nav_guided_clear_limits();
+    plane.nav_guided.started = false;
     // start or resume the mission, based on MIS_AUTORESET
     plane.mission.start_or_resume();
+    // Vortex F-10: a segment that AUTO resumes (for example after a fence
+    // return) keeps its limits, its start time and its start position.
+    // A resume must not give the companion more time or a new centre
+    if (interrupted.started && plane.nav_guided.started &&
+        plane.nav_guided.index == interrupted.index) {
+        plane.nav_guided.start_ms = interrupted.start_ms;
+        plane.nav_guided.start_ne_m = interrupted.start_ne_m;
+        plane.nav_guided.timeout_ms = interrupted.timeout_ms;
+        plane.nav_guided.alt_min_m = interrupted.alt_min_m;
+        plane.nav_guided.alt_max_m = interrupted.alt_max_m;
+        plane.nav_guided.horiz_max_m = interrupted.horiz_max_m;
+    }
 
     if (hal.util->was_watchdog_armed()) {
         if (hal.util->persistent_data.waypoint_num != 0) {

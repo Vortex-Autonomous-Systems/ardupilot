@@ -45,7 +45,9 @@ namespace SITL {
 class Aeron : public SerialDevice {
 public:
 
-    Aeron();
+    // bad_data: also send CRC-valid frames with invalid values
+    // (--serialN=sim:Aeron-PLX3:baddata)
+    explicit Aeron(bool bad_data = false);
 
     // update — called from SIMState at the simulator step rate
     void update(void);
@@ -135,11 +137,32 @@ private:
 
     void send_aeron_packet(PktID prp_id, const void *payload, uint16_t payload_len);
 
-    void send_nav_para1();
-    void send_nav_para2();
-    void send_sens_para();
-    void send_gps_para();
-    void send_extd_gnss();
+    // Value faults for the bad_data option. Each frame has a valid XOR
+    // checksum, so only the driver's value checks can stop it. The order
+    // is fixed, so a test run is deterministic.
+    enum class BadData : uint8_t {
+        NONE = 0,
+        NAV1_LAT_QNAN,
+        NAV1_LON_OUT_OF_RANGE,      // int32_t overflow at lon * 1e7
+        NAV1_HEIGHT_INF,
+        NAV2_QUAT_ZERO,
+        NAV2_QUAT_SNAN,
+        SENS_ACCEL_QNAN,
+        SENS_GYRO_HUGE,
+        GPS_LAT_OUT_OF_RANGE,       // int32_t overflow at lat * 1e7
+        GPS_UNDULATION_SNAN,
+        EXTD_VEL_HUGE,              // double to float overflow
+        COUNT
+    };
+
+    void send_nav_para1(BadData bad = BadData::NONE);
+    void send_nav_para2(BadData bad = BadData::NONE);
+    void send_sens_para(BadData bad = BadData::NONE);
+    void send_gps_para(BadData bad = BadData::NONE);
+    void send_extd_gnss(BadData bad = BadData::NONE);
+
+    // send the next bad frame in the fixed order
+    void send_bad_frame();
 
     // build the packed gps_status word consumed by AP_ExternalAHRS_Aeron's
     // format_and_push_gps() routine
@@ -180,6 +203,12 @@ private:
     // 1 kHz tick counter — caps update() to one execution per
     // simulated millisecond.
     uint64_t _tick;
+
+    // bad_data option state
+    const bool _bad_data;
+    uint8_t    _bad_index;
+    static constexpr uint32_t BAD_PERIOD_MS = 200;
+    static constexpr uint32_t BAD_PHASE_MS  = 2;   // no other packet uses this tick
 
     // Per-packet schedule — period and phase (both in milliseconds of simulated time).
     // Sent at SENS @50Hz, NAV1 @50Hz, NAV2 @50Hz, GPS & EXTD @10Hz. (Respected the Scheduler of Fixed Wing) (Bare Min Requirement)

@@ -214,7 +214,7 @@ def companion_mavlink_link_is_restricted(flight):
         reported = _param_set_over(link, "ARMING_SKIPCHK", -1)
         check(reported is not None, "no answer to a protected parameter set over the PPP link")
         check(reported != -1, "the companion changed ARMING_SKIPCHK over MAVLink")
-        check(flight.gcs.saw_text("Param write denied (ARMING_SKIPCHK): protected", since), "no refusal reported")
+        flight.gcs.wait_text("Param write denied (ARMING_SKIPCHK): protected", since, "no refusal reported")
 
         reported = _param_set_over(link, "GUID_TIMEOUT", 3.0)
         check(reported is not None and abs(reported - 3.0) < 1e-3, f"an ordinary parameter was not set: {reported}")
@@ -241,7 +241,7 @@ def _assert_companion_cannot_write_the_fence(flight, link, where):
     since = time.monotonic()
     result = _fence_upload(link, _envelope_fence(flight))
     check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"{where}: fence upload answered {result}, want DENIED")
-    check(flight.gcs.saw_text("Fence change refused", since), f"{where}: the fence refusal was not reported")
+    flight.gcs.wait_text("Fence change refused", since, f"{where}: the fence refusal was not reported")
     result = _fence_clear(link)
     check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"{where}: fence clear answered {result}, want DENIED")
     for name, value in _FENCE_WRITES:
@@ -249,9 +249,8 @@ def _assert_companion_cannot_write_the_fence(flight, link, where):
         check(before is not None, f"{where}: {name} could not be read")
         reported = _param_set_over(link, name, value)
         check(reported is not None, f"{where}: no answer to the MAVLink write of {name}")
-        check(
-            flight.gcs.saw_text(f"Param write denied ({name}): protected", since),
-            f"{where}: the MAVLink write of {name} was not refused",
+        flight.gcs.wait_text(
+            f"Param write denied ({name}): protected", since, f"{where}: the MAVLink write of {name} was not refused"
         )
         check(_param_read_over(link, name) == before, f"{where}: {name} changed over MAVLink")
         result = flight.companion.set_param(name, value)

@@ -178,6 +178,7 @@ class ExtractFeatures(BuildScriptBase):
             ('HAL_LANDING_DEEPSTALL_ENABLED', r'AP_Landing_Deepstall::override_servos',),
 
             ('AP_GRIPPER_ENABLED', r'AP_Gripper::init\b',),
+            ('AP_GRIPPER_MAVLINK_ENABLED', r'AP_Gripper_MAVLink::grab\b',),
             ('HAL_SPRAYER_ENABLED', 'AC_Sprayer::AC_Sprayer',),
             ('AP_LANDINGGEAR_ENABLED', r'AP_LandingGear::init\b',),
             ('AP_WINCH_ENABLED', 'AP_Winch::AP_Winch',),

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <AP_HAL/AP_HAL_Boards.h>
+#include <GCS_MAVLink/GCS_config.h>
 
 #ifndef AP_GRIPPER_ENABLED
 #define AP_GRIPPER_ENABLED 1
@@ -16,4 +17,9 @@
 
 #ifndef AP_GRIPPER_EPM_ENABLED
 #define AP_GRIPPER_EPM_ENABLED AP_GRIPPER_BACKEND_DEFAULT_ENABLED
+#endif
+
+// Vortex F-9: a payload board that releases on MAV_CMD_DO_GRIPPER
+#ifndef AP_GRIPPER_MAVLINK_ENABLED
+#define AP_GRIPPER_MAVLINK_ENABLED (AP_GRIPPER_BACKEND_DEFAULT_ENABLED && HAL_GCS_ENABLED && HAL_PROGRAM_SIZE_LIMIT_KB > 1024)
 #endif

@@ -3,6 +3,26 @@
 #if AP_GRIPPER_ENABLED
 
 #include <AP_Math/AP_Math.h>
+#if AP_GRIPPER_MAVLINK_ENABLED
+#include <GCS_MAVLink/GCS_MAVLink.h>
+#endif
+
+#if AP_GRIPPER_MAVLINK_ENABLED
+// Vortex F-9: the behaviour before F-9 for every type except MAVLink
+uint8_t AP_Gripper_Backend::command_from(uint8_t action, uint8_t channel, uint8_t sysid, uint8_t compid, uint8_t &result_param2)
+{
+    (void)channel;
+    (void)sysid;
+    (void)compid;
+    result_param2 = 0;
+    if (action == GRIPPER_ACTION_RELEASE) {
+        release();
+    } else {
+        grab();
+    }
+    return MAV_RESULT_ACCEPTED;
+}
+#endif
 
 void AP_Gripper_Backend::init()
 {

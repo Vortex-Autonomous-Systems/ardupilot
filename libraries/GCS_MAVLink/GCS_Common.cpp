@@ -1610,6 +1610,9 @@ void GCS_MAVLINK::update_send()
     // check for any in-progress tasks; check_tasks does its own rate-limiting
     GCS_MAVLINK_InProgress::check_tasks();
 
+    // Vortex (F-13): VX_FENCE and VX_CRASH on the companion's link
+    send_vortex_companion_events();
+
     const uint32_t start = AP_HAL::millis();
     const uint16_t start16 = start & 0xFFFF;
     while (AP_HAL::millis() - start < 5) { // spend a max of 5ms sending messages.  This should never trigger - out_of_time() should become true
@@ -1909,12 +1912,25 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
                                      const mavlink_status_t &status,
                                      const mavlink_message_t &msg)
 {
+    // Vortex F-9: on a payload board's link, drop a frame that does not
+    // come from a payload board before anything learns a route from it
+    // or acts on it (GCS_Payload.cpp)
+    const bool payload_link = is_payload_link();
+    if (payload_link && !payload_source_valid(msg)) {
+        return;
+    }
+
     if (framing_status == MAVLINK_FRAMING_OK) {
         packetReceived(status, msg);
     }
 
     if (!routing.check_and_forward(framing_status, *this, msg)) {
         // the routing code has indicated we should not handle this packet locally
+        return;
+    }
+
+    if (payload_link && !payload_message_processed_locally(msg.msgid)) {
+        // Vortex F-9: forwarded only
         return;
     }
     if (msg.msgid == MAVLINK_MSG_ID_GLOBAL_POSITION_INT) {
@@ -2046,7 +2062,8 @@ GCS_MAVLINK::update_receive(uint32_t max_time_us)
 
         }
 #if AP_SCRIPTING_ENABLED
-        if (framing == MAVLINK_FRAMING_BAD_CRC) {
+        // Vortex F-9: never from a payload board's link
+        if (framing == MAVLINK_FRAMING_BAD_CRC && !is_payload_link()) {
             // This may be a valid message that we don't know the crc extra for, pass it to scripting which might
             AP_Scripting *scripting = AP_Scripting::get_singleton();
             if (scripting != nullptr) {
@@ -4221,6 +4238,18 @@ void GCS_MAVLINK::handle_vision_speed_estimate(const mavlink_message_t &msg)
 
 void GCS_MAVLINK::handle_command_ack(const mavlink_message_t &msg)
 {
+#if AP_GRIPPER_ENABLED && AP_GRIPPER_MAVLINK_ENABLED
+    {
+        // Vortex F-9: the answer of a payload board to MAV_CMD_DO_GRIPPER
+        mavlink_command_ack_t ack;
+        mavlink_msg_command_ack_decode(&msg, &ack);
+        AP_Gripper *gripper = AP_Gripper::get_singleton();
+        if (gripper != nullptr) {
+            gripper->handle_command_ack(ack.command, ack.result, msg.sysid, msg.compid, uint8_t(chan));
+        }
+    }
+#endif
+
 #if HAL_INS_ACCELCAL_ENABLED
     mavlink_command_ack_t packet;
     mavlink_msg_command_ack_decode(&msg, &packet);
@@ -5213,7 +5242,7 @@ MAV_RESULT GCS_MAVLINK::handle_command_set_ekf_source_set(const mavlink_command_
 #endif
 
 #if AP_GRIPPER_ENABLED
-MAV_RESULT GCS_MAVLINK::handle_command_do_gripper(const mavlink_command_int_t &packet)
+MAV_RESULT GCS_MAVLINK::handle_command_do_gripper(const mavlink_command_int_t &packet, const mavlink_message_t &msg)
 {
     AP_Gripper &gripper = AP::gripper();
 
@@ -5223,21 +5252,33 @@ MAV_RESULT GCS_MAVLINK::handle_command_do_gripper(const mavlink_command_int_t &p
         return MAV_RESULT_FAILED;
     }
 
-    MAV_RESULT result = MAV_RESULT_ACCEPTED;
-
-    switch ((uint8_t)packet.param2) {
-    case GRIPPER_ACTION_RELEASE:
-        gripper.release();
-        break;
-    case GRIPPER_ACTION_GRAB:
-        gripper.grab();
-        break;
-    default:
-        result = MAV_RESULT_FAILED;
-        break;
+    const uint8_t action = (uint8_t)packet.param2;
+    if (action != GRIPPER_ACTION_RELEASE && action != GRIPPER_ACTION_GRAB) {
+        return MAV_RESULT_FAILED;
     }
 
-    return result;
+#if AP_GRIPPER_MAVLINK_ENABLED
+    // Vortex F-9: a MAVLink requester. Lua's run_command_int uses a dummy
+    // message with system id 0, so a script is not a requester. With
+    // GRIP_TYPE 3 the requester gets IN_PROGRESS now and one final
+    // COMMAND_ACK later (payload-mcu-mavlink SPEC 8.1); the other types
+    // grab or release and give ACCEPTED, as before
+    if (msg.sysid != 0) {
+        uint8_t result_param2 = 0;
+        const MAV_RESULT result = (MAV_RESULT)gripper.command_from(action, uint8_t(chan), msg.sysid, msg.compid, result_param2);
+        command_ack_result_param2 = result_param2;
+        return result;
+    }
+#else
+    (void)msg;
+#endif
+
+    if (action == GRIPPER_ACTION_RELEASE) {
+        gripper.release();
+    } else {
+        gripper.grab();
+    }
+    return MAV_RESULT_ACCEPTED;
 }
 #endif  // AP_GRIPPER_ENABLED
 
@@ -5485,10 +5526,12 @@ void GCS_MAVLINK::handle_command_long(const mavlink_message_t &msg)
     }
 
     // send ACK or NAK
+    // Vortex F-9: result_param2 from the handler (command_ack_result_param2)
     mavlink_msg_command_ack_send(chan, packet.command, result,
-                                 0, 0,
+                                 0, command_ack_result_param2,
                                  msg.sysid,
                                  msg.compid);
+    command_ack_result_param2 = 0;
 
 #if HAL_LOGGING_ENABLED
     // log the packet:
@@ -5781,7 +5824,7 @@ MAV_RESULT GCS_MAVLINK::handle_command_int_packet(const mavlink_command_int_t &p
 
 #if AP_GRIPPER_ENABLED
     case MAV_CMD_DO_GRIPPER:
-        return handle_command_do_gripper(packet);
+        return handle_command_do_gripper(packet, msg);
 #endif
 
 #if AP_MISSION_ENABLED
@@ -5979,10 +6022,12 @@ void GCS_MAVLINK::handle_command_int(const mavlink_message_t &msg)
         handle_command_int_packet(packet, msg);
 
     // send ACK or NAK
+    // Vortex F-9: result_param2 from the handler (command_ack_result_param2)
     mavlink_msg_command_ack_send(chan, packet.command, result,
-                                 0, 0,
+                                 0, command_ack_result_param2,
                                  msg.sysid,
                                  msg.compid);
+    command_ack_result_param2 = 0;
 
 #if HAL_LOGGING_ENABLED
     AP::logger().Write_Command(packet, msg.sysid, msg.compid, result);

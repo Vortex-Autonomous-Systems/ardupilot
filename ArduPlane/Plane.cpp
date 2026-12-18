@@ -905,15 +905,21 @@ bool Plane::set_target_location(const Location &target_loc)
     Location loc{target_loc};
     fix_terrain_WP(loc, __LINE__);
 
-    if (plane.control_mode != &plane.mode_guided) {
-        // only accept position updates when in GUIDED mode
+    // only accept position updates when in GUIDED mode, or in a companion
+    // segment in AUTO (Vortex F-10)
+    const bool in_segment = plane.nav_guided_active();
+    if (plane.control_mode != &plane.mode_guided && !in_segment) {
         return false;
     }
     // add home alt if needed
     if (!loc.terrain_alt) {
         loc.change_alt_frame(Location::AltFrame::ABSOLUTE);
     }
-    plane.set_guided_WP(loc);
+    if (in_segment) {
+        plane.nav_guided_set_target(loc);
+    } else {
+        plane.set_guided_WP(loc);
+    }
     return true;
 }
 #endif //AP_SCRIPTING_ENABLED || AP_EXTERNAL_CONTROL_ENABLED

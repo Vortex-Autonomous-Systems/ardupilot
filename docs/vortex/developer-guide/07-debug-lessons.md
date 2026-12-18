@@ -1,0 +1,371 @@
+# 7. Debug lessons
+
+[Back to the contents](README.md)
+
+Each lesson below cost the team time. Each has a commit with the evidence.
+Read the commit message for the full analysis.
+
+## 7.1 pymavlink DFReader: a type filter stays after the first call
+
+**Symptom.** The Plane test Volz failed on every run with "No CSRV for the
+failed aileron" (CI run 48194927554, head `7425cc053e`). The log did
+contain CSRV messages.
+
+**Cause.** In pymavlink, `DFReader_binary.skip_to_type()` keeps the type
+set of the first filtered `recv_match()` call (in `type_nums`) until a
+rewind. Volz first called `recv_match(type=['MSG'])`. The later call
+`recv_match(type=['MSG', 'ATT', 'PIDR', 'CSRV'])` thus skipped to the next
+MSG and never returned ATT, PIDR or CSRV. The limits of the test were
+checked earlier with another log reader, so the trap did not show before CI.
+
+**Fix.** Commit `13262a2d2f`: read every message without a filter, and keep
+the types that you need by `get_type()`:
+
+```python
+wanted_types = frozenset(['MSG', 'ATT', 'PIDR', 'CSRV'])
+while True:
+    m = dfreader.recv_match()
+    if m is None:
+        break
+    if m.get_type() not in wanted_types:
+        continue
+    ...
+```
+
+**Rule.** With a DFReader object, use one typed filter at most, or read
+without a filter. To change the filter, rewind the reader first. See the
+Volz test in `Tools/autotest/arduplane.py`.
+
+The pymavlink source is not in this repository, so this lesson is from the
+commit message and the test code.
+
+## 7.2 SITL battery voltage scales the thrust (S-77)
+
+**Symptom.** In a companion SITL run with the SENTINEL parameters
+(sitl-20261208T163527Z-102f8e5b), the vehicle had a roll and pitch rate
+limit cycle with a saturated mixer, before the descent started.
+
+**Cause.** The generic SITL quad model is 3S: `maxVoltage = 4.2*3` in
+`libraries/SITL/SIM_Frame.h`. `SIM_Motor.cpp` calculates
+`voltage_scale = voltage / voltage_max`, and `Motor::calc_thrust()`
+multiplies the outflow velocity by it. Thrust goes with the square of that
+velocity. So `SIM_BATT_VOLTAGE` 25.2 (a 6S pack) on the 3S model gives a
+scale of 2.0 and about 4 times the thrust for each command. That is about
+4 times the loop gain.
+
+**Fix.** Owner ruling S-77: no SITL run sets `SIM_BATT_VOLTAGE` above the
+maximum of the model.
+
+- `VortexAirframeParameters` sets `SIM_BATT_VOLTAGE` 12.6. After it checks
+  the real values of the airframe file, it scales `BATT_ARM_VOLT`,
+  `BATT_LOW_VOLT`, `BATT_CRT_VOLT`, the BATT2 equivalents, `MOT_BAT_VOLT_MAX`
+  and `MOT_BAT_VOLT_MIN` by 12.6/25.2 in SITL only (`b95fe8c52e`). It
+  prints each value as "S-77 SITL battery scale 0.500: <name> real <v> V,
+  SITL <v> V".
+- The script batt_soc.lua counts cells with its parameter BSOC_NCELL
+  (default 6). The test sets it to 3 after the reboot that loads the script
+  (`35efa3c41e`).
+
+The constants are `VORTEX_SITL_HARDWARE`, `VORTEX_SITL_BATT_SCALE` and
+`VORTEX_SITL_BATT_VOLT_PARAMS` in `Tools/autotest/arducopter.py`.
+
+**Rules.**
+
+- A SITL run with real airframe parameters on a frame model that does not
+  match the airframe is not evidence of flight behaviour. It is still
+  evidence for protocol and message results.
+- Until SENTINEL and Ranger have frame models from measured data, SITL
+  flight-behaviour results are generic-quad evidence only.
+- Check the SITL frame model for each airframe file.
+
+## 7.3 The block logger buffer was limited to 64 kB
+
+**Symptom.** Copter DataFlashErase failed with "Log
+(logs/dataflash-log-erase.BIN) has 157 dropped block(s) (DSF.Dp)" (CI run
+48194927436, head `7425cc053e`).
+
+**Cause.** At the arm, the start-up writer put about 60 kB (PARM, FMT,
+FMTU) into the 64 kB buffer of the block backend in 12.5 ms. Below the
+reserve of 1024 bytes, the backend drops messages that are not critical.
+The first DSF had `Dp` 157. The block backend limited its buffer to 64 kB,
+also when `LOG_FILE_BUFSIZE` asked for more.
+
+**Fix.** Upstream a602d9a75c, taken as `c281920d78` with `git cherry-pick -x`.
+In SITL the buffer is now the `LOG_FILE_BUFSIZE` default of 200 kB, so the
+start-up burst fits.
+
+**Effect on the aircraft.** None. The Cube Orange+ has no dataflash chip.
+It logs to the microSD card through the file backend.
+
+**Rule.** When an autotest reports DSF.Dp above 0, read the first DSF
+message and the time of the first drop. A drop at the start of a log points
+to the start-up burst, not to the flight.
+
+## 7.4 A test that passes for the wrong reason
+
+**Symptom.** After the SITL HAL fix `17353ecedd`, DataFlashErase failed with
+"Expected 3 logs got 1" (8 of 8 attempts).
+
+**Cause.** The old test wrote about 17 MB to the 4 MB simulated chip. It
+passed on fleet only because the SITL HAL dropped most log blocks at
+speedup 100. With the fix, no block is dropped, the chip fills, and it
+holds only the newest log. The block backend is correct (`a54652689b`, port
+of upstream d853f1bc27).
+
+**Rules.**
+
+- A fix of the simulation can expose a test that was wrong. Before you
+  change flight code, prove where the fault is.
+- Run a test at the conditions that showed the fault. Commit `adfe861eb5`
+  runs the logging tests at the default speedup 100 again. At speedup 10
+  they pass without the HAL fix, so they prove nothing about it.
+
+## 7.5 Use simulation time, not wall-clock time
+
+Many CI races came from waits in wall-clock time. The simulation runs at a
+speed that changes with the load of the runner. A wait in wall-clock time
+thus has a different length in simulation time on each run.
+
+| Test | Commit | Race and fix |
+|---|---|---|
+| FRSkyMAVlite | `5c95e378b4` | The helper polled again only after 5 wall seconds. Two such polls used the whole 300 s timeout on a slow runner. Now it polls in sim time (`get_time=self.get_sim_time_cached`) |
+| DataFlashErase | `7425cc053e` | `DISARM_DELAY` 1 armed the vehicle for 0.98 s, less than the 1 Hz HEARTBEAT, so the test could see no armed HEARTBEAT. Now: arm, wait 1 s of sim time, disarm with a command |
+| WatchdogHome | `ec817c406a` | SITL saves the persistent data every 100 ms of sim time. The test now waits 0.5 s of sim time (five save periods) before the reset |
+| ATTITUDE_FAST and others | `17353ecedd` | The SITL logger thread woke at most 1000 times each wall second. At a high speedup it could not drain the log. Upstream ec488ac50e wakes it more often |
+| ardupilot_dds_tests | `0b6c1f1bee` | Waits with no limit held the job to the 60-minute limit. Each wait now has a 30 s limit |
+| ParametersMIS_TOTAL | `bd3e44f0a6` | A race against the EKF home set (upstream fix) |
+
+**Rules.**
+
+- In an autotest, measure time with the simulation clock
+  (`get_sim_time()` or `get_sim_time_cached()`).
+- Give each wait a limit and a clear failure text.
+- When a wait depends on a periodic event, wait for more than one period,
+  and state the period in the commit message.
+
+## 7.6 A real race in the SITL CAN driver
+
+**Symptom.** CANGPSCopterMission failed sometimes with "Arm: GPS 2: not
+healthy".
+
+**Cause.** `CANIface::_pollRead()` in `libraries/AP_HAL_SITL/CANSocketIface.cpp`
+read a frame before it took the semaphore. Two threads could queue the
+frames of one multi-frame transfer out of order. libcanard then dropped
+the whole transfer, and every layer below reported itself healthy. The GPS
+gaps failed `AP_GPS::is_healthy()`, and the arm check refused correctly.
+
+**Fix.** Upstream b0069a2ae0, taken as `6203daa328`. The commit message
+gives the measured counts before and after.
+
+**Rule.** When a check refuses correctly, look for the cause below it. The
+refusal was right. The data that it saw was wrong.
+
+## 7.7 A wrong expectation in a test
+
+DynamicNotches compared a double notch with a single notch at the motor
+frequency. The double notch has no centre sub-notch
+(`libraries/Filter/HarmonicNotchFilter.cpp`), so at the centre it is
+shallower than a single notch by design. The calculated gain is -33.1 dB
+against -50.0 dB. The check was wrong, not the filter (`6fa2cb7e06`). The
+new check compared the transfer gain within 5 Hz of the motor line.
+
+That new check was also wrong. Refer to section 7.17.
+
+**Rule.** Before you call a result a fault, calculate what the code must do.
+
+## 7.8 A background thread in SITL can change timing tests
+
+With the build identity, DynamicNotches failed on every branch that had it.
+The SITL image is tens of MB, and its hash took CPU time from the
+simulation. The fix is nice 19 on the hash thread (`4d3d415d71`). When you
+add a thread that runs in SITL, give it a low priority and watch the timing
+tests.
+
+## 7.9 CI compilers are stricter than you expect
+
+The CI builds use `-Werror` ("Enabling -Werror : yes" in the configure step), so a warning stops the build. Recent cases:
+
+| Error | Commit |
+|---|---|
+| `-Werror=address-of-packed-member` (a pointer into a packed struct) | `c530d1e6bf` |
+| clang `-Wunused-const-variable` (a constant used on one board only) | `25b8fd928b` |
+| `-Werror=shadow` (F-9b, a name that hides another) | `4f11aaa267` (CI run 48063138646) |
+
+**Rules.**
+
+- Scope a board-specific constant inside the board's `#if`.
+- Copy a value out of a packed struct. Do not take its address.
+- Do not give a local name that hides a member or an outer name.
+
+A head that does not compile counts as a red first attempt. Read the code
+again before you push.
+
+## 7.10 A parameter that does not exist
+
+ArduPilot 4.7 replaced ARMING_CHECK with `ARMING_SKIPCHK`. The F-7 tests
+tried to set ARMING_CHECK from the companion. The vehicle answered
+PARAM_ERROR (does not exist), with no refusal text, and the fw-e2e scenario
+failed with "no answer" (`dd0911d57d`). The firmware was right.
+
+**Rule.** Make sure each parameter name in a test exists in this version.
+The docs check does the same for the documents ([chapter 6](06-docs-check.md)).
+
+## 7.11 The fw-e2e job exits 0 when a phase fails
+
+`fw_e2e_job.sh` ends with a `grep` of the exit code files, so its own exit
+status is 0. Read each `<phase>.exit_code` file
+([chapter 4](04-tests.md)).
+
+## 7.12 A test harness can stall by itself
+
+The early companion flight runs had stall cascades. The cause was in the
+harness: an rclpy MultiThreadedExecutor hot loop held the Python GIL. No
+firmware fault was found. The harness now uses a single-threaded executor
+(`d633617189`) and records each stall in `stalls.log` with the stack of each
+thread. A gate run needs an empty `stalls.log`.
+
+## 7.13 The vehicle refuses a message rate above 0.8 times the loop rate
+
+**Symptom.** CI run 50296108255 (head `ebdfa1478a`) failed the eight Plane
+takeoff tests (TakeoffAuto1-4 and TakeoffTakeoff1-4) with "Expected
+MAV_RESULT_ACCEPTED got MAV_RESULT_DENIED". The test asked for
+GLOBAL_POSITION_INT at 50 Hz.
+
+**Cause.** `GCS_MAVLINK::set_message_interval()` in
+`libraries/GCS_MAVLink/GCS_Common.cpp` refuses an interval when
+`GCS_MAVLINK::cap_message_interval()` makes it longer. The interval must be
+at least the loop period / 0.8. The default Plane loop is 50 Hz
+(SCHEDULER_DEFAULT_LOOP_RATE in `libraries/AP_Scheduler/AP_Scheduler.cpp`),
+which is 20000 us. Thus the shortest interval is 25 ms (40 Hz), and 50 Hz
+gets DENIED. The vehicle also sends the text "Requested rate for message ID
+<n> too fast. Increase SCHED_LOOP_RATE". The comment "50 Hz (Plane's loop
+rate)" in `8dcffef76e` was wrong.
+
+**Fix.** `6b0818080d`: the stream is 25 Hz (40 ms). 40 x 800 = 32000 us,
+which is not less than 20000 us. The bands do not change.
+
+**Rules.**
+
+- Before you set a message rate in a test, calculate the shortest interval
+  of that vehicle: loop period / 0.8. Copter has a 400 Hz default loop.
+- Read the result of `set_message_rate_hz()`. A DENIED result is a test
+  fault, not a vehicle fault.
+
+## 7.14 The logger rate limit acts on each message type
+
+**Symptom.** CI runs 50284304054 (F-9b `9b4af2b9a4`) and 50284363839 (F-16
+`4c3d37c1b1`) failed the Plane test ScriptStats with "Did not see
+simple_loop.lua script". The boot log had SCR rows for strings.lua only.
+
+**Cause.** The autotest `default_parameter_list()` in
+`Tools/autotest/vehicle_test_suite.py` sets `LOG_DARM_RATEMAX` 5 and
+`LOG_FILE_RATEMAX` 10 for every autotest. SCR is a streaming message.
+`AP_Logger_RateLimiter` (`libraries/AP_Logger/AP_Logger_Backend.h`) keeps
+one last-send time for each message type, not for each source. While
+disarmed, one SCR row passes in 200 ms. Two scripts ran every 1000 ms, a few
+ms apart, so only the first script in each second got its row. The load
+order sets which script is first, so the test failed on some runners only
+(`ebdfa1478a`).
+
+**Fix.** ScriptStats sets `LOG_DARM_RATEMAX` 0 and `LOG_FILE_RATEMAX` 0 (no
+limit) in its context, before its reboot. Then `context_pop()` sets the
+default values again.
+
+**Rule.** A test can count the log rows of one streaming message type from
+more than one source. Then it must set the logger rate limit to 0 (no limit),
+or count only one source.
+
+## 7.15 Copter does not stream EXTENDED_SYS_STATE by default
+
+**Symptom.** The first CI run of the F-16 branch (50284363942, head
+`4c3d37c1b1`) failed both F-16 tests with "Did not get EXTENDED_SYS_STATE
+after ... seconds".
+
+**Cause.** ArduCopter has no MSG_EXTENDED_SYS_STATE entry in any default
+stream. So the message comes only after a request for its rate. The
+upstream test MAVLandedStateTakeoff in `Tools/autotest/arducopter.py` sets
+the rate first. The message of `1aa050a69a` calls that test
+"ExtendedSysState". The F-16 tests did not set the rate. The land detector
+code was correct: the first subtests disarmed by
+themselves before the check that failed (`1aa050a69a`).
+
+**Fix.** `1aa050a69a`: each F-16 test sets EXTENDED_SYS_STATE to 10 Hz on
+the ground, before its first flight. The reboot at the end of each test
+sets the default rate again.
+
+**Rule.** Before a test waits for a message, make sure that the vehicle
+streams it. If no default stream has it, set its rate in the test.
+
+## 7.16 A polled value has a sim-time gap that depends on the host
+
+**Symptom.** A docs-books CI run (50284383585) failed TakeoffTakeoff3 with
+"Failed to attain Altitude want 41.0, reached 100.041". The aircraft
+climbed correctly. The test did not see it.
+
+**Cause.** `get_altitude()` read each sample with `poll_message()`: a
+request, its COMMAND_ACK and the reply. At a high speedup, the sim time
+between two samples thus depends on the speed of the host. In that run it
+was about 1 s. At a climb of about 10 m/s, the samples were 35.47, 46.51
+and 55.81 m, so no sample was in the band 40-42 m (`8dcffef76e`).
+
+**Fix.** `8dcffef76e` and `6b0818080d`: `get_altitude()` and
+`wait_altitude()` take `poll=False`, which reads the next
+GLOBAL_POSITION_INT of the stream. Each test sets the stream rate on the
+ground, before the arm, because `set_message_rate_hz()` drops the messages
+before its COMMAND_ACK. At 25 Hz the samples are 0.04 s apart, 0.4 m at
+10 m/s.
+
+**Rule.** To catch a narrow band, read a stream at a known rate. Do not
+poll. Set the rate before the event.
+
+## 7.17 A calculation for one filter does not apply to a cascade
+
+**Symptom.** A CI run (50295020385) failed DynamicNotches with
+"Triple-notch worst gain near the motor line was higher than the single
+notch's -48.893680dB > -52.632583dB".
+
+**Cause.** The check of `6fa2cb7e06` compared the notch types with a
+table for one notch. The test runs notch-per-motor on a quad, so four
+notches at almost the same frequency are in cascade. Every type is then
+deeper than the PSD floor near the motor line. In five CI runs, all types
+were between -48.9 and -54.9 dB, and their order changed from run to run.
+
+**Fix.** `4826bb488b`: the test does not compare the types. Each type must
+have a worst gain of -24.9 dB or less. This is the calculated gain of the
+shallowest chain: one single notch and the 100 Hz gyro low-pass filter, at
+the 1000 Hz SITL gyro rate. The notch centre can be anywhere in the
+tracking range that the logs show, from 187 Hz to the top of the window.
+A notch that is off leaves the low-pass filter only, about -13 dB, so the
+check finds it.
+
+**Rule.** Before you compare two measured values, make sure that the
+measurement can show their difference. Look at the values of several runs.
+Calculate a limit for the whole chain that the data goes through, at the
+real sample rate.
+
+## 7.18 A vehicle event can change a value between two reads
+
+**Symptom.** MISSION_OPTION_CLEAR_MISSION_AT_BOOT failed with "Mission did
+not clear after reboot with option set".
+
+**Cause.** The option cleared the mission at boot. Then the EKF set home,
+and `AP_Mission::write_home_to_storage()` wrote the home item 0. On a slow
+host the download came after the home set and got 1 item (`4c06bb23e7`).
+ParametersMIS_TOTAL had the same cause (`bd3e44f0a6`).
+
+**Rule.** When a test reads a value after a boot, find the events that
+can change it. The home set changes the mission count.
+
+## 7.19 A wait must match what the vehicle does
+
+**Symptom.** VortexLandDetectorNoFalseGroundContact failed with "Failed to
+attain Altitude want 30.0, reached 4.62", and the vehicle hit the ground.
+
+**Cause.** After a descent, the test put the stick at the centre and
+waited for 15-45 m. In LOITER the stick at the centre holds the altitude,
+so the vehicle stayed at 4.6 m. The test cleanup then did a forced disarm
+at 4.6 m, and the vehicle fell. The F-16 relax did not act: LDET bit 11
+was not set (`4ae4de9682`).
+
+**Rule.** Before a wait, make sure that a command moves the vehicle to
+the value. Read the ARM record to find who disarmed.
