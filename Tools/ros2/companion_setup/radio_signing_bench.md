@@ -50,9 +50,10 @@ reports.
    - `SETUP_SIGNING` is refused ("Signing setup refused on MAVk");
    - `ARMING_SKIPCHK -1` is refused ("Param write denied (ARMING_SKIPCHK): protected");
    - `MAV_CMD_DO_FENCE_ENABLE 0` is denied;
-   - on the ground, the envelope's fence mirror (D-49) uploads, reads back
-     and enables the fence;
-   - armed, a fence upload is refused ("Fence change refused").
+   - the fence reads back, but a fence upload or clear is refused
+     ("Fence change refused"), on the ground and armed: the station is
+     the only fence writer (D-97, F-11);
+   - `FENCE_ALT_MAX 80` is refused ("Param write denied (FENCE_ALT_MAX): protected").
 
    The ground station shows each refusal.
 7. **ADS-B.** Prefer a receiver on UCP (`ADSB_TYPE 3`, `SERIALn_PROTOCOL 35`),

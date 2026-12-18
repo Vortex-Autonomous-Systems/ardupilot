@@ -288,11 +288,10 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
 
     float old_value = vp->cast_to_float(var_type);
 
-    // Vortex (F-7): the companion, or a link accepting unsigned messages,
-    // may not change a protected parameter, apart from tightening the
-    // fence on the ground (D-49)
-    if (companion_restricted(msg) && parameter_protected_from_companion(key) &&
-        !companion_fence_change_allowed(key, old_value, packet.param_value)) {
+    // Vortex (F-7, F-11): the companion, or a link accepting unsigned
+    // messages, may not change a protected parameter. The fence parameters
+    // are protected too: the station is the only fence writer (D-97)
+    if (companion_restricted(msg) && parameter_protected_from_companion(key)) {
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Param write denied (%s): protected", key);
         send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
         send_parameter_value(key, var_type, old_value);
