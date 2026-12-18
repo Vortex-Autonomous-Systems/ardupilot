@@ -11,11 +11,13 @@ is for pilots, operators and the staff who prepare and admit an aircraft.
 
 ## Scope and state
 
-The book describes the tree of the branch that it is on. It was written on
-2026-12-18 on a branch that starts from `vortex/ci-determinism` (request
-F-14). F-14 merged into `vortex/fleet-4.7` on 2026-12-18 (`5f161d6fe5`),
-and the book branch then took that fleet. Chapter 8 lists the work that is
-not merged.
+The book describes the tree of the branch that it is on: the integration
+head `vortex/fleet-4.7-rc`, on 2026-12-18. That head is fleet `34a2c2af50`
+(F-8, F-9, F-10, F-14 and F-12 merged) plus five merge commits. They merge
+ci-determinism-2, F-9b, F-13, F-16 and these books (`7bcdec4e49`). It is
+not yet in `vortex/fleet-4.7`. The fleet fast-forwards to it when its gate
+is green. Chapter 8 gives the state of each item and the work that is not in
+this tree (F-11 and F-15).
 
 The book is in ASD-STE100 Simplified Technical English. The `vortex docs
 check` CI workflow compares each page with the code. Chapter 6 tells you how
@@ -34,13 +36,15 @@ to write a page that passes it.
 | 3.4 [Cloud arming lock](03-4-cloud-arm-auth.md) | The `vortex_cloud_arm_auth.lua` applet and its `AP_Arming` bindings |
 | 3.5 [Payload port and MAVLink gripper](03-5-payload-and-gripper.md) | `MAV_PAY_PORTS`, `GCS_Payload.cpp`, `AP_Gripper_MAVLink` |
 | 3.6 [Plane companion segments in AUTO](03-6-plane-nav-guided.md) | F-10: NAV_GUIDED_ENABLE and DO_GUIDED_LIMITS on Plane and QuadPlane |
-| 3.7 [Other changes](03-7-other-changes.md) | `AP_Notify`, SITL and HAL_SITL, the F-14 flight code fixes, the build system |
+| 3.7 [Other changes](03-7-other-changes.md) | `AP_Notify`, SITL and HAL_SITL, the F-14 flight code fixes, the F-12 Aeron frame checks, the build system |
 | 3.8 [ROS 2 packages](03-8-ros2-packages.md) | The packages under `Tools/ros2` |
+| 3.9 [Companion events](03-9-companion-events.md) | F-13: VX_FENCE and VX_CRASH on the companion's link, `GCS_Companion.cpp` |
+| 3.10 [Land detector ground contact](03-10-land-detector.md) | F-16: `ground_contact_maybe`, LDET bit 11, `AC_PosControl::NE_relax_for_ground_contact()` |
 | 4. [Tests](04-tests.md) | The Vortex autotests, unit tests, ROS 2 tests, the fw-e2e job, the CI workflows, how to read a CI failure |
 | 5. [How to make a change](05-change-workflow.md) | Branch, commit, CI, evidence, the merge gate, the merge, both remotes, documents |
 | 6. [The docs check](06-docs-check.md) | What `vortex_check_docs.py` checks and how to write a page that passes |
 | 7. [Debug lessons](07-debug-lessons.md) | Faults that cost time, and how to prevent them |
-| 8. [Open work](08-open-work.md) | The topic branches that are not merged, with purpose and state |
+| 8. [Open work](08-open-work.md) | The items in the integration head and the topic branches that are not merged, with purpose and state |
 
 ## Rules that apply to all chapters
 

@@ -187,7 +187,7 @@ The CI builds use `-Werror` ("Enabling -Werror : yes" in the configure step), so
 |---|---|
 | `-Werror=address-of-packed-member` (a pointer into a packed struct) | `c530d1e6bf` |
 | clang `-Wunused-const-variable` (a constant used on one board only) | `25b8fd928b` |
-| `-Werror=shadow` (F-9b, a name that hides another) | `4f11aaa267` on `vortex/f9b-gripper-gap-tests` |
+| `-Werror=shadow` (F-9b, a name that hides another) | `4f11aaa267` (CI run 48063138646) |
 
 **Rules.**
 
@@ -221,3 +221,97 @@ harness: an rclpy MultiThreadedExecutor hot loop held the Python GIL. No
 firmware fault was found. The harness now uses a single-threaded executor
 (`d633617189`) and records each stall in `stalls.log` with the stack of each
 thread. A gate run needs an empty `stalls.log`.
+
+## 7.13 The vehicle refuses a message rate above 0.8 times the loop rate
+
+**Symptom.** CI run 50296108255 (head `ebdfa1478a`) failed the eight Plane
+takeoff tests (TakeoffAuto1-4 and TakeoffTakeoff1-4) with "Expected
+MAV_RESULT_ACCEPTED got MAV_RESULT_DENIED". The test asked for
+GLOBAL_POSITION_INT at 50 Hz.
+
+**Cause.** `GCS_MAVLINK::set_message_interval()` in
+`libraries/GCS_MAVLink/GCS_Common.cpp` refuses an interval when
+`GCS_MAVLINK::cap_message_interval()` makes it longer. The interval must be
+at least the loop period / 0.8. The default Plane loop is 50 Hz
+(SCHEDULER_DEFAULT_LOOP_RATE in `libraries/AP_Scheduler/AP_Scheduler.cpp`),
+which is 20000 us. Thus the shortest interval is 25 ms (40 Hz), and 50 Hz
+gets DENIED. The vehicle also sends the text "Requested rate for message ID
+<n> too fast. Increase SCHED_LOOP_RATE". The comment "50 Hz (Plane's loop
+rate)" in `8dcffef76e` was wrong.
+
+**Fix.** `6b0818080d`: the stream is 25 Hz (40 ms). 40 x 800 = 32000 us,
+which is not less than 20000 us. The bands do not change.
+
+**Rules.**
+
+- Before you set a message rate in a test, calculate the shortest interval
+  of that vehicle: loop period / 0.8. Copter has a 400 Hz default loop.
+- Read the result of `set_message_rate_hz()`. A DENIED result is a test
+  fault, not a vehicle fault.
+
+## 7.14 The logger rate limit acts on each message type
+
+**Symptom.** CI runs 50284304054 (F-9b `9b4af2b9a4`) and 50284363839 (F-16
+`4c3d37c1b1`) failed the Plane test ScriptStats with "Did not see
+simple_loop.lua script". The boot log had SCR rows for strings.lua only.
+
+**Cause.** The autotest `default_parameter_list()` in
+`Tools/autotest/vehicle_test_suite.py` sets `LOG_DARM_RATEMAX` 5 and
+`LOG_FILE_RATEMAX` 10 for every autotest. SCR is a streaming message.
+`AP_Logger_RateLimiter` (`libraries/AP_Logger/AP_Logger_Backend.h`) keeps
+one last-send time for each message type, not for each source. While
+disarmed, one SCR row passes in 200 ms. Two scripts ran every 1000 ms, a few
+ms apart, so only the first script in each second got its row. The load
+order sets which script is first, so the test failed on some runners only
+(`ebdfa1478a`).
+
+**Fix.** ScriptStats sets `LOG_DARM_RATEMAX` 0 and `LOG_FILE_RATEMAX` 0 (no
+limit) in its context, before its reboot. Then `context_pop()` sets the
+default values again.
+
+**Rule.** A test can count the log rows of one streaming message type from
+more than one source. Then it must set the logger rate limit to 0 (no limit),
+or count only one source.
+
+## 7.15 Copter does not stream EXTENDED_SYS_STATE by default
+
+**Symptom.** The first CI run of the F-16 branch (50284363942, head
+`4c3d37c1b1`) failed both F-16 tests with "Did not get EXTENDED_SYS_STATE
+after ... seconds".
+
+**Cause.** ArduCopter has no MSG_EXTENDED_SYS_STATE entry in any default
+stream. So the message comes only after a request for its rate. The
+upstream test MAVLandedStateTakeoff in `Tools/autotest/arducopter.py` sets
+the rate first. The message of `1aa050a69a` calls that test
+"ExtendedSysState". The F-16 tests did not set the rate. The land detector
+code was correct: the first subtests disarmed by
+themselves before the check that failed (`1aa050a69a`).
+
+**Fix.** `1aa050a69a`: each F-16 test sets EXTENDED_SYS_STATE to 10 Hz on
+the ground, before its first flight. The reboot at the end of each test
+sets the default rate again.
+
+**Rule.** Before a test waits for a message, make sure that the vehicle
+streams it. If no default stream has it, set its rate in the test.
+
+## 7.16 A polled value has a sim-time gap that depends on the host
+
+**Symptom.** A docs-books CI run (50284383585) failed TakeoffTakeoff3 with
+"Failed to attain Altitude want 41.0, reached 100.041". The aircraft
+climbed correctly. The test did not see it.
+
+**Cause.** `get_altitude()` read each sample with `poll_message()`: a
+request, its COMMAND_ACK and the reply. At a high speedup, the sim time
+between two samples thus depends on the speed of the host. In that run it
+was about 1 s. At a climb of about 10 m/s, the samples were 35.47, 46.51
+and 55.81 m, so no sample was in the band 40-42 m (`8dcffef76e`).
+
+**Fix.** `8dcffef76e` and `6b0818080d`: `get_altitude()` and
+`wait_altitude()` take `poll=False`, which reads the next
+GLOBAL_POSITION_INT of the stream. Each test sets the stream rate on the
+ground, before the arm, because `set_message_rate_hz()` drops the messages
+before its COMMAND_ACK. At 25 Hz the samples are 0.04 s apart, 0.4 m at
+10 m/s.
+
+**Rule.** To catch a narrow band, read a stream at a known rate. Do not
+poll. Set the rate before the event.

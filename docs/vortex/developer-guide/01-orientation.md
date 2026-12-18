@@ -33,29 +33,32 @@ git log --no-merges Copter-4.7.3..HEAD        # every Vortex commit
 git log --merges --first-parent Copter-4.7.3..HEAD   # the merges, with their evidence
 ```
 
-On the branch of this book, `git diff --dirstat Copter-4.7.3 HEAD` gives:
+On the integration head `7bcdec4e49`, `git diff --dirstat Copter-4.7.3 HEAD`
+gives:
 
 ```text
-  20.8% Tools/autotest/
-  23.0% Tools/ros2/companion_control_tests/
-   3.4% Tools/ros2/companion_setup/
-   4.1% Tools/
-   5.2% libraries/AP_BuildIdentity/
-  11.1% libraries/AP_DDS/
-   5.5% libraries/AP_ExternalControl/tests/
-   3.8% libraries/AP_ExternalControl/
-   4.6% libraries/GCS_MAVLink/
-   9.0% libraries/
+  20.0% Tools/autotest/
+  16.3% Tools/ros2/companion_control_tests/
+   3.7% Tools/ros2/
+   3.4% Tools/scripts/
+  10.8% docs/vortex/developer-guide/
+   8.1% docs/vortex/user-guide/
+   3.7% libraries/AP_BuildIdentity/
+   7.8% libraries/AP_DDS/
+   3.9% libraries/AP_ExternalControl/tests/
+   3.8% libraries/GCS_MAVLink/
+  10.7% libraries/
 ```
 
-The diff has 181 files, about 18200 added lines and 625 removed lines. The
-branch has 139 commits that are not merges and 16 merge commits after
+The diff has 228 files, about 24800 added lines and 670 removed lines. The
+branch has 173 commits that are not merges and 28 merge commits after
 `Copter-4.7.3`. Before F-14, the fleet head `e6b86ec658` had 102 commits
-that are not merges; F-14 (merged as `5f161d6fe5`, chapter 8) and the docs
-books add the others.
+that are not merges. F-14, F-12, the items of the integration head and the
+docs books add the others ([chapter 8](08-open-work.md)).
 
-More than half of the added lines are tests: autotests, unit tests and the
-companion control flights. The flight code changes are smaller.
+The books have about 4300 of the added lines. Of the other added lines, more
+than half are tests: autotests, unit tests and the companion control
+flights. The flight code changes are smaller.
 
 ### Flight code, by subsystem
 
@@ -69,6 +72,10 @@ companion control flights. The flight code changes are smaller.
 | Plane companion segments | `ArduPlane/commands_logic.cpp`, `ArduPlane/mode_auto.cpp`, `ArduPlane/quadplane.cpp`, `ArduPlane/Plane.h` | F-10, D-114 | [3.6](03-6-plane-nav-guided.md) |
 | Boot tune | `libraries/AP_Notify` | none | [3.7](03-7-other-changes.md) |
 | F-14 flight code fixes | `libraries/AC_AutoTune`, `libraries/AP_Baro`, `libraries/AP_ExternalAHRS/AP_ExternalAHRS_VectorNav.cpp`, `libraries/AP_Logger` | F-14 | [3.7](03-7-other-changes.md) |
+| Aeron frame checks | `libraries/AP_ExternalAHRS/AP_ExternalAHRS_Aeron_plx.cpp` | F-12 | [3.7](03-7-other-changes.md) |
+| Companion events | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `libraries/GCS_MAVLink/GCS.h`, `ArduCopter/crash_check.cpp`, `libraries/AP_Parachute/AP_Parachute.cpp` | F-13, D-183, D-176 | [3.9](03-9-companion-events.md) |
+| Land detector ground contact | `ArduCopter/land_detector.cpp`, `ArduCopter/mode.cpp` and the mode files, `libraries/AC_AttitudeControl/AC_PosControl.cpp`, `libraries/AC_WPNav/AC_Loiter.cpp` | F-16 | [3.10](03-10-land-detector.md) |
+| MAVLink gripper answer pairing | `libraries/AP_Gripper/AP_Gripper_MAVLink.cpp` | F-9b | [3.5](03-5-payload-and-gripper.md) |
 
 ### Simulation, build and test code
 

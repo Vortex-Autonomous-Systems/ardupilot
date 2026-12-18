@@ -55,6 +55,8 @@ The backend is `libraries/AP_Gripper/AP_Gripper_MAVLink.cpp`. Its rules:
 - The board's COMMAND_ACK sets the state. Only an answer on the channel of
   the command counts (`6bbbc08562`). The same ids on another link (for
   example the unsigned companion link) do not.
+- Each answer pairs with its own command, by the order of the commands
+  (F-9b). Refer to [Answer pairing (F-9b)](#answer-pairing-f-9b).
 - With no answer in 3 s (the define GRIPPER_MAVLINK_ANSWER_TIMEOUT_MS), the state
   becomes not known. The command is not sent again.
 
@@ -96,17 +98,61 @@ with `GRIP_ENABLE` 1 if:
 - `FLIGHT_OPTIONS` bit 2 (4) is set (a thrust loss would release the gripper);
 - an RC switch has the gripper function (19) and no owner ruling permits it.
 
-## Known fault (F-9b)
+## Answer pairing (F-9b)
 
-The fleet (`5f161d6fe5` on 2026-12-18) has a fault that was found by code review.
-`AP_Gripper_MAVLink::handle_command_ack()` takes the next DO_GRIPPER ACK
-from the board as the answer to the command that waits now. A late ACK of a
-replaced or timed-out command can thus give a false "released". No fielded
-aircraft uses `GRIP_TYPE` 3.
+### Why
 
-The fix is on `vortex/f9b-gripper-gap-tests`: the Cube pairs each answer
-with its command in order (at most 4 entries, 5 s expiry). F-9b blocks every
-release of a fleet that contains F-9. See [chapter 8](08-open-work.md).
+The board answers each addressed MAV_CMD_DO_GRIPPER at once with one
+COMMAND_ACK, in the order that it gets them. The ACK does not echo the
+action. Before F-9b, the Cube applied any answer to the command that it sent
+last. So a late answer to a replaced grab could report "Gripper load
+released" and set RELEASED. The real answer to the release was then ignored
+(`caaf734640`). Code review found this fault.
+
+### The sent-command list
+
+`AP_Gripper_MAVLink` keeps the commands that it sent, the oldest first, in
+`sent_commands[]` (`libraries/AP_Gripper/AP_Gripper_MAVLink.h`):
+
+| Item | Code |
+|---|---|
+| One entry | The struct `SentCommand`: `seq` (the number of the command) and `sent_ms` (its send time) |
+| Size | At most 4 entries (SENT_MAX). When the list is full, `push_sent()` drops the oldest entry |
+| Numbers | `command_seq` increases by one for each command sent. `current_seq` is the number of the command whose answer the backend waits for |
+| Expiry | `expire_sent()` removes the entries older than 5 s from the front (the define GRIPPER_MAVLINK_STALE_MS) |
+
+`send_command()` expires the old entries, then adds the new command with
+`push_sent()` and sets `current_seq`.
+
+### Pairs by order
+
+`handle_command_ack()` does these steps for each final answer from the
+board (not IN_PROGRESS) on the channel of the command:
+
+1. Remove the expired entries (`expire_sent()`).
+2. Take the oldest entry (`pop_sent()`). If the list is empty, the answer
+   is for no command that the vehicle sent. Ignore it.
+3. If the backend waits for no answer, or the entry is not `current_seq`,
+   the answer belongs to a replaced or timed-out command. Ignore it: no
+   state change and no text.
+4. Otherwise the answer is for the current command. Set the state, send the
+   text and send the final COMMAND_ACK to the requester.
+
+A late answer also removes its own entry. Thus it cannot pair with a newer
+command.
+
+### Results of the design
+
+- A "released" text always belongs to a release command.
+- When the board loses an answer, the next answer pairs with the older
+  entry and is ignored. The newer command then times out after 3 s: "no
+  answer", the state is not known. The result is never a false success.
+- The 5 s expiry stops one lost answer from a shift of all later pairs. The
+  board answers at once, so an answer after 5 s is out of contract.
+- The wire format does not change.
+
+The `-Werror=shadow` fix `4f11aaa267` renamed the list from `sent` to
+`sent_commands` ([chapter 7](07-debug-lessons.md)).
 
 ## Tests
 
@@ -117,6 +163,7 @@ release of a fleet that contains F-9. See [chapter 8](08-open-work.md).
 | `VortexPayloadGripper` | One DO_GRIPPER for each command, from a signed station and a mission item. Nothing at a vehicle reboot, a board reboot, a lost board or noise on the port |
 | `VortexPayloadGripperLua` | A script release through `gcs:run_command_int()` reaches the board one time |
 | `VortexPayloadGripperAcks` | IN_PROGRESS, the final ACK, FAILED after 3 s, ACCEPTED with result_param2 1, TEMPORARILY_REJECTED |
+| `VortexPayloadGripperResults` | F-9 results: no link (FAILED and the no-link text, nothing sent), link busy (TEMPORARILY_REJECTED and the link-busy text, with the board's link locked by SERIAL_CONTROL EXCLUSIVE), replaced (FAILED with result_param2 2 within 3.5 s). F-9b answer orders (a) to (e): a replaced grab with a late ACCEPTED and then DENIED or ACCEPTED for the release; a grab with no answer, so the release ends with "no answer"; a late answer after the 3 s timeout; an RC grab that replaces a release |
 | `VortexPayloadSignedForward` | The vehicle signs again the board's frames for a signed station |
 
 All are Copter tests in `Tools/autotest/vehicle_test_suite.py`, in the

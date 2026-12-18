@@ -30,6 +30,11 @@ real test.
 |---|---|---|---|
 | `VortexAirframeParameters` | `arducopter.py` | Copter | F-8: an airframe parameter file loads with no unknown or refused parameter, pins the identity and the script checksum, passes pre-arm with signing, and arms and disarms with the sticks under the cloud lock |
 | `VortexCloudArmAuthRestartInFlight` | `arducopter.py` | Copter | A restart of the arm-auth script in flight clears `VDCA_ENABLE` and does not affect the flight |
+| `VortexCompanionFenceMask` | `arducopter.py` | Copter | F-13: VX_FENCE reaches only the companion's link, at 1 Hz in each state and within 1 s of a change, with sends at least 100 ms apart |
+| `VortexCompanionCrashEvent` | `arducopter.py` | Copter | F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1) three times at 1 Hz, then every 10 s, only on the companion's link. No event with the crash check off. It proves the emission only, not the crash detection |
+| `VortexCompanionParachuteEvent` | `arducopter.py` | Copter | F-13: a parachute release gives cause 2, count 1. A later crash-check disarm in the same boot gives cause 1, count 2 |
+| `VortexLandDetectorGroundWindup` | `arducopter.py` | Copter | F-16: after a fast touchdown while the vehicle moves, the land detector detects the landing in LOITER, POSHOLD and LAND, and the vehicle disarms by itself. The stick disarm and the forced disarm also stop it |
+| `VortexLandDetectorNoFalseGroundContact` | `arducopter.py` | Copter | F-16: the ground-contact relax does not act in the air in four cases with the motors near the lower limit. No GROUND_CONTACT_MAYBE above 2 m |
 | `VortexBaroLateCalibration` | `arduplane.py` | Plane | F-14: a baro with no data at boot is calibrated later, only while disarmed. A baro that is never healthy still blocks arming |
 | `VortexPlaneNavGuided` | `arduplane.py` | Plane | F-10: companion segments in AUTO |
 | `VortexQuadPlaneNavGuided` | `quadplane.py` | QuadPlane | F-10: segments in hover, no transition in a segment |
@@ -47,6 +52,7 @@ real test.
 | `VortexPayloadGripperLua` | `vehicle_test_suite.py` | Copter | F-9: a script release reaches the board one time |
 | `VortexPayloadSignedForward` | `vehicle_test_suite.py` | Copter | F-9: the board's forwarded frames are signed again for a signed station |
 | `VortexPayloadGripperAcks` | `vehicle_test_suite.py` | Copter | F-9: the long-running DO_GRIPPER and its COMMAND_ACK results |
+| `VortexPayloadGripperResults` | `vehicle_test_suite.py` | Copter | F-9: the no-link, link-busy and replaced results. F-9b: the pairing of each board answer with its command, in the answer orders (a) to (e) |
 | `VortexCloudArmAuthPilotOnly` | `vehicle_test_suite.py` | Copter, Plane | Only the physical receiver outranks the cloud lock |
 | `VortexCloudArmAuthChecksum` | `vehicle_test_suite.py` | Copter, Plane | An extra SD script fails pre-arm when the checksums are pinned |
 | `VortexCloudArmAuthFailOpen` | `vehicle_test_suite.py` | Copter, Plane | A script that cannot start does not affect arming |
@@ -65,6 +71,9 @@ Other tests that the Vortex work added or changed, without the "Vortex" name:
 | TestLogDownloadOldestRemoved | `vehicle_test_suite.py` (QuadPlane) | F-14: the log list after the oldest logs are removed, and after an erase |
 | QAUTOTUNEYawRepoint | `quadplane.py` | F-14: the upstream AutoTune fixes |
 | VectorNavEAHRSInvalidData | `arduplane.py` | F-14: the VectorNav driver rejects invalid frames |
+| AeronEAHRSInvalidData | `arduplane.py` (group `tests1b`) | F-12: the Aeron driver drops frames with a correct checksum and an invalid value. It fails with a floating point exception without the fix |
+| ScriptStats | `arduplane.py` | Upstream test. The test fix `ebdfa1478a` sets `LOG_DARM_RATEMAX` 0 and `LOG_FILE_RATEMAX` 0 ([chapter 7](07-debug-lessons.md)) |
+| TakeoffAuto1 to TakeoffAuto4, TakeoffTakeoff1 to TakeoffTakeoff4 | `arduplane.py` | Upstream tests. The test fixes `8dcffef76e` and `6b0818080d` read the altitude bands from a 25 Hz GLOBAL_POSITION_INT stream ([chapter 7](07-debug-lessons.md)) |
 
 ### `VortexAirframeParameters` needs inputs
 

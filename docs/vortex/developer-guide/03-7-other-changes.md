@@ -3,7 +3,8 @@
 [Back to chapter 3](03-architecture.md)
 
 This section covers the smaller Vortex changes: the boot tune, the
-simulation, the F-14 flight code fixes and the build system.
+simulation, the F-14 flight code fixes, the F-12 Aeron frame checks and the
+build system.
 
 ## Boot tune (`AP_Notify`)
 
@@ -44,6 +45,7 @@ Later SITL additions for tests:
 |---|---|---|
 | VectorNav simulator bad-data option | `2e0a27cd5d` | Test VectorNavEAHRSInvalidData sends invalid frames on every run |
 | InertialLabs simulator sends on a fixed 200 Hz grid | `0c3d6ae769` | CI determinism (F-14) |
+| Aeron simulator bad-data option | `7146345126`, `fb5a76f999` | Test AeronEAHRSInvalidData sends invalid frames on every run (F-12) |
 
 ## SITL HAL fixes (F-14)
 
@@ -74,6 +76,42 @@ own test.
 The Vortex aircraft use a Cube Orange+. It has no dataflash chip and logs to
 the microSD card through the file backend. So `c281920d78` does not change
 their logs (from its commit message).
+
+## F-12 Aeron frame value checks
+
+The Aeron external AHRS driver checks each frame with an 8-bit XOR
+checksum. That checksum accepts about 1 in 256 corrupted frames. Before
+F-12, the driver published the values of such a frame with no check. A
+NAV_PARA1 frame with a large or NaN position caused a floating point
+exception at the int32_t conversion. This stopped arduplane in the AHRSTrim
+test (`d0d7d54c29`).
+
+| Part | Code |
+|---|---|
+| The dispatch of a frame with a correct checksum | `AP_ExternalAHRS_Aeron_plx::handle_chunk_buf_packet()` in `libraries/AP_ExternalAHRS/AP_ExternalAHRS_Aeron_plx.cpp` |
+| The value checks, one for each frame type | `nav_para1_valid()`, `nav_para2_valid()`, `sens_para_valid()`, `gps_para_valid()`, `extd_gnss_valid()` |
+| The finite test | `bits_finite()` reads the raw bits, so a signalling NaN cannot raise a trap. `in_limits()` compares only a finite value |
+| The limits | The constants at the top of the file, for example a latitude limit of 90 degrees and a speed limit of 1000 m/s |
+| The text | "Aeron: invalid data rejected", at most one time in 5 s (the constant WARN_THROTTLE_MS) |
+
+Rules of the change:
+
+- A value that the driver uses, converts or logs must be finite. A value
+  that the driver uses or converts must also be inside a wide physical
+  limit.
+- A frame that fails is dropped as a whole. No value of it is published.
+- The quaternion of NAV_PARA2 must have a length from 0.9 to 1.1.
+- The limits keep each int32_t and float conversion in range. They reject
+  corrupted data. They do not judge the sensor quality.
+- The change acts only with `EAHRS_TYPE` 10 (Aeron). No Vortex airframe
+  uses this driver.
+
+The SITL Aeron simulator has a bad-data option (`7146345126`,
+`fb5a76f999`). With it, the simulator sends one more frame every 200 ms,
+with a correct checksum and one bad value. The test AeronEAHRSInvalidData
+(`arduplane.py`, group `tests1b`) uses it. The test waits for the text,
+flies a mission, and checks the published position against the simulator
+(`d5925194e1`).
 
 ## Build system
 

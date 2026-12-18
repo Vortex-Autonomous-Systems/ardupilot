@@ -79,6 +79,30 @@ loss can drop the payload.
 - If the board does not answer in 3 seconds, the state becomes unknown. The
   autopilot does not send the command again.
 
+### How the autopilot pairs the answers (F-9b)
+
+The board answers each command at once, in the order that it gets them. Its
+answer does not tell which action it answers. Thus the autopilot pairs each
+answer with its command by the order of the commands:
+
+- The autopilot keeps a list of the commands that it sent, the oldest first.
+  The list has a maximum of 4 commands.
+- An answer pairs with the oldest command in the list. The autopilot then
+  removes that command from the list.
+- Only the answer to the newest command, while it waits, sets the state and
+  sends a text.
+- An answer to a replaced command or to a command after its 3-second limit
+  changes nothing. The autopilot sends no text for it.
+- After 5 seconds, the autopilot removes a command from the list. Thus one
+  lost answer does not move the pairs of the answers that follow.
+
+The result: a "released" report always belongs to a release command.
+
+If the board does not send an answer, the next answer can pair with the
+older command. The autopilot then ignores it, and the newer command gets
+`Gripper: no answer from payload board <n>`. The state is then unknown, not
+a false success.
+
 ### The answers to a MAVLink requester
 
 A ground station or a companion that sends `MAV_CMD_DO_GRIPPER` gets two
@@ -109,14 +133,12 @@ request then gets the final answer `MAV_RESULT_FAILED` with
 | `Gripper load released` | The board accepted the release, or the gripper was already released | Nothing |
 | `Gripper load grabbed` | The board accepted the grab, or the gripper was already grabbed | Nothing |
 | `Gripper: payload board refused (<n>)` | The board did not accept the command. `<n>` is its result code | Examine the board. The state is unknown |
-| `Gripper: no answer from payload board <n>` | No answer in 3 seconds. The state is unknown | Examine the board and its link. Do not assume a release |
+| `Gripper: no answer from payload board <n>` | No answer to the command in 3 seconds. This also occurs when an earlier answer was lost (refer to the pairs above). The state is unknown | Examine the board and its link. Do not assume a release |
 | `Gripper: no link to payload board <n>` | No heartbeat from the board since boot | Examine the wiring, `MAV_PAY_PORTS` and the board's system ID |
 | `Gripper: payload board <n> link busy` | The link had no space for the command | Send the command again |
 
-CAUTION: This build has a known fault in the pairing of the board answers.
-A late answer to a replaced command can apply to the newer command. Refer to
-[chapter 10](10-limits-and-pending-changes.md). At the date of this book, no
-fielded aircraft uses `GRIP_TYPE` 3.
+A late answer to a replaced or timed-out command gives no message. At the
+date of this book, no fielded aircraft uses `GRIP_TYPE` 3.
 
 ## The Ranger drop release today
 
