@@ -4,8 +4,8 @@
 
 This chapter lists the work that is not merged into `vortex/fleet-4.7`. The
 state is from the commit messages and the vortex-sim coordination log, on
-2026-12-18. F-14 merged into fleet on 2026-12-18. The fleet head is then
-`5f161d6fe5` (F-8, F-9, F-10 and F-14 merged).
+2026-12-18. F-14 and F-12 merged into fleet on 2026-12-18. The fleet head
+is then `34a2c2af50` (F-8, F-9, F-10, F-14 and F-12 merged).
 
 > **CAUTION:** The test names on these branches are not defined in the
 > fleet tree yet. This chapter writes them in plain text, so that the docs
@@ -15,16 +15,26 @@ state is from the commit messages and the vortex-sim coordination log, on
 
 | Branch | Item | Head | Base | On both remotes | State |
 |---|---|---|---|---|---|
-| `vortex/f9b-gripper-gap-tests` | F-9b | `9b4af2b9a4` | `5f161d6fe5` | Yes | Fleet with F-14 merged in. Its gate runs on this head |
-| `vortex/f12-aeron-finite` | F-12 | `79461f0f2f` | `5f161d6fe5` | Yes | Fleet with F-14 merged in. Its gate runs on this head |
-| `vortex/f13-companion-events` | F-13 | `2adab9d7c7` | `5f161d6fe5` | Yes | Fleet with F-14 merged in. Its gate runs on this head |
+| `vortex/ci-determinism-2` | CI | `6b0818080d` | `5f161d6fe5` | Yes | Test fixes: ScriptStats and the Plane takeoff altitude bands. In the integration head |
+| `vortex/f9b-gripper-gap-tests` | F-9b | `9b4af2b9a4` | `5f161d6fe5` | Yes | In the integration head |
+| `vortex/f13-companion-events` | F-13 | `2adab9d7c7` | `5f161d6fe5` | Yes | fw-e2e green on this head. In the integration head |
 | `vortex/f11-no-companion-fence` | F-11 | `be9e2a27c5` | `0aea5453ee` | Yes | Proof run green. Merges last, with the companion's change |
-| `vortex/land-detector-windup` | F-16 | `4c3d37c1b1` | `5f161d6fe5` | Yes | Flight code fix with tests. Fleet with F-14 merged in. Its gate runs on this head |
+| `vortex/land-detector-windup` | F-16 | `1aa050a69a` | `5f161d6fe5` | Yes | Flight code fix with tests. In the integration head |
 | `vortex/f16-repro` | F-16 | `b616fe8620` | `e6b86ec658` | Yes | Fleet plus the reproduction test only |
 | None | F-15 | | | | Proposed: pin the colcon CI inputs |
 
 The order from the coordination log: F-14 merges into fleet before the item
-branches (done, `5f161d6fe5`). F-11 merges last.
+branches (done, `5f161d6fe5`). F-12 merged on its own gate (`34a2c2af50`).
+F-11 merges last.
+
+The merged fleet tree must equal a tested head. So the other items go into
+one integration head, `vortex/fleet-4.7-rc`, from fleet `34a2c2af50`, with
+one merge commit for each item, in this order: ci-determinism-2, F-9b,
+F-13, F-16 and the docs books. The gate runs one time on the rc head: the
+first CI attempt of every workflow, the full fw-e2e, every item test, the
+Ranger airframe job and the docs check. When it is green, fleet
+fast-forwards to the rc head. A failure is fixed at its root cause on its
+item branch, merged into rc again, and the gate starts again.
 
 ## 8.2 F-14: CI determinism (merged)
 
@@ -91,7 +101,7 @@ proof is green (item tests, P1-10 capture and extraction, vectors
 unchanged). The merge gate is the full suite on the merge head after F-14.
 F-9b blocks every release of a fleet that contains F-9.
 
-## 8.4 F-12: Aeron EAHRS finite values (`vortex/f12-aeron-finite`)
+## 8.4 F-12: Aeron EAHRS finite values (merged)
 
 **Purpose.** The Aeron external AHRS driver published the values of a frame
 that passed its 8-bit XOR checksum with no check. A frame with a large or
@@ -111,9 +121,11 @@ failure). The checksum accepts about 1 in 256 corrupted frames.
 A GPS frame with a NaN position is dropped, so the GNSS is shown as not available.
 No Vortex airframe uses this driver.
 
-**State.** First CI attempt: its own gate tests passed. Two other jobs
-failed (QuadPlane QAUTOTUNE, and the unit-test build with "file
-truncated"). These are F-14 causes. The item waits for F-14.
+**State.** Merged into fleet on 2026-12-18 as `34a2c2af50`, a merge
+commit of fleet `5f161d6fe5` and `79461f0f2f`. Evidence: the CI first
+attempt on `79461f0f2f` (21 green, QURT skipped) and the fw-e2e
+fwe2e-f12-items-20261218T122723Z (suite 224 of 224; AeronEAHRSInvalidData
+and AHRSTrim exit 0).
 
 ## 8.5 F-13: companion events (`vortex/f13-companion-events`)
 
