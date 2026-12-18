@@ -7590,6 +7590,43 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         gain = numpy.array(notched["X"])[sel] - numpy.array(unnotched["X"])[sel]
         return float(numpy.amax(gain)), count
 
+    # DynamicNotches: the highest permitted worst gain within the window,
+    # for every notch type. The notched PSD is the gyro after the filter
+    # chain (AP_InertialSensor_Backend::apply_gyro_filters(): the notches,
+    # then LowPassFilter2p at INS_GYRO_FILTER 100 Hz), both at the SITL
+    # sensor A rate of 1000 Hz (INS_SITL_SENSOR_A; the PSD bins are
+    # 1000/1024 Hz). The limit is the computed gain of the shallowest chain:
+    # ONE single notch (NotchFilter.cpp: A = 10^(-ATT/40), Q from FREQ and
+    # BW, constant Q when the centre moves; ATT 50, BW = FREQ/2, Q 1.714) and
+    # the low-pass filter (LowPassFilter2p.cpp), with the notch centre
+    # anywhere in the tracking range that the logs show: 187 Hz to the top
+    # of the window. The notch follows the motors, so its centre is not
+    # always in the window: the FTN logs of CI run 50295020385 (AWS read,
+    # vortex-sim ec76142) show 190.5-193.5 Hz in hover and short dips to
+    # 187.2-188.9 Hz between the hover segments; 187 Hz is that minimum,
+    # rounded down. The worst case is a notch at 187 Hz and the top bin
+    # (200.2 Hz): -24.9 dB. A notch centre in the window gives -26.3 dB at
+    # most; 190.5 Hz -27.5 dB, 193.5 Hz -30.6 dB. The per-motor chain adds
+    # notches, so it cannot be higher. A notch that is off or at a wrong
+    # frequency leaves the low-pass filter only: -13.1 to -15.1 dB in the
+    # window, 11.8 dB above the limit, so the check finds it.
+    #
+    # The test does not compare the types with each other. With
+    # notch-per-motor on a quad in hover, four notches at almost the same
+    # frequency are in cascade, so every type is far below the PSD floor in
+    # the window. The measured worst gains are that floor: from -48.9 to
+    # -54.9 dB for all four types in five CI runs (85b91d15ab, 79461f0f2f,
+    # 2adab9d7c7, 9b4af2b9a4, 1aa050a69a), and their order changed between
+    # the runs (the double or the triple notch was above the single notch
+    # in three of the five).
+    NOTCH_LINE_MAX_GAIN_DB = -24.9
+
+    def assert_notch_line_gain(self, name, gain_db):
+        '''the worst gain near the motor line must be at or below NOTCH_LINE_MAX_GAIN_DB'''
+        if gain_db > self.NOTCH_LINE_MAX_GAIN_DB:
+            raise NotAchievedException("%s notch: worst gain near the motor line %fdB, want %fdB or less" %
+                                       (name, gain_db, self.NOTCH_LINE_MAX_GAIN_DB))
+
     def assert_notch_adds_no_gain(self, name, notched, unnotched, lo_hz, hi_hz, band_hz, margin_db):
         """a notch filter chain never has a gain above 0 dB, so the notched PSD may not be above the
         un-notched PSD by more than margin_db (the PSD estimate error) in any band_hz band from lo_hz to
@@ -7689,6 +7726,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         single_db, bins = self.notch_worst_gain_db(psd, unnotched, line_hz, half_width)
         self.progress("single notch: worst gain %fdB over %u bins at %fHz +/-%uHz" %
                       (single_db, bins, line_hz, half_width))
+        self.assert_notch_line_gain("single", single_db)
         self.assert_notch_adds_no_gain("single", psd, unnotched,
                                        self.NOTCH_NO_GAIN_LO_HZ, self.NOTCH_NO_GAIN_HI_HZ,
                                        self.NOTCH_NO_GAIN_BAND_HZ, self.NOTCH_NO_GAIN_MARGIN_DB)
@@ -7707,13 +7745,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.assert_notch_adds_no_gain(name.lower(), psd, unnotched,
                                            self.NOTCH_NO_GAIN_LO_HZ, self.NOTCH_NO_GAIN_HI_HZ,
                                            self.NOTCH_NO_GAIN_BAND_HZ, self.NOTCH_NO_GAIN_MARGIN_DB)
-
-            # the composite notch must attenuate the motor line region more than the single notch, with the
-            # same comparison form as before: a failure if composite * 1.05 > single
-            if composite_db * 1.05 > single_db:
-                raise NotAchievedException(
-                    "%s-notch worst gain near the motor line was higher than the single notch's %fdB > %fdB" %
-                    (name, composite_db, single_db))
+            self.assert_notch_line_gain(name.lower(), composite_db)
 
     def DynamicRpmNotches(self):
         """Use dynamic harmonic notch to control motor noise via ESC telemetry."""
