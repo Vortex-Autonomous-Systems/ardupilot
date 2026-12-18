@@ -1,8 +1,8 @@
 name: vortex docs check
 
-# Vortex: the fleet documentation (README.md, VORTEX.md and the documents
-# listed in Tools/scripts/vortex_check_docs.py) must name only files,
-# parameters, DDS topics and autotests that exist.
+# Vortex: the fleet documentation (README.md, VORTEX.md, the documents
+# listed in Tools/scripts/vortex_check_docs.py and the books in docs/vortex)
+# must name only files, parameters, DDS topics and autotests that exist.
 
 on:
   push:
