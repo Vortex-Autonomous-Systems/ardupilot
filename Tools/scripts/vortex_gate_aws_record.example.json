@@ -11,6 +11,7 @@
       "sets": {
         "copter": {"passed": 37, "total": 37},
         "copter_implicit": {"passed": 9, "total": 9},
+        "copter_latch": {"passed": 6, "total": 6},
         "rover": {"passed": 14, "total": 14},
         "quadplane": {"passed": 9, "total": 9},
         "quadplane_fw": {"passed": 9, "total": 9},
@@ -24,6 +25,7 @@
       "stalls": {
         "copter": 0,
         "copter_implicit": 0,
+        "copter_latch": 0,
         "rover": 0,
         "quadplane": 0,
         "quadplane_fw": 0,

@@ -252,6 +252,12 @@ uint32_t Plane::get_available_mode_enabled_mask() const
 bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
 {
 
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex F-19 (S-81, EC-07): the companion authority sees each request
+    // for a mode, also a request that fails and a request for the same mode
+    external_control.note_mode_request(reason);
+#endif
+
     if (control_mode == &new_mode) {
         // don't switch modes if we are already in the correct mode.
         // only make happy noise if using a different method to switch, this stops beeping for repeated change mode requests from GCS

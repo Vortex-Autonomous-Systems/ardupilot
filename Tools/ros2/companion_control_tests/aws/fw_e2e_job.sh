@@ -28,7 +28,7 @@ PHASES=${PHASES:-"companion ppp vdca"}
 
 # the flights of each phase; Tools/scripts/vortex_fleet_gate.py
 # (AWS_PHASE_SETS) has the same lists
-COMPANION_FLIGHTS="copter copter_implicit rover quadplane quadplane_fw copter_serial rover_serial"
+COMPANION_FLIGHTS="copter copter_implicit copter_latch rover quadplane quadplane_fw copter_serial rover_serial"
 PPP_FLIGHTS="copter_ppp rover_ppp quadplane_ppp"
 VDCA_FLIGHTS="copter_vdca"
 

@@ -11,6 +11,7 @@ module ardupilot_msgs {
       boolean granted;
       uint8 authority;
       uint8 reason;
+      uint32 session;
     };
   };
 };

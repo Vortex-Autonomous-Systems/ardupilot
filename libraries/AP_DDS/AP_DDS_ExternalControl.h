@@ -19,9 +19,12 @@
   Bridge between DDS messages and AP_ExternalControl.
 
   Every handler here runs in the DDS thread.  Each one takes the scheduler
-  semaphore before it touches the vehicle, checks that the companion holds
-  control authority, and validates its input before anything reaches the
-  flight code.
+  semaphore before it touches the vehicle.
+
+  Vortex F-19 (S-80): a handler only converts the message. The front door
+  of AP_ExternalControl (the companion_* functions) checks that the
+  companion holds control authority, and it validates the input before
+  anything reaches the flight code.
  */
 class AP_DDS_External_Control
 {
@@ -30,8 +33,10 @@ public:
     // https://ros.org/reps/rep-0147.html#goal-interface
     static bool handle_global_position_control(ardupilot_msgs_msg_GlobalPosition& cmd_pos);
     static bool handle_velocity_control(geometry_msgs_msg_TwistStamped& cmd_vel);
-    static bool arm(AP_Arming::Method method, bool do_arming_checks);
-    static bool disarm(AP_Arming::Method method, bool do_disarm_checks);
+    // Vortex F-19: the arm has all the arming checks and the method DDS.
+    // The disarm is accepted only when the vehicle is on the ground.
+    static bool arm();
+    static bool disarm();
 
     // change the vehicle mode on behalf of the companion
     static bool set_mode(uint8_t mode);
@@ -49,7 +54,7 @@ public:
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     static bool handle_trajectory(const ardupilot_msgs_msg_TrajectorySetpoint& msg);
     static bool handle_attitude(const ardupilot_msgs_msg_AttitudeSetpoint& msg);
-    static void handle_heartbeat();
+    static void handle_heartbeat(uint32_t session, uint32_t counter);
     static void handle_control_authority(const ardupilot_msgs_srv_ControlAuthority_Request& request,
                                          ardupilot_msgs_srv_ControlAuthority_Response& response);
     // servo_mask is a bitmask of the output channels the companion may drive

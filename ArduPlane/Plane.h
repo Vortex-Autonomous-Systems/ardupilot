@@ -564,15 +564,20 @@ private:
       gives control to the companion, inside the limits of the last
       MAV_CMD_DO_GUIDED_LIMITS. The limits have the Copter meanings:
       heights above the EKF origin, horizontal distance from the start of
-      the segment. A value of zero disables a limit.
+      the segment. A value of zero disables a height or distance limit.
+      Vortex F-22: each segment has a time limit. A time limit of zero
+      gives the default time limit (nav_guided_time_limit_ms()).
      */
     struct {
         bool started;           // the current NAV_GUIDED_ENABLE item has started
         bool vtol;              // a QuadPlane segment that hovers; fixed wing if false
+        bool end_requested;     // F-22: the companion asked for the end of the segment
         uint16_t index;         // the mission index of the NAV_GUIDED_ENABLE item
         uint32_t start_ms;      // the start of the segment
         Vector2f start_ne_m;    // the horizontal start position from the EKF origin
-        uint32_t timeout_ms;    // the time limit
+        uint32_t timeout_ms;    // the time limit from the mission; zero gives the default
+        uint32_t told_limit_ms; // F-22: the time limit that the station knows; zero at the start
+        uint32_t no_position_ms; // F-22: the time when a limit lost its position data; zero if it has the data
         float alt_min_m;        // the lowest height above the EKF origin
         float alt_max_m;        // the highest height above the EKF origin
         float horiz_max_m;      // the largest distance from the start position
@@ -1024,6 +1029,7 @@ private:
     void do_nav_guided_enable(const AP_Mission::Mission_Command& cmd);
     bool verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd);
     bool nav_guided_limit_tripped(void);
+    uint32_t nav_guided_time_limit_ms(void) const;
     void nav_guided_clear_limits(void);
     void nav_guided_set_target(const Location &target);
     void do_loiter_to_alt(const AP_Mission::Mission_Command& cmd);
@@ -1338,6 +1344,9 @@ private:
 public:
     // Vortex F-10: true in AUTO while a NAV_GUIDED_ENABLE segment runs
     bool nav_guided_active(void) const;
+    // Vortex F-22: end the active segment before a limit trips. The
+    // mission continues with its next item. False if no segment is active
+    bool nav_guided_end_segment(void) WARN_IF_UNUSED;
     void failsafe_check(void);
     bool is_landing() const override;
     bool is_taking_off() const override;

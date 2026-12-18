@@ -15,7 +15,7 @@ import time
 
 import scenarios_quadplane as quadplane
 from harness import check, stays_true, wait_until
-from helpers import ensure_control, status
+from helpers import ensure_control, expect_locked_out, status
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -29,6 +29,8 @@ HOVER_SPEED = 4.0
 CRUISE_SPEED = 12.0
 
 PARAMS = {
+    # Vortex F-19 (S-90): companion control needs the cut-off channel, or the vehicle does not arm
+    "DDS_RC_CUT_CH": quadplane.CUTOFF_CHANNEL,
     "Q_GUIDED_MODE": 0,
     "THR_FAILSAFE": 0,
 }
@@ -88,7 +90,13 @@ def lost_companion_leaves_the_aircraft_hovering(flight):
     drift = math.hypot(local.x - start.x, local.y - start.y)
     check(drift < 15, f"aircraft moved {drift:.0f} m after the companion died")
     check(flight.gcs.mode() == GUIDED and flight.gcs.armed(), "mode or arming changed")
-    return f"drift {drift:.1f} m in 12 s"
+    # Vortex F-19 (S-81): the aircraft is armed, so the heartbeat loss sets
+    # the latch. The station lands the aircraft, and the companion takes
+    # off again
+    companion.heartbeat_enabled = True
+    expect_locked_out(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT,))
+    quadplane.relaunch_vtol(flight)
+    return f"drift {drift:.1f} m in 12 s; control again after a disarm"
 
 
 def position_target_takes_the_aircraft_into_forward_flight(flight):
@@ -147,10 +155,41 @@ def lost_companion_in_forward_flight_returns(flight):
     return f"returning {took:.2f}s after the companion died"
 
 
+def companion_stays_locked_out_in_forward_flight(flight):
+    """A companion that comes back cannot take the aircraft from the return of the loss action.
+
+    Vortex F-19 (S-81): inverted by design. Before F-19 the companion took
+    the aircraft back with a request and landed it. Now the station lands it."""
+    companion = flight.companion
+    companion.heartbeat_enabled = True
+    expect_locked_out(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT,))
+    response = companion.command(VehicleCommand.Request.CMD_LAND)
+    check(
+        not response.accepted and response.result == ControlStatus.RESULT_NO_AUTHORITY,
+        f"land from a companion that is locked out gave result {response.result}",
+    )
+    check(not companion.set_mode(GUIDED), "the mode service accepted a companion that is locked out")
+    stays_true(lambda: flight.gcs.mode() == RTL, 5, "the loss action keeps the aircraft")
+
+    # the station lands the aircraft. The disarm ends the latch
+    flight.gcs.param_set("DDS_LOSS_ACT", 0)
+    flight.gcs.set_mode(QLAND)
+    wait_until(lambda: flight.gcs.mode() == QLAND, 5, "QLAND mode from the station")
+    took = wait_until(lambda: not flight.gcs.armed(), 300, "aircraft to land and disarm")
+    companion.wait_latch(ControlStatus.LATCH_NONE, 3)
+    return f"on the ground {took:.0f}s after the land mode of the station"
+
+
 def companion_lands_from_forward_flight(flight):
-    """The companion takes the aircraft back and lands it vertically."""
+    """The companion lands the aircraft vertically from forward flight.
+
+    Vortex F-19 (S-81): the flight before this scenario ended with a latch
+    and a landing by the station. This scenario thus starts on the ground:
+    the companion takes off and flies forward again, then it lands."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
+    quadplane.relaunch_vtol(flight)
+    position_target_takes_the_aircraft_into_forward_flight(flight)
     ensure_control(flight, GUIDED)
     response = companion.command(VehicleCommand.Request.CMD_LAND)
     check(response.accepted, f"land refused with result {response.result}")
@@ -172,6 +211,7 @@ SCENARIOS = [
     position_target_takes_the_aircraft_into_forward_flight,
     hold_in_forward_flight_circles,
     lost_companion_in_forward_flight_returns,
+    companion_stays_locked_out_in_forward_flight,
     companion_lands_from_forward_flight,
 ]
 

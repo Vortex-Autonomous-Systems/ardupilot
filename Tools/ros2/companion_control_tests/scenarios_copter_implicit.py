@@ -10,7 +10,7 @@ the setpoint watchdog and the pilot's priority still apply.
 import time
 
 from harness import check, critical, stays_true, wait_until
-from helpers import east, north, status, wait_stopped
+from helpers import east, expect_locked_out, north, status, wait_stopped
 
 from ardupilot_msgs.msg import ControlStatus
 from ardupilot_msgs.srv import VehicleCommand
@@ -21,14 +21,20 @@ MODE_CHANNEL = 5
 PWM_STABILIZE = 1800
 PWM_LOITER = 1650
 
+# RC channel of the pilot's cut-off switch
+CUTOFF_CHANNEL = 10
+
 PARAMS = {
     "DDS_OPTIONS": 1,
+    # Vortex F-19 (S-90): companion control needs the cut-off channel, or the vehicle does not arm
+    "DDS_RC_CUT_CH": CUTOFF_CHANNEL,
     "FS_THR_ENABLE": 0,
 }
 
 
 def setup_pilot(flight):
     flight.pilot.set(MODE_CHANNEL, PWM_STABILIZE)
+    flight.pilot.set(CUTOFF_CHANNEL, 1100)
 
 
 @critical
@@ -85,10 +91,16 @@ def a_stream_does_not_take_the_vehicle_back(flight):
 
 
 def parameters_cannot_be_changed_unless_enabled(flight):
-    """Without DDS_OPTIONS bit 1 the companion cannot change any parameter."""
-    result = flight.companion.set_param("GUID_TIMEOUT", 3.0)
-    check(not result.successful, "a parameter was changed although the operator has not enabled it")
-    check("Not enabled" in result.reason, f"refused for the wrong reason: {result.reason}")
+    """The companion cannot change any parameter.
+
+    Vortex F-19 (owner ruling S-89): no option enables the parameter write
+    now. DDS_OPTIONS bit 1 is reserved. The reason text is thus different."""
+    before = flight.gcs.param_get("GUID_TIMEOUT")
+    result = flight.companion.set_param("GUID_TIMEOUT", before + 1.5)
+    check(not result.successful, "a parameter was changed over DDS")
+    check("protected" in result.reason, f"refused for the wrong reason: {result.reason}")
+    after = flight.gcs.param_get("GUID_TIMEOUT")
+    check(abs(after - before) < 1e-4, f"GUID_TIMEOUT changed from {before} to {after}")
 
 
 def pilot_still_outranks_the_client(flight):
@@ -103,14 +115,64 @@ def pilot_still_outranks_the_client(flight):
 
 
 def heartbeat_is_enforced_once_seen(flight):
-    """A client that starts sending a heartbeat is held to it."""
+    """A client that starts sending a heartbeat is held to it.
+
+    Vortex F-19: a heartbeat counts only with the session number of the
+    grant. A client with no handshake reads the number in the control
+    status. Owner ruling S-81: the heartbeat loss sets the latch, and no
+    command takes the vehicle back in this flight (inverted by design)."""
     companion = flight.companion
     flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
     wait_until(lambda: status(flight).heartbeat_timeout_ms == 2000, 3, "new heartbeat timeout")
+
+    # a heartbeat with no session number is not a proof of life
+    companion.session = 0
     companion.heartbeat_enabled = True
+    stays_true(lambda: not status(flight).heartbeat_seen, 3, "a heartbeat with the session number 0 does not count")
+    check(status(flight).authority != ControlStatus.AUTHORITY_RELEASED, f"authority was lost: {companion.describe()}")
+
+    session = status(flight).session
+    check(session != 0, "the control status gives no session number for the implicit grant")
+    companion.session = session
     wait_until(lambda: status(flight).heartbeat_seen, 3, "heartbeat to be seen")
     companion.heartbeat_enabled = False
     companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 4, ControlStatus.REASON_HEARTBEAT_TIMEOUT)
+
+    # inverted by design (S-81): the vehicle is armed, so the latch is set.
+    # A command took authority again before F-19
+    companion.wait_latch(ControlStatus.LATCH_HEARTBEAT_TIMEOUT, 2)
+    response = companion.command(VehicleCommand.Request.CMD_HOLD)
+    check(
+        not response.accepted and response.result == ControlStatus.RESULT_NO_AUTHORITY,
+        f"a command took the vehicle back while the latch was set: result {response.result}",
+    )
+    check(not companion.set_mode(GUIDED), "a mode request took the vehicle back while the latch was set")
+    expect_locked_out(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT,))
+    stays_true(lambda: flight.gcs.mode() == GUIDED and flight.gcs.armed(), 2, "vehicle holds in guided")
+
+
+def new_flight_after_the_latch(flight):
+    """Vortex F-19 (S-81): the disarm ends the latch. Then a client with no handshake flies again."""
+    companion = flight.companion
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
+    # the station lands the vehicle: the client cannot
+    flight.gcs.set_mode(LAND)
+    wait_until(lambda: flight.gcs.mode() == LAND, 5, "land mode from the station")
+    wait_until(lambda: not flight.gcs.armed(), 90, "vehicle to land and disarm")
+    companion.wait_latch(ControlStatus.LATCH_NONE, 3)
+
+    flight.pilot.set(3, 1000)
+    check(companion.set_mode(GUIDED), "could not switch to guided after the latch ended")
+    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2, ControlStatus.REASON_GRANTED)
+    wait_until(lambda: companion.arm(True), 120, "vehicle to arm", period=2.0)
+    ground = flight.gcs.local()
+    check(companion.takeoff(10), "take-off was refused")
+    wait_until(lambda: flight.gcs.local() is not None and ground.z - flight.gcs.local().z > 9, 60, "take-off altitude")
+    flight.pilot.set(3, 1500)
+    wait_stopped(flight)
+    # no heartbeat was sent with the new session number: none is necessary
+    time.sleep(6)
+    check(status(flight).authority != ControlStatus.AUTHORITY_RELEASED, f"authority was lost: {companion.describe()}")
 
 
 def land(flight):
@@ -130,5 +192,6 @@ SCENARIOS = [
     parameters_cannot_be_changed_unless_enabled,
     pilot_still_outranks_the_client,
     heartbeat_is_enforced_once_seen,
+    new_flight_after_the_latch,
     land,
 ]

@@ -503,17 +503,31 @@ public:
 
     MAV_RESULT set_message_interval(uint32_t msg_id, int32_t interval_us);
 
-    // Vortex (F-7): true if msg may not cross the companion boundary: it
-    // comes from the companion (see is_companion_rc_input), or arrives on
-    // a link other than channel 0 that accepts unsigned messages. See
-    // GCS_Companion.cpp.
-    bool companion_restricted(const mavlink_message_t &msg) const;
-    // Vortex (F-7): parameters the companion may never change, over DDS or
-    // MAVLink. Names are not case sensitive.
-    static bool parameter_protected_from_companion(const char *name);
-    // Vortex (F-7): commands, and mission items, refused from a restricted
-    // message
-    static bool command_refused_from_companion(const mavlink_command_int_t &packet);
+    // Vortex F-18 (S-79): the class of a source. Each class other than
+    // UNRESTRICTED has an allow list. See GCS_Companion.cpp.
+    enum class SourceClass : uint8_t {
+        UNRESTRICTED = 0,
+        COMPANION    = 1,
+        PAYLOAD      = 2,
+        ADSB         = 3,
+        UNSIGNED     = 4,
+    };
+    // Vortex F-18: the class of this link. The link parameters give it.
+    // A maintenance window does not change it.
+    SourceClass link_class() const;
+    // Vortex F-18: the class of the source of msg on this link. It is the
+    // class of the link, or COMPANION for an onboard-computer component
+    // id (191 to 194). While the maintenance window is open, a message on
+    // the companion's link has the class UNRESTRICTED (S-100).
+    SourceClass source_class(const mavlink_message_t &msg) const;
+    // Vortex F-18: true if this channel is the ADS-B receiver's link: its
+    // port is MAV_ADSB_PORT. A payload board's link is never this link.
+    bool is_adsb_link() const;
+    // Vortex F-18: true if msg has the identity of the companion: this
+    // vehicle's system id, and an onboard-computer (191 to 194), camera
+    // or gimbal component id. Only such a frame from the companion's link
+    // is forwarded or gives a route.
+    static bool companion_identity_valid(const mavlink_message_t &msg);
 
     // Vortex (F-9): true if this channel is a payload board's link: its
     // port is in MAV_PAY_PORTS. See GCS_Payload.cpp.
@@ -522,9 +536,6 @@ public:
     // comes from a payload board: this vehicle's system id and a component
     // id from MAV_COMP_ID_USER1 to MAV_COMP_ID_USER75
     static bool payload_source_valid(const mavlink_message_t &msg);
-    // Vortex (F-9): true if this vehicle may process a message of this id
-    // that comes from a payload board. Other messages are only forwarded.
-    static bool payload_message_processed_locally(uint32_t msgid);
 
     // Vortex F-9: result_param2 of the next COMMAND_ACK of a command that
     // this link received (handle_command_long, handle_command_int); a
@@ -577,7 +588,8 @@ protected:
         NOSTREAMOVERRIDE          = (1U << 2),  // ignore REQUEST_DATA_STREAM messages (eg. from GCSs)
         FORWARD_BAD_CRC           = (1U << 3),  // forward mavlink packets that don't pass CRC
         // Vortex: this link is the companion computer's (e.g. MAVLink over
-        // PPP): RC_CHANNELS_OVERRIDE and MANUAL_CONTROL received on it are refused
+        // PPP). It is a restricted link: the vehicle accepts from it only
+        // what the companion allow list names (F-18, GCS_Companion.cpp)
         COMPANION_LINK            = (1U << 14),
     };
     bool option_enabled(Option option) const {
@@ -645,10 +657,40 @@ protected:
     void handle_param_request_read(const mavlink_message_t &msg);
     virtual bool params_ready() const { return true; }
     void handle_rc_channels_override(const mavlink_message_t &msg);
-    // Vortex: true if msg comes from the companion computer, which must never become RC input
+    // Vortex: true if msg comes from the companion computer or arrives on
+    // a restricted link. Such a message must never become RC input
     bool is_companion_rc_input(const mavlink_message_t &msg) const;
     // Vortex (F-7): true if this message may set up or change the signing key
     bool signing_setup_allowed(const mavlink_message_t &msg) const;
+
+    // Vortex F-18: what the vehicle does with a message from a
+    // restricted source. See GCS_Companion.cpp.
+    enum class GateResult : uint8_t {
+        ALLOW,          // the upstream handler processes the message
+        FORWARD_ONLY,   // no local process; the forward rules decide
+        REFUSE_SILENT,  // drop and count
+        REFUSE_ANSWER,  // drop, count and send the negative answer
+    };
+    // the allow list of messages for each class
+    static GateResult restricted_message_gate(SourceClass source, const mavlink_message_t &msg);
+    // run the gate for a message from a restricted source, then its result
+    void handle_restricted(SourceClass source, const mavlink_status_t &status, const mavlink_message_t &msg);
+    // count a refusal and, if answer is true, send the negative answer of
+    // the protocol of msg
+    void restricted_refusal(const mavlink_message_t &msg, bool answer);
+    // send the count of the refusals, at most one text each 5 s
+    void restricted_refusal_text();
+    // the allow list of commands. Returns true if the gate gave the
+    // result (the command is refused, or it is the maintenance window
+    // command). Returns false if the upstream handler must run.
+    bool restricted_command_gate(const mavlink_command_int_t &packet, const mavlink_message_t &msg, MAV_RESULT &result);
+    // true if this message is refused from the companion's link also
+    // while the maintenance window is open (S-100, S-104)
+    static bool maintenance_refused_message(const mavlink_message_t &msg);
+    // the same for a command
+    static bool maintenance_refused_command(uint16_t command);
+    // the open and close command of the maintenance window
+    MAV_RESULT handle_command_maintenance_window(const mavlink_command_int_t &packet, const mavlink_message_t &msg);
     void handle_system_time_message(const mavlink_message_t &msg);
     void handle_common_rally_message(const mavlink_message_t &msg);
     void handle_rally_fetch_point(const mavlink_message_t &msg);
@@ -853,6 +895,14 @@ private:
     mavlink_status_t _channel_status;
 
     const AP_SerialManager::UARTState *uartstate;
+
+    // Vortex F-18: true after bit 0 of MAVn_OPTIONS (accept unsigned
+    // messages) was seen on this link. It stays true until the next boot
+    bool unsigned_seen;
+    // Vortex F-18: refusals since the last refusal text, and the time of
+    // that text (0 for none)
+    uint16_t restricted_refused_count;
+    uint32_t restricted_refused_text_ms;
 
     // Vortex (F-13): send VX_FENCE and VX_CRASH (NAMED_VALUE_INT) on the
     // companion's link. See GCS_Companion.cpp.
@@ -1376,6 +1426,27 @@ public:
     // Vortex (F-13): the companion's port (MAV_CC_PORT), as a serial index
     // (SERIALn = n, NET_Pn = 20 + n); -1 for none
     int8_t companion_port() const;
+    // Vortex F-18: the ADS-B receiver's port (MAV_ADSB_PORT), as a serial
+    // index; -1 for none
+    int8_t adsb_port() const;
+
+    // Vortex F-18 (S-100): the maintenance window. The station opens it
+    // with one command. While it is open and the vehicle is disarmed, the
+    // companion's link is handled as an unrestricted link. The state is in
+    // RAM only. Call these functions from the main thread.
+    enum class MaintenanceClose : uint8_t {
+        COMMAND    = 1,
+        TIME_LIMIT = 2,
+        ARMED      = 3,
+    };
+    // true while the window is open, the time limit is not reached and
+    // the vehicle is disarmed
+    bool maintenance_window_active() const;
+    void maintenance_window_open(uint16_t limit_s);
+    void maintenance_window_close(MaintenanceClose reason);
+    // closes the window at an arm and at the time limit, and repeats the
+    // status text
+    void maintenance_window_update();
 
     // Vortex (F-13): the causes of a VX_CRASH event. A cause is less than
     // 128, so that the event value (cause << 24 | count) is positive.
@@ -1439,6 +1510,16 @@ private:
     uint32_t vortex_crash_count;
     uint32_t vortex_crash_ms;
     uint8_t vortex_crash_cause;
+
+    // Vortex F-18 (S-100): the maintenance window, see
+    // maintenance_window_active()
+    struct {
+        uint32_t start_ms;      // time of the open command
+        uint32_t limit_ms;      // time limit from start_ms
+        uint32_t text_ms;       // time of the last status text
+        bool open;
+    } maintenance_window;
+    void maintenance_window_log(bool open, uint16_t limit_s, uint8_t reason) const;
 
     static GCS *_singleton;
 

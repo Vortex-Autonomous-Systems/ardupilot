@@ -128,4 +128,27 @@ bool AP_ExternalControl_Plane::in_external_control_mode() const
     return plane.control_mode == &plane.mode_guided || plane.nav_guided_active();
 }
 
+/*
+  Vortex F-19, F-22 (owner ruling S-106): the early end of a companion
+  segment. The vehicle refuses when no segment is active. It selects no
+  mission item and it changes no flight mode.
+ */
+bool AP_ExternalControl_Plane::end_segment()
+{
+    return plane.nav_guided_end_segment();
+}
+
+// the only mode that the companion can select (S-88)
+bool AP_ExternalControl_Plane::companion_mode(uint8_t &mode) const
+{
+    mode = uint8_t(Mode::Number::GUIDED);
+    return true;
+}
+
+// a companion disarm is accepted only when the vehicle does not fly
+bool AP_ExternalControl_Plane::landed() const
+{
+    return !plane.is_flying();
+}
+
 #endif // AP_EXTERNAL_CONTROL_ENABLED

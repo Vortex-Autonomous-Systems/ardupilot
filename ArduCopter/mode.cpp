@@ -312,6 +312,12 @@ uint32_t Copter::get_available_mode_enabled_mask() const
 // ACRO, STABILIZE, ALTHOLD, LAND, DRIFT and SPORT can always be set successfully but the return state of other flight modes should be checked and the caller should deal with failures appropriately
 bool Copter::set_mode(Mode::Number mode, ModeReason reason)
 {
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex F-19 (S-81): the companion authority sees each request for a
+    // mode, also a request that fails and a request for the same mode
+    external_control.note_mode_request(reason);
+#endif
+
     // update last reason
     const ModeReason last_reason = _last_reason;
     _last_reason = reason;
@@ -445,7 +451,9 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
 #endif
 
 #if AP_FENCE_ENABLED
-    if (fence.get_action() != AC_Fence::Action::REPORT_ONLY) {
+    // Vortex F-19 (M-16): a mode change of the companion is not a manual
+    // recovery by the pilot. It must not stop the fence action
+    if (fence.get_action() != AC_Fence::Action::REPORT_ONLY && reason != ModeReason::DDS_COMMAND) {
         // pilot requested flight mode change during a fence breach indicates pilot is attempting to manually recover
         // this flight mode change could be automatic (i.e. fence, battery, GPS or GCS failsafe)
         // but it should be harmless to disable the fence temporarily in these situations as well

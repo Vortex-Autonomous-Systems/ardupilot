@@ -18014,6 +18014,17 @@ return update, 1000
             self.VortexLandDetectorNoFalseGroundContact,
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
+            self.VortexCompanionPortWithoutBit14,
+            self.VortexRestrictedMessages,
+            self.VortexRestrictedFlightRefused,
+            self.VortexUnsignedLinkRestricted,
+            self.VortexAdsbPortRestricted,
+            self.VortexRouteTableLimit,
+            self.VortexCompanionForward,
+            self.VortexCompanionGripper,
+            # the test writes a parameter in a window of 60 s of vehicle
+            # time. A speedup of 10 gives it 6 s of wall time
+            Test(self.VortexMaintenanceWindow, speedup=10),
             self.VortexPayloadPort,
             self.VortexPayloadPortSigning,
             self.VortexPayloadGripper,

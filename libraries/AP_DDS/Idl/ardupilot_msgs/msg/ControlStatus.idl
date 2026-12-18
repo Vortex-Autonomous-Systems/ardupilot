@@ -23,6 +23,9 @@ module ardupilot_msgs {
       const uint8 REASON_HEARTBEAT_TIMEOUT = 10;
       const uint8 REASON_PILOT_DISARM = 11;
       const uint8 REASON_GCS_DISARM = 12;
+      const uint8 REASON_AUTOPILOT_DISARM = 13;
+      const uint8 REASON_BAD_DATA = 14;
+      const uint8 REASON_LATCHED = 15;
       const uint8 SETPOINT_NONE = 0;
       const uint8 SETPOINT_VELOCITY = 1;
       const uint8 SETPOINT_GLOBAL_POSITION = 2;
@@ -39,6 +42,12 @@ module ardupilot_msgs {
       const uint8 RESULT_UNSUPPORTED = 4;
       const uint8 RESULT_DENIED = 5;
       const uint32 AGE_NONE = 4294967295;
+      const uint8 LATCH_NONE = 0;
+      const uint8 LATCH_HEARTBEAT_TIMEOUT = 1;
+      const uint8 LATCH_LINK_LOST = 2;
+      const uint8 LATCH_FAILSAFE = 3;
+      const uint8 LATCH_CRASH = 4;
+      const uint8 LATCH_BAD_DATA = 5;
     };
     struct ControlStatus {
       std_msgs::msg::Header header;
@@ -56,6 +65,8 @@ module ardupilot_msgs {
       uint16 setpoint_timeout_ms;
       uint16 heartbeat_timeout_ms;
       uint8 loss_action;
+      uint8 latch_reason;
+      uint32 session;
     };
   };
 };

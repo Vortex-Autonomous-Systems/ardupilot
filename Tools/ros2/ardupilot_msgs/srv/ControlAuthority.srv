@@ -1,10 +1,13 @@
 # Request or give up control authority for the companion computer.
 #
 # The companion must hold authority before the autopilot accepts its commands
-# and setpoints. Authority is refused while the RC cut-off switch is on.
+# and setpoints. Authority is refused while the RC cut-off switch is on
+# (reason REASON_RC_CUTOFF) and while a trust latch is set (reason
+# REASON_LATCHED, see ControlStatus latch_reason).
 
 bool acquire # true to request authority, false to release it
 ---
 bool granted # true if the companion holds authority after this call
 uint8 authority # see ControlStatus AUTHORITY_*
 uint8 reason # see ControlStatus REASON_*
+uint32 session # the session number of this grant, 0 if not granted. Put it in each CompanionHeartbeat

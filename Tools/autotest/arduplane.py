@@ -6714,7 +6714,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         self._MAV_CMD_DO_FLIGHTTERMINATION(self.run_cmd_int)
 
     def VortexPlaneNavGuided(self):
-        '''Vortex F-10: companion segments in AUTO (NAV_GUIDED_ENABLE, DO_GUIDED_LIMITS) on Plane'''
+        '''Vortex F-10, F-22: companion segments in AUTO (NAV_GUIDED_ENABLE, DO_GUIDED_LIMITS) on Plane'''
         self.vortex_nav_guided_segments(quadplane=False)
 
     def MAV_CMD_DO_LAND_START(self):

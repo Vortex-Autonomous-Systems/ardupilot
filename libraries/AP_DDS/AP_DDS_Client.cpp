@@ -113,9 +113,6 @@ static constexpr uint16_t DELAY_CONTROL_STATUS_CHECK_MS = 20;
 // Define the subscriber data members, which are static class scope.
 // If these are created on the stack in the subscriber,
 // the AP_DDS_Client::on_topic frame size is exceeded.
-#if AP_DDS_JOY_SUB_ENABLED
-sensor_msgs_msg_Joy AP_DDS_Client::rx_joy_topic {};
-#endif // AP_DDS_JOY_SUB_ENABLED
 #if AP_DDS_DYNAMIC_TF_SUB_ENABLED
 tf2_msgs_msg_TFMessage AP_DDS_Client::rx_dynamic_transforms_topic {};
 #endif // AP_DDS_DYNAMIC_TF_SUB_ENABLED
@@ -199,8 +196,8 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     // @Param: _OPTIONS
     // @DisplayName: DDS options
-    // @Description: Options for the DDS companion interface. With Implicit authority set, a command from the companion takes control authority without the control_authority service being called, and the companion heartbeat is only enforced once one has been received. With Allow parameter changes set, a companion holding authority may change parameters, apart from those which limit the companion or belong to the pilot's controls, the failsafes, the fence, arming and the links.
-    // @Bitmask: 0:Implicit authority,1:Allow parameter changes
+    // @Description: Options for the DDS companion interface. With Implicit authority set, a command from the companion takes control authority without the control_authority service being called, and the companion heartbeat is only enforced once one has been received with the session number of a grant. Bit 1 is reserved and has no effect: the companion cannot change a parameter. Set No RC by design only on an airframe that has no RC receiver: the vehicle then arms with DDS_RC_CUT_CH at 0, and the pilot has no cut-off switch. With External odometry set, the autopilot uses the odometry that the companion sends on the transform topic.
+    // @Bitmask: 0:Implicit authority,1:Reserved,2:No RC by design,3:External odometry
     // @User: Advanced
     AP_GROUPINFO("_OPTIONS", 10, AP_DDS_Client, options, 0),
 
@@ -231,7 +228,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _RC_CUT_CH
     // @DisplayName: DDS companion RC cut-off channel
-    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (above 1700) control authority is taken away from the companion and all of its commands are refused. Set to 0 to disable.
+    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (1700 or above) control authority is taken away from the companion and all of its commands are refused. The lock-out ends when the channel is at 1500 or below with valid RC input. With DDS_ENABLE at 1 and this parameter at 0 the vehicle does not arm, unless DDS_OPTIONS bit 2 (No RC by design) is set.
     // @Range: 0 16
     // @Increment: 1
     // @User: Standard
@@ -266,6 +263,17 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
     // @User: Advanced
     AP_GROUPINFO("_TIME_MS", 17, AP_DDS_Client, time_period_ms, AP_DDS_DELAY_TIME_TOPIC_MS),
 #endif
+
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    // @Param: _ALT_MIN
+    // @DisplayName: DDS companion altitude floor
+    // @Description: The lowest height above home of a position target from the companion. A target below this height is refused. A velocity setpoint is not refused by this parameter, and the parameter does not limit the pilot or a mission. It is not a fence. A value of -1 switches the floor off. The floor does not apply to Rover.
+    // @Units: m
+    // @Range: -1 1000
+    // @Increment: 0.5
+    // @User: Standard
+    AP_GROUPINFO("_ALT_MIN", 19, AP_DDS_Client, alt_min_m, 2.0f),
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_DDS_CLOCK_PUB_ENABLED
     // @Param: _CLK_MS
@@ -890,6 +898,9 @@ bool AP_DDS_Client::start(void)
         GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Thread create failed", msg_prefix);
         return false;
     }
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    thread_started = true;
+#endif
     return true;
 }
 
@@ -913,65 +924,6 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
     (void) stream_id;
     (void) length;
     switch (object_id.id) {
-#if AP_DDS_JOY_SUB_ENABLED
-    case topics[to_underlying(TopicIndex::JOY_SUB)].dr_id.id: {
-        const bool success = sensor_msgs_msg_Joy_deserialize_topic(ub, &rx_joy_topic);
-
-        if (success == false) {
-            break;
-        }
-
-        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
-
-#if AP_EXTERNAL_CONTROL_ENABLED
-        // RC overrides replace the pilot's sticks so they need control
-        // authority.  They are a stream, not a deliberate request.
-        if (!AP_DDS_External_Control::command_allowed(false)) {
-            break;
-        }
-#endif // AP_EXTERNAL_CONTROL_ENABLED
-
-        if (rx_joy_topic.axes_size >= 4) {
-            const uint32_t t_now = AP_HAL::millis();
-
-#if AP_EXTERNAL_CONTROL_ENABLED
-            // the overrides are removed again when authority is lost
-            AP::externalcontrol()->note_rc_override();
-#endif // AP_EXTERNAL_CONTROL_ENABLED
-
-            for (uint8_t i = 0; i < MIN(8U, rx_joy_topic.axes_size); i++) {
-                // never override the channels the pilot uses to take control
-                // back: the flight mode switch, the cut-off switch and any
-                // channel with a switch function assigned to it
-                if (i + 1 == rc().flight_mode_channel_number()) {
-                    continue;
-                }
-#if AP_DDS_COMPANION_CONTROL_ENABLED
-                if (i + 1 == rc_cutoff_channel) {
-                    continue;
-                }
-#endif // AP_DDS_COMPANION_CONTROL_ENABLED
-                if (rc().channel(i)->option.get() != 0) {
-                    continue;
-                }
-                // Ignore channel override if NaN.
-                if (std::isnan(rx_joy_topic.axes[i])) {
-                    // Setting the RC override to 0U releases the channel back to the RC.
-                    RC_Channels::set_override(i, 0U, t_now);
-                } else {
-                    const uint16_t mapped_data = static_cast<uint16_t>(
-                                                     linear_interpolate(rc().channel(i)->get_radio_min(),
-                                                             rc().channel(i)->get_radio_max(),
-                                                             rx_joy_topic.axes[i],
-                                                             -1.0, 1.0));
-                    RC_Channels::set_override(i, mapped_data, t_now);
-                }
-            }
-
-        }
-        break;
-    }
-#endif // AP_DDS_JOY_SUB_ENABLED
 #if AP_DDS_DYNAMIC_TF_SUB_ENABLED
     case topics[to_underlying(TopicIndex::DYNAMIC_TRANSFORMS_SUB)].dr_id.id: {
         const bool success = tf2_msgs_msg_TFMessage_deserialize_topic(ub, &rx_dynamic_transforms_topic);
@@ -981,7 +933,17 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
 
         if (rx_dynamic_transforms_topic.transforms_size > 0) {
 #if AP_DDS_VISUALODOM_ENABLED
-            AP_DDS_External_Odom::handle_external_odom(rx_dynamic_transforms_topic);
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+            // Vortex F-19 (decision Q-9): odometry from the companion goes
+            // into the position estimate. It is off unless the operator
+            // sets the option
+            const bool odometry_enabled = (uint32_t(options.get()) & uint32_t(Option::EXTERNAL_ODOMETRY)) != 0;
+#else
+            const bool odometry_enabled = true;
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+            if (odometry_enabled) {
+                AP_DDS_External_Odom::handle_external_odom(rx_dynamic_transforms_topic);
+            }
 #endif // AP_DDS_VISUALODOM_ENABLED
 
         } else {
@@ -1025,7 +987,7 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
         if (success == false) {
             break;
         }
-        AP_DDS_External_Control::handle_heartbeat();
+        AP_DDS_External_Control::handle_heartbeat(rx_companion_heartbeat_topic.session, rx_companion_heartbeat_topic.counter);
         break;
     }
     case topics[to_underlying(TopicIndex::TRAJECTORY_SUB)].dr_id.id: {
@@ -1120,8 +1082,9 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for %sing received", msg_prefix, arm_motors_request.arm ? "arm" : "disarm");
 #if AP_EXTERNAL_CONTROL_ENABLED
-        const bool do_checks = true;
-        arm_motors_response.result = arm_motors_request.arm ? AP_DDS_External_Control::arm(AP_Arming::Method::DDS, do_checks) : AP_DDS_External_Control::disarm(AP_Arming::Method::DDS, do_checks);
+        // Vortex F-19: the arm has all the arming checks. The disarm is
+        // accepted only when the vehicle is on the ground
+        arm_motors_response.result = arm_motors_request.arm ? AP_DDS_External_Control::arm() : AP_DDS_External_Control::disarm();
         if (!arm_motors_response.result) {
             // TODO #23430 handle arm failure through rosout, throttled.
         }
@@ -1257,7 +1220,8 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             .type = UXR_REPLIER_ID
         };
 
-        uint8_t reply_buffer[8] {};
+        // the response has a 32 bit session number after three bytes
+        uint8_t reply_buffer[16] {};
         ucdrBuffer reply_ub;
 
         ucdr_init_buffer(&reply_ub, reply_buffer, sizeof(reply_buffer));
@@ -1313,12 +1277,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
 #if AP_DDS_COMPANION_CONTROL_ENABLED
-        // The operator decides whether the companion may change parameters
-        // at all.  Changing them changes how the vehicle flies, so it also
-        // needs control authority.
-        const bool set_enabled = (uint32_t(options.get()) & uint32_t(Option::ALLOW_PARAMETER_SET)) != 0;
-        const bool set_allowed = set_enabled && AP_DDS_External_Control::command_allowed();
-        const char *refusal = set_enabled ? "No control authority" : "Not enabled, see DDS_OPTIONS";
+        // Vortex F-19 (owner ruling S-89): the companion writes no
+        // parameter, through DDS as through MAVLink. Each parameter of
+        // each request is refused. No option changes this.
+        const bool set_allowed = false;
+        const char *refusal = "Parameter is protected";
 #else
         const bool set_allowed = true;
         const char *refusal = "";
@@ -1366,19 +1329,6 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
                 break;
             }
             }
-
-#if AP_DDS_COMPANION_CONTROL_ENABLED
-            // Some parameters decide what the companion is allowed to do
-            // and how the pilot takes the vehicle back, so the companion
-            // may not change them itself, as over MAVLink. The fence
-            // parameters are among them: the station is the only fence
-            // writer (Vortex F-11, owner decision D-97).
-            if (GCS_MAVLINK::parameter_protected_from_companion(param_key)) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, "Parameter is protected", sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
-#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
             // find existing param to get the old value
             uint16_t parameter_flags = 0;
@@ -1625,6 +1575,14 @@ void AP_DDS_Client::main_loop(void)
                 GCS_SEND_TEXT(MAV_SEVERITY_ERROR,
                               "%s No ping response, disconnecting", msg_prefix);
                 connected = false;
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+                // Vortex F-19 (S-81): the link to the companion stopped.
+                // This call only sets a flag. The main thread acts on it
+                auto *external_control = AP::externalcontrol();
+                if (external_control != nullptr) {
+                    external_control->note_link_lost();
+                }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
             }
         }
 
@@ -2121,8 +2079,10 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_ControlStatus& msg)
     msg.setpoint_timeout_ms = uint16_t(MAX(setpoint_timeout_ms.get(), 0));
     msg.heartbeat_timeout_ms = uint16_t(MAX(heartbeat_timeout_ms.get(), 0));
     msg.loss_action = uint8_t(loss_action.get());
+    msg.latch_reason = uint8_t(status.latch_reason);
+    msg.session = status.session;
 
-    // publish straight away when the authority state changes
+    // publish straight away when the authority state or the latch changes
     const auto cur_time_ms = AP_HAL::millis64();
     const bool changed = !control_status_published || status.change_count != last_control_status_change_count;
     if (!changed && cur_time_ms - last_control_status_time_ms < DELAY_CONTROL_STATUS_TOPIC_MS) {
@@ -2179,6 +2139,11 @@ void AP_DDS_Client::update_control_config()
         .loss_action = action,
         .implicit_authority = (uint32_t(options.get()) & uint32_t(Option::IMPLICIT_AUTHORITY)) != 0,
         .rc_cutoff_channel = uint8_t(constrain_int16(rc_cutoff_channel.get(), 0, 16)),
+        // Vortex F-19 (S-90): companion control is on when the DDS thread
+        // runs, and when DDS_ENABLE is set for the next boot
+        .companion_enabled = thread_started || enabled.get() != 0,
+        .no_rc_by_design = (uint32_t(options.get()) & uint32_t(Option::NO_RC_BY_DESIGN)) != 0,
+        .alt_min_m = alt_min_m.get(),
     };
     external_control->set_config(config);
 }

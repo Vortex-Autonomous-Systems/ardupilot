@@ -138,9 +138,10 @@
 #endif
 
 // Vortex: the companion computer controls the vehicle only through setpoints
-// and guided commands, never as RC input (owner decision S-64), so the
-// /ap/joy RC-override subscription is not built. Define it to 1 to get the
-// upstream behaviour back.
+// and guided commands, never as RC input (owner decision S-64). The
+// /ap/joy RC-override subscription of upstream ArduPilot is removed from
+// this tree (F-19, EC-22). No code reads AP_DDS_JOY_SUB_ENABLED: the
+// value has no effect on the build.
 #ifndef AP_DDS_JOY_SUB_ENABLED
 #define AP_DDS_JOY_SUB_ENABLED 0
 #endif

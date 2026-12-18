@@ -20,6 +20,9 @@ uint8 REASON_SETPOINT_RESUMED = 9
 uint8 REASON_HEARTBEAT_TIMEOUT = 10
 uint8 REASON_PILOT_DISARM = 11
 uint8 REASON_GCS_DISARM = 12
+uint8 REASON_AUTOPILOT_DISARM = 13 # a disarm that is not from the pilot, the station or the companion
+uint8 REASON_BAD_DATA = 14 # too many refused setpoints or commands
+uint8 REASON_LATCHED = 15 # in a service response only: the request was refused because a latch is set
 uint8 reason # why the authority state last changed
 
 uint8 SETPOINT_NONE = 0
@@ -50,8 +53,24 @@ uint32 heartbeat_age_ms # time since the last heartbeat, AGE_NONE if there has b
 
 uint32 accepted_count # setpoints accepted since boot
 uint32 rejected_count # commands and setpoints refused since boot
-uint16 change_count # increments on every authority state change
+uint16 change_count # increments on every authority state change and on every latch change
 
 uint16 setpoint_timeout_ms # DDS_SP_TIMEOUT
 uint16 heartbeat_timeout_ms # DDS_HB_TIMEOUT
 uint8 loss_action # DDS_LOSS_ACT
+
+# The trust latch. While it is not LATCH_NONE the companion gets no authority.
+# LATCH_CRASH ends when a person arms the next flight, or at a reboot.
+# Each other reason ends at the next disarm.
+uint8 LATCH_NONE = 0
+uint8 LATCH_HEARTBEAT_TIMEOUT = 1 # the companion heartbeat stopped while the vehicle was armed
+uint8 LATCH_LINK_LOST = 2 # the DDS link stopped while the companion had authority and the vehicle was armed
+uint8 LATCH_FAILSAFE = 3 # a failsafe action of the vehicle asked for a mode while the vehicle was armed
+uint8 LATCH_CRASH = 4 # a crash-check disarm or a parachute release
+uint8 LATCH_BAD_DATA = 5 # 10 refused setpoints or commands in 5 s while the vehicle was armed
+uint8 latch_reason
+
+# The session number of the last grant, 0 if there was none. It is here for
+# diagnosis. The companion must use the number from the ControlAuthority
+# response, not this one.
+uint32 session

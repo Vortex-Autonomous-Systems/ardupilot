@@ -1912,16 +1912,25 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
                                      const mavlink_status_t &status,
                                      const mavlink_message_t &msg)
 {
+    // Vortex F-18: the class of the source decides all that follows
+    // (GCS_Companion.cpp)
+    const SourceClass source = source_class(msg);
+
     // Vortex F-9: on a payload board's link, drop a frame that does not
     // come from a payload board before anything learns a route from it
     // or acts on it (GCS_Payload.cpp)
-    const bool payload_link = is_payload_link();
-    if (payload_link && !payload_source_valid(msg)) {
+    if (source == SourceClass::PAYLOAD && !payload_source_valid(msg)) {
         return;
     }
 
     if (framing_status == MAVLINK_FRAMING_OK) {
-        packetReceived(status, msg);
+        if (source == SourceClass::UNRESTRICTED) {
+            packetReceived(status, msg);
+        } else {
+            // Vortex F-18: only the link state. A vehicle does not use a
+            // message of a restricted source as flight data
+            GCS_MAVLINK::packetReceived(status, msg);
+        }
     }
 
     if (!routing.check_and_forward(framing_status, *this, msg)) {
@@ -1929,8 +1938,16 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
         return;
     }
 
-    if (payload_link && !payload_message_processed_locally(msg.msgid)) {
-        // Vortex F-9: forwarded only
+    if (source != SourceClass::UNRESTRICTED) {
+        // Vortex F-18: the allow list. Nothing below this point sees a
+        // message of a restricted source that the list does not allow
+        handle_restricted(source, status, msg);
+        return;
+    }
+    if (link_class() != SourceClass::UNRESTRICTED && maintenance_refused_message(msg)) {
+        // Vortex F-18 (S-100): the maintenance window is open and this is
+        // the companion's link. No setpoint, mode change or RC input
+        restricted_refusal(msg, false);
         return;
     }
     if (msg.msgid == MAVLINK_MSG_ID_GLOBAL_POSITION_INT) {
@@ -2006,6 +2023,12 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
 void
 GCS_MAVLINK::update_receive(uint32_t max_time_us)
 {
+    // Vortex F-18: a link that accepts unsigned messages at some time is
+    // a restricted link until the next boot (GCS_Companion.cpp)
+    if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED)) {
+        unsigned_seen = true;
+    }
+
     // do absolutely nothing if we are locked
     if (locked()) {
         return;
@@ -2062,8 +2085,8 @@ GCS_MAVLINK::update_receive(uint32_t max_time_us)
 
         }
 #if AP_SCRIPTING_ENABLED
-        // Vortex F-9: never from a payload board's link
-        if (framing == MAVLINK_FRAMING_BAD_CRC && !is_payload_link()) {
+        // Vortex F-9, F-18: never from a restricted source
+        if (framing == MAVLINK_FRAMING_BAD_CRC && source_class(msg) == SourceClass::UNRESTRICTED) {
             // This may be a valid message that we don't know the crc extra for, pass it to scripting which might
             AP_Scripting *scripting = AP_Scripting::get_singleton();
             if (scripting != nullptr) {
@@ -2080,14 +2103,21 @@ GCS_MAVLINK::update_receive(uint32_t max_time_us)
         }
     }
 
+    // Vortex F-18: at most one refusal text each 5 s for this link
+    restricted_refusal_text();
+
     const uint32_t tnow = AP_HAL::millis();
 
     // send a timesync message every 10 seconds; this is for data
     // collection purposes
+    // Vortex F-18: not on a restricted link. The answer is not on the
+    // allow list, so the request would cause a refusal
 #if HAL_HIGH_LATENCY2_ENABLED
-    if (tnow - _timesync_request.last_sent_ms > _timesync_request.interval_ms && !is_private() && !is_high_latency_link) {
+    if (tnow - _timesync_request.last_sent_ms > _timesync_request.interval_ms && !is_private() && !is_high_latency_link &&
+        link_class() == SourceClass::UNRESTRICTED) {
 #else
-    if (tnow - _timesync_request.last_sent_ms > _timesync_request.interval_ms && !is_private()) {
+    if (tnow - _timesync_request.last_sent_ms > _timesync_request.interval_ms && !is_private() &&
+        link_class() == SourceClass::UNRESTRICTED) {
 #endif
         if (HAVE_PAYLOAD_SPACE(chan, TIMESYNC)) {
             send_timesync();
@@ -2873,6 +2903,10 @@ void GCS::update_send()
 
 void GCS::update_receive(void)
 {
+    // Vortex F-18 (S-100): close the maintenance window at an arm or at
+    // its time limit
+    maintenance_window_update();
+
     for (uint8_t i=0; i<num_gcs(); i++) {
         chan(i)->update_receive();
     }
@@ -4500,7 +4534,11 @@ void GCS_MAVLINK::handle_message(const mavlink_message_t &msg)
 
 #if AP_MAVLINK_FTP_ENABLED
     case MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL:
-        GCS_FTP::handle_file_transfer_protocol(msg, chan, companion_restricted(msg));
+        // Vortex F-18: no file transfer for a restricted source. The
+        // gate refuses it before this point; this is the second test
+        if (source_class(msg) == SourceClass::UNRESTRICTED) {
+            GCS_FTP::handle_file_transfer_protocol(msg, chan);
+        }
         break;
 #endif
 
@@ -5505,23 +5543,27 @@ void GCS_MAVLINK::handle_command_long(const mavlink_message_t &msg)
     mavlink_command_long_t packet;
     mavlink_msg_command_long_decode(&msg, &packet);
 
+    // Vortex F-18: the allow list of commands for a restricted source,
+    // before the test for a script. Thus a restricted source cannot reach
+    // a command that a script handles (GCS_Companion.cpp)
+    MAV_RESULT result = MAV_RESULT_FAILED;
+    mavlink_command_int_t packet_as_int;
+    convert_COMMAND_LONG_to_COMMAND_INT(packet, packet_as_int);
+    const bool gated = restricted_command_gate(packet_as_int, msg, result);
+
 #if AP_SCRIPTING_ENABLED
-    AP_Scripting *scripting = AP_Scripting::get_singleton();
-    if (scripting != nullptr && scripting->is_handling_command(packet.command)) {
-        // Scripting has registered to receive this command, do not procces it internaly
-        return;
+    if (!gated) {
+        AP_Scripting *scripting = AP_Scripting::get_singleton();
+        if (scripting != nullptr && scripting->is_handling_command(packet.command)) {
+            // Scripting has registered to receive this command, do not procces it internaly
+            return;
+        }
     }
 #endif
 
     hal.util->persistent_data.last_mavlink_cmd = packet.command;
 
-    MAV_RESULT result;
-    mavlink_command_int_t packet_as_int;
-    convert_COMMAND_LONG_to_COMMAND_INT(packet, packet_as_int);
-    if (companion_restricted(msg) && command_refused_from_companion(packet_as_int)) {
-        // Vortex (F-7)
-        result = MAV_RESULT_DENIED;
-    } else {
+    if (!gated) {
         result = try_command_long_as_command_int(packet, msg);
     }
 
@@ -6007,19 +6049,26 @@ void GCS_MAVLINK::handle_command_int(const mavlink_message_t &msg)
     mavlink_command_int_t packet;
     mavlink_msg_command_int_decode(&msg, &packet);
 
+    // Vortex F-18: the allow list of commands for a restricted source,
+    // before the test for a script (GCS_Companion.cpp)
+    MAV_RESULT result = MAV_RESULT_FAILED;
+    const bool gated = restricted_command_gate(packet, msg, result);
+
 #if AP_SCRIPTING_ENABLED
-    AP_Scripting *scripting = AP_Scripting::get_singleton();
-    if (scripting != nullptr && scripting->is_handling_command(packet.command)) {
-        // Scripting has registered to receive this command, do not procces it internaly
-        return;
+    if (!gated) {
+        AP_Scripting *scripting = AP_Scripting::get_singleton();
+        if (scripting != nullptr && scripting->is_handling_command(packet.command)) {
+            // Scripting has registered to receive this command, do not procces it internaly
+            return;
+        }
     }
 #endif
 
     hal.util->persistent_data.last_mavlink_cmd = packet.command;
 
-    const MAV_RESULT result = (companion_restricted(msg) && command_refused_from_companion(packet)) ?
-        MAV_RESULT_DENIED :  // Vortex (F-7)
-        handle_command_int_packet(packet, msg);
+    if (!gated) {
+        result = handle_command_int_packet(packet, msg);
+    }
 
     // send ACK or NAK
     // Vortex F-9: result_param2 from the handler (command_ack_result_param2)

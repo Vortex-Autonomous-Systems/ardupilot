@@ -29,29 +29,9 @@ void MissionItemProtocol::init_send_requests(GCS_MAVLINK &_link,
     mission_request_warning_sent = false;
 }
 
-/*
-  Vortex (F-7, F-11): the geofence is the operator's limit, and the
-  station is the only fence writer (owner decision D-97). So a restricted
-  message (the companion, or a link accepting unsigned messages) may not
-  upload, change or clear it, armed or disarmed. It may read it back.
-  Returns true, having refused, if so.
- */
-bool MissionItemProtocol::restricted_fence_change(const GCS_MAVLINK &_link, const mavlink_message_t &msg) const
-{
-    if (mission_type() != MAV_MISSION_TYPE_FENCE || !_link.companion_restricted(msg)) {
-        return false;
-    }
-    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Fence change refused on MAV%u", unsigned(_link.get_chan()) + 1);
-    send_mission_ack(_link, msg, MAV_MISSION_DENIED);
-    return true;
-}
-
 void MissionItemProtocol::handle_mission_clear_all(const GCS_MAVLINK &_link,
                                                    const mavlink_message_t &msg)
 {
-    if (restricted_fence_change(_link, msg)) {
-        return;
-    }
     bool success = true;
     success = success && cancel_upload(_link, msg);
     success = success && clear_all_items();
@@ -101,10 +81,6 @@ void MissionItemProtocol::handle_mission_count(
     const mavlink_message_t &msg)
 {
     if (!mavlink2_requirement_met(_link, msg)) {
-        return;
-    }
-
-    if (restricted_fence_change(_link, msg)) {
         return;
     }
 
@@ -257,10 +233,6 @@ void MissionItemProtocol::handle_mission_write_partial_list(GCS_MAVLINK &_link,
         return;
     }
 
-    if (restricted_fence_change(_link, msg)) {
-        return;
-    }
-
     if (receiving) {
         // someone is already uploading a mission.  Deny ability to
         // write a partial list here as they might be trying to
@@ -313,25 +285,8 @@ void MissionItemProtocol::handle_mission_item(const mavlink_message_t &msg, cons
 
     const uint16_t _item_count = item_count();
 
-    // Vortex (F-7): a restricted message may not put a refused command
-    // into a mission, to be carried out later
-    mavlink_command_int_t as_command {};
-    as_command.command = cmd.command;
-    as_command.param1 = cmd.param1;
-    as_command.param2 = cmd.param2;
-    as_command.param3 = cmd.param3;
-    as_command.param4 = cmd.param4;
-    as_command.x = cmd.x;
-    as_command.y = cmd.y;
-    as_command.z = cmd.z;
-    const bool refused = link->companion_restricted(msg) &&
-                         GCS_MAVLINK::command_refused_from_companion(as_command);
-
     MAV_MISSION_RESULT result;
-    if (refused) {
-        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Mission item %u refused on MAV%u", unsigned(cmd.seq), unsigned(link->get_chan()) + 1);
-        result = MAV_MISSION_DENIED;
-    } else if (cmd.seq < _item_count) {
+    if (cmd.seq < _item_count) {
         // command index is within the existing list, replace the command
         result = replace_item(cmd);
     } else if (cmd.seq == _item_count) {

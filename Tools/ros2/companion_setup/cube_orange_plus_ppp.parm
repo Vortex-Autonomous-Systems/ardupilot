@@ -64,12 +64,13 @@ MAV_CC_PORT 21
 #   MAV3_OPTIONS 1
 
 # Companion control.  See libraries/AP_DDS/COMPANION_CONTROL.md.
-# Keep DDS_OPTIONS at 0 unless the companion has to change parameters (2).
+# Keep DDS_OPTIONS at 0. The companion cannot change a parameter.
 DDS_OPTIONS 0
 DDS_SP_TIMEOUT 500
 DDS_HB_TIMEOUT 5000
 DDS_LOSS_ACT 0
 # RC channel of the pilot's cut-off switch.  Set this: it is the one switch
-# the companion can never get past.
+# the companion can never get past.  With DDS_ENABLE 1 and the value 0 the
+# vehicle does not arm (pre-arm text "Companion cut-off not set").
 DDS_RC_CUT_CH 0
 DDS_SERVO_MASK 0

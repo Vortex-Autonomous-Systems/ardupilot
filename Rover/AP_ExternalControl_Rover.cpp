@@ -109,6 +109,25 @@ bool AP_ExternalControl_Rover::in_external_control_mode() const
     return rover.control_mode->in_guided_mode();
 }
 
+/*
+  Vortex F-19 (EC-14): the speed limit of a companion setpoint is the
+  speed of the vehicle's own guided navigation. A rover target is on the
+  ground: the altitude floor of the companion does not apply.
+ */
+bool AP_ExternalControl_Rover::get_limits(Limits &limits) const
+{
+    limits.speed_ne_ms = rover.g2.wp_nav.get_default_speed();
+    limits.altitude_floor = false;
+    return true;
+}
+
+// the only mode that the companion can select (S-88)
+bool AP_ExternalControl_Rover::companion_mode(uint8_t &mode) const
+{
+    mode = uint8_t(Mode::Number::GUIDED);
+    return true;
+}
+
 bool AP_ExternalControl_Rover::ready_for_external_control()
 {
     return rover.control_mode->in_guided_mode() && rover.arming.is_armed();

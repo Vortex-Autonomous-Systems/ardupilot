@@ -49,6 +49,16 @@ public:
     */
     bool in_external_control_mode() const override WARN_IF_UNUSED;
 
+    /*
+        Vortex F-19, F-22 (owner ruling S-106): end the active companion
+        segment of the mission. The mission continues with its next item.
+    */
+    bool end_segment() override WARN_IF_UNUSED;
+
+protected:
+    // Vortex F-19: the vehicle interface of the front door
+    bool companion_mode(uint8_t &mode) const override WARN_IF_UNUSED;
+    bool landed() const override WARN_IF_UNUSED;
 };
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

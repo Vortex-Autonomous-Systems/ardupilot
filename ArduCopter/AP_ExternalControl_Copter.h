@@ -53,6 +53,13 @@ public:
     */
     bool in_external_control_mode() const override WARN_IF_UNUSED;
 
+protected:
+    // Vortex F-19: the vehicle interface of the front door
+    bool get_limits(Limits &limits) const override WARN_IF_UNUSED;
+    bool companion_mode(uint8_t &mode) const override WARN_IF_UNUSED;
+    bool landed() const override WARN_IF_UNUSED;
+    bool start_takeoff(float alt_m) override WARN_IF_UNUSED;
+
 private:
     /*
       Return true if Copter is ready to handle external control data.

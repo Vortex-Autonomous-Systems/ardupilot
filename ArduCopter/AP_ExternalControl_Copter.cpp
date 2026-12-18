@@ -76,8 +76,70 @@ bool AP_ExternalControl_Copter::set_attitude(const AttitudeSetpoint &sp)
         attitude.zero();
     }
 
-    copter.mode_guided.set_angle(attitude, sp.body_rates_rads, sp.use_thrust ? sp.thrust : sp.climb_rate_ms, sp.use_thrust);
+    // Vortex F-19 (EC-09): a body-rate stream of the companion has the
+    // lean angle limit
+    const bool limit_lean = true;
+    copter.mode_guided.set_angle(attitude, sp.body_rates_rads, sp.use_thrust ? sp.thrust : sp.climb_rate_ms, sp.use_thrust, limit_lean);
     return true;
+}
+
+/*
+  Vortex F-19 (EC-09, EC-14, decision Q-8): the limits of a companion
+  setpoint. They are the limits of the vehicle's own guided flight.
+ */
+bool AP_ExternalControl_Copter::get_limits(Limits &limits) const
+{
+    limits.speed_ne_ms = copter.wp_nav->get_default_speed_NE_ms();
+    limits.speed_up_ms = copter.wp_nav->get_default_speed_up_ms();
+    limits.speed_down_ms = copter.wp_nav->get_default_speed_down_ms();
+    limits.accel_ne_mss = copter.wp_nav->get_wp_acceleration_mss();
+    limits.accel_d_mss = copter.wp_nav->get_accel_D_mss();
+    limits.lean_max_rad = copter.attitude_control->lean_angle_max_rad();
+
+    // a rate limit parameter of zero means "no limit" to the attitude
+    // controller. The companion then gets these fixed limits
+    limits.rate_max_rads.x = copter.attitude_control->get_ang_vel_roll_max_rads();
+    limits.rate_max_rads.y = copter.attitude_control->get_ang_vel_pitch_max_rads();
+    limits.rate_max_rads.z = copter.attitude_control->get_ang_vel_yaw_max_rads();
+    if (!is_positive(limits.rate_max_rads.x)) {
+        limits.rate_max_rads.x = radians(180.0f);
+    }
+    if (!is_positive(limits.rate_max_rads.y)) {
+        limits.rate_max_rads.y = radians(180.0f);
+    }
+    if (!is_positive(limits.rate_max_rads.z)) {
+        limits.rate_max_rads.z = radians(90.0f);
+    }
+
+    // from a thrust that does not lift the vehicle to the thrust at which
+    // the attitude controller starts to limit the lean angle
+    limits.thrust_min = copter.get_non_takeoff_throttle();
+    limits.thrust_max = AC_ATTITUDE_CONTROL_ANGLE_LIMIT_THROTTLE_MAX;
+    limits.altitude_floor = true;
+    return true;
+}
+
+// the only mode that the companion can select (S-88)
+bool AP_ExternalControl_Copter::companion_mode(uint8_t &mode) const
+{
+    mode = uint8_t(Mode::Number::GUIDED);
+    return true;
+}
+
+bool AP_ExternalControl_Copter::landed() const
+{
+    return copter.ap.land_complete;
+}
+
+/*
+  Vortex F-19 (EC-02): the takeoff of the companion has the checks of a
+  takeoff command from the station: armed, landed, not downwards, motor
+  interlock. The front door made the mode check.
+ */
+bool AP_ExternalControl_Copter::start_takeoff(float alt_m)
+{
+    const bool must_navigate = true;
+    return copter.flightmode->do_user_takeoff_U_m(alt_m, must_navigate);
 }
 
 bool AP_ExternalControl_Copter::hold()

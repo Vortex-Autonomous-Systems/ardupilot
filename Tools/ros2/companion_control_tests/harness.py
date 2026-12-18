@@ -61,7 +61,12 @@ REASON = {
     10: "HEARTBEAT_TIMEOUT",
     11: "PILOT_DISARM",
     12: "GCS_DISARM",
+    13: "AUTOPILOT_DISARM",
+    14: "BAD_DATA",
+    15: "LATCHED",
 }
+# Vortex F-19: the reasons of the trust latch (ControlStatus latch_reason)
+LATCH = {0: "NONE", 1: "HEARTBEAT_TIMEOUT", 2: "LINK_LOST", 3: "FAILSAFE", 4: "CRASH", 5: "BAD_DATA"}
 RESULT = {0: "ACCEPTED", 1: "NO_AUTHORITY", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
 
 
@@ -640,6 +645,93 @@ class GroundStation(threading.Thread):
                 return
         raise CheckFailed(f"parameter {name} was not set to {value}")
 
+    def param_get(self, name, timeout=10):
+        """Read a parameter from the vehicle (Vortex F-19: a refused write is proved by the value read back)."""
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            asked = time.monotonic()
+            self.mav.mav.param_request_read_send(self.mav.target_system, self.mav.target_component, name.encode(), -1)
+            time.sleep(0.3)
+            with self.lock:
+                entry = self.latest.get("PARAM_VALUE")
+            # only an answer that came after this request counts
+            if entry is not None and entry[0] >= asked and entry[1].param_id == name:
+                return entry[1].param_value
+        raise CheckFailed(f"parameter {name} could not be read")
+
+    def mission_upload(self, items, timeout=30):
+        """Operator uploads a mission; returns the type of the MISSION_ACK.
+
+        items: one (frame, command, p1, p2, p3, p4, x, y, z) for each item.
+        Item 0 is the home item. The vehicle asks for each item, and this
+        function answers each request, also a request that comes again."""
+        mission = mavutil.mavlink.MAV_MISSION_TYPE_MISSION
+        start = time.monotonic()
+        handled = start
+        last_count = 0.0
+        while time.monotonic() - start < timeout:
+            now = time.monotonic()
+            with self.lock:
+                ack = self.latest.get("MISSION_ACK")
+                requests = (self.latest.get("MISSION_REQUEST"), self.latest.get("MISSION_REQUEST_INT"))
+            if ack is not None and ack[0] > start and ack[1].mission_type == mission:
+                return ack[1].type
+            request = None
+            for entry in requests:
+                if entry is None or entry[0] <= handled or entry[1].mission_type != mission:
+                    continue
+                if request is None or entry[0] > request[0]:
+                    request = entry
+            if request is not None:
+                handled = request[0]
+                seq = request[1].seq
+                if seq < len(items):
+                    frame, command, p1, p2, p3, p4, x, y, z = items[seq]
+                    self.mav.mav.mission_item_int_send(
+                        self.mav.target_system,
+                        self.mav.target_component,
+                        seq,
+                        frame,
+                        command,
+                        0,
+                        1,
+                        p1,
+                        p2,
+                        p3,
+                        p4,
+                        x,
+                        y,
+                        z,
+                        mission,
+                    )
+            elif handled == start and now - last_count > 1.0:
+                # no request came: send the count, and send it again each second
+                last_count = now
+                self.mav.mav.mission_count_send(self.mav.target_system, self.mav.target_component, len(items), mission)
+            time.sleep(0.02)
+        raise CheckFailed(f"the mission upload of {len(items)} items got no MISSION_ACK in {timeout} s")
+
+    def mission_current(self):
+        """The index of the current mission item, None if unknown."""
+        message = self.get("MISSION_CURRENT")
+        return None if message is None else message.seq
+
+    def arm_disarm(self, arm):
+        """Operator arms or disarms from the ground station (not a forced arm or disarm)."""
+        self.mav.mav.command_long_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            1 if arm else 0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+
     def send_guided_velocity(self, vn, ve, vd):
         """Operator sends a guided velocity target, as a ground station would."""
         type_mask = 0b0000_1101_1100_0111  # velocity only
@@ -765,6 +857,14 @@ class Companion(Node):
 
         self.heartbeat_enabled = False
         self.heartbeat_counter = 0
+        # Vortex F-19: the session number of the last grant. Each heartbeat
+        # carries it. request_authority() writes it from the service
+        # response, never from the control status.
+        self.session = 0
+        # for a scenario that sends heartbeats with a wrong session number
+        self.heartbeat_session = None
+        # for a scenario that sends the same counter again and again
+        self.heartbeat_counter_stuck = False
         self.create_timer(0.1, self._heartbeat_tick)
 
         self.stream_message = None
@@ -781,8 +881,10 @@ class Companion(Node):
 
     def _heartbeat_tick(self):
         if self.heartbeat_enabled:
-            self.heartbeat_counter += 1
-            self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter))
+            if not self.heartbeat_counter_stuck:
+                self.heartbeat_counter += 1
+            session = self.session if self.heartbeat_session is None else self.heartbeat_session
+            self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter, session=session))
 
     def _stream_tick(self):
         with self.stream_lock:
@@ -869,11 +971,26 @@ class Companion(Node):
         status = self.fresh_status(max_age=60)
         if status is None:
             return "no control status received"
+        # Vortex F-19 (risk B-1): the latch is in each failure text, because a
+        # latch that a scenario did not end makes each later scenario fail
         return (
             f"authority={AUTHORITY.get(status.authority)} reason={REASON.get(status.reason)} "
+            f"latch={LATCH.get(status.latch_reason, status.latch_reason)} "
             f"last_result={RESULT.get(status.last_result)} accepted={status.accepted_count} "
-            f"rejected={status.rejected_count}"
+            f"rejected={status.rejected_count} session={status.session} (heartbeats carry {self.session})"
         )
+
+    def latch(self):
+        """The latch reason in the latest control status, None if there is no fresh status."""
+        status = self.fresh_status()
+        return None if status is None else status.latch_reason
+
+    def wait_latch(self, latch, timeout):
+        """Wait for a latch reason in the control status; returns how long it took."""
+        try:
+            return wait_until(lambda: self.latch() == latch, timeout, f"latch {LATCH[latch]}")
+        except CheckFailed as error:
+            raise CheckFailed(f"{error}; {self.describe()}") from None
 
     def wait_authority(self, authority, timeout, reason=None):
         def matches():
@@ -897,7 +1014,13 @@ class Companion(Node):
         return future.result()
 
     def request_authority(self):
-        return self._call(self.cli_authority, ControlAuthority.Request(acquire=True))
+        """Ask for authority. Vortex F-19: a grant gives a new session number, and the heartbeats carry
+        the number of the last grant (risk B-4: the calls come one at a time, so the last response is
+        the last grant)."""
+        response = self._call(self.cli_authority, ControlAuthority.Request(acquire=True))
+        if response.granted:
+            self.session = response.session
+        return response
 
     def release_authority(self):
         return self._call(self.cli_authority, ControlAuthority.Request(acquire=False))

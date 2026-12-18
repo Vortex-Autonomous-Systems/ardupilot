@@ -29,9 +29,6 @@
 #if AP_DDS_STATUS_PUB_ENABLED
 #include "ardupilot_msgs/msg/Status.h"
 #endif // AP_DDS_STATUS_PUB_ENABLED
-#if AP_DDS_JOY_SUB_ENABLED
-#include "sensor_msgs/msg/Joy.h"
-#endif // AP_DDS_JOY_SUB_ENABLED
 #if AP_DDS_COMPANION_CONTROL_ENABLED
 #include "ardupilot_msgs/msg/AttitudeSetpoint.h"
 #include "ardupilot_msgs/msg/CompanionHeartbeat.h"
@@ -250,10 +247,6 @@ private:
     static void populate_static_transforms(tf2_msgs_msg_TFMessage& msg);
 #endif // AP_DDS_STATIC_TF_PUB_ENABLED
 
-#if AP_DDS_JOY_SUB_ENABLED
-    // incoming joystick data
-    static sensor_msgs_msg_Joy rx_joy_topic;
-#endif // AP_DDS_JOY_SUB_ENABLED
 #if AP_DDS_VEL_CTRL_ENABLED
     // incoming REP147 velocity control
     static geometry_msgs_msg_TwistStamped rx_velocity_control_topic;
@@ -417,9 +410,20 @@ public:
     //! @brief Option bits
     enum class Option : uint32_t {
         IMPLICIT_AUTHORITY = (1U << 0),
-        ALLOW_PARAMETER_SET = (1U << 1),
+        // Vortex F-19 (S-89): bit 1 was "Allow parameter changes". The
+        // companion writes no parameter, so the bit has no effect. Do not
+        // give the bit a new meaning.
+        // Vortex F-19 (S-90): the airframe has no RC receiver by design.
+        // The pre-arm check of the RC cut-off channel then passes
+        NO_RC_BY_DESIGN = (1U << 2),
+        // Vortex F-19 (decision Q-9): external odometry from the DDS
+        // transform topic is used only with this bit
+        EXTERNAL_ODOMETRY = (1U << 3),
     };
     AP_Int32 options;
+
+    // Vortex F-19 (S-90): the DDS thread runs, so companion control is on
+    bool thread_started = false;
 
     //! @brief Time without a streaming setpoint before the vehicle holds
     AP_Int16 setpoint_timeout_ms;
@@ -435,6 +439,9 @@ public:
 
     //! @brief Bitmask of output channels the companion may drive
     AP_Int32 servo_mask;
+
+    //! @brief Floor of a companion position target in m above home, negative disables
+    AP_Float alt_min_m;
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
     //! @brief Enum used to mark a topic as a data reader or writer

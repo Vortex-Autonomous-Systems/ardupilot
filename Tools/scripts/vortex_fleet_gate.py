@@ -123,7 +123,16 @@ EXIT_ERROR = 4
 # The phases of the fw-e2e job and the flights (sets) of each phase. Keep
 # this the same as Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh.
 AWS_PHASE_SETS = {
-    "companion": ["copter", "copter_implicit", "rover", "quadplane", "quadplane_fw", "copter_serial", "rover_serial"],
+    "companion": [
+        "copter",
+        "copter_implicit",
+        "copter_latch",
+        "rover",
+        "quadplane",
+        "quadplane_fw",
+        "copter_serial",
+        "rover_serial",
+    ],
     "ppp": ["copter_ppp", "rover_ppp", "quadplane_ppp"],
     "vdca": ["copter_vdca"],
 }

@@ -58,6 +58,7 @@
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 #include <AP_Scheduler/AP_Scheduler.h>
 #include <AP_KDECAN/AP_KDECAN.h>
+#include <AP_ExternalControl/AP_ExternalControl.h>
 #include <AP_Vehicle/AP_Vehicle.h>
 #include <AP_ICEngine/AP_ICEngine.h>
 
@@ -1744,6 +1745,30 @@ bool AP_Arming::signing_exemption_checks(bool display_failure)
     return true;
 }
 
+/*
+  Vortex F-19 (owner rulings S-90 and S-105): a vehicle with companion
+  control on and with no RC cut-off channel must not arm. The cut-off
+  switch is the one control of the pilot that the companion cannot pass.
+  An airframe with no RC receiver by design declares that with an option
+  (DDS_OPTIONS bit 2).
+
+  As the signing check above, this is a mandatory check: it also applies
+  to a forced arm and with ARMING_SKIPCHK -1. It applies to each arm
+  method.
+ */
+bool AP_Arming::companion_cutoff_checks(bool display_failure)
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    char failure_msg[50] = {};
+    if (external_control != nullptr && !external_control->prearm_check(failure_msg, ARRAY_SIZE(failure_msg))) {
+        check_failed(display_failure, "%s", failure_msg);
+        return false;
+    }
+#endif
+    return true;
+}
+
 //Check for estop
 bool AP_Arming::estop_checks(bool display_failure)
 {
@@ -1852,6 +1877,7 @@ bool AP_Arming::pre_arm_checks(bool report)
 #endif
         &  serial_protocol_checks(report)
         &  signing_exemption_checks(report)
+        &  companion_cutoff_checks(report)
         &  estop_checks(report);
 
     if (!checks_result && last_prearm_checks_result) { // check went from true to false
@@ -1955,6 +1981,7 @@ bool AP_Arming::mandatory_checks(bool report)
     ret &= rc_in_calibration_check(report);
     ret &= serial_protocol_checks(report);
     ret &= signing_exemption_checks(report);
+    ret &= companion_cutoff_checks(report);
     return ret;
 }
 

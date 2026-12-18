@@ -60,9 +60,6 @@ enum class TopicIndex: uint8_t {
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     CONTROL_STATUS_PUB,
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
-#if AP_DDS_JOY_SUB_ENABLED
-    JOY_SUB,
-#endif // AP_DDS_JOY_SUB_ENABLED
 #if AP_DDS_DYNAMIC_TF_SUB_ENABLED
     DYNAMIC_TRANSFORMS_SUB,
 #endif // AP_DDS_DYNAMIC_TF_SUB_ENABLED
@@ -357,24 +354,9 @@ constexpr struct AP_DDS_Client::Topic_table AP_DDS_Client::topics[] = {
         },
     },
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
-#if AP_DDS_JOY_SUB_ENABLED
-    {
-        .topic_id = to_underlying(TopicIndex::JOY_SUB),
-        .pub_id = to_underlying(TopicIndex::JOY_SUB),
-        .sub_id = to_underlying(TopicIndex::JOY_SUB),
-        .dw_id = uxrObjectId{.id=to_underlying(TopicIndex::JOY_SUB), .type=UXR_DATAWRITER_ID},
-        .dr_id = uxrObjectId{.id=to_underlying(TopicIndex::JOY_SUB), .type=UXR_DATAREADER_ID},
-        .topic_rw = Topic_rw::DataReader,
-        .topic_name = "rt/ap/joy",
-        .type_name = "sensor_msgs::msg::dds_::Joy_",
-        .qos = {
-            .durability = UXR_DURABILITY_VOLATILE,
-            .reliability = UXR_RELIABILITY_BEST_EFFORT,
-            .history = UXR_HISTORY_KEEP_LAST,
-            .depth = 5,
-        },
-    },
-#endif // AP_DDS_JOY_SUB_ENABLED
+    // Vortex F-19 (EC-22, owner decision S-64): the companion is never RC
+    // input. The subscription of upstream ArduPilot to "rt/ap/joy" (RC
+    // override from a joystick topic) is removed from this tree.
 #if AP_DDS_DYNAMIC_TF_SUB_ENABLED
     {
         .topic_id = to_underlying(TopicIndex::DYNAMIC_TRANSFORMS_SUB),

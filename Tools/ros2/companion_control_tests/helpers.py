@@ -5,7 +5,17 @@
 import time
 
 from ardupilot_msgs.msg import ControlStatus
-from harness import CheckFailed, check, wait_until
+from harness import LATCH, CheckFailed, check, stays_true, wait_until
+
+# Vortex F-19 (owner ruling S-81, risk B-2): 10 results INVALID, UNSUPPORTED
+# or DENIED in 5 s, while the vehicle is armed, set the bad-data latch. A
+# scenario that sends things that the vehicle must refuse sends at most one
+# of them in each BAD_DATA_PACE seconds. Ten results then take
+# 9 * 0.7 s = 6.3 s. That is 1.3 s more than the 5 s of the rule, for the
+# timing error of the test computer.
+BAD_DATA_PACE = 0.7
+# the time of the bad-data rule, and a margin
+BAD_DATA_WINDOW = 5.0
 
 
 def status(flight):
@@ -19,21 +29,41 @@ def rejected(flight):
     return status(flight).rejected_count
 
 
+def bad_data_gap():
+    """Wait until the results of the scenario before this one are out of the time of the bad-data rule."""
+    time.sleep(BAD_DATA_WINDOW + 0.5)
+
+
+def keep_pace(sent):
+    """Wait until BAD_DATA_PACE seconds after the moment `sent`."""
+    remaining = BAD_DATA_PACE - (time.monotonic() - sent)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
 def expect_refused(flight, publish, expected_result, description):
-    """Publish something the vehicle must refuse and check how it was refused."""
+    """Publish something the vehicle must refuse and check how it was refused.
+
+    Vortex F-19: one message, not three, and at most one each BAD_DATA_PACE
+    seconds. If the status shows no refusal in 1.5 s the message was lost,
+    and it is sent again (two more times at most)."""
     before = rejected(flight)
-    for _ in range(3):
+    sent = time.monotonic()
+    for attempt in range(3):
+        sent = time.monotonic()
         publish()
-        time.sleep(0.05)
-    try:
-        wait_until(lambda: rejected(flight) > before, 3, f"{description} to be refused")
-    except CheckFailed as error:
-        raise CheckFailed(f"{error}; {flight.companion.describe()}") from None
+        try:
+            wait_until(lambda: rejected(flight) > before, 1.5, f"{description} to be refused")
+            break
+        except CheckFailed as error:
+            if attempt == 2:
+                raise CheckFailed(f"{error} (3 messages sent); {flight.companion.describe()}") from None
     message = status(flight)
     check(
         message.last_result == expected_result,
         f"{description}: expected result {expected_result}, got {message.last_result}; {flight.companion.describe()}",
     )
+    keep_pace(sent)
 
 
 def ensure_control(flight, guided_mode):
@@ -41,7 +71,7 @@ def ensure_control(flight, guided_mode):
     companion = flight.companion
     companion.heartbeat_enabled = True
     response = companion.request_authority()
-    check(response.granted, f"authority not granted: reason {response.reason}")
+    check(response.granted, f"authority not granted: reason {response.reason}; {companion.describe()}")
     # The grant is in the service reply; the control status saying so arrives
     # a moment later, and a scenario reading it straight away must not see
     # the RELEASED status from before the grant. Held authority is ACTIVE, or
@@ -55,6 +85,181 @@ def ensure_control(flight, guided_mode):
     # a second old, from before a failsafe changed the mode
     check(companion.set_mode(guided_mode), "could not switch to guided")
     wait_until(lambda: flight.gcs.mode() == guided_mode, 5, "guided mode")
+
+
+def expect_locked_out(flight, latches):
+    """Vortex F-19 (S-81): a trust latch is set, and the companion gets no authority.
+
+    latches: the latch reasons that the scenario permits. Returns the reason."""
+    companion = flight.companion
+    try:
+        wait_until(lambda: companion.latch() in latches, 3, "latch " + " or ".join(LATCH[latch] for latch in latches))
+    except CheckFailed as error:
+        raise CheckFailed(f"{error}; {companion.describe()}") from None
+    response = companion.request_authority()
+    check(not response.granted, f"authority was granted while a latch was set; {companion.describe()}")
+    check(
+        response.reason == ControlStatus.REASON_LATCHED,
+        f"the request was refused with reason {response.reason}, expected {ControlStatus.REASON_LATCHED}",
+    )
+    check(response.session == 0, f"a refused request gave the session number {response.session}")
+    check(
+        status(flight).authority == ControlStatus.AUTHORITY_RELEASED,
+        f"authority is not released while a latch is set; {companion.describe()}",
+    )
+    return companion.latch()
+
+
+def relaunch(
+    flight, guided_mode, land_mode, takeoff_alt, altitude_margin=1.0, arm_timeout=120, land_timeout=150, settle=True
+):
+    """Vortex F-19 (S-81, risk B-5): end a latch and fly again.
+
+    A latch ends at the disarm. The companion cannot land the vehicle while
+    the latch is set, so the station lands it. Then the companion asks for
+    authority, selects guided, arms and takes off, as at the start of the
+    flight. If the vehicle is on the ground already, only the second part
+    is done."""
+    companion = flight.companion
+    companion.stop_stream()
+    companion.heartbeat_session = None
+    companion.heartbeat_enabled = True
+    if flight.gcs.armed():
+        flight.gcs.set_mode(land_mode)
+        wait_until(lambda: flight.gcs.mode() == land_mode, 5, "the land mode from the station")
+        wait_until(lambda: not flight.gcs.armed(), land_timeout, "vehicle to land and disarm")
+    try:
+        companion.wait_latch(ControlStatus.LATCH_NONE, 3)
+    except CheckFailed as error:
+        raise CheckFailed(f"the latch did not end at the disarm: {error}") from None
+    # throttle stick low for the arm, as at the start of the flight
+    flight.pilot.set(3, 1000)
+    ensure_control(flight, guided_mode)
+    wait_until(lambda: companion.arm(True), arm_timeout, "vehicle to arm again", period=2.0)
+    wait_until(flight.gcs.armed, 5, "armed state on the ground station")
+    ground = flight.gcs.local()
+    check(ground is not None, "no local position from the vehicle")
+    check(companion.takeoff(takeoff_alt), "take-off was refused")
+    wait_until(
+        lambda: flight.gcs.local() is not None and ground.z - flight.gcs.local().z > takeoff_alt - altitude_margin,
+        90,
+        "take-off altitude",
+    )
+    # the pilot centres the throttle stick once airborne
+    flight.pilot.set(3, 1500)
+    if settle:
+        wait_stopped(flight)
+    check(
+        status(flight).authority != ControlStatus.AUTHORITY_RELEASED,
+        f"authority was lost during the take-off; {companion.describe()}",
+    )
+
+
+def check_arming_needs_the_cutoff(flight, guided_mode, cutoff_channel, options, arm_timeout, leave_armed=False):
+    """Vortex F-19 (S-90, S-105): with companion control on and no RC cut-off channel the vehicle does not arm.
+
+    The companion must have authority, and the vehicle must be on the ground.
+    options is the value of DDS_OPTIONS in this flight."""
+    companion = flight.companion
+    check(companion.set_mode(guided_mode), "could not switch to guided")
+    wait_until(lambda: flight.gcs.mode() == guided_mode, 5, "guided mode")
+    if flight.gcs.armed():
+        check(companion.arm(False), "the companion could not disarm on the ground")
+        wait_until(lambda: not flight.gcs.armed(), 5, "disarmed state on the ground station")
+
+    def arm_then_disarm(what, timeout):
+        wait_until(lambda: companion.arm(True), timeout, f"vehicle to arm {what}", period=2.0)
+        wait_until(flight.gcs.armed, 5, "armed state on the ground station")
+        check(companion.arm(False), f"the companion could not disarm on the ground ({what})")
+        wait_until(lambda: not flight.gcs.armed(), 5, "disarmed state on the ground station")
+
+    # positive control: with the channel set, the vehicle arms. The first
+    # arm waits for the estimator and the GPS
+    arm_then_disarm("with the cut-off channel set", arm_timeout)
+    try:
+        flight.gcs.param_set("DDS_RC_CUT_CH", 0)
+        # the autopilot reads the parameter 20 times in a second
+        time.sleep(0.5)
+        since = time.monotonic()
+        for _ in range(3):
+            check(not companion.arm(True), "the vehicle armed with companion control on and no cut-off channel")
+            time.sleep(0.5)
+        flight.gcs.wait_text("Companion cut-off not set", since, "no pre-arm text for the cut-off channel", timeout=5)
+        # the check is for each arm method: the station cannot arm either
+        flight.gcs.arm_disarm(True)
+        stays_true(lambda: not flight.gcs.armed(), 3, "vehicle stays disarmed with no cut-off channel")
+
+        # an airframe with no RC receiver by design: DDS_OPTIONS bit 2
+        flight.gcs.param_set("DDS_OPTIONS", options | 4)
+        time.sleep(0.5)
+        arm_then_disarm("with the option for no RC by design", 20)
+        flight.gcs.param_set("DDS_OPTIONS", options)
+        time.sleep(0.5)
+        check(not companion.arm(True), "the vehicle armed after the option was removed")
+    finally:
+        flight.gcs.param_set("DDS_OPTIONS", options)
+        flight.gcs.param_set("DDS_RC_CUT_CH", cutoff_channel)
+    time.sleep(0.5)
+    # with the channel set again the vehicle arms
+    wait_until(lambda: companion.arm(True), 20, "vehicle to arm with the cut-off channel set again", period=2.0)
+    wait_until(flight.gcs.armed, 5, "armed state on the ground station")
+    if not leave_armed:
+        check(companion.arm(False), "the companion could not disarm on the ground")
+        wait_until(lambda: not flight.gcs.armed(), 5, "disarmed state on the ground station")
+
+
+def check_mode_service_accepts_only(flight, guided_mode, last_mode=28):
+    """Vortex F-19 (S-88, EC-01): the mode service refuses each mode that is not the guided mode."""
+    companion = flight.companion
+    check(flight.gcs.mode() == guided_mode, f"scenario expects the guided mode, the mode is {flight.gcs.mode()}")
+    refused = 0
+    for mode in range(0, last_mode + 1):
+        if mode == guided_mode:
+            continue
+        before = rejected(flight)
+        sent = time.monotonic()
+        check(not companion.set_mode(mode), f"the mode service accepted mode {mode}")
+        try:
+            wait_until(lambda: rejected(flight) > before, 2, f"the refusal of mode {mode} in the control status")
+        except CheckFailed as error:
+            raise CheckFailed(f"{error}; {companion.describe()}") from None
+        message = status(flight)
+        check(
+            message.last_result == ControlStatus.RESULT_DENIED,
+            f"mode {mode} was refused with result {message.last_result}, expected {ControlStatus.RESULT_DENIED}",
+        )
+        check(flight.gcs.mode() == guided_mode, f"the mode changed to {flight.gcs.mode()} after a request for {mode}")
+        refused += 1
+        keep_pace(sent)
+    # the mode in the heartbeat of the vehicle can be 1 s old
+    stays_true(lambda: flight.gcs.mode() == guided_mode, 2, "vehicle stays in the guided mode")
+    check(companion.set_mode(guided_mode), "the mode service refused the guided mode")
+    message = status(flight)
+    check(message.latch_reason == ControlStatus.LATCH_NONE, f"the paced refusals set a latch; {companion.describe()}")
+    check(
+        message.authority != ControlStatus.AUTHORITY_RELEASED, f"the refusals removed authority; {companion.describe()}"
+    )
+    return f"{refused} modes refused, guided accepted"
+
+
+def check_fence_refuses_a_far_target(flight, far_target, radius_m=1000):
+    """Vortex F-19 (EC-07): a position target outside the fence of the operator is refused, for each vehicle.
+
+    far_target: a function that publishes a position target more than radius_m from home."""
+    old = {name: flight.gcs.param_get(name) for name in ("FENCE_TYPE", "FENCE_RADIUS")}
+    # a circle fence with home at its centre. The vehicle is inside it
+    flight.gcs.param_set("FENCE_TYPE", 2)
+    flight.gcs.param_set("FENCE_RADIUS", radius_m)
+    flight.gcs.fence_enable(True)
+    try:
+        wait_until(lambda: flight.gcs.fence_enabled(), 5, "fences reported as enabled")
+        expect_refused(flight, far_target, ControlStatus.RESULT_DENIED, "target outside the fence")
+    finally:
+        # the operator switches the fence off again for the rest of the flight
+        flight.gcs.fence_enable(False)
+        for name, value in old.items():
+            flight.gcs.param_set(name, value)
+    wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
 
 
 def wait_stopped(flight, timeout=12, limit=0.5, horizontal=False):

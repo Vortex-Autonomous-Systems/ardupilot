@@ -25,7 +25,9 @@ bool ModeAuto::_enter()
 #endif
     plane.next_WP_loc = plane.prev_WP_loc = plane.current_loc;
     // Vortex F-10: AUTO starts with no companion segment limits, as on
-    // Copter. The mission's DO_GUIDED_LIMITS items set them again
+    // Copter. The mission's DO_GUIDED_LIMITS items set them again.
+    // Vortex F-22: a segment with no time limit from the mission has the
+    // default time limit (Plane::nav_guided_time_limit_ms())
     const auto interrupted = plane.nav_guided;
     plane.nav_guided_clear_limits();
     plane.nav_guided.started = false;
@@ -33,7 +35,9 @@ bool ModeAuto::_enter()
     plane.mission.start_or_resume();
     // Vortex F-10: a segment that AUTO resumes (for example after a fence
     // return) keeps its limits, its start time and its start position.
-    // A resume must not give the companion more time or a new centre
+    // A resume must not give the companion more time or a new centre.
+    // Vortex F-22: the station gets the time limit text after this
+    // restore, from Plane::verify_nav_guided_enable()
     if (interrupted.started && plane.nav_guided.started &&
         plane.nav_guided.index == interrupted.index) {
         plane.nav_guided.start_ms = interrupted.start_ms;

@@ -26,8 +26,14 @@ bool Plane::start_command(const AP_Mission::Mission_Command& cmd)
         // reset loiter start time. New command is a new loiter
         loiter.start_time_ms = 0;
 
-        // Vortex F-10: a new NAV item ends a companion segment
-        nav_guided.started = false;
+        // Vortex F-10: a new NAV item ends a companion segment.
+        // Vortex F-22: a restart of the item of the active segment does
+        // not end it. do_nav_guided_enable() then continues the segment
+        if (!(nav_guided.started &&
+              cmd.id == MAV_CMD_NAV_GUIDED_ENABLE &&
+              cmd.index == nav_guided.index)) {
+            nav_guided.started = false;
+        }
 
         // Mission lookahead is only valid in auto
         if (control_mode == &mode_auto) {
@@ -1370,14 +1376,33 @@ bool Plane::in_auto_mission_id(uint16_t command) const
   trips. The vehicle then continues with the next mission item. The limits
   have the meanings that Copter gives them: heights above the EKF origin,
   horizontal distance from the start of the segment, and zero disables a
-  limit.
+  height or distance limit.
 
   A segment keeps the flight type of its start. A QuadPlane that is not in
   completed fixed wing flight hovers, and a plane in fixed wing flight
   loiters at the guided target. Inside a segment, a VTOL transition is
   refused (GCS_MAVLINK_Plane::handle_command_DO_VTOL_TRANSITION) and Q_GUIDED_MODE does not
   change a fixed wing loiter to a VTOL loiter (QuadPlane::guided_mode_enabled).
+
+  Vortex F-22 (owner rulings S-92 and S-106):
+  - Each segment has a time limit. A time limit of zero gives the default
+    time limit.
+  - A restart of the item of the active segment keeps the start time and
+    the start position.
+  - A height or distance limit that has no position data for
+    NAV_GUIDED_NO_POSITION_MS ends the segment.
+  - nav_guided_end_segment() ends the active segment on request.
  */
+
+// The default time limit of a segment. Owner ruling S-106 gives the value
+// of 60 s. A segment must always end, also when the companion does nothing
+// and the mission gives no time limit.
+#define NAV_GUIDED_DEFAULT_TIMEOUT_MS 60000U
+
+// A height or distance limit can be without position data for this time.
+// Then the limit trips. A short gap in the data does not end the segment.
+#define NAV_GUIDED_NO_POSITION_MS 2000U
+
 void Plane::do_guided_limits(const AP_Mission::Mission_Command& cmd)
 {
     nav_guided.timeout_ms = uint32_t(cmd.p1) * 1000U;
@@ -1394,11 +1419,37 @@ void Plane::nav_guided_clear_limits(void)
     nav_guided.horiz_max_m = 0;
 }
 
+/*
+  the time limit of a segment. Vortex F-22: each segment has one. The
+  mission gives it, or the default applies
+ */
+uint32_t Plane::nav_guided_time_limit_ms(void) const
+{
+    if (nav_guided.timeout_ms > 0) {
+        return nav_guided.timeout_ms;
+    }
+    return NAV_GUIDED_DEFAULT_TIMEOUT_MS;
+}
+
 void Plane::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
 {
+    // Vortex F-22: start_command() keeps "started" only for a restart of
+    // the item of the active segment. A restart continues the segment
+    const bool restart = nav_guided.started && nav_guided.index == cmd.index;
     nav_guided.started = false;
     if (cmd.p1 == 0) {
         // the item does not give control to the companion
+        return;
+    }
+
+    if (restart) {
+        // the segment keeps its flight type, its target, its start time,
+        // its start position and a request to end it. start_command()
+        // cleared the VTOL loiter flag: set the same target again
+        const Location target = next_WP_loc;
+        nav_guided_set_target(target);
+        nav_guided.started = true;
+        gcs().send_text(MAV_SEVERITY_INFO, "Guided segment continues (%s)", nav_guided.vtol ? "VTOL" : "fixed wing");
         return;
     }
 
@@ -1422,6 +1473,9 @@ void Plane::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
     nav_guided.index = cmd.index;
     nav_guided.start_ms = millis();
     nav_guided.start_ne_m = start_ne_m;
+    nav_guided.end_requested = false;
+    nav_guided.told_limit_ms = 0;
+    nav_guided.no_position_ms = 0;
     nav_guided.started = true;
     gcs().send_text(MAV_SEVERITY_INFO, "Guided segment started (%s)", nav_guided.vtol ? "VTOL" : "fixed wing");
 }
@@ -1436,11 +1490,54 @@ bool Plane::verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
         // segment is flown by QuadPlane::control_auto
         update_loiter(0);
     }
+
+    // Vortex F-22: tell the station the default time limit, and each
+    // change of the time limit after the start. The check is here, not in
+    // do_nav_guided_enable(): a resume in ModeAuto::_enter() and a late
+    // MAV_CMD_DO_GUIDED_LIMITS item set the limit after the start
+    const uint32_t limit_ms = nav_guided_time_limit_ms();
+    if (nav_guided.told_limit_ms != limit_ms) {
+        if (nav_guided.timeout_ms == 0) {
+            gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: default time limit %u s",
+                            unsigned(NAV_GUIDED_DEFAULT_TIMEOUT_MS / 1000U));
+        } else if (nav_guided.told_limit_ms != 0) {
+            gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: new time limit %u s",
+                            unsigned(limit_ms / 1000U));
+        }
+        nav_guided.told_limit_ms = limit_ms;
+    }
+
+    if (nav_guided.end_requested) {
+        // Vortex F-22: the companion gives the control back
+        gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: ended by companion");
+        nav_guided.end_requested = false;
+        nav_guided.started = false;
+        return true;
+    }
     if (nav_guided_limit_tripped()) {
         nav_guided.started = false;
         return true;
     }
     return false;
+}
+
+/*
+  Vortex F-22 (owner ruling S-106): end the active segment before a limit
+  trips. verify_nav_guided_enable() then completes the item, and the
+  mission continues with its next item, as after a limit trip. The
+  function refuses when no segment is active. It changes no mission index
+  and no flight mode.
+
+  The caller must hold the scheduler semaphore, as each external control
+  call does.
+ */
+bool Plane::nav_guided_end_segment(void)
+{
+    if (!nav_guided_active()) {
+        return false;
+    }
+    nav_guided.end_requested = true;
+    return true;
 }
 
 /*
@@ -1470,30 +1567,56 @@ void Plane::nav_guided_set_target(const Location &target)
 bool Plane::nav_guided_limit_tripped(void)
 {
     const uint32_t now_ms = millis();
-    if (nav_guided.timeout_ms > 0 && now_ms - nav_guided.start_ms >= nav_guided.timeout_ms) {
+    // Vortex F-22: the time limit always applies
+    if (now_ms - nav_guided.start_ms >= nav_guided_time_limit_ms()) {
         gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: time limit");
         return true;
     }
 
-    float pos_d_m;
-    if (ahrs.get_relative_position_D_origin_float(pos_d_m)) {
-        const float height_m = -pos_d_m;
-        if (!is_zero(nav_guided.alt_min_m) && height_m < nav_guided.alt_min_m) {
-            gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: lowest height");
-            return true;
-        }
-        if (!is_zero(nav_guided.alt_max_m) && height_m > nav_guided.alt_max_m) {
-            gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: highest height");
-            return true;
+    // Vortex F-22: a limit that is set must have its position data
+    bool no_position = false;
+
+    if (!is_zero(nav_guided.alt_min_m) || !is_zero(nav_guided.alt_max_m)) {
+        float pos_d_m;
+        if (ahrs.get_relative_position_D_origin_float(pos_d_m)) {
+            const float height_m = -pos_d_m;
+            if (!is_zero(nav_guided.alt_min_m) && height_m < nav_guided.alt_min_m) {
+                gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: lowest height");
+                return true;
+            }
+            if (!is_zero(nav_guided.alt_max_m) && height_m > nav_guided.alt_max_m) {
+                gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: highest height");
+                return true;
+            }
+        } else {
+            no_position = true;
         }
     }
 
-    Vector2f pos_ne_m;
-    if (nav_guided.horiz_max_m > 0 && ahrs.get_relative_position_NE_origin_float(pos_ne_m)) {
-        if ((pos_ne_m - nav_guided.start_ne_m).length() > nav_guided.horiz_max_m) {
-            gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: distance limit");
-            return true;
+    if (nav_guided.horiz_max_m > 0) {
+        Vector2f pos_ne_m;
+        if (ahrs.get_relative_position_NE_origin_float(pos_ne_m)) {
+            if ((pos_ne_m - nav_guided.start_ne_m).length() > nav_guided.horiz_max_m) {
+                gcs().send_text(MAV_SEVERITY_INFO, "Guided segment: distance limit");
+                return true;
+            }
+        } else {
+            no_position = true;
         }
+    }
+
+    if (!no_position) {
+        nav_guided.no_position_ms = 0;
+        return false;
+    }
+    if (nav_guided.no_position_ms == 0) {
+        // zero means "has the data": do not store a time of zero
+        nav_guided.no_position_ms = (now_ms == 0) ? 1U : now_ms;
+        return false;
+    }
+    if (now_ms - nav_guided.no_position_ms >= NAV_GUIDED_NO_POSITION_MS) {
+        gcs().send_text(MAV_SEVERITY_WARNING, "Guided segment: position lost");
+        return true;
     }
     return false;
 }

@@ -18,7 +18,9 @@
 """
 Bring up ArduPilot SITL and check that the get/set_parameters services are up and running.
 
-Checks whether a parameter is changed using service call.
+Vortex F-19 (owner ruling S-89): inverted by design. The companion writes no
+parameter. The test checks that the get service gives the value, that the set
+service refuses the write, and that the value does not change.
 
 colcon test --packages-select ardupilot_dds_tests \
 --event-handlers=console_cohesion+ --pytest-args -k test_parameter_service
@@ -133,10 +135,15 @@ class ParameterClient(rclpy.node.Node):
         self.set_future = self.set_cli.call_async(self.set_req)
         wait_for_future(self, self.set_future, "SetParameters")
 
+        self.set_refused = False
+        self.set_reason = ""
         if self.set_future.done():
             response = self.set_future.result()
             if response.results[0].successful:
                 self.set_param_event_object.set()
+            else:
+                self.set_refused = True
+                self.set_reason = response.results[0].reason
 
     def check_param_change(self):
         param_name = self.set_req.parameters[0].name
@@ -188,15 +195,20 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
     with ros_node(ParameterClient) as node:
         node.start_client()
         parameter_name = "LOIT_SPEED_MS"
-        param_change_value = 12.50
+        # the default of this parameter is 12.5: the test value must be different
+        param_change_value = 11.25
         param_type = PARAMETER_DOUBLE
         node.send_get_param_req(parameter_name)
         get_param_received_flag = node.get_param_event_object.wait(timeout=10.0)
         assert get_param_received_flag, f"Did not get '{parameter_name}' param."
+        # Vortex F-19 (S-89): the service gives an answer, and the answer is a
+        # refusal. The reply came before send_set_param_req() returned
         node.send_set_param_req(parameter_name, param_change_value, param_type)
-        set_param_received_flag = node.set_param_event_object.wait(timeout=10.0)
-        assert set_param_received_flag, f"Could not set '{parameter_name}' to '{param_change_value}'"
+        assert node.set_refused, f"The companion could set '{parameter_name}' to '{param_change_value}'"
+        assert not node.set_param_event_object.is_set()
+        assert "protected" in node.set_reason, f"The refusal has the reason '{node.set_reason}'"
+        # the value that the autopilot gives is not the refused value
         node.check_param_change()
-        set_param_changed_flag = node.set_correct_object.wait(timeout=10.0)
-        assert set_param_changed_flag, f"Did not confirm '{parameter_name}' value change"
+        assert not node.set_correct_object.is_set(), f"'{parameter_name}' changed to the refused value"
+        assert node.param_value != param_change_value, "The test value must be different from the start value"
     yield

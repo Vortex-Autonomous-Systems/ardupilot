@@ -19,6 +19,7 @@ struct {
     float climb_rate_ms;    // climb rate in ms.  Used if use_thrust is false
     float thrust_norm;      // thrust from -1 to 1.  Used if use_thrust is true
     bool use_thrust;
+    bool limit_lean;        // Vortex F-19: a body-rate target has the lean angle limit
 } static guided_angle_state;
 
 struct Guided_Limit {
@@ -679,7 +680,7 @@ bool ModeGuided::use_wpnav_for_position_control() const
 // climb_rate_ms_or_thrust: represents either the climb_rate (m/s) or thrust scaled from [0, 1], unitless
 // use_thrust: IF true: climb_rate_ms_or_thrust represents thrust
 //             IF false: climb_rate_ms_or_thrust represents climb_rate (m/s)
-void ModeGuided::set_angle(const Quaternion &attitude_quat, const Vector3f &ang_vel_body, float climb_rate_ms_or_thrust, bool use_thrust)
+void ModeGuided::set_angle(const Quaternion &attitude_quat, const Vector3f &ang_vel_body, float climb_rate_ms_or_thrust, bool use_thrust, bool limit_lean)
 {
     // check we are in velocity control mode
     if (guided_mode != SubMode::Angle) {
@@ -691,6 +692,7 @@ void ModeGuided::set_angle(const Quaternion &attitude_quat, const Vector3f &ang_
 
     guided_angle_state.attitude_quat = attitude_quat;
     guided_angle_state.ang_vel_body = ang_vel_body;
+    guided_angle_state.limit_lean = limit_lean;
 
     guided_angle_state.use_thrust = use_thrust;
     if (use_thrust) {
@@ -1019,6 +1021,15 @@ void ModeGuided::angle_control_run()
 
     // set motors to full range
     motors->set_desired_spool_state(AP_Motors::DesiredSpoolState::THROTTLE_UNLIMITED);
+
+    // Vortex F-19 (EC-09): a body-rate target has no attitude. With the
+    // lean limit on, the vehicle goes level at its heading when its tilt
+    // is above the lean angle limit, as it does after a target timeout
+    if (guided_angle_state.limit_lean && guided_angle_state.attitude_quat.is_zero() &&
+        ahrs.cos_roll() * ahrs.cos_pitch() < cosf(attitude_control->lean_angle_max_rad())) {
+        guided_angle_state.attitude_quat.from_euler(Vector3f{0.0, 0.0, attitude_control->get_att_target_euler_rad().z});
+        guided_angle_state.ang_vel_body.zero();
+    }
 
     // call attitude controller
     if (guided_angle_state.attitude_quat.is_zero()) {

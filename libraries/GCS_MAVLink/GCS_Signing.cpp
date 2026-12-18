@@ -208,7 +208,13 @@ static bool accept_unsigned_callback(const mavlink_status_t *status, uint32_t ms
 void GCS_MAVLINK::load_signing_key(void)
 {
     struct SigningKey key;
-    if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED) || !signing_key_load(key)) {
+    if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED)) {
+        // Vortex F-18: this link does not check signatures. It is a
+        // restricted link until the next boot (GCS_Companion.cpp)
+        unsigned_seen = true;
+        return;
+    }
+    if (!signing_key_load(key)) {
         return;
     }
     memcpy(signing.secret_key, key.secret_key, 32);

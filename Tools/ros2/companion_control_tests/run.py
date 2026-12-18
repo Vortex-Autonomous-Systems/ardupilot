@@ -34,6 +34,8 @@ from harness import STALL_CHECK, Flight, init_ros, missing_results, shutdown_ros
 VEHICLES = {
     "copter": dict(module="scenarios_copter", binary="arducopter", model="+", defaults="copter.parm"),
     "copter_implicit": dict(module="scenarios_copter_implicit", binary="arducopter", model="+", defaults="copter.parm"),
+    # Vortex F-19: the trust latch of the companion. The last scenario releases a parachute
+    "copter_latch": dict(module="scenarios_copter_latch", binary="arducopter", model="+", defaults="copter.parm"),
     "rover": dict(module="scenarios_rover", binary="ardurover", model="rover", defaults="rover.parm"),
     "quadplane": dict(module="scenarios_quadplane", binary="arduplane", model="quadplane", defaults="quadplane.parm"),
     # a QuadPlane with the default Q_GUIDED_MODE, through forward flight

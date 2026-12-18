@@ -17,7 +17,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import ensure_control
+from helpers import ensure_control, expect_locked_out
 from helpers import status as _status
 from helpers import wait_stopped as _wait_stopped
 from pymavlink import mavutil
@@ -31,6 +31,22 @@ PARAMS = dict(copter.PARAMS)
 # and bit 14 (never RC input). If the numbering differs, the pre-arm check
 # refuses the takeoff, which is the point of the check.
 PARAMS.update({"MAV_CC_PORT": 21, "MAV3_OPTIONS": 16385})
+# Vortex F-18, F-19 (S-101): a servo gripper on output 8, as the autotest
+# VortexCompanionGripper has it
+GRIPPER_OUTPUT = 8
+GRIPPER_GRAB_PWM = 2000
+GRIPPER_RELEASE_PWM = 1000
+PARAMS.update(
+    {
+        "GRIP_ENABLE": 1,
+        "GRIP_TYPE": 1,
+        "GRIP_GRAB": GRIPPER_GRAB_PWM,
+        "GRIP_RELEASE": GRIPPER_RELEASE_PWM,
+        f"SERVO{GRIPPER_OUTPUT}_FUNCTION": 28,
+        f"SERVO{GRIPPER_OUTPUT}_MIN": 1000,
+        f"SERVO{GRIPPER_OUTPUT}_MAX": 2000,
+    }
+)
 
 # a signing key, provisioned as the station would at pairing
 SIGNING_KEY = bytes(range(101, 133))
@@ -200,24 +216,39 @@ def _fence_clear(link, timeout=5):
 
 
 def companion_mavlink_link_is_restricted(flight):
-    """The companion's unsigned MAVLink over PPP cannot change the signing key, a protected parameter or the
-    fence; it can still change an ordinary parameter (F-7). Runs before the takeoff, with the key provisioned."""
-    since = time.monotonic()
+    """The companion's unsigned MAVLink over PPP cannot change the signing key, a parameter or the fence.
+    Runs before the takeoff, with the key provisioned.
+
+    Vortex F-18 (the allow list, owner ruling S-89): the vehicle sends no
+    text for each refusal, so each refusal is proved by the state of the
+    vehicle. The part for the ordinary parameter is inverted by design:
+    before F-18 the companion could change GUID_TIMEOUT over MAVLink. That
+    part needs the allow list of F-18 in the firmware."""
     link = _mavlink_over_ppp(flight)
     try:
         link.mav.setup_signing_send(link.target_system, link.target_component, bytes(32), 0)
-        wait_until(lambda: flight.gcs.saw_text("Signing setup refused", since), 5, "signing setup refused")
+        # time for the vehicle to act on the message, if it acts
+        time.sleep(1.0)
         check(not _station_answers(signed=False), "the companion removed the signing key")
         check(_station_answers(signed=True), "the station's key stopped working")
 
         # ARMING_SKIPCHK -1 would skip every arming check that is not mandatory
+        before = flight.gcs.param_get("ARMING_SKIPCHK")
         reported = _param_set_over(link, "ARMING_SKIPCHK", -1)
-        check(reported is not None, "no answer to a protected parameter set over the PPP link")
+        check(reported is not None, "no answer to a parameter set over the PPP link")
         check(reported != -1, "the companion changed ARMING_SKIPCHK over MAVLink")
-        flight.gcs.wait_text("Param write denied (ARMING_SKIPCHK): protected", since, "no refusal reported")
+        after = flight.gcs.param_get("ARMING_SKIPCHK")
+        check(abs(after - before) < 1e-4, f"ARMING_SKIPCHK changed from {before} to {after}")
 
-        reported = _param_set_over(link, "GUID_TIMEOUT", 3.0)
-        check(reported is not None and abs(reported - 3.0) < 1e-3, f"an ordinary parameter was not set: {reported}")
+        # inverted by design (S-89): the companion writes no parameter
+        before = flight.gcs.param_get("GUID_TIMEOUT")
+        reported = _param_set_over(link, "GUID_TIMEOUT", before + 1.5)
+        check(reported is not None, "no answer to an ordinary parameter set over the PPP link")
+        check(abs(reported - before) < 1e-3, f"the companion changed GUID_TIMEOUT over MAVLink to {reported}")
+        after = flight.gcs.param_get("GUID_TIMEOUT")
+        check(abs(after - before) < 1e-4, f"GUID_TIMEOUT changed from {before} to {after}")
+        # the companion reads each parameter
+        check(_param_read_over(link, "GUID_TIMEOUT") is not None, "the companion could not read a parameter")
 
         result = _command_over(link, mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE, 0)
         check(result == mavutil.mavlink.MAV_RESULT_DENIED, f"fence disable from the companion: result {result}")
@@ -228,7 +259,7 @@ def companion_mavlink_link_is_restricted(flight):
         check(result == mavutil.mavlink.MAV_RESULT_DENIED, f"failure creation from the companion: result {result}")
     finally:
         link.close()
-    return "signing key, ARMING_SKIPCHK, fence disable and failure creation refused; GUID_TIMEOUT set"
+    return "signing key, ARMING_SKIPCHK, GUID_TIMEOUT, fence disable and failure creation refused"
 
 
 # the fence parameters and values a companion could use to mirror its
@@ -237,21 +268,23 @@ _FENCE_WRITES = (("FENCE_ENABLE", 1), ("FENCE_ACTION", 4), ("FENCE_TYPE", 7), ("
 
 
 def _assert_companion_cannot_write_the_fence(flight, link, where):
-    """F-11: the companion may neither upload nor clear the fence, nor change a fence parameter (MAVLink, DDS)."""
-    since = time.monotonic()
+    """F-11: the companion may neither upload nor clear the fence, nor change a fence parameter (MAVLink, DDS).
+
+    Vortex F-18: the vehicle sends no text for each refusal. The proof is
+    the answer of the protocol and the fence and the values read back."""
+    stored = _fence_download(link)
+    check(stored is not None, f"{where}: the fence could not be read before the test")
     result = _fence_upload(link, _envelope_fence(flight))
     check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"{where}: fence upload answered {result}, want DENIED")
-    flight.gcs.wait_text("Fence change refused", since, f"{where}: the fence refusal was not reported")
+    check(_fence_download(link) == stored, f"{where}: the fence changed after the refused upload")
     result = _fence_clear(link)
     check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"{where}: fence clear answered {result}, want DENIED")
+    check(_fence_download(link) == stored, f"{where}: the fence changed after the refused clear")
     for name, value in _FENCE_WRITES:
         before = _param_read_over(link, name)
         check(before is not None, f"{where}: {name} could not be read")
         reported = _param_set_over(link, name, value)
         check(reported is not None, f"{where}: no answer to the MAVLink write of {name}")
-        flight.gcs.wait_text(
-            f"Param write denied ({name}): protected", since, f"{where}: the MAVLink write of {name} was not refused"
-        )
         check(_param_read_over(link, name) == before, f"{where}: {name} changed over MAVLink")
         result = flight.companion.set_param(name, value)
         check(not result.successful, f"{where}: {name} could be changed over DDS")
@@ -470,7 +503,11 @@ def _vehicle_holds_without_the_link(flight, since):
 
 
 def _control_works_again(flight):
-    """With the link back the companion has to ask again, and then flies the vehicle."""
+    """With the link back the companion is locked out until the disarm. After a landing by the station
+    and a new take-off it flies the vehicle again.
+
+    Vortex F-19 (S-81): inverted by design. Before F-19 a new request gave
+    the control back in the same flight."""
     companion = flight.companion
     count = companion.status_count
     back = wait_until(lambda: companion.status_count > count + 3, 90, "control status after the link came back")
@@ -484,7 +521,9 @@ def _control_works_again(flight):
     link = _mavlink_over_ppp(flight, timeout=60)
     link.close()
 
-    ensure_control(flight, GUIDED)
+    # inverted by design (S-81): the heartbeat time limit or the lost link set the latch
+    expect_locked_out(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT, ControlStatus.LATCH_LINK_LOST))
+    copter._relaunch(flight)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -2, 0)))
     wait_until(lambda: flight.gcs.local().vy < -1.5, 10, "vehicle under companion control over the new link")
     companion.stop_stream()
@@ -493,8 +532,76 @@ def _control_works_again(flight):
     return back
 
 
+def gripper_command_obeys_the_cutoff_and_the_latch(flight):
+    """Vortex F-18, F-19 (S-101): the companion commands the gripper over its MAVLink link. The command is
+    refused for the moment while the RC cut-off is on and while a latch is set.
+
+    This scenario needs the allow list of F-18 in the firmware: the allow
+    list has the gripper command, and it asks the companion authority for
+    the lock-out state."""
+    companion = flight.companion
+    mav = mavutil.mavlink
+    accepted = mav.MAV_RESULT_ACCEPTED
+    not_now = mav.MAV_RESULT_TEMPORARILY_REJECTED
+
+    def output():
+        message = flight.gcs.get("SERVO_OUTPUT_RAW")
+        return None if message is None else getattr(message, f"servo{GRIPPER_OUTPUT}_raw")
+
+    def gripper(link, action, want, when):
+        result = _command_over(link, mav.MAV_CMD_DO_GRIPPER, 1, action)
+        check(result == want, f"{when}: the gripper command gave the result {result}, expected {want}")
+
+    flight.gcs.param_set("DDS_LOSS_ACT", 0)
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
+    ensure_control(flight, GUIDED)
+    wait_until(lambda: _status(flight).heartbeat_timeout_ms == 2000, 3, "new heartbeat timeout to take effect")
+    link = _mavlink_over_ppp(flight)
+    try:
+        # no cut-off and no latch: accepted
+        gripper(link, mav.GRIPPER_ACTION_GRAB, accepted, "with no cut-off and no latch")
+        wait_until(lambda: output() == GRIPPER_GRAB_PWM, 5, "the gripper output at the grab value")
+
+        # the pilot's cut-off switch is on
+        flight.pilot.set(copter.CUTOFF_CHANNEL, 1900)
+        wait_until(lambda: _status(flight).rc_cutoff, 2, "cut-off in the control status")
+        gripper(link, mav.GRIPPER_ACTION_RELEASE, not_now, "with the cut-off on")
+        stays_true(lambda: output() == GRIPPER_GRAB_PWM, 2, "the gripper does not move with the cut-off on")
+        flight.pilot.set(copter.CUTOFF_CHANNEL, 1100)
+        wait_until(lambda: not _status(flight).rc_cutoff, 2, "cut-off to clear")
+        gripper(link, mav.GRIPPER_ACTION_RELEASE, accepted, "after the cut-off was cleared")
+        wait_until(lambda: output() == GRIPPER_RELEASE_PWM, 5, "the gripper output at the release value")
+
+        # a latch: the heartbeat of the companion stops while the vehicle is armed
+        ensure_control(flight, GUIDED)
+        companion.heartbeat_enabled = False
+        companion.wait_latch(ControlStatus.LATCH_HEARTBEAT_TIMEOUT, 4)
+        companion.heartbeat_enabled = True
+        gripper(link, mav.GRIPPER_ACTION_GRAB, not_now, "with a latch set")
+        stays_true(lambda: output() == GRIPPER_RELEASE_PWM, 2, "the gripper does not move with a latch set")
+    finally:
+        flight.pilot.set(copter.CUTOFF_CHANNEL, 1100)
+        companion.heartbeat_enabled = True
+        flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
+        link.close()
+
+    # the disarm ends the latch
+    expect_locked_out(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT,))
+    copter._relaunch(flight)
+    link = _mavlink_over_ppp(flight)
+    try:
+        gripper(link, mav.GRIPPER_ACTION_GRAB, accepted, "after the latch ended")
+        wait_until(lambda: output() == GRIPPER_GRAB_PWM, 5, "the gripper output at the grab value")
+        gripper(link, mav.GRIPPER_ACTION_RELEASE, accepted, "at the end")
+        wait_until(lambda: output() == GRIPPER_RELEASE_PWM, 5, "the gripper output at the release value")
+    finally:
+        link.close()
+    return "accepted with no lock-out; refused for the moment with the cut-off on and with a latch set"
+
+
 def cable_unplugged_in_flight_and_plugged_back(flight):
-    """The connector comes out in flight and goes back in: nobody restarts anything, and control returns."""
+    """The connector comes out in flight and goes back in: nobody restarts anything. The vehicle holds. With
+    the link back the companion is locked out (S-81), and control returns after a disarm."""
     companion = flight.companion
     _fly_east_under_companion_control(flight)
 
@@ -521,7 +628,8 @@ def cable_unplugged_in_flight_and_plugged_back(flight):
 
 
 def pppd_restarts_in_flight(flight):
-    """pppd is killed in flight and started again, as its service does: the vehicle holds, and control returns."""
+    """pppd is killed in flight and started again, as its service does: the vehicle holds. With the link
+    back the companion is locked out (S-81), and control returns after a disarm."""
     companion = flight.companion
     _fly_east_under_companion_control(flight)
 
@@ -548,6 +656,7 @@ SCENARIOS = [
     mavlink_shares_the_link,
     companion_cannot_change_the_fence_in_flight,
     link_budget_and_topic_rates,
+    gripper_command_obeys_the_cutoff_and_the_latch,
     cable_unplugged_in_flight_and_plugged_back,
     pppd_restarts_in_flight,
     copter.SCENARIOS[-1],
