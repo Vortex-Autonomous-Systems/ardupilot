@@ -97,7 +97,7 @@ If the station gets no answer, the script does not run. Make sure that
 |---|---|---|
 | `Signing setup refused on MAV<n>` | A restricted link tried to set or change the signing key | Set the key over USB or the signed station link. Find why the link tried it |
 | `Param write denied (<name>): protected` | A restricted message tried to change a protected parameter | Change it from the signed station or USB if the change is correct |
-| `Fence change refused on MAV<n>` | A restricted message tried to change the fence while armed | Nothing. Only the signed station changes the fence in flight |
+| `Fence change refused on MAV<n>` | A restricted message tried to upload, change or clear the fence, armed or disarmed | Nothing. Only the signed station writes the fence (item F-11) |
 | `Mission item <n> refused on MAV<n>` | A restricted message tried to put a refused command into a mission | Upload the mission from the signed station |
 
 ### Companion control

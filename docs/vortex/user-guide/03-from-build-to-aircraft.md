@@ -31,10 +31,13 @@ Release signing is not in this process yet. It comes later.
 
 ## Get the firmware image
 
-Use the Cube Orange+ image from the `cube` job of the `test dds` CI
-workflow. This is the configuration that flies.
-[Chapter 2](02-versions-and-build-identity.md#release-images) tells you how
-to get and check the image.
+Use the Cube Orange+ image from a green run of the `vortex release image`
+CI workflow, on the commit of the build. This is the configuration that
+flies. [Chapter 2](02-versions-and-build-identity.md#release-images) tells
+you how to get and check the image.
+
+CAUTION: Do not use an image from the `cube` job of the `test dds` CI
+workflow. That image was never the image of its commit.
 
 ## Load the firmware
 
@@ -57,8 +60,15 @@ the backup.
 
 ## The aircraft setup files
 
-The setup files are not in this repository. They are in the folder
-firmware, then autopilot-setup, of the vortex-ap-firmware project.
+The setup files are not in this repository. They are in the drone-setup
+repository, in its folder autopilot-setup. The drone-setup repository is a
+private repository on GitLab only (owner rulings S-84 and S-95). Before
+2026-12-18 it was the folder firmware of the vortex-ap-firmware project.
+
+CAUTION: Item F-25 corrects values of the setup files, in the drone-setup
+repository (owner ruling S-94). The tables in this book show the files
+before those corrections. Read the values from the files of the drone-setup
+repository, not from this book.
 
 | File or folder | Contents |
 |---|---|
@@ -214,8 +224,20 @@ does these checks in SITL:
 - With policy "none", the forced disarm from the signed station stops the
   motors.
 
+Item F-26 changed this test for an airframe file with script parameters or
+with a battery sensor that SITL cannot simulate, for example the SENTINEL
+file. The test now reads a script parameter after the scripts loaded. It
+replaces the battery monitor type in the simulated vehicle only. This
+change has not run at the date of this book: the next fw-e2e airframe job
+is its first run.
+
+The test runs in SITL on a generic quad. It does not fly the vehicle. It
+is not a bench test.
+
 After the gate passes, the props-off bench on the aircraft comes next. The
-owner approves it first. Then a flight card comes.
+owner approves it first. Then a flight card comes. The props-off bench gate
+and the flight card do not exist yet as gates of the system
+([chapter 10](10-limits-and-pending-changes.md)).
 
 ## Record and admit the build
 

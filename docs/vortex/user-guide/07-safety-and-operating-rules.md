@@ -148,6 +148,8 @@ cases, the land detector must not detect a landing.
   touchdown. The fix does not change this. The simulator cannot show a tip.
 - The simulator results are for a generic quad only (owner decision S-77).
   The records show that no aircraft flies this build.
+- Item F-20 continues this work in a later build (owner ruling S-82). Refer
+  to [Rules for later builds](#rules-for-later-builds).
 
 ### Interim rule (owner, 2026-12-09)
 
@@ -211,19 +213,31 @@ These facts come from the fence code of the fork:
 - If a floor is set by mistake, land with LAND or RTL. The fence code treats
   LAND, and RTL in its landing stage, as a landing.
 
-CAUTION: In this build, the companion can add fence types on the ground (the
-D-49 right), also bit 3. Before each flight with a companion, make sure that
-`FENCE_TYPE` bit 3 is clear.
+In this build, the companion cannot write the fence or a fence parameter
+(item F-11, owner decision D-97). Thus the companion cannot set a floor.
+
+CAUTION: A build without item F-11, for example fleet commit 810072ac39,
+lets the companion add fence types on the ground (the D-49 right), also
+bit 3. Before each flight, make sure that `FENCE_TYPE` bit 3 is clear.
 
 ## Failsafes of the aircraft
 
 The failsafes are upstream functions. The parameter files of the aircraft
 set them as follows.
 
+CAUTION: Earlier versions of this book said that `FS_OPTIONS` 16 continues
+a landing after a failsafe. That was not correct. In this firmware, the
+value 16 is bit 4: continue in pilot-controlled modes after a ground
+station failsafe. The option "continue if landing on any failsafe" is bit 3
+(value 8), and the files do not set it. Thus do not rely on a continued
+landing after an RC loss. Item F-25 corrects the files in the drone-setup
+repository (owner ruling S-94). This table shows the files before those
+corrections.
+
 | Event | SENTINEL | Ranger |
 |---|---|---|
 | RC link lost | RTL (lands if there is no GPS) | RTL |
-| Already in a landing | Continues the landing (`FS_OPTIONS` 16) | Continues the landing (`FS_OPTIONS` 16) |
+| Already in a landing | Not set to continue (`FS_OPTIONS` 16, refer to the caution) | Not set to continue (`FS_OPTIONS` 16, refer to the caution) |
 | Battery low | RTL when 3900 mAh (10 %) remain, voltage backstop 19.2 V | RTL at 20.0 V |
 | Battery critical | Land when 1950 mAh (5 %) remain, voltage backstop 18.6 V | Land at 19.0 V |
 | Position estimate lost | ALT_HOLD, the pilot flies the aircraft | ALT_HOLD, the pilot flies the aircraft |
@@ -247,6 +261,36 @@ Refer to [chapter 5](05-companion-control.md#the-watchdog).
   the real receiver.
 - The build identity hash never runs in flight.
 - The signing exemption check acts only on arming.
+
+## Rules for later builds
+
+The owner gave more operating rules on 2026-12-18 and 2026-12-19, after an
+audit of the fleet firmware. They are target rules for later builds.
+
+WARNING: This build does not have these rules. Do not rely on them in a
+flight with this build. The rules of the other sections of this chapter
+apply.
+
+| Ruling | Rule for a later build |
+|---|---|
+| S-80 | The same authority rules apply on the two links of the companion, DDS and MAVLink |
+| S-81 | A companion that fails is not trusted until the aircraft disarms. The events are: a loss of its heartbeat or its link, a failsafe action of the aircraft, a crash check or parachute event, and bad data again and again (10 refusals in 5 seconds). A mode change by the pilot does not start this lock. A stopped setpoint stream is normal |
+| S-82 | The land detector fix of item F-16 applies in every position mode. In GUIDED, the aircraft holds on the ground for a limited time that a parameter sets for each airframe (default off). A takeoff command lifts the aircraft again |
+| S-88 | The companion can arm (with all checks and the cloud lock, never forced), disarm when landed, take off when armed and landed, land, return, hold, select GUIDED and send each setpoint type. It can select no other mode |
+| S-89 | A restricted source reads every parameter and writes none |
+| S-90 | The aircraft does not arm when companion control is on and no RC cut-off channel is set. A protected option declares an airframe with no RC |
+| S-91 | A payload "place" with no confirmed release after 5 seconds gives a warning, a climb, a mission stop and a hold |
+| S-93 | The aircraft does not arm while a mode-change button is high |
+| S-100 | The signed station can open a maintenance window for the companion link. It applies only while the aircraft is disarmed. It ends at an arm, a reboot or a time limit |
+| S-101 | The gripper command of the companion is refused while the RC cut-off is on or the S-81 lock is set |
+| S-102 | An altitude floor for companion targets, default 2 m above home |
+| S-103 | After a crash disarm or a parachute event, the companion cannot arm. The lock ends when a person arms the next flight, or at a reboot |
+| S-104 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS. It is a later item with its own gate. No airframe uses it yet. Before it, the MAVLink link of the companion accepts no flight command and no setpoint (step 2) |
+| S-105 | The cut-off pre-arm check of S-90 applies to each arm method, the forced arm of the station included |
+| S-106 | Each Plane companion segment has a time limit. The companion can end its own segment early, only to the next mission item |
+
+[Chapter 10](10-limits-and-pending-changes.md) gives the items and the
+steps that bring these rules.
 
 ## Before each flight
 
