@@ -6,6 +6,12 @@ This chapter gives the procedure for one change to the fleet firmware. The
 rules come from [VORTEX.md](../../../VORTEX.md#keeping-fleet-stable), the
 owner's process decisions and the coordination log of vortex-sim.
 
+Since 2026-12-18 the changes go into fleet in gated steps (owner ruling
+S-87, [chapter 8](08-open-work.md)). The items of one step merge into one
+candidate head. The gate runs on that head, and a tool makes the gate
+record. Then fleet takes the head with a fast-forward. Sections 5.6 to 5.8
+give the rules.
+
 ## 5.1 Before you start
 
 - Each change has a numbered item (for example F-9) with an item gate. The
@@ -107,55 +113,309 @@ GitHub CI runs on the push to `origin`.
 
 ### The first attempt is the only one that counts
 
-- The result of the first CI attempt on a head is the result for that head.
-- A flaky result is a failure.
-- Do not run a job again to obtain a pass.
-- After a fix, the first attempt on the new head counts.
+- The result of attempt 1 of a run is the result of that run.
+- A flaky result is a failure (rule S-32).
+- Do not run a job again to obtain a pass. A rerun does not repair an
+  attempt 1 that is not green.
+- One red or cancelled attempt 1 blocks its commit for ever. After a fix,
+  the gate runs on the new commit.
 
-A first-attempt failure that is on the accepted list of known upstream
-failures, with the same error text, does not block the merge
-([chapter 4](04-tests.md)). Any other failure blocks it.
+The owner accepted a list of known upstream failures on 2026-12-08
+([chapter 4](04-tests.md)). The gate record tool has no exception for that
+list: a red attempt 1 of a GitHub run gives the verdict RED. Ask the
+coordination session before you use that list for a gate.
 
-When a head changes only some paths, the path filters start only some
-workflows. The coordination session accepted one such case for F-14: the
-gate used the workflows on the new head, plus the other workflows on the
-head before it. The gate of fleet `9e8e22ea3a` used the same rule
-([chapter 8](08-open-work.md)). Ask the coordination session before you use
-this.
+### The gate rule since 2026-12-18
+
+The coordinator set this rule on 2026-12-18, after the gate of fleet
+`9e8e22ea3a` was found to be not met ([chapter 8](08-open-work.md)):
+
+- Every run on the gated commit counts, on all branches and for all events
+  (push, workflow_dispatch and schedule).
+- Only attempt 1 of each run counts. One red or cancelled attempt 1 blocks
+  the commit for ever. A rerun does not repair it.
+- Each expected workflow must have a run on the gated commit itself. Many
+  workflows have path filters, so a push does not start each workflow. A
+  person starts a workflow that did not start on the candidate, with
+  workflow_dispatch.
+- The push of the candidate commit to fleet starts more runs on the same
+  commit. These runs are a part of the gate. Make the record again after
+  they end.
+- The gate record of a head is final only when the push runs after the
+  fleet fast-forward are completed. Until then the gate is pending.
+- A red result after the move opens an item and blocks the next gate.
+- Never start a workflow by hand while a push run of the same workflow is
+  active on that branch.
+- List the runs by commit, never by branch.
+
+The two-head rule is retired. Before 2026-12-18, the coordination session
+accepted this rule for F-14 and for the gate of `9e8e22ea3a`: the gate used
+the workflows on the new head, plus the other workflows on the head before
+it. A record that reads only the runs of some branches and heads can miss a
+run. The record of `9e8e22ea3a` did not see a red run on that commit.
 
 ## 5.7 The merge gate
 
-A topic merges into fleet only when all four parts are true:
+A candidate head moves into fleet only when all five parts are true:
 
 | Part | Requirement |
 |---|---|
-| 1. GitHub CI | Green on the first attempt of the head |
-| 2. fw-e2e | For flight code: the full fw-e2e run on the vortex-sim AWS account is green ([chapter 4](04-tests.md)) |
-| 3. Item tests | The tests that the item gate names are green |
-| 4. Owner | The owner approves the merge |
+| 1. GitHub CI | Each of the 23 expected workflows has a run on the candidate commit. Attempt 1 of every run on that commit is green (section 5.6) |
+| 2. fw-e2e | One run of the full fw-e2e job on the vortex-sim AWS account, on the candidate commit, is green ([chapter 4](04-tests.md)) |
+| 3. Item tests | The tests that the item gates name are green |
+| 4. Gate record | The gate record of the candidate commit has the verdict GREEN |
+| 5. Owner | The owner approves the move |
 
 Notes on part 2:
 
-- The run must use the merge head, built as it is, with no overlay.
-- If fleet moved after the branch was made, merge fleet into the topic
-  branch first. The gate run that counts is on that later head. A run on an
-  older base proves only the change.
-- Every `stalls.log` must be empty. Read each `<phase>.exit_code` file.
+- The run must use the candidate head, built as it is, with no overlay.
+- If fleet moved after the branch was made, merge fleet into the branch
+  first. The gate run that counts is on that later head. A run on an older
+  base proves only the change.
+- The job gives its own verdict. Read `verdict.json` and `manifest.json` of
+  the job ([chapter 4](04-tests.md)).
+- [VORTEX.md](../../../VORTEX.md#keeping-fleet-stable) requires the fw-e2e
+  run for a change to flight code. The gate record tool requires an AWS
+  record for each gated head: with no AWS record, the verdict is RED.
+
+A green gate is not a release. A gated head is not released and is not
+certified ([section 2.8](02-branches-and-releases.md#a-merge-is-not-a-release)).
+
+### The gate record tool
+
+`Tools/scripts/vortex_fleet_gate.py` (item F-23) reads the facts of one
+commit and writes the gate record, a JSON file with a verdict. It reads
+each GitHub Actions run of the commit from the GitHub API, and the AWS
+record of the fw-e2e operator. It is pure Python and builds nothing.
+
+```bash
+Tools/scripts/vortex_fleet_gate.py --sha <40 hex> --aws-record aws.json \
+    --out record.json
+Tools/scripts/vortex_fleet_gate.py --sha <40 hex> --github-only
+Tools/scripts/vortex_fleet_gate.py --self-test
+Tools/scripts/vortex_fleet_gate.py --help
+```
+
+| Option | Description |
+|---|---|
+| `--sha` | The gated commit: 40 hexadecimal characters in lower case |
+| `--aws-record` | The JSON file of the fw-e2e operator with the facts of the AWS runs |
+| `--github-only` | Make a record without the AWS part. The record is not complete (exit status 2). Do not use it together with `--aws-record` |
+| `--previous-gate-sha` | The gated commit before this one. The record then lists the changed files. The local repository must have the two commits |
+| `--out` | The path of the record to write |
+| `--repo` | The GitHub repository. The default is Vortex-Autonomous-Systems/ardupilot |
+| `--workflows-file` | The lists of workflows. The default is `Tools/scripts/vortex_gate_workflows.json` |
+| `--self-test` | Run the rules on the fixture cases in `Tools/scripts/vortex_gate_fixtures`. It needs no network |
+
+The token for the API comes from the environment variable GITHUB_TOKEN or
+GH_TOKEN. Without a token, the calls are anonymous.
+
+The tool also prints a summary: one line for each expected workflow, each
+reason, each warning, and the verdict of each part.
+
+#### The workflow lists
+
+`Tools/scripts/vortex_gate_workflows.json` has two lists.
+
+The list "expected" has the 23 gate workflows. Each one must have one run
+or more on the gated commit, and attempt 1 of each run must have the
+conclusion "success":
+
+- colcon build/test, Cygwin Build, ESP32 Build, Macos Build, QURT Build;
+- test ccache, test chibios, test dds, test Linux SBC, test replay, test
+  scripting, test scripts;
+- test blimp, test copter, test ap_periph, test plane, test rover, test
+  sub, test tracker, test unit tests and sitl building;
+- vortex docs check, vortex release image, vortex sim-only check.
+
+Only "QURT Build" has `may_skip`: the conclusion "skipped" is also
+permitted for it, because its one job starts only in the upstream
+repository.
+
+The list "not_expected" has the seven other workflow files, each with a
+reason. A run of one of them on the gated commit counts all the same: an
+attempt 1 that is not green blocks. The one exception is the workflow
+"vortex fleet gate" itself. Its workflow_dispatch runs do not count,
+because such a run is in progress while the tool reads the runs.
+
+A workflow file of the commit that is in neither list stops the tool with
+exit status 4. Add each new workflow file to one of the two lists.
+
+#### The AWS record
+
+The operator of the fw-e2e runs (vortex-sim) gives the facts of the AWS
+runs as a JSON file. `Tools/scripts/vortex_gate_aws_record.example.json` is
+an example, and `--help` gives the schema. The file `manifest.json` of the
+fw-e2e job has the keys "fork_commit", "phases", "sets" and "stalls" in the
+form of one run of this record. The AWS rules:
+
+1. The fork commit of each run is the gated commit.
+2. The status of each run is "succeeded".
+3. One run carries all the phases: companion, ppp and vdca.
+4. Each phase exit code is 0. A value that is null or absent is a failure.
+5. Each flight of each phase that a run carries is in "sets". Each one has
+   passed equal to total, and total more than 0.
+6. Each flight has a "stalls" value of 0. A value that is null or absent is
+   a failure.
+7. Each item test value is 0.
+8. An airframe result is "pass".
+
+The record can have a list of accepted failures. The tool gives a warning
+for it and does not use it to change a verdict.
+
+> **CAUTION:** This repository is public, and the gate record contains the
+> AWS record. Do not put data that must stay private into the AWS record.
+> The AWS record must contain no S3 URL, no bucket name and no account id.
+> While a fix is open, the operator note must contain no detail of the
+> fault (S-86).
+
+#### Verdicts and exit status
+
+The GitHub part is GREEN, RED or PENDING. The AWS part is GREEN, RED,
+ABSENT (no AWS record) or NOT_EVALUATED (`--github-only`).
+
+| Exit status | Overall verdict | When |
+|---|---|---|
+| 0 | GREEN | The GitHub part and the AWS part are GREEN |
+| 1 | RED | An attempt 1 is not green, or an expected workflow has no run on the commit, or the AWS part is RED or ABSENT |
+| 2 | INCOMPLETE | `--github-only`, and the GitHub part is GREEN |
+| 3 | PENDING | A run is not completed, and nothing is RED |
+| 4 | None | A usage error, an API error, a workflow file in neither list, or an AWS record with an absent key |
+
+An expected workflow with no run has the text "not run on this commit:
+start it with workflow_dispatch".
+
+The record has the verdict, the reasons, the warnings, each run with the
+result of its attempt 1, and the AWS record with its SHA-256. For a green
+run of "vortex release image", it names the run and its artifacts. The
+tool does not download an artifact. The record always has
+`"not_released": true`, with the reasons (S-74, S-27a, S-1, S-78).
+
+#### The self test
+
+`--self-test` runs the rules on 29 fixture cases and examines the workflow
+lists against the workflow files of the checkout. It ends with this line
+when all cases agree:
+
+```text
+self test: 29 cases, 0 difference(s)
+```
+
+The workflow "vortex docs check" runs the self test on each push
+([chapter 6](06-docs-check.md)). You can run the self test and `--help` on
+a developer PC, because they build nothing and need no network. The result
+on a PC is not evidence (M-50).
+
+### The workflow "vortex fleet gate"
+
+The workflow file is `.github/workflows/vortex_gate.yml` (item F-23). It
+starts only with workflow_dispatch. Its inputs are `sha`, `aws_record` (the
+JSON text of the AWS record), `previous_gate_sha` and `github_only`. It
+does these steps:
+
+1. It examines the inputs.
+2. It runs the self test of the gate record tool. A failure stops the job.
+3. It runs the tool and keeps the record as the artifact
+   `vortex-gate-record-<sha10>` for 90 days.
+4. It posts a commit status on the gated commit, with the context
+   `vortex fleet gate`.
+5. For a GREEN or a RED verdict, it commits the record as `<sha>.json` to
+   the branch `gate-records`.
+6. The job fails when the verdict is RED.
+
+| Verdict | Commit status |
+|---|---|
+| GREEN | success |
+| RED | failure |
+| PENDING, or a record that is not complete | pending |
+| The tool gave no verdict | error |
+
+The branch `gate-records` is an orphan branch: it has no common history
+with the code. It has one file for each gated commit and a README. It has
+no workflow file, and its name does not start with "vortex/". Thus a new
+record starts no CI workflow.
+
+Start the workflow on the default branch. The tool comes from the branch
+that you select, not from the gated commit:
+
+```bash
+gh workflow run vortex_gate.yml -R Vortex-Autonomous-Systems/ardupilot \
+    --ref vortex/fleet-4.7 -f sha=<40 hex> -f aws_record="$(cat aws.json)"
+```
+
+GitHub can start a workflow_dispatch workflow only when its file is on the
+default branch. Before step 1 is in fleet, the file is not there. Thus the
+gate record of the step 1 candidate is made with the tool by hand. Owner
+ruling S-83 makes `vortex fleet gate` a required status check on
+`vortex/fleet-4.7`. That setting is made after step 1 is in fleet.
+
+### How to make the gate of a candidate
+
+> **CAUTION:** Do not push a second commit to the candidate branch while
+> runs are active. Each gate workflow has `cancel-in-progress` for its
+> branch. A new push cancels the active runs of the commit before it. A
+> cancelled attempt 1 is red for ever.
+
+1. Push the candidate branch one time. Its head is the candidate commit.
+2. Wait until all the runs that the push started are completed.
+3. Run the tool with `--github-only`. It lists each expected workflow that
+   has no run on the commit.
+
+> **CAUTION:** Never start a workflow by hand while a push run of the same
+> workflow is active on that branch. The manual start cancels the push
+> run, and a cancelled attempt 1 is red for ever. First wait for all the
+> push runs to end. Then start only the workflows that did not start.
+
+4. Start each workflow that did not start, with workflow_dispatch on the
+   candidate branch:
+
+```bash
+gh workflow run <workflow file> -R Vortex-Autonomous-Systems/ardupilot \
+    --ref vortex/<candidate branch>
+```
+
+5. Ask the vortex-sim session for the fw-e2e run, the item tests and the
+   airframe job on the candidate commit. The operator gives the AWS record.
+6. When all runs are completed, run the tool with `--aws-record` and
+   `--out`. The verdict must be GREEN.
+7. Get the approval of the owner. Then move fleet (section 5.8).
+8. The push to fleet starts more runs on the same commit. Until they are
+   completed, the gate of the head is pending. Wait until they are
+   completed. Then make the record again. Only this record is final.
+9. If a run after the move is red, the gate of that head is not met. Tell
+   the coordination session. A red result opens an item and blocks the
+   next gate.
+
+> **CAUTION:** A scheduled run on the head of the default branch counts.
+> The workflows "test coverage" and "test environment setup" start on a
+> schedule. If such a run is on the gated commit, its attempt 1 must be
+> green.
 
 ## 5.8 Merge and push
 
-Merge with a merge commit, or with a fast-forward when fleet has not moved.
-Never rebase, squash or force-push fleet.
+Each item merges into the candidate branch with a merge commit. The
+candidate branch starts from the fleet head. The gate runs on the candidate
+head (section 5.7).
+
+```bash
+git switch vortex/<candidate branch>
+git merge --no-ff vortex/<topic>
+```
+
+The merge commit message states what the item adds and its evidence. Use
+the F-9 merge as a model (`git log -1 e6b86ec658`): what the item adds, the
+contract version, where the gate ran, and the owner's approval with its
+date.
+
+When the gate record is GREEN and the owner approves, fleet takes the
+candidate head with a fast-forward. Thus the fleet tree is the tree that
+the gate tested. Never rebase, squash or force-push fleet.
 
 ```bash
 git switch vortex/fleet-4.7
 git pull --ff-only origin vortex/fleet-4.7
-git merge --no-ff vortex/<topic>     # or: git merge --ff-only vortex/<topic>
+git merge --ff-only vortex/<candidate branch>
 ```
-
-The merge commit message states the evidence. Use the F-9 merge as a model
-(`git log -1 e6b86ec658`): what the item adds, the contract version, where
-the gate ran, and the owner's approval with its date.
 
 Then push to both remotes and make sure they agree:
 
@@ -168,10 +428,13 @@ git ls-remote gitlab refs/heads/vortex/fleet-4.7
 
 After the merge:
 
-1. Tag each commit that is evidence with `archive/<topic>`, if its history
+1. Wait for the runs that the fleet push started on the commit. Then make
+   the gate record again (section 5.7). The gate record is final only
+   then.
+2. Tag each commit that is evidence with `archive/<topic>`, if its history
    matters. Push the tag to both remotes.
-2. Delete the topic branch on both remotes.
-3. Tell the vortex-sim session the new fleet head. It pins the head in its
+3. Delete the topic branch on both remotes.
+4. Tell the vortex-sim session the new fleet head. It pins the head in its
    stack lock.
 
 ## 5.9 Work by background agents
@@ -194,10 +457,14 @@ no force push.
 3. Each flight code change has its own test.
 4. The commit messages follow 5.4 and are in STE.
 5. The documents are updated, and the docs check passes.
-6. CI is green on the first attempt of the head.
-7. The fw-e2e run on the merge head is green (flight code).
+6. Each expected workflow has a run on the candidate commit, and attempt 1
+   of every run on that commit is green.
+7. The fw-e2e run on the candidate commit is green.
 8. The item tests are green.
-9. The owner approved the merge.
-10. The merge commit states the evidence.
-11. Both remotes show the same fleet commit.
-12. The archive tag exists where necessary, and the topic branch is deleted.
+9. The gate record of the candidate commit is GREEN.
+10. The owner approved the move.
+11. The merge commits state the evidence.
+12. Both remotes show the same fleet commit.
+13. The gate record is made again after the runs of the fleet push. Only
+    that record is final, and it is GREEN.
+14. The archive tag exists where necessary, and the topic branch is deleted.
