@@ -21,11 +21,11 @@ result on the rc head is not in this tree.
 
 | Branch | Item | Head | Base | On both remotes | State |
 |---|---|---|---|---|---|
-| `vortex/ci-determinism-2` | CI | `6b0818080d` | `5f161d6fe5` | Yes | Test fixes: ScriptStats and the Plane takeoff altitude bands. In the integration head (`e466e3b056`) |
+| `vortex/ci-determinism-2` | CI | `4826bb488b` | `5f161d6fe5` | Yes | Test fixes: ScriptStats, the Plane takeoff altitude bands, MISSION_OPTION_CLEAR_MISSION_AT_BOOT and DynamicNotches. In the integration head |
 | `vortex/f9b-gripper-gap-tests` | F-9b | `9b4af2b9a4` | `5f161d6fe5` | Yes | In the integration head (`aa4715c75e`) |
 | `vortex/f13-companion-events` | F-13 | `2adab9d7c7` | `5f161d6fe5` | Yes | In the integration head (`82ae66adbd`) |
 | `vortex/f11-no-companion-fence` | F-11 | `be9e2a27c5` | `0aea5453ee` | Yes | Proof run green. Merges last, with the companion's change |
-| `vortex/land-detector-windup` | F-16 | `1aa050a69a` | `5f161d6fe5` | Yes | Flight code fix with tests. In the integration head (`a9ed4594a2`) |
+| `vortex/land-detector-windup` | F-16 | `4ae4de9682` | `5f161d6fe5` | Yes | Flight code fix with tests. In the integration head |
 | `vortex/f16-repro` | F-16 | `b616fe8620` | `e6b86ec658` | Yes | Fleet plus the reproduction test only |
 | None | F-15 | | | | Proposed: pin the colcon CI inputs |
 
@@ -42,6 +42,13 @@ first CI attempt of every workflow, the full fw-e2e, every item test, the
 Ranger airframe job and the docs check. When it is green, fleet
 fast-forwards to the rc head. A failure is fixed at its root cause on its
 item branch, merged into rc again, and the gate starts again.
+
+The first rc head `7bcdec4e49` was not the last. A Copter CI run of F-16
+(50295020385) found three test faults: in the F-16 test
+VortexLandDetectorNoFalseGroundContact, in DynamicNotches and in
+MISSION_OPTION_CLEAR_MISSION_AT_BOOT. None was a flight code fault
+(chapter 7, sections 7.17 to 7.19). The fixes merged into rc again, so
+the gate runs on a later rc head.
 
 ## 8.2 F-14: CI determinism (merged)
 
@@ -209,6 +216,8 @@ stays armed until a forced disarm.
   of the deadlock.
 - `1aa050a69a`: both tests set the EXTENDED_SYS_STATE rate
   ([chapter 7](07-debug-lessons.md)).
+- `4ae4de9682`: the updraft subtest climbs back before the next subtest
+  ([chapter 7](07-debug-lessons.md)).
 
 The design is in [section 3.10](03-10-land-detector.md).
 - `f1ce89340a`, `d0d56d27ba`: corrections from the log analysis. The
@@ -220,7 +229,10 @@ The design is in [section 3.10](03-10-land-detector.md).
 `1aa050a69a` follows the merge of fleet `5f161d6fe5` (`4c3d37c1b1`). The
 first CI run of the branch (50284363942 on `4c3d37c1b1`) failed both F-16
 tests because Copter does not stream EXTENDED_SYS_STATE by default.
-`1aa050a69a` fixes the tests. The merge gate is the gate of the rc head.
+`1aa050a69a` fixes the tests. The CI run 50295020385 on `1aa050a69a` then
+found a fault in the updraft subtest, fixed by `4ae4de9682`. The F-16
+relax did not act in that flight. The merge gate is the gate of the rc
+head.
 
 The reproduction test alone is on `vortex/f16-repro` (`b616fe8620`, fleet
 plus the test). It fails on the old code with "Failed to DISARM within

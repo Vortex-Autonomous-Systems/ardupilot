@@ -13,7 +13,7 @@ The commits:
 - `dde29a3236`, `5efe590844` and `95079bcd35`: the log analysis script;
 - `c83f6cd1a6`: the coordinator's conditions and more tests;
 - `f1ce89340a` and `d0d56d27ba`: corrections from the log analysis;
-- `1aa050a69a`: a test fix.
+- `1aa050a69a` and `4ae4de9682`: test fixes.
 
 > **CAUTION:** The messages of `fbeb532eed` and `b616fe8620` say that the
 > lean demand stays under the 30 degree limit of the crash check. That text

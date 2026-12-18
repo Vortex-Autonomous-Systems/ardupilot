@@ -167,7 +167,9 @@ frequency. The double notch has no centre sub-notch
 (`libraries/Filter/HarmonicNotchFilter.cpp`), so at the centre it is
 shallower than a single notch by design. The calculated gain is -33.1 dB
 against -50.0 dB. The check was wrong, not the filter (`6fa2cb7e06`). The
-new check compares the transfer gain within 5 Hz of the motor line.
+new check compared the transfer gain within 5 Hz of the motor line.
+
+That new check was also wrong. Refer to section 7.17.
 
 **Rule.** Before you call a result a fault, calculate what the code must do.
 
@@ -315,3 +317,55 @@ before its COMMAND_ACK. At 25 Hz the samples are 0.04 s apart, 0.4 m at
 
 **Rule.** To catch a narrow band, read a stream at a known rate. Do not
 poll. Set the rate before the event.
+
+## 7.17 A calculation for one filter does not apply to a cascade
+
+**Symptom.** A CI run (50295020385) failed DynamicNotches with
+"Triple-notch worst gain near the motor line was higher than the single
+notch's -48.893680dB > -52.632583dB".
+
+**Cause.** The check of `6fa2cb7e06` compared the notch types with a
+table for one notch. The test runs notch-per-motor on a quad, so four
+notches at almost the same frequency are in cascade. Every type is then
+deeper than the PSD floor near the motor line. In five CI runs, all types
+were between -48.9 and -54.9 dB, and their order changed from run to run.
+
+**Fix.** `4826bb488b`: the test does not compare the types. Each type must
+have a worst gain of -24.9 dB or less. This is the calculated gain of the
+shallowest chain: one single notch and the 100 Hz gyro low-pass filter, at
+the 1000 Hz SITL gyro rate. The notch centre can be anywhere in the
+tracking range that the logs show, from 187 Hz to the top of the window.
+A notch that is off leaves the low-pass filter only, about -13 dB, so the
+check finds it.
+
+**Rule.** Before you compare two measured values, make sure that the
+measurement can show their difference. Look at the values of several runs.
+Calculate a limit for the whole chain that the data goes through, at the
+real sample rate.
+
+## 7.18 A vehicle event can change a value between two reads
+
+**Symptom.** MISSION_OPTION_CLEAR_MISSION_AT_BOOT failed with "Mission did
+not clear after reboot with option set".
+
+**Cause.** The option cleared the mission at boot. Then the EKF set home,
+and `AP_Mission::write_home_to_storage()` wrote the home item 0. On a slow
+host the download came after the home set and got 1 item (`4c06bb23e7`).
+ParametersMIS_TOTAL had the same cause (`bd3e44f0a6`).
+
+**Rule.** When a test reads a value after a boot, find the events that
+can change it. The home set changes the mission count.
+
+## 7.19 A wait must match what the vehicle does
+
+**Symptom.** VortexLandDetectorNoFalseGroundContact failed with "Failed to
+attain Altitude want 30.0, reached 4.62", and the vehicle hit the ground.
+
+**Cause.** After a descent, the test put the stick at the centre and
+waited for 15-45 m. In LOITER the stick at the centre holds the altitude,
+so the vehicle stayed at 4.6 m. The test cleanup then did a forced disarm
+at 4.6 m, and the vehicle fell. The F-16 relax did not act: LDET bit 11
+was not set (`4ae4de9682`).
+
+**Rule.** Before a wait, make sure that a command moves the vehicle to
+the value. Read the ARM record to find who disarmed.
