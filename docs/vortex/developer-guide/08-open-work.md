@@ -250,7 +250,7 @@ the merge message:
   (path filter); its first attempt on `ff2cdd268f` is green.
 - vortex-sim fw-e2e on `85b91d15ab`: the Ranger airframe job passed, and
   the item job passed with the suite at 224 of 224 and each F-14 test at
-  exit 0.
+  exit 0. The suite total was 224 at that time.
 
 The last four heads fixed the failures of the earlier first attempts at the
 root cause ([chapter 7](07-debug-lessons.md)): `c281920d78` (the block
@@ -315,7 +315,7 @@ commit of fleet `5f161d6fe5` and `79461f0f2f`. The branch head is kept as
 the tag `archive/f12-aeron-finite`. Evidence: the CI first attempt on
 `79461f0f2f` (21 green, QURT skipped) and the fw-e2e
 fwe2e-f12-items-20261218T122723Z (suite 224 of 224; AeronEAHRSInvalidData
-and AHRSTrim exit 0).
+and AHRSTrim exit 0). The suite total was 224 at that time.
 
 ## 8.5 F-13: companion events (merged)
 
