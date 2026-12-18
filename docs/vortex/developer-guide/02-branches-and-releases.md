@@ -192,5 +192,5 @@ bench and flight tests. [VORTEX.md](../../../VORTEX.md#tags) gives the rule:
 > commit that passed bench and flight tests.
 
 Fleet `9e8e22ea3a` passed its merge gate in CI and in simulation only. It
-is not a release, and it is not certified. Before a release tag, it needs
-bench tests, flight tests and the approval of the owner.
+is not a release, and it is not certified. A release tag goes only on a
+commit that passed bench and flight tests (VORTEX.md).

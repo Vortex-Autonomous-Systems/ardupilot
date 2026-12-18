@@ -14,8 +14,8 @@
 - A merge into `vortex/fleet-4.7` is not a release. Owner decision S-74 says
   that a release to an aircraft needs a system version with every gate
   green.
-- Before a release tag, this build needs bench tests, flight tests and the
-  approval of the owner. This build is not certified.
+- A release tag goes only on a commit that passed bench and flight tests.
+  This build is not certified.
 - The records show that no aircraft flies this build. Refer to
   [chapter 1](01-introduction.md#status-of-the-aircraft).
 - Release signing is not in place. Staff admit each build by hand in the
