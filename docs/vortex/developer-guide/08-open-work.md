@@ -106,9 +106,10 @@ fixes in these books. The code diff from
   (vortex-sim 7c8f5bf).
 
 This is CI and simulation evidence. The SITL flight results are evidence
-for a generic quad only (S-77). Fleet `9e8e22ea3a` is not a release, and it
-is not certified. A release tag goes only on a commit that passed bench
-and flight tests
+for a generic quad only (S-77). Fleet `9e8e22ea3a` is not released: the
+HIL, bench and flight gates have not run, and the vortex-sim
+`stack.lock.json` has `"releasable": false`. The release rules are S-74
+and S-27a
 ([section 2.8](02-branches-and-releases.md#a-merge-is-not-a-release)).
 
 ## 8.2 F-14: CI determinism (merged)

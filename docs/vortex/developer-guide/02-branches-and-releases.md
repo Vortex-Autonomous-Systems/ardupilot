@@ -41,7 +41,7 @@ scripts for one model go on the drone, not into the firmware.
 | `Copter-4.7.3`, `Copter-4.7.2` | Upstream release tags. `Copter-4.7.3` is the fleet base | |
 | `flown/<drone>-<sha>` | A commit that flew on a named aircraft | `flown/sentinel-410680d9` |
 | `archive/<topic>` | The head of a branch that was deleted after a merge or a replacement | Before 2026-12-18: `archive/f1-ci-green`, `archive/f3-build-identity`, `archive/f4-arm-auth`, `archive/dds-4.7`, `archive/cct-harness-fixes`, `archive/fw-e2e-harness`, `archive/ros2-dds-compat`, `archive/rover-offboard-extension-plan`. On 2026-12-18: the twelve tags in [section 2.5](#25-topic-branches) |
-| `vortex-fleet-<ardupilot version>-r<n>` | A fleet release that passed bench and flight tests | None yet |
+| `vortex-fleet-<ardupilot version>-r<n>` | A fleet release: the autopilot commit of a released system version (S-74, S-27a; [section 2.8](#a-merge-is-not-a-release)) | None yet |
 
 Before you delete a branch, tag each commit that is evidence (a CI run, a
 test run, a flight, an admission) with `archive/` or `flown/`. Push the tag
@@ -183,14 +183,31 @@ SHA-256 of the `.bin`.
 
 ### A merge is not a release
 
-A merge into fleet is not a release to an aircraft. Under decision S-74 a
-release needs a system version with every gate green. The fleet release tag
-(`vortex-fleet-<ardupilot version>-r<n>`) goes on the commit that passed the
-bench and flight tests. [VORTEX.md](../../../VORTEX.md#tags) gives the rule:
+A merge into fleet is not a release to an aircraft. The locked system
+decisions in vortex-sim file docs/DECISIONS.md set the release rules:
+
+- **S-74 (gated component releases).** A component release, the autopilot
+  firmware and the drone setup included, is a part of a system version
+  (`stack.lock.json` in vortex-sim). It is released only when every gate
+  of that system version is green. The CI of each repository checks a
+  change. It is not a release gate.
+- **S-27a (system release train).** A system version is released only when
+  every gate passed, and it is signed. Aircraft fly only a signed system
+  version.
+- **S-1 (the gate order).** Unit and contract tests, then the end-to-end
+  SIL smoke test, then the end-to-end SIL test with faults, then HIL, then
+  the bench test with the propellers removed, then the flight card. No gate
+  is skipped. A gate that names the aircraft never passes on simulation
+  (device decision D-69).
+
+The fleet release tag (`vortex-fleet-<ardupilot version>-r<n>`) goes only on
+the autopilot commit of a released system version.
+[VORTEX.md](../../../VORTEX.md#tags) gives the tag name:
 
 > `vortex-fleet-<ardupilot version>-r<n>`: a fleet release, tagged on the
 > commit that passed bench and flight tests.
 
-Fleet `9e8e22ea3a` passed its merge gate in CI and in simulation only. It
-is not a release, and it is not certified. A release tag goes only on a
-commit that passed bench and flight tests (VORTEX.md).
+Fleet `9e8e22ea3a` is not released. It passed its merge gate in CI and in
+simulation only. The HIL, bench and flight gates have not run, and the
+vortex-sim `stack.lock.json` has `"releasable": false`. It is not
+certified.

@@ -10,9 +10,10 @@ The branch rules are in [VORTEX.md](../../../VORTEX.md).
 
 WARNING: This firmware is not a released, flight-tested or certified
 version. A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the
-date of this book, no release tag exists. A release tag goes only on a
-commit that passed bench and flight tests. Owner decision S-74 says that a release to an aircraft needs a system version
-with every gate green. Do not load this build on a real aircraft without
+date of this book, no release tag exists. Owner decisions S-74 and S-27a:
+the firmware is released only as a part of a signed system version with
+every gate green, and aircraft fly only a signed system version. This
+build has not passed the HIL, bench and flight gates. Do not load this build on a real aircraft without
 the approval of the owner.
 
 ## Contents

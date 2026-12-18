@@ -4,18 +4,26 @@
 
 ## This build is not a release
 
-- A fleet release has a tag `vortex-fleet-<version>-r<n>`. Staff put the
-  tag on a commit that passed the bench tests and the flight tests. At the
-  date of this book, no release tag exists.
+- A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the date of
+  this book, no release tag exists.
 - This build is fleet commit 9e8e22ea3a on `vortex/fleet-4.7`. The fleet
   branch took it from the integration branch `vortex/fleet-4.7-rc` after
   its gate was green. The gate is CI and simulation evidence only. Refer to
   [the gate evidence of this build](#the-gate-evidence-of-this-build).
-- A merge into `vortex/fleet-4.7` is not a release. Owner decision S-74 says
-  that a release to an aircraft needs a system version with every gate
-  green.
-- A release tag goes only on a commit that passed bench and flight tests.
-  This build is not certified.
+- A merge into `vortex/fleet-4.7` is not a release. Owner decision S-74:
+  the autopilot firmware and the drone setup are released only as a part
+  of a system version (`stack.lock.json` in vortex-sim), when every gate of
+  that system version is green. The CI of the firmware is not a release
+  gate.
+- Owner decision S-27a: a system version is released only when every gate
+  passed, and it is signed. Aircraft fly only a signed system version.
+- The gate order (S-1): simulation, then HIL, then the bench test with the
+  propellers removed, then the flight card.
+- The fleet release tag goes only on the autopilot commit of a released
+  system version.
+- This build is not released. The HIL, bench and flight gates have not
+  run, and the stack lock has `"releasable": false`. This build is not
+  certified.
 - The records show that no aircraft flies this build. Refer to
   [chapter 1](01-introduction.md#status-of-the-aircraft).
 - Release signing is not in place. Staff admit each build by hand in the
