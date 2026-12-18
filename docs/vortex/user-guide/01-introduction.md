@@ -9,9 +9,10 @@ aircraft. It is ArduPilot `Copter-4.7.3` plus the Vortex commits. The branch
 is `vortex/fleet-4.7`. GitHub and GitLab always show the same commit of this
 branch.
 
-This book describes the integration head `vortex/fleet-4.7-rc`. It is the
-fleet plus the items F-9b, F-13 and F-16. When its gate is green, the fleet
-branch takes this head. Until then, this build is not the fleet.
+This book describes fleet commit 9e8e22ea3a of the branch
+`vortex/fleet-4.7`. It contains the items F-8, F-9, F-9b, F-10, F-12, F-13,
+F-14 and F-16. Item F-11 is not in this build. This build is not a release.
+Refer to [chapter 10](10-limits-and-pending-changes.md).
 
 Most aircraft models fly the same fleet build. The setup of each model goes
 on the aircraft, not into the firmware. The setup is the parameters, the RC
@@ -95,7 +96,7 @@ The Vortex commits add these functions to ArduPilot `Copter-4.7.3`:
   is out of range (item F-12). The log list shows only the logs that exist.
 
 The full list of commits is in the output of
-`git log --first-parent Copter-4.7.3..vortex/fleet-4.7-rc`.
+`git log --first-parent Copter-4.7.3..9e8e22ea3a`.
 
 ## What is not in this build
 

@@ -10,6 +10,7 @@ Next: [3. From build to aircraft](03-from-build-to-aircraft.md)
 | `vortex/fleet-4.7` | The fleet firmware for every Vortex aircraft. It is protected. Nobody rebases it or force-pushes it |
 | `vortex/model/<name>` | The firmware of one model that needs firmware changes. None exists at this time |
 | `vortex/<topic>` | Work in progress. It merges into the fleet branch after review and green CI |
+| `vortex/fleet-4.7-rc` | The integration branch. Items merge into it before the fleet branch takes them. It stays until item F-11 merges. Do not fly it |
 | `ArduPilot-4.7` | Upstream ArduPilot stable 4.7, with no Vortex change |
 | `master` | Upstream ArduPilot `master`, with no Vortex change |
 

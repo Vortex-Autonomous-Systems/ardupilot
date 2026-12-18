@@ -119,7 +119,9 @@ failures, with the same error text, does not block the merge
 When a head changes only some paths, the path filters start only some
 workflows. The coordination session accepted one such case for F-14: the
 gate used the workflows on the new head, plus the other workflows on the
-head before it. Ask the coordination session before you use this.
+head before it. The gate of fleet `9e8e22ea3a` used the same rule
+([chapter 8](08-open-work.md)). Ask the coordination session before you use
+this.
 
 ## 5.7 The merge gate
 

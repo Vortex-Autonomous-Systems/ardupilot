@@ -7,12 +7,15 @@
 - A fleet release has a tag `vortex-fleet-<version>-r<n>`. Staff put the
   tag on a commit that passed the bench tests and the flight tests. At the
   date of this book, no release tag exists.
-- This build is the integration head `vortex/fleet-4.7-rc`. It is not yet
-  in `vortex/fleet-4.7`. The fleet branch takes it when its gate is green.
-  This book does not state the result of that gate.
+- This build is fleet commit 9e8e22ea3a on `vortex/fleet-4.7`. The fleet
+  branch took it from the integration branch `vortex/fleet-4.7-rc` after
+  its gate was green. The gate is CI and simulation evidence only. Refer to
+  [the gate evidence of this build](#the-gate-evidence-of-this-build).
 - A merge into `vortex/fleet-4.7` is not a release. Owner decision S-74 says
   that a release to an aircraft needs a system version with every gate
   green.
+- Before a release tag, this build needs bench tests, flight tests and the
+  approval of the owner. This build is not certified.
 - The records show that no aircraft flies this build. Refer to
   [chapter 1](01-introduction.md#status-of-the-aircraft).
 - Release signing is not in place. Staff admit each build by hand in the
@@ -22,6 +25,25 @@ WARNING: Do not load this build on a real aircraft without the approval of
 the owner. Do the first power-up on the bench, with the propellers removed.
 
 ## The status of the test evidence
+
+### The gate evidence of this build
+
+These results on commit 9e8e22ea3a let the fleet branch take this build:
+
+- GitHub CI, first attempt: the chibios, ap_periph, unit tests and sitl
+  building, scripts, vortex docs check and copter workflows passed. The
+  other workflows did not start. The change after the earlier commit
+  7bcdec4e49 was only one test file and these books. The first attempt of
+  these workflows on 7bcdec4e49 passed.
+- The companion flights in the vortex-sim simulator (fw-e2e): 224 of 224
+  scenarios passed. The companion, PPP and cloud arming lock phases ended
+  with exit code 0.
+- 22 item tests passed. They include the tests of F-9b, F-12, F-13 and
+  F-16.
+- The Ranger airframe test passed.
+
+These results come from CI and from simulation. They are not bench tests or
+flight tests. Refer also to the next section.
 
 ### Simulation results are generic-quad evidence only
 
@@ -73,7 +95,7 @@ in this build:
 
 | Item | Branch | Purpose |
 |---|---|---|
-| F-11 | vortex/f11-no-companion-fence | Owner decision D-97: the ground station is the only fence writer. A restricted message cannot change a fence parameter, or upload or clear the fence, armed or disarmed. The companion can still enable the fence. This branch merges only together with the companion change |
+| F-11 | vortex/f11-no-companion-fence | Owner decision D-97: the ground station is the only fence writer. A restricted message cannot change a fence parameter, or upload or clear the fence, armed or disarmed. The companion can still enable the fence. This branch merges last, only together with the companion change |
 | F-15 | None | A proposal for the CI of the ROS 2 packages. It does not change the flight code |
 
 The behaviour of F-11 can change before it merges. When F-11 merges, the

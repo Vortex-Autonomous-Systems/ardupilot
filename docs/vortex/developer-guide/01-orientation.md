@@ -33,30 +33,31 @@ git log --no-merges Copter-4.7.3..HEAD        # every Vortex commit
 git log --merges --first-parent Copter-4.7.3..HEAD   # the merges, with their evidence
 ```
 
-On the integration head `7bcdec4e49`, `git diff --dirstat Copter-4.7.3 HEAD`
-gives:
+On fleet `9e8e22ea3a`, `git diff --dirstat Copter-4.7.3 9e8e22ea3a` gives:
 
 ```text
-  20.0% Tools/autotest/
-  16.3% Tools/ros2/companion_control_tests/
-   3.7% Tools/ros2/
-   3.4% Tools/scripts/
-  10.8% docs/vortex/developer-guide/
-   8.1% docs/vortex/user-guide/
-   3.7% libraries/AP_BuildIdentity/
-   7.8% libraries/AP_DDS/
-   3.9% libraries/AP_ExternalControl/tests/
-   3.8% libraries/GCS_MAVLink/
-  10.7% libraries/
+  19.5% Tools/autotest/
+  15.7% Tools/ros2/companion_control_tests/
+   3.6% Tools/ros2/
+   3.2% Tools/scripts/
+  13.0% docs/vortex/developer-guide/
+   8.5% docs/vortex/user-guide/
+   3.6% libraries/AP_BuildIdentity/
+   7.5% libraries/AP_DDS/
+   3.7% libraries/AP_ExternalControl/tests/
+   3.7% libraries/GCS_MAVLink/
+  10.3% libraries/
 ```
 
-The diff has 228 files, about 24800 added lines and 670 removed lines. The
-branch has 173 commits that are not merges and 28 merge commits after
-`Copter-4.7.3`. Before F-14, the fleet head `e6b86ec658` had 102 commits
-that are not merges. F-14, F-12, the items of the integration head and the
-docs books add the others ([chapter 8](08-open-work.md)).
+The diff has 230 files, about 25600 added lines and 672 removed lines.
+Fleet `9e8e22ea3a` has 178 commits that are not merges and 31 merge
+commits after `Copter-4.7.3`. Before F-14, the fleet head `e6b86ec658` had
+102 commits that are not merges. F-14, F-12, the items of the integration
+branch, the test fixes and the docs books add the others
+([chapter 8](08-open-work.md)). A later commit on fleet changes these
+numbers.
 
-The books have about 4300 of the added lines. Of the other added lines, more
+The books have about 5000 of the added lines. Of the other added lines, more
 than half are tests: autotests, unit tests and the companion control
 flights. The flight code changes are smaller.
 

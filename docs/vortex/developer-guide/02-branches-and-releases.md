@@ -23,7 +23,7 @@ protected against force pushes on both hosts.
 | Branch | Contents | How it moves |
 |---|---|---|
 | `vortex/fleet-4.7` | The firmware of every Vortex drone: `Copter-4.7.3` plus the Vortex commits | Merge commit or fast-forward from a topic branch, after the merge gate ([chapter 5](05-change-workflow.md)) |
-| `vortex/fleet-4.7-rc` | The integration head: fleet `34a2c2af50` plus one merge commit for each item that waits for the gate. This book is on it | Takes item merges. Fleet fast-forwards to it when its gate is green ([chapter 8](08-open-work.md)) |
+| `vortex/fleet-4.7-rc` | The integration branch: the fleet plus one merge commit for each item. On 2026-12-18, fleet fast-forwarded to its head `9e8e22ea3a` after the gate of that head was green. It stays until F-11 merges | Takes item merges. Fleet fast-forwards to its head only when the gate of that head is green ([chapter 8](08-open-work.md)) |
 | `vortex/model/<name>` | A model that needs firmware changes. None exists today | Takes fleet changes by a merge, never by a rebase |
 | `vortex/<topic>` | Work in progress | Merges into fleet, then is deleted |
 | `ArduPilot-4.7` | Unmodified upstream stable 4.7 | Fast-forward from upstream `ArduPilot-4.7` only |
@@ -40,7 +40,7 @@ scripts for one model go on the drone, not into the firmware.
 |---|---|---|
 | `Copter-4.7.3`, `Copter-4.7.2` | Upstream release tags. `Copter-4.7.3` is the fleet base | |
 | `flown/<drone>-<sha>` | A commit that flew on a named aircraft | `flown/sentinel-410680d9` |
-| `archive/<topic>` | The head of a branch that was deleted after a merge or a replacement | `archive/f1-ci-green`, `archive/f3-build-identity`, `archive/f4-arm-auth`, `archive/dds-4.7`, `archive/cct-harness-fixes`, `archive/fw-e2e-harness`, `archive/ros2-dds-compat`, `archive/rover-offboard-extension-plan` |
+| `archive/<topic>` | The head of a branch that was deleted after a merge or a replacement | Before 2026-12-18: `archive/f1-ci-green`, `archive/f3-build-identity`, `archive/f4-arm-auth`, `archive/dds-4.7`, `archive/cct-harness-fixes`, `archive/fw-e2e-harness`, `archive/ros2-dds-compat`, `archive/rover-offboard-extension-plan`. On 2026-12-18: the twelve tags in [section 2.5](#25-topic-branches) |
 | `vortex-fleet-<ardupilot version>-r<n>` | A fleet release that passed bench and flight tests | None yet |
 
 Before you delete a branch, tag each commit that is evidence (a CI run, a
@@ -73,10 +73,33 @@ git ls-remote gitlab refs/heads/vortex/fleet-4.7
 4. Keep an `archive/<topic>` tag when its history matters, for example when
    a commit on it is cited as evidence.
 
-On 2026-12-18, some merged branches are still on the remotes:
-`vortex/f8-ranger-fleet`, `vortex/f9-payload-port`,
-`vortex/f10-plane-nav-guided` and `vortex/fleet-4.7-next`. All four heads
-are in fleet. [Chapter 8](08-open-work.md) lists them.
+On 2026-12-18, after fleet took `9e8e22ea3a`, only these Vortex branches
+stay on both remotes:
+
+- `vortex/fleet-4.7`;
+- `vortex/fleet-4.7-rc`, which stays until F-11 merges;
+- `vortex/f11-no-companion-fence` (F-11, not merged).
+
+The other merged topic branches were deleted on both remotes. Before the
+delete, each head got an annotated archive tag on both remotes. The tag
+message is "Head of vortex/<branch> (<item>), carried into vortex/fleet-4.7
+(fleet 9e8e22ea3a)". The tags are:
+
+- `archive/ci-determinism` (F-14);
+- `archive/ci-determinism-2` (CI test fixes after F-14);
+- `archive/docs-books` (these books);
+- `archive/f10-plane-nav-guided` (F-10);
+- `archive/f12-aeron-finite` (F-12);
+- `archive/f13-companion-events` (F-13);
+- `archive/f16-repro` (F-16 reproduction);
+- `archive/f8-ranger-fleet` (F-8);
+- `archive/f9-payload-port` (F-9);
+- `archive/f9b-gripper-gap-tests` (F-9b);
+- `archive/fleet-4.7-next` (the F-14 integration branch);
+- `archive/land-detector-windup` (F-16).
+
+[Section 8.9](08-open-work.md#89-archived-branches) gives the head of each
+tag. Each head is in fleet.
 
 ## 2.6 Upstream fixes and cherry-picks
 
@@ -163,4 +186,11 @@ SHA-256 of the `.bin`.
 A merge into fleet is not a release to an aircraft. Under decision S-74 a
 release needs a system version with every gate green. The fleet release tag
 (`vortex-fleet-<ardupilot version>-r<n>`) goes on the commit that passed the
-bench and flight tests.
+bench and flight tests. [VORTEX.md](../../../VORTEX.md#tags) gives the rule:
+
+> `vortex-fleet-<ardupilot version>-r<n>`: a fleet release, tagged on the
+> commit that passed bench and flight tests.
+
+Fleet `9e8e22ea3a` passed its merge gate in CI and in simulation only. It
+is not a release, and it is not certified. Before a release tag, it needs
+bench tests, flight tests and the approval of the owner.

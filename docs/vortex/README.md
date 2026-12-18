@@ -4,9 +4,10 @@ This folder holds the two books for the Vortex fleet firmware. The fleet
 firmware is ArduPilot `Copter-4.7.3` with the Vortex commits, on the branch
 `vortex/fleet-4.7`. [VORTEX.md](../../VORTEX.md) gives the branch rules.
 
-The books describe the tree of the integration head `vortex/fleet-4.7-rc`:
-the fleet plus the items F-9b, F-13 and F-16. The fleet branch takes this
-head when its gate is green.
+The books describe the tree of fleet `9e8e22ea3a`, the head of
+`vortex/fleet-4.7` on 2026-12-18. This fleet contains the items F-8, F-9,
+F-9b, F-10, F-12, F-13, F-14 and F-16. Item F-11 is not in it. This fleet
+is not a release, and it is not certified.
 
 | Book | For | Start here |
 |---|---|---|

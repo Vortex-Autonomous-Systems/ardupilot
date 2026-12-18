@@ -11,13 +11,15 @@ is for pilots, operators and the staff who prepare and admit an aircraft.
 
 ## Scope and state
 
-The book describes the tree of the branch that it is on: the integration
-head `vortex/fleet-4.7-rc`, on 2026-12-18. That head is fleet `34a2c2af50`
-(F-8, F-9, F-10, F-14 and F-12 merged) plus five merge commits. They merge
-ci-determinism-2, F-9b, F-13, F-16 and these books (`7bcdec4e49`). It is
-not yet in `vortex/fleet-4.7`. The fleet fast-forwards to it when its gate
-is green. Chapter 8 gives the state of each item and the work that is not in
-this tree (F-11 and F-15).
+The book describes the tree of fleet `9e8e22ea3a`, the head of
+`vortex/fleet-4.7` on 2026-12-18. The fleet moved to it by a fast-forward
+from fleet `34a2c2af50` to the head of the integration branch
+`vortex/fleet-4.7-rc`. Thus the fleet tree is the tree that the gate tested.
+
+The fleet contains F-8, F-9, F-9b, F-10, F-12, F-13, F-14, F-16, the CI
+test fixes and these books. Chapter 8 gives the merge commits, the gate
+evidence and the work that is not in this tree (F-11 and F-15). This fleet
+is not a release ([section 2.8](02-branches-and-releases.md#a-merge-is-not-a-release)).
 
 The book is in ASD-STE100 Simplified Technical English. The `vortex docs
 check` CI workflow compares each page with the code. Chapter 6 tells you how
@@ -44,7 +46,7 @@ to write a page that passes it.
 | 5. [How to make a change](05-change-workflow.md) | Branch, commit, CI, evidence, the merge gate, the merge, both remotes, documents |
 | 6. [The docs check](06-docs-check.md) | What `vortex_check_docs.py` checks and how to write a page that passes |
 | 7. [Debug lessons](07-debug-lessons.md) | Faults that cost time, and how to prevent them |
-| 8. [Open work](08-open-work.md) | The items in the integration head and the topic branches that are not merged, with purpose and state |
+| 8. [Open work](08-open-work.md) | The merged items with their merge commits, the gate evidence of the fleet, the work that is not merged (F-11, F-15), the archived branches |
 
 ## Rules that apply to all chapters
 

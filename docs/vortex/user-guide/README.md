@@ -8,11 +8,13 @@ Vortex check, message and limit.
 The firmware team uses the [developer guide](../developer-guide/README.md).
 The branch rules are in [VORTEX.md](../../../VORTEX.md).
 
-WARNING: This firmware is not a released, flight-tested version. A fleet
-release has a tag `vortex-fleet-<version>-r<n>`. At the date of this book,
-no release tag exists. Owner decision S-74 says that a release to an aircraft
-needs a system version with every gate green. Do not load this build on a
-real aircraft without the approval of the owner.
+WARNING: This firmware is not a released, flight-tested or certified
+version. A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the
+date of this book, no release tag exists. Before a release tag, a build
+needs bench tests, flight tests and the approval of the owner. Owner
+decision S-74 says that a release to an aircraft needs a system version
+with every gate green. Do not load this build on a real aircraft without
+the approval of the owner.
 
 ## Contents
 
@@ -31,14 +33,12 @@ real aircraft without the approval of the owner.
 
 ## Scope of this book
 
-- Firmware: the integration head `vortex/fleet-4.7-rc`. This is ArduPilot
-  `Copter-4.7.3` plus approximately 170 Vortex commits. The integration head
-  is fleet commit 34a2c2af50 (items F-8, F-9, F-10, F-12 and F-14) plus
-  more merges. These merges add items F-9b, F-13 and F-16, test fixes and
-  these books.
-- The integration head becomes the branch `vortex/fleet-4.7` when its gate
-  is green. At the date of this book, it is not in `vortex/fleet-4.7`. In
-  this book, "this build" is the integration head.
+- Firmware: fleet commit 9e8e22ea3a on the branch `vortex/fleet-4.7`. This
+  is ArduPilot `Copter-4.7.3` plus approximately 180 Vortex commits. It
+  contains the items F-8, F-9, F-9b, F-10, F-12, F-13, F-14 and F-16, test
+  fixes and these books.
+- In this book, "this build" is fleet commit 9e8e22ea3a. Item F-11 is not in
+  this build. Refer to [chapter 10](10-limits-and-pending-changes.md).
 - Aircraft: SENTINEL and Ranger. Both have a Cube Orange+ flight controller
   with a microSD card for the logs.
 - Vehicle: Copter. The Plane and QuadPlane parts apply only to a later Plane
