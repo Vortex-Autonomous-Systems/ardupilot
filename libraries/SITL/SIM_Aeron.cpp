@@ -34,10 +34,33 @@
 
 using namespace SITL;
 
-Aeron::Aeron() :
-    SerialDevice::SerialDevice(2048, 512)
+Aeron::Aeron(bool bad_data) :
+    SerialDevice::SerialDevice(2048, 512),
+    _bad_data(bad_data)
 {
 }
+
+// Values made from their bits. A signalling NaN made by a float operation
+// would raise a trap in SITL, and the build makes plain constants float.
+static float float_from_bits(uint32_t bits)
+{
+    float v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static double double_from_bits(uint64_t bits)
+{
+    double v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static constexpr uint32_t FLOAT_QNAN_BITS  = 0x7FC00000U;
+static constexpr uint32_t FLOAT_SNAN_BITS  = 0x7FA00000U;
+static constexpr uint32_t FLOAT_INF_BITS   = 0x7F800000U;
+static constexpr uint64_t DOUBLE_QNAN_BITS = 0x7FF8000000000000ULL;
+static constexpr uint64_t DOUBLE_1E300_BITS = 0x7E37E43C8800759CULL;
 
 /*
   produce a timeval that advances with the simulation clock
@@ -123,7 +146,7 @@ void Aeron::send_aeron_packet(PktID prp_id, const void *payload,
 }
 
 // NAV_PARA1: fused euler/course/velocity/position.
-void Aeron::send_nav_para1()
+void Aeron::send_nav_para1(BadData bad)
 {
     const auto &fdm = _sitl->state;
 
@@ -133,7 +156,7 @@ void Aeron::send_nav_para1()
     // course over ground [deg], wrapped 0..360
     const float track_deg = wrap_360(degrees(atan2f(fdm.speedE, fdm.speedN)));
 
-    const NavPara1Payload p {
+    NavPara1Payload p {
         uint32_t(tv.tv_sec),
         uint32_t(tv.tv_usec),
         0,                                  // ins_status
@@ -147,11 +170,19 @@ void Aeron::send_nav_para1()
         float(fdm.altitude)
     };
 
+    if (bad == BadData::NAV1_LAT_QNAN) {
+        p.position[0] = double_from_bits(DOUBLE_QNAN_BITS);
+    } else if (bad == BadData::NAV1_LON_OUT_OF_RANGE) {
+        p.position[1] = 1000.0;
+    } else if (bad == BadData::NAV1_HEIGHT_INF) {
+        p.height_abv_ellip = float_from_bits(FLOAT_INF_BITS);
+    }
+
     send_aeron_packet(PktID::NAV_PARA1, &p, sizeof(p));
 }
 
 // NAV_PARA2: quaternion, body-frame velocity, ECEF position.
-void Aeron::send_nav_para2()
+void Aeron::send_nav_para2(BadData bad)
 {
     const auto &fdm = _sitl->state;
 
@@ -167,7 +198,7 @@ void Aeron::send_nav_para2()
     Vector3d ecef_v;
     wgsllh2ecef(llh, ecef_v);
 
-    const NavPara2Payload p {
+    NavPara2Payload p {
         uint32_t(tv.tv_sec),
         uint32_t(tv.tv_usec),
         0,                                  // ins_status
@@ -179,11 +210,19 @@ void Aeron::send_nav_para2()
         float(fdm.altitude)
     };
 
+    if (bad == BadData::NAV2_QUAT_ZERO) {
+        for (uint8_t i = 0; i < 4; i++) {
+            p.quat[i] = 0.0f;
+        }
+    } else if (bad == BadData::NAV2_QUAT_SNAN) {
+        p.quat[0] = float_from_bits(FLOAT_SNAN_BITS);
+    }
+
     send_aeron_packet(PktID::NAV_PARA2, &p, sizeof(p));
 }
 
 // SENS_PARA: raw IMU / mag / baro. Rate-critical for EAHRS_RATE.
-void Aeron::send_sens_para()
+void Aeron::send_sens_para(BadData bad)
 {
     const auto &fdm = _sitl->state;
 
@@ -196,7 +235,7 @@ void Aeron::send_sens_para()
     AP_Baro::get_pressure_temperature_for_alt_amsl(fdm.altitude, pressure_pa, temp_K);
     const float temp_C = KELVIN_TO_C(temp_K);
 
-    const SensParaPayload p {
+    SensParaPayload p {
         uint32_t(tv.tv_sec),
         uint32_t(tv.tv_usec),
         temp_C,
@@ -213,20 +252,26 @@ void Aeron::send_sens_para()
         float(fdm.altitude)
     };
 
+    if (bad == BadData::SENS_ACCEL_QNAN) {
+        p.accel[2] = float_from_bits(FLOAT_QNAN_BITS);
+    } else if (bad == BadData::SENS_GYRO_HUGE) {
+        p.gyro[0] = 1.0e30f;
+    }
+
     send_aeron_packet(PktID::SENS_PARA, &p, sizeof(p));
 }
 
 /*
   GPS_PARA — GNSS solution, status, DOP
  */
-void Aeron::send_gps_para()
+void Aeron::send_gps_para(BadData bad)
 {
     const auto &fdm = _sitl->state;
 
     struct timeval tv;
     simulation_timeval(&tv);
 
-    const GpsParaPayload p {
+    GpsParaPayload p {
         uint32_t(tv.tv_sec),
         uint32_t(tv.tv_usec),
         build_gps_status(SIM_NUM_SATS, /*fix_present=*/true,
@@ -239,16 +284,22 @@ void Aeron::send_gps_para()
         SIM_GDOP
     };
 
+    if (bad == BadData::GPS_LAT_OUT_OF_RANGE) {
+        p.gps_position[0] = -500.0;
+    } else if (bad == BadData::GPS_UNDULATION_SNAN) {
+        p.gps_undulation = float_from_bits(FLOAT_SNAN_BITS);
+    }
+
     send_aeron_packet(PktID::GPS_PARA, &p, sizeof(p));
 }
 
 // EXTD_GNSS: accuracy metrics + GNSS NED velocity. Drives the accuracy
 // fields and GNSS velocity in the constructed GPS message.
-void Aeron::send_extd_gnss()
+void Aeron::send_extd_gnss(BadData bad)
 {
     const auto &fdm = _sitl->state;
 
-    const ExtdGnssPayload p {
+    ExtdGnssPayload p {
         SIM_HPA_M,
         SIM_VPA_M,
         SIM_HVA_MPS,
@@ -256,7 +307,47 @@ void Aeron::send_extd_gnss()
         { fdm.speedN, fdm.speedE, fdm.speedD }
     };
 
+    if (bad == BadData::EXTD_VEL_HUGE) {
+        p.gnss_vned[0] = double_from_bits(DOUBLE_1E300_BITS);
+    }
+
     send_aeron_packet(PktID::EXTD_GNSS, &p, sizeof(p));
+}
+
+/*
+  Send the next bad frame in the fixed order. It is an extra frame: the
+  valid frames keep their normal rate.
+ */
+void Aeron::send_bad_frame()
+{
+    const BadData bad = BadData(1 + (_bad_index % (uint8_t(BadData::COUNT) - 1)));
+    _bad_index++;
+
+    switch (bad) {
+    case BadData::NAV1_LAT_QNAN:
+    case BadData::NAV1_LON_OUT_OF_RANGE:
+    case BadData::NAV1_HEIGHT_INF:
+        send_nav_para1(bad);
+        break;
+    case BadData::NAV2_QUAT_ZERO:
+    case BadData::NAV2_QUAT_SNAN:
+        send_nav_para2(bad);
+        break;
+    case BadData::SENS_ACCEL_QNAN:
+    case BadData::SENS_GYRO_HUGE:
+        send_sens_para(bad);
+        break;
+    case BadData::GPS_LAT_OUT_OF_RANGE:
+    case BadData::GPS_UNDULATION_SNAN:
+        send_gps_para(bad);
+        break;
+    case BadData::EXTD_VEL_HUGE:
+        send_extd_gnss(bad);
+        break;
+    case BadData::NONE:
+    case BadData::COUNT:
+        break;
+    }
 }
 
 /*
@@ -292,6 +383,8 @@ void Aeron::update(void)
         send_gps_para();
     } else if ((_tick % EXTD_PERIOD_MS) == EXTD_PHASE_MS) {
         send_extd_gnss();
+    } else if (_bad_data && (_tick % BAD_PERIOD_MS) == BAD_PHASE_MS) {
+        send_bad_frame();
     }
 }
 
