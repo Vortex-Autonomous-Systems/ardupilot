@@ -203,7 +203,7 @@ def companion_mavlink_link_is_restricted(flight):
         reported = _param_set_over(link, "ARMING_SKIPCHK", -1)
         check(reported is not None, "no answer to a protected parameter set over the PPP link")
         check(reported != -1, "the companion changed ARMING_SKIPCHK over MAVLink")
-        check(flight.gcs.saw_text("Param write denied (ARMING_SKIPCHK): protected", since), "no refusal reported")
+        flight.gcs.wait_text("Param write denied (ARMING_SKIPCHK): protected", since, "no refusal reported")
 
         reported = _param_set_over(link, "GUID_TIMEOUT", 3.0)
         check(reported is not None and abs(reported - 3.0) < 1e-3, f"an ordinary parameter was not set: {reported}")
@@ -237,12 +237,12 @@ def companion_mirrors_its_envelope_into_the_fence(flight):
         # 0 (report only) would loosen the operator's action (SITL's default is 1, RTL or land)
         action_before = _param_set_over(link, "FENCE_ACTION", 0)
         check(action_before is not None and action_before != 0, f"FENCE_ACTION 0 was accepted: {action_before}")
-        check(flight.gcs.saw_text("Param write denied (FENCE_ACTION): protected", since), "no refusal reported")
+        flight.gcs.wait_text("Param write denied (FENCE_ACTION): protected", since, "no refusal reported")
         brake = _param_set_over(link, "FENCE_ACTION", 4)
         check(brake == 4, f"FENCE_ACTION Brake was refused: {brake}")
         enable = _param_set_over(link, "FENCE_ENABLE", 0)
         check(enable is not None, "no answer to FENCE_ENABLE 0")
-        check(flight.gcs.saw_text("Param write denied (FENCE_ENABLE): protected", since), "FENCE_ENABLE 0 not refused")
+        flight.gcs.wait_text("Param write denied (FENCE_ENABLE): protected", since, "FENCE_ENABLE 0 not refused")
 
         result = _fence_clear(link)
         check(result == mavutil.mavlink.MAV_MISSION_ACCEPTED, f"the companion could not clear its fence: {result}")
@@ -262,7 +262,7 @@ def companion_cannot_change_the_fence_in_flight(flight):
     try:
         result = _fence_upload(link, _envelope_fence(flight))
         check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"fence upload in flight: {result}")
-        check(flight.gcs.saw_text("Fence change refused", since), "the refusal was not reported")
+        flight.gcs.wait_text("Fence change refused", since, "the refusal was not reported")
         result = _fence_clear(link)
         check(result == mavutil.mavlink.MAV_MISSION_DENIED, f"fence clear in flight: {result}")
         reported = _param_set_over(link, "FENCE_ALT_MAX", 500)
