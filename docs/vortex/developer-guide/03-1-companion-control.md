@@ -128,9 +128,13 @@ contains "_FS_" or "FAILSAFE" is also protected. The test is not case
 sensitive.
 
 The DDS check is in `AP_DDS_Client.cpp` (search for
-`parameter_protected_from_companion`). On the ground it permits the D-49
-fence changes through `companion_fence_change_allowed()`. F-11 removes that
-right ([chapter 8](08-open-work.md)).
+`parameter_protected_from_companion`). It refuses each protected parameter
+with the reason "Parameter is protected". The fence parameters have no
+exception: the station is the only fence writer (owner decision D-97).
+
+History: before F-11, the check permitted the D-49 fence changes on the
+ground. F-11 (`b4ead01af3`) removed that right and the function that gave
+it ([chapter 8](08-open-work.md)).
 
 ## Parameters
 

@@ -58,6 +58,7 @@ The colcon workflow also has Vortex changes: a 300 s limit for each test
 | `helpers.py` | Common helpers |
 | `scenarios_copter.py`, `scenarios_copter_implicit.py`, `scenarios_copter_ppp.py`, `scenarios_rover.py`, `scenarios_quadplane.py`, `scenarios_quadplane_fw.py` | The scenarios for each flight |
 | `aws/fw_e2e_job.sh` | The fw-e2e job for vortex-sim on AWS ([chapter 4](04-tests.md)) |
+| `aws/fw_e2e_verdict.py` | F-23: writes `manifest.json` and `verdict.json` of one fw-e2e job. It uses the standard library only and starts no flight |
 | `aws/vdca_flight.py` | The Copter scenarios with the cloud arming lock script installed and `VDCA_ENABLE` 0 |
 | `check_all_flights.m`, `check_flight.m`, `plot_flight.m` | MATLAB checks and plots of the recorded flights |
 
@@ -75,6 +76,11 @@ Harness lessons that are now in the code:
   DDS traffic.
 - `stalls.log` records each stop of the harness for more than 1.5 s, with
   the stack of each thread. It must be empty for a gate run.
+- Since F-23 (`83bd18ccdb`), a `stalls.log` that is not empty fails the
+  flight: each flight has the result `harness_never_stalled`. A scenario
+  with no result gets the result MISSING, and the flight fails. The option
+  `--list` of `run.py` prints the expected result names
+  ([chapter 4](04-tests.md)).
 
 ## `companion_setup`
 

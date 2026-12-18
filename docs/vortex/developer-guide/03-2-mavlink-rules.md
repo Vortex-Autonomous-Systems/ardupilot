@@ -2,14 +2,15 @@
 
 [Back to chapter 3](03-architecture.md)
 
-The Vortex MAVLink rules are in `libraries/GCS_MAVLink`. They apply four
+The Vortex MAVLink rules are in `libraries/GCS_MAVLink`. They apply these
 decisions:
 
 | Request or decision | Rule | Main commits |
 |---|---|---|
 | S-64 | The companion is never RC input | `2a583dac33`, `6b0b9ef11f` |
 | F-5 | With a signing key, only declared ports may accept unsigned MAVLink. A pre-arm check enforces it | `c0e9e881da`, `7beb2b94c1` |
-| F-7 | A restricted message cannot cross the companion boundary | `9bf05c7a28`, `147c2ba8f9` (D-49), `47d807ec5b` |
+| F-7 | A restricted message cannot cross the companion boundary | `9bf05c7a28`, `147c2ba8f9` (D-49, removed by F-11), `47d807ec5b` |
+| F-11 (D-97) | A restricted message cannot write the fence or a fence parameter, armed or disarmed | `b4ead01af3` |
 | Owner ruling (F-7) | No developer failure creation on flight controllers | `5cf4cfcd49` |
 
 ## Refused RC input (S-64)
@@ -69,9 +70,9 @@ MAVLink 1 ADS-B receiver link is restricted too.
 | What a restricted message cannot do | Where it is refused | Function |
 |---|---|---|
 | Set up or change the signing key | `GCS_Signing.cpp` | `signing_setup_allowed()` |
-| Change a protected parameter (PARAM_SET) | `GCS_Param.cpp` | `parameter_protected_from_companion()`, `companion_fence_change_allowed()` |
+| Change a protected parameter (PARAM_SET). The fence parameters are protected with no exception (F-11) | `GCS_Param.cpp` | `parameter_protected_from_companion()` |
 | Write, create, rename or remove a file over MAVLink FTP (scripts and `@PARAM` files too). Reads are permitted | `GCS_FTP.cpp` | `GCS_FTP::handle_file_transfer_protocol()` with the restricted flag |
-| Upload or clear the fence while armed | `MissionItemProtocol.cpp` | |
+| Upload, change or clear the fence, armed or disarmed (F-11). It can read the fence | `MissionItemProtocol.cpp` | `restricted_fence_change()` |
 | Put a refused command into a mission | `MissionItemProtocol.cpp` | `command_refused_from_companion()` |
 | Send a refused command (COMMAND_LONG or COMMAND_INT) | `GCS_Common.cpp` | `command_refused_from_companion()` |
 
@@ -89,16 +90,28 @@ The refused commands are in `command_refused_from_companion()`:
 | MAV_CMD_DO_FENCE_ENABLE | Any param1 other than 1. The companion may enable the fence, not disable it |
 | MAV_CMD_DO_AUX_FUNCTION | The fence auxiliary function in a position other than high |
 
-### The D-49 fence mirror
+### The station is the only fence writer (F-11, D-97)
 
-On the ground, a restricted message may make the fence tighter, so the
-companion can copy its envelope into the fence. The rule is
-`GCS_MAVLINK::companion_fence_change_allowed()`. COMPANION_CONTROL.md gives
-the permitted changes: `FENCE_ENABLE` to 1, `FENCE_ACTION` to Brake (4),
-`FENCE_TYPE` only with added bits, `FENCE_ALT_MAX` and `FENCE_MARGIN`.
+Owner decision D-97 makes the station the only fence writer. In the step 1
+candidate, a restricted message:
 
-Owner decision D-97 removes this right. The change is on the branch
-`vortex/f11-no-companion-fence` and is not merged ([chapter 8](08-open-work.md)).
+- cannot change a FENCE_ parameter, by PARAM_SET or by the DDS parameter
+  service, armed or disarmed. The MAVLink text is "Param write denied
+  (name): protected". The DDS reason is "Parameter is protected";
+- cannot upload, partly write or clear the fence, armed or disarmed. The
+  text is "Fence change refused on MAV" with the channel number;
+- can still read the fence;
+- can still enable the fence with MAV_CMD_DO_FENCE_ENABLE 1 or the DDS
+  fence enable command. It cannot disable the fence.
+
+The signed station is not restricted and writes the fence.
+
+History: before F-11, a restricted message could make the fence tighter on
+the ground (owner decision D-49, the fence mirror of the companion). The
+rule was the function GCS_MAVLINK::companion_fence_change_allowed(). F-11
+(`b4ead01af3`, head `26000a6071`) removed that function and that right
+([chapter 8](08-open-work.md)). The fleet head `810072ac39` still has the
+D-49 right. The step 1 candidate does not.
 
 ### Recovery
 
@@ -136,10 +149,12 @@ sequences of the reboot command let any ground station lock the main loop,
 cause a panic, wipe the parameter storage or create long loops, also in
 flight. SITL keeps them for fault tests.
 
-The `dds-cube` target in `Tools/scripts/build_ci.sh` proves it. It looks for
-each failure-creation text in the Cube image and fails if it finds one. It
-also looks for "Signing setup refused on MAV", a text the image must
-contain, so the check cannot pass when it is broken.
+`Tools/scripts/vortex_check_cube_image.sh` proves it. It looks for each
+failure-creation text in the Cube image and fails if it finds one. It also
+looks for "Signing setup refused on MAV", a text the image must contain, so
+the check cannot pass when it is broken. Two builds call this script
+(F-23): the `dds-cube` target in `Tools/scripts/build_ci.sh`, and the
+workflow `vortex release image` ([chapter 4](04-tests.md)).
 
 ## Tests
 
@@ -147,7 +162,7 @@ contain, so the check cannot pass when it is broken.
 |---|---|
 | `VortexCompanionIsNeverRCInput` | S-64 |
 | `VortexSigningExemption` | F-5 |
-| `VortexCompanionLinkRestricted` | F-7 |
+| `VortexCompanionLinkRestricted` | F-7, and F-11: each fence write from a restricted source is refused, disarmed and armed |
 | `VortexSignedOverRadioBridge` | F-7: signed MAVLink through a simulated transparent radio at 57600 baud, with lost chunks |
 | `VortexPayloadPortSigning` | F-9 with signing |
 
