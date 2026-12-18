@@ -4894,12 +4894,14 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         self.wait_disarmed(timeout=180)
 
     def stream_takeoff_altitude(self):
-        '''stream GLOBAL_POSITION_INT at 50 Hz (Plane's loop rate) for
-        wait_takeoff_altitude.  Call it on the ground, before the arm:
+        '''stream GLOBAL_POSITION_INT at 25 Hz for wait_takeoff_altitude.
+        GCS_MAVLINK::cap_message_interval() refuses an interval shorter than
+        the loop period / 0.8 (25 ms at Plane's 50 Hz loop), so 50 Hz is
+        refused (MAV_RESULT_DENIED).  Call it on the ground, before the arm:
         set_message_rate_hz() waits for its COMMAND_ACK and drops the
         messages before it, so a call during the climb could lose the
         samples in the band.'''
-        self.set_message_rate_hz('GLOBAL_POSITION_INT', 50)
+        self.set_message_rate_hz('GLOBAL_POSITION_INT', 25)
 
     def wait_takeoff_altitude(self, altitude_min, altitude_max):
         '''wait for a relative altitude in a narrow band during a climb.
@@ -4909,8 +4911,8 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
         speed of the host: in CI it was about 1 s, and at a climb of about
         10 m/s the samples jumped over a 2 m band (35.47, 46.51, 55.81 m for
         40-42 m in TakeoffTakeoff3). Read every GLOBAL_POSITION_INT of the
-        50 Hz stream (stream_takeoff_altitude) instead: 0.02 s of sim time
-        between samples, 0.2 m at 10 m/s, so a 2 m band is always sampled.'''
+        25 Hz stream (stream_takeoff_altitude) instead: 0.04 s of sim time
+        between samples, 0.4 m at 10 m/s, so a 2 m band is always sampled.'''
         self.wait_altitude(altitude_min, altitude_max, relative=True, poll=False)
 
     def TakeoffAuto1(self):
