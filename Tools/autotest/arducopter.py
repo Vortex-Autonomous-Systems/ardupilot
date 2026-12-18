@@ -14897,7 +14897,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     raise NotAchievedException("updraft descent: landed_state %s in flight" %
                                                self.landed_state_name(m.landed_state))
                 max_drift_m = max(max_drift_m, self.get_distance(start, self.mav.location()))
-                if self.get_altitude(relative=True) < 10:
+                # stop the descent at 15 m: the vehicle comes down at about
+                # 3 m/s, and the stick and the loop add some metres before it
+                # stops (in run 50295020385 it stopped at 4.6 m from a 10 m limit)
+                if self.get_altitude(relative=True) < 15:
                     break
             self.set_rc(3, 1500)
             self.progress("updraft descent: maximum horizontal drift %.2f m" % max_drift_m)
@@ -14908,7 +14911,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             if max_drift_m > 5:
                 raise NotAchievedException("updraft descent: horizontal drift %.2f m, want 5 m or less" % max_drift_m)
             self.set_parameters({"SIM_WIND_SPD": 0, "SIM_WIND_DIR_Z": 0})
-            self.wait_altitude(15, 45, relative=True, timeout=60)
+            # LOITER holds the altitude with the stick at the centre, so
+            # climb back for the next subtest, which needs height to descend
+            self.set_rc(3, 1800)
+            self.wait_altitude(30, 45, relative=True, timeout=60)
+            self.set_rc(3, 1500)
 
             self.start_subtest("full-rate descent with a full forward lean: no relax, no landing")
             self.set_rc(2, 1000)
