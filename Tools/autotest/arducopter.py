@@ -13720,6 +13720,14 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         "SIM_BATT_VOLTAGE": 12.6,
     }
 
+    # Vortex F-26: the battery monitor types that the SITL build can simulate
+    # (3 = analog voltage, 4 = analog voltage and current). An airframe with
+    # a different type (SENTINEL: 21, an INA2xx sensor on I2C) gets type 4 in
+    # the simulated vehicle only. Without this the battery is not healthy in
+    # SITL and the pre-arm checks fail for a reason that the aircraft does
+    # not have. The airframe value stays checked by the load check.
+    VORTEX_SITL_BATT_MONITORS = (3, 4)
+
     # S-77: the airframe's battery voltage parameters (a 6S pack) scaled for
     # the 3S SITL model, in the test only. The airframe file is not changed,
     # and the test reports the real and the scaled values
@@ -13742,6 +13750,15 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 params.append((name, float(value)))
         return params
 
+    def vortex_script_parameter_prefixes(self, paths):
+        """the parameter table prefixes that a script set makes
+        (param:add_table(KEY, "PREFIX_", n)), F-26"""
+        prefixes = []
+        for path in paths:
+            with open(path, encoding="utf-8") as f:
+                prefixes += re.findall(r'add_table\s*\(\s*\w+\s*,\s*"([A-Z0-9_]+)"', f.read())
+        return prefixes
+
     def vortex_script_checksum(self, paths):
         """SCR_LD_CHECKSUM for a script set: ArduPilot crc_crc32 (initial 0, no
         final xor) of each file, XOR over the set, masked to 23 bits (S-60)"""
@@ -13758,13 +13775,18 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         signing with the cloud arming lock on.
 
         The fw-e2e airframe job sets:
-        - VORTEX_AIRFRAME_PARM: the file, e.g. vortex-ap-firmware/firmware/autopilot-setup/params/ranger-cube.parm
+        - VORTEX_AIRFRAME_PARM: the file, e.g. vortex-ap-firmware/drone-setup/autopilot-setup/params/ranger-cube.parm
         - VORTEX_AIRFRAME_SCRIPTS: the SD card scripts of that airframe, separated by commas (may be empty)
         - VORTEX_ADMITTED_SYSID: the MAV_SYSID of the airframe's admission record
         - VORTEX_RC_ESTOP: the airframe's RC emergency-stop policy (S-59, owner 2026-12-08): "switch" (the default)
           or "none". VORTEX_S59_ESTOP_EXCEPTION=1 (the earlier name) means "none"
         - VORTEX_GRIPPER_RC_RULING: the owner ruling that permits an RC gripper switch (RCx_OPTION 19), if any
-        Without VORTEX_AIRFRAME_PARM the test only says so: the airframe files are not in this repository."""
+        Without VORTEX_AIRFRAME_PARM the test only says so: the airframe files are not in this repository.
+
+        F-26: a parameter that a script of the set makes (its name starts with a param:add_table prefix of
+        that script, for example LTS_BTN_TYPE of lights.lua) exists only after the script ran. The test loads
+        and reads such a name after it installs the scripts, not before. An airframe battery monitor type that
+        SITL cannot simulate is replaced in the simulated vehicle (VORTEX_SITL_BATT_MONITORS)."""
         path = os.environ.get("VORTEX_AIRFRAME_PARM")
         if not path:
             self.progress("VORTEX_AIRFRAME_PARM is not set: the fw-e2e airframe job runs this check")
@@ -13839,7 +13861,14 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         try:
             # MAV_SYSID stays 1 in SITL: the test framework addresses system
             # 1. Its file value was checked above.
-            load = [(n, v) for n, v in params if n != "MAV_SYSID"]
+            # F-26: the names that the airframe's scripts make are loaded
+            # and read after the scripts are installed (below)
+            script_prefixes = self.vortex_script_parameter_prefixes(scripts)
+            script_params = [(n, v) for n, v in params if any(n.startswith(prefix) for prefix in script_prefixes)]
+            script_names = set(n for n, _ in script_params)
+            load = [(n, v) for n, v in params if n != "MAV_SYSID" and n not in script_names]
+            self.progress("script parameters (prefixes %s), loaded after the scripts: %s" %
+                          (script_prefixes, ", ".join(sorted(script_names)) or "none"))
 
             self.progress("load the file two times, with a reboot between (some groups appear only after a reboot)")
             for attempt in (1, 2):
@@ -13870,6 +13899,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
             self.progress("SITL hardware replacements: %s" % self.VORTEX_SITL_HARDWARE)
             self.set_parameters(self.VORTEX_SITL_HARDWARE)
+            monitor = values.get("BATT_MONITOR")
+            if monitor is not None and int(monitor) not in self.VORTEX_SITL_BATT_MONITORS:
+                self.progress("SITL hardware replacement (F-26): BATT_MONITOR real %u, SITL 4 "
+                              "(SITL has no model of that sensor)" % int(monitor))
+                self.set_parameter("BATT_MONITOR", 4)
             scaled = {}
             for name in self.VORTEX_SITL_BATT_VOLT_PARAMS:
                 if name in values and float(values[name]) > 0:
@@ -13884,6 +13918,33 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.context_get().installed_scripts.append(os.path.basename(script))
             self.reboot_sitl()
             self.vortex_wait_cloud_arm_auth_loaded()
+            if script_params:
+                # F-26: a script makes its parameter table when it loads. Wait
+                # for each name (60 s of simulated time for the set), then
+                # set the airframe value and read it back
+                self.progress("script parameters: set and read back %s" % ", ".join(sorted(script_names)))
+                script_unknown = []
+                script_refused = []
+                deadline = self.get_sim_time() + 60
+                for name, value in script_params:
+                    got = None
+                    while got is None:
+                        try:
+                            self.get_parameter(name, timeout=5, verbose=False)
+                            self.send_set_parameter_direct(name, value)
+                            self.delay_sim_time(0.2)
+                            got = self.get_parameter(name, timeout=5, verbose=False)
+                        except Exception:  # noqa: BLE001
+                            if self.get_sim_time() > deadline:
+                                break
+                            self.delay_sim_time(1)
+                    if got is None:
+                        script_unknown.append(name)
+                    elif abs(got - value) > max(1e-4, abs(value) * 1e-6):
+                        script_refused.append("%s=%s (want %s)" % (name, got, value))
+                if script_unknown or script_refused:
+                    raise NotAchievedException("script parameters unknown: %s; refused: %s" %
+                                               (script_unknown, script_refused))
             if any(os.path.basename(script) == "batt_soc.lua" for script in scripts):
                 # S-77: batt_soc.lua counts the cells (BSOC_NCELL, default 6);
                 # the 3S SITL model needs the same 12.6/25.2 scale, or 12.6 V
