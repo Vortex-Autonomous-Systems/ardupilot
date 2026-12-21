@@ -79,7 +79,7 @@ Other tests that the Vortex work added or changed, without the "Vortex" name:
 | AeronEAHRSInvalidData | `arduplane.py` (group `tests1b`) | F-12: the Aeron driver drops frames with a correct checksum and an invalid value. It fails with a floating point exception without the fix |
 | ScriptStats | `arduplane.py` | Upstream test. The test fix `ebdfa1478a` sets `LOG_DARM_RATEMAX` 0 and `LOG_FILE_RATEMAX` 0 ([chapter 7](07-debug-lessons.md)) |
 | TakeoffAuto1 to TakeoffAuto4, TakeoffTakeoff1 to TakeoffTakeoff4 | `arduplane.py` | Upstream tests. The test fixes `8dcffef76e` and `6b0818080d` read the altitude bands from a 25 Hz GLOBAL_POSITION_INT stream ([chapter 7](07-debug-lessons.md)) |
-| FlyManual | `blimp.py` | Upstream test. The test fix `ae87d866ed` (F-17) starts the right leg from rest and makes its points from the heading at that time ([chapter 7](07-debug-lessons.md)) |
+| FlyManual | `blimp.py` | Upstream test. The test fixes `ae87d866ed` and `9c6f2106b5` (F-17) start the right leg from rest, keep the 2 m point fixed and put the 4 m point on the course of the coast ([chapter 7](07-debug-lessons.md)) |
 
 ### `VortexAirframeParameters` needs inputs
 

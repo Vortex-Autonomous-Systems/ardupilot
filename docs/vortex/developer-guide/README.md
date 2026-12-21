@@ -12,8 +12,8 @@ is for pilots, operators and the staff who prepare and admit an aircraft.
 ## Scope and state
 
 The book describes the tree of the step 1 candidate. That tree is fleet
-`810072ac39` plus four merged topics: F-17 (head `ae87d866ed`), F-23 (head
-`317fbf13b8`), the test part of F-26 (head `9a923eea1d`) and F-11 (head
+`810072ac39` plus four merged topics: F-17 (head `9c6f2106b5`), F-23 (head
+`296394c934`), the test part of F-26 (head `9a923eea1d`) and F-11 (head
 `26000a6071`). A book cannot name the commit that contains it. The gate
 record of the candidate names that commit ([chapter 8](08-open-work.md)).
 

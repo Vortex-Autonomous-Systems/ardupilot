@@ -398,15 +398,34 @@ the 2D distance to fixed points, with a limit of 0.5 m. Thus they contained
 the north error: 0.43 m in a green run and 0.64 m in the red run. The yaw
 of the blimp in the coast was different in each run.
 
-**Fix.** `ae87d866ed` (F-17): after the forward leg the test selects RTL
-and waits at the start point. It waits for a ground speed of 0.03 m/s or
-less. Then it selects MANUAL again and makes the two points of the right
-leg from the heading of the vehicle at that time. No limit is wider.
+**First fix, which failed.** `ae87d866ed` (F-17): after the forward leg
+the test selects RTL and waits at the start point for a ground speed of
+0.03 m/s or less. Then it selects MANUAL again and makes the two points of
+the right leg from the heading at that time. Its bound assumed a heading
+change of about 2 degrees in the leg. On AWS, 1 of 20 flights failed at the
+4 m point: "reached 0.554". The simulator truth of the other 19 flights
+showed a yaw change of -29 to +32 degrees in the leg.
+
+**Second cause.** The right stick moves only the left fin of the model
+(`Blimp/Fins.cpp`), and that fin also gives a yaw moment
+(`SIM_Blimp.cpp`). MANUAL holds no heading. The stick acts in the body
+frame, so the track to a fixed point 4 m away is not a straight line.
+
+**Fix.** `9c6f2106b5` (F-17): the 2 m point stays a fixed point to the
+right of the start heading, with the upstream limit of 0.5 m. After the
+stick release there is no thrust, and the drag acts along the earth-frame
+velocity, so the coast is a straight line. The 4 m point goes on the course
+of the coast, measured 1 s to 2 s after the release. The time limit of the
+4 m point is 15 s, as upstream. No limit is wider. Proof on AWS: 20 of 20
+flights passed (job fwe2e-f17v2-20runs-20261221T103330Z). The cross error
+was -0.248 to +0.065 m at the 2 m point and -0.073 to -0.029 m at the 4 m
+point. The 4 m pass came 5.2 to 6.8 s after the start of its wait.
 
 **Rule.** Start each leg of a test from rest, or make its check from the
-state at the start of the leg. Find the drag model of the simulated vehicle
-before you write a wait for a stop. A green run with a margin of 0.07 m is
-a warning, not a pass with margin.
+state at the start of the leg. Find the drag model and the control model
+of the simulated vehicle before you write a bound. Ask for simulator truth
+numbers before a bound goes into a test. A green run with a margin of
+0.07 m is a warning, not a pass with margin.
 
 ## 7.21 Read the runs of a commit, not the runs of a branch
 

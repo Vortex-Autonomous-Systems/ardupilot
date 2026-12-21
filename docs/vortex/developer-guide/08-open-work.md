@@ -41,8 +41,8 @@ of these topics:
 
 | Item | Branch | Head | Content | Section |
 |---|---|---|---|---|
-| F-17 | `vortex/f17-blimp-flymanual` | `ae87d866ed` | The fix of the Blimp test FlyManual. A test change only | 8.10 |
-| F-23 | `vortex/f23-gate-tools` | `317fbf13b8` | The gate tools: the gate record tool, the workflow "vortex fleet gate", the fw-e2e verdict, the workflow "vortex release image". No flight code | 8.11 |
+| F-17 | `vortex/f17-blimp-flymanual` | `9c6f2106b5` | The fix of the Blimp test FlyManual. A test change only | 8.10 |
+| F-23 | `vortex/f23-gate-tools` | `296394c934` | The gate tools: the gate record tool, the workflow "vortex fleet gate", the fw-e2e verdict, the workflow "vortex release image". No flight code | 8.11 |
 | F-26 (the test part) | `vortex/f26-airframe-test` | `9a923eea1d` | `VortexAirframeParameters` handles script parameters and a battery monitor type that SITL cannot simulate. A test change only | 8.12 |
 | F-11 | `vortex/f11-no-companion-fence` | `26000a6071` | A restricted MAVLink source cannot change the fence or its parameters. Flight code | 8.6 |
 
@@ -66,7 +66,7 @@ candidate.
 | F-26 | Small items | The airframe test part is in step 1 | The test part is in the step 1 candidate (section 8.12). The other parts are open |
 | F-15 | Pin the colcon CI inputs | None | Proposed (section 8.8) |
 | F-27 | A bound arm token for the cloud arming lock: an Ed25519 signature that the Cube verifies (S-107) | It starts after steps 1 to 3 | Approved. Its bench time measurement is a release gate |
-| Item number pending | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS (S-104) | After step 3, with its own gate | Target. No airframe uses it yet |
+| F-28 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS (S-104) | After F-27 (S-109), with its own gate | Target. No airframe uses it yet |
 
 Section 8.13 gives the owner rulings that set the target rules of these
 items. The step 1 candidate does not have the target rules of F-18 to F-22
@@ -497,26 +497,33 @@ fwe2e-ciread-blimp-hold-20261218T175744Z):
 - The stick changes came at the same time in the two runs. The yaw of the
   blimp in the coast was different, and the simulation does not repeat it.
 
-**Content.** `ae87d866ed`, in `Tools/autotest/blimp.py`:
+**Content.** Two commits in `Tools/autotest/blimp.py`:
 
-- After the forward leg, the test selects RTL and waits at the start point
-  (0.5 m for 5 s, the same check that the test already uses later).
-- Then it waits for a ground speed of 0.03 m/s or less for 2 s.
-- Then it selects MANUAL again. It makes the 2 m and 4 m points of the
-  right leg from the position and the heading of the vehicle at that time,
-  because the stick acts in the body frame.
+- `ae87d866ed`: after the forward leg, the test selects RTL and waits at
+  the start point (0.5 m for 5 s), then for a ground speed of 0.03 m/s or
+  less for 2 s. Then it selects MANUAL again and starts the right leg from
+  rest.
+- `9c6f2106b5`: the 2 m point is a fixed point to the right of the start
+  heading, with the limit 0.5 m. The 4 m point goes on the course of the
+  coast after the stick release, measured 1 s to 2 s after the release.
+  Its time limit is 15 s, as upstream.
 - No limit is wider. The forward leg does not change.
 
-**State.** In the step 1 candidate. The evidence at the date of this text:
+**History.** The first commit alone failed 1 of 20 flights on AWS (0.554 m
+from the 4 m point). The right stick moves only the left fin of the model,
+and that fin also yaws the blimp: the yaw changed by -29 to +32 degrees in
+the leg. The second commit removes the yaw from the 4 m check.
 
-- GitHub CI on the topic head `ae87d866ed`: the 11 runs that the push
-  started were green on the first attempt, `test blimp` included.
-- A run of 20 flights of the test on AWS, on that head, was requested from
-  the coordinator. It measures the minimum distance of each wait. Its
-  result is not known at the date of this text: it is pending.
+**State.** In the step 1 candidate. The evidence:
 
-The margins of the new waits are not proved until that run gives its
-result. [Chapter 7](07-debug-lessons.md) has the lesson.
+- GitHub CI on the topic head `9c6f2106b5`: `test blimp` was green on the
+  first attempt.
+- AWS, 20 flights on `9c6f2106b5` (job
+  fwe2e-f17v2-20runs-20261221T103330Z): 20 of 20 passed. Cross error at
+  the 2 m point -0.248 to +0.065 m, at the 4 m point -0.073 to -0.029 m.
+  The 4 m pass came 5.2 to 6.8 s after the start of its 15 s wait.
+
+[Chapter 7](07-debug-lessons.md) has the lesson.
 
 ## 8.11 F-23: the gate tools (in the step 1 candidate)
 
@@ -525,7 +532,7 @@ must not depend on a person who reads results. The target is a gated head
 with a gate record that a tool makes. The fault that caused this item is in
 section 8.1: a person read the runs of one branch and did not see a red run.
 
-**Content.** The branch `vortex/f23-gate-tools`, head `317fbf13b8`. It
+**Content.** The branch `vortex/f23-gate-tools`, head `296394c934`. It
 changes no flight code.
 
 | Commit | Change | Described in |
@@ -537,6 +544,7 @@ changes no flight code.
 | `a6ecf8a997` | The image checks of the Cube Orange+ are in `Tools/scripts/vortex_check_cube_image.sh` | [Chapter 4](04-tests.md) |
 | `95f7c284d5` | The workflow "vortex release image" (`.github/workflows/vortex_release_image.yml`) builds the Cube Orange+ image two times and compares the two builds | [Chapter 4](04-tests.md) |
 | `317fbf13b8` | The workflow "vortex docs check" runs the self test of the gate tool on each push. The `cube` job of "test dds" keeps no image | [Chapter 4](04-tests.md) |
+| `296394c934` | The fw-e2e verdict fails if the fork commit is missing, if git gives no answer, or if a tracked file of the fork tree changed | [Chapter 4](04-tests.md) |
 
 > **CAUTION:** The suite total of the fw-e2e job is 235 from this item, not
 > 224: companion 129, ppp 68, vdca 38. Each of the 11 flights has one more
@@ -547,11 +555,14 @@ changes no flight code.
 
 - The first CI run of the workflow "vortex release image", on the topic
   head, was green, and the two builds were the same.
+- AWS proof on `317fbf13b8` (job fwe2e-f23-proof-20261218T192758Z): the
+  fork job ended with exit 0, the verdict passed with no reasons and no
+  warnings, and 235 of 235 results passed. The fork tree was clean. Each of
+  the 11 stall logs was empty. A wrong phase name (`PHASES="companion
+  wrong"`) gave exit 2, as designed.
 
-At the date of the F-23 commits, these parts had no run that is evidence:
+This part had no run that is evidence:
 
-- The changes to the fw-e2e job and to the companion control tests did not
-  run. The AWS job of the gate must prove them.
 - The workflow "vortex fleet gate" did not run on GitHub. GitHub can start
   it only when its file is on the default branch. Thus the gate record of
   the step 1 candidate is made with the tool by hand

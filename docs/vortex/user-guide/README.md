@@ -35,8 +35,8 @@ without the approval of the owner.
 ## Scope of this book
 
 - Firmware: the step 1 candidate of the branch `vortex/fleet-4.7`. This is
-  fleet commit 810072ac39 plus four merged topics: F-17 (head ae87d866ed),
-  F-23 (head 317fbf13b8), the test part of F-26 (head 9a923eea1d) and F-11
+  fleet commit 810072ac39 plus four merged topics: F-17 (head 9c6f2106b5),
+  F-23 (head 296394c934), the test part of F-26 (head 9a923eea1d) and F-11
   (head 26000a6071).
 - Fleet commit 810072ac39 is ArduPilot `Copter-4.7.3` plus approximately
   180 Vortex commits. It contains the items F-8, F-9, F-9b, F-10, F-12,

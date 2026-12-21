@@ -51,11 +51,12 @@ gives the gate rule.
 
 The evidence at the date of this book, for the topics of this build:
 
-- F-17: GitHub CI on the topic head was green on the first attempt. A run
-  of 20 flights of the Blimp test on AWS was requested. Its result is
-  pending.
+- F-17: the first fix failed 1 of 20 flights of the Blimp test on AWS. The
+  second fix passed 20 of 20 flights on AWS, and GitHub CI on its head was
+  green on the first attempt.
 - F-23: the first CI run of the workflow `vortex release image` was green,
-  and its two builds were the same.
+  and its two builds were the same. The AWS proof run of the gate tools
+  passed 235 of 235 results with a clean fork tree.
 - F-26, the test part: the change has not run. The next fw-e2e airframe job
   is its first run.
 - F-11: an earlier head of the branch had a green proof run in simulation.
@@ -187,7 +188,7 @@ with a full gate and a gate record. Then the fleet branch takes it.
 | F-26 | Small items. Only the airframe test part is in this build |
 | F-15 | A proposal for the CI of the ROS 2 packages. It is not approved. It does not change the flight code |
 | F-27 | A bound arm token for the cloud arming lock: an Ed25519 signature that the Cube verifies (owner ruling S-107). It starts after steps 1 to 3. Its bench time measurement is a release gate |
-| Item number pending | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS (owner ruling S-104). It comes after step 3, with its own gate. No airframe uses it yet |
+| F-28 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS (owner ruling S-104). It comes after F-27 (owner ruling S-109), with its own gate. No airframe uses it yet |
 
 Owner ruling S-86 ("fix first"): for the open items F-18 to F-22 and F-24,
 this book names only the fault class and the item. The full detail comes
