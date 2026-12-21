@@ -14230,11 +14230,15 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
             def links_after_reboot(params):
                 """S-114: the class of a link comes from its settings at
-                boot. Set params, reboot and open the two links again"""
+                boot. Set params, reboot and open the two links again. The
+                vehicle loads the stored polygon only when the EKF has its
+                origin, so the polygon's present bit comes after that: wait
+                for it before the links open"""
                 for conn in (companion, station):
                     conn.close()
                 self.set_parameters(params)
                 self.reboot_sitl()
+                self.wait_ready_to_arm()
                 return (self.vortex_companion_link(), self.vortex_station_link(signed=False))
 
             (companion, station) = links_after_reboot({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 1})

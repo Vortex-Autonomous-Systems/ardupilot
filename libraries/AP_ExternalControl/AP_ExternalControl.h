@@ -201,7 +201,7 @@ public:
         PILOT_DISARM          = 11,
         GCS_DISARM            = 12,
         AUTOPILOT_DISARM      = 13,  // a disarm that is not from the pilot, the station or the companion
-        BAD_DATA              = 14,  // too many refused setpoints or commands
+        BAD_DATA              = 14,  // too many invalid setpoints or commands (S-113)
         LATCHED               = 15,  // a request was refused because a trust latch is set
         // Vortex F-19 (owner ruling S-112): the pilot or the station selected a
         // mode while the vehicle was armed. A request of the companion is
@@ -224,7 +224,7 @@ public:
         LINK_LOST         = 2,  // the link to the companion stopped while it had authority and the vehicle was armed
         FAILSAFE          = 3,  // a failsafe action of the vehicle asked for a mode while the vehicle was armed
         CRASH             = 4,  // a crash-check disarm or a parachute release
-        BAD_DATA          = 5,  // too many refused setpoints or commands while the vehicle was armed
+        BAD_DATA          = 5,  // too many invalid setpoints or commands while the vehicle was armed (S-113)
     };
 
     // action taken when the companion heartbeat is lost while it is flying the vehicle
@@ -533,7 +533,8 @@ protected:
 
     // Vortex F-19 (owner ruling S-112 with S-106): true while a companion
     // segment of a mission runs: a NAV_GUIDED_ENABLE item in AUTO
-    virtual bool in_companion_segment() const WARN_IF_UNUSED {
+    virtual bool in_companion_segment() const WARN_IF_UNUSED
+    {
         return false;
     }
 

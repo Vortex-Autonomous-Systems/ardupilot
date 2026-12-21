@@ -428,7 +428,9 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
   setpoint, a mode change, RC input, a guided target in a mission item,
   and a change of the current mission item. S-111: also the raw access
   to a serial port and to a sensor bus, the log erase, and the OSD
-  parameter setup (it writes parameters).
+  parameter setup (it writes parameters). S-111 with D-97: also each
+  upload or clear of the mission, the fence and the rally points. The
+  station is the only writer of these lists. A download stays permitted.
  */
 bool GCS_MAVLINK::maintenance_refused_message(const mavlink_message_t &msg)
 {
@@ -438,6 +440,11 @@ bool GCS_MAVLINK::maintenance_refused_message(const mavlink_message_t &msg)
     case MAVLINK_MSG_ID_LOG_ERASE:
     case MAVLINK_MSG_ID_OSD_PARAM_CONFIG:
     case MAVLINK_MSG_ID_MISSION_SET_CURRENT:
+    case MAVLINK_MSG_ID_MISSION_COUNT:
+    case MAVLINK_MSG_ID_MISSION_CLEAR_ALL:
+    case MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST:
+    case MAVLINK_MSG_ID_MISSION_ITEM:
+    case MAVLINK_MSG_ID_MISSION_ITEM_INT:
     case MAVLINK_MSG_ID_SET_MODE:
     case MAVLINK_MSG_ID_SET_POSITION_TARGET_LOCAL_NED:
     case MAVLINK_MSG_ID_SET_POSITION_TARGET_GLOBAL_INT:
@@ -448,15 +455,6 @@ bool GCS_MAVLINK::maintenance_refused_message(const mavlink_message_t &msg)
     case MAVLINK_MSG_ID_RADIO_RC_CHANNELS:
 #endif
         return true;
-    case MAVLINK_MSG_ID_MISSION_ITEM: {
-        // a "fly to" or "change altitude" request, not a mission upload
-        const uint8_t current = mavlink_msg_mission_item_get_current(&msg);
-        return current == 2 || current == 3;
-    }
-    case MAVLINK_MSG_ID_MISSION_ITEM_INT: {
-        const uint8_t current = mavlink_msg_mission_item_int_get_current(&msg);
-        return current == 2 || current == 3;
-    }
     default:
         return false;
     }

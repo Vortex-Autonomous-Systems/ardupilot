@@ -17050,7 +17050,9 @@ switch value'''
             self.vortex_ftp(companion, mav.MAV_FTP_OPCODE_RESETSESSION)
 
             self.progress("S-111: in the window the companion's link writes a tuning parameter")
-            rll_p = self.get_parameter("ATC_RAT_RLL_P") + 0.01
+            # the vehicle keeps a float32: send a value that float32 holds
+            # exactly, so that the read back is equal
+            rll_p = struct.unpack("<f", struct.pack("<f", self.get_parameter("ATC_RAT_RLL_P") + 0.01))[0]
             companion.mav.param_set_send(target, 1, b"ATC_RAT_RLL_P", rll_p, mav.MAV_PARAM_TYPE_REAL32)
             self.wait_parameter_value("ATC_RAT_RLL_P", rll_p)
 
@@ -17119,6 +17121,32 @@ switch value'''
             if self.assert_receive_message("MISSION_CURRENT", timeout=5).seq != current:
                 raise NotAchievedException("window open: MISSION_SET_CURRENT from the companion's link changed the "
                                            "current item")
+
+            self.progress("S-111 with D-97: in the window the companion's link cannot upload or clear a mission, "
+                          "a fence or rally points")
+            circle = (mav.MAV_FRAME_GLOBAL_INT, mav.MAV_CMD_NAV_FENCE_CIRCLE_INCLUSION, 300, 0, 0, 0,
+                      int(-35.363261 * 1e7), int(149.165230 * 1e7), 0)
+            fence_before = self.vortex_fence_count()
+            self.vortex_drain(companion)
+            for mission_type, items in ((mav.MAV_MISSION_TYPE_FENCE, [circle]),
+                                        (mav.MAV_MISSION_TYPE_MISSION, [home]),
+                                        (mav.MAV_MISSION_TYPE_RALLY, [home])):
+                result = self.vortex_mission_upload_result(companion, mission_type, items)
+                if result != mav.MAV_MISSION_DENIED:
+                    raise NotAchievedException("window open: the upload of type %u from the companion's link gave %s, "
+                                               "want MAV_MISSION_DENIED" % (mission_type, result))
+            for mission_type in (mav.MAV_MISSION_TYPE_MISSION, mav.MAV_MISSION_TYPE_FENCE):
+                companion.mav.mission_clear_all_send(target, 1, mission_type)
+                m = self.vortex_wait_on(companion, "MISSION_ACK", 5,
+                                        lambda m, t=mission_type: m.mission_type == t)
+                if m is None or m.type != mav.MAV_MISSION_DENIED:
+                    raise NotAchievedException("window open: the clear of type %u from the companion's link gave %s, "
+                                               "want MAV_MISSION_DENIED" % (mission_type, m))
+            self.vortex_assert_answers(companion, "window open, after the list uploads and clears")
+            if int(self.get_mission_count()) != 3 or self.vortex_fence_count() != fence_before:
+                raise NotAchievedException("window open: the stored mission or fence changed (%u mission items, "
+                                           "%u fence items, want 3 and %u)" %
+                                           (self.get_mission_count(), self.vortex_fence_count(), fence_before))
             self.clear_mission(mav.MAV_MISSION_TYPE_MISSION)
 
             self.progress("also while the window is open: no arm, no mode change, no motor test, no RC input, no new key")

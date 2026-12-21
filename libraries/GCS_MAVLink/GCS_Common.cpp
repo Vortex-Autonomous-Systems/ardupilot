@@ -1959,9 +1959,13 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
         return;
     }
     if (link_class() != SourceClass::UNRESTRICTED && maintenance_refused_message(msg)) {
-        // Vortex F-18 (S-100): the maintenance window is open and this is
-        // the companion's link. No setpoint, mode change or RC input
-        restricted_refusal(msg, false);
+        // Vortex F-18 (S-100, S-111): the maintenance window is open and
+        // this is the companion's link. No setpoint, mode change, RC input
+        // or list upload. The start or the clear of a list upload gets the
+        // negative answer of the protocol
+        restricted_refusal(msg, msg.msgid == MAVLINK_MSG_ID_MISSION_COUNT ||
+                           msg.msgid == MAVLINK_MSG_ID_MISSION_CLEAR_ALL ||
+                           msg.msgid == MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST);
         return;
     }
     if (msg.msgid == MAVLINK_MSG_ID_GLOBAL_POSITION_INT) {

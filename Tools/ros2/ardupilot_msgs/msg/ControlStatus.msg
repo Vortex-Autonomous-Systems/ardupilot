@@ -21,7 +21,7 @@ uint8 REASON_HEARTBEAT_TIMEOUT = 10
 uint8 REASON_PILOT_DISARM = 11
 uint8 REASON_GCS_DISARM = 12
 uint8 REASON_AUTOPILOT_DISARM = 13 # a disarm that is not from the pilot, the station or the companion
-uint8 REASON_BAD_DATA = 14 # too many refused setpoints or commands
+uint8 REASON_BAD_DATA = 14 # too many invalid setpoints or commands (S-113)
 uint8 REASON_LATCHED = 15 # in a service response only: the request was refused because a latch is set
 uint8 REASON_PILOT_HAS_CONTROL = 16 # owner ruling S-112: the pilot or the station has control. A request waits for the handover
 uint8 REASON_HANDOVER_GRANTED = 17 # owner ruling S-112: the station or the pilot selected GUIDED for the waiting request
@@ -69,7 +69,7 @@ uint8 LATCH_HEARTBEAT_TIMEOUT = 1 # the companion heartbeat stopped while the ve
 uint8 LATCH_LINK_LOST = 2 # the DDS link stopped while the companion had authority and the vehicle was armed
 uint8 LATCH_FAILSAFE = 3 # a failsafe action of the vehicle asked for a mode while the vehicle was armed
 uint8 LATCH_CRASH = 4 # a crash-check disarm or a parachute release
-uint8 LATCH_BAD_DATA = 5 # 10 refused setpoints or commands in 5 s while the vehicle was armed
+uint8 LATCH_BAD_DATA = 5 # 10 invalid setpoints or commands in 5 s while the vehicle was armed (S-113)
 uint8 latch_reason
 
 # The session number of the last grant or of the waiting request, 0 if
