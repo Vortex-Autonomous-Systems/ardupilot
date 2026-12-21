@@ -11,7 +11,6 @@
 #include <AP_ExternalControl/AP_ExternalControl.h>
 
 #if AP_DDS_COMPANION_CONTROL_ENABLED
-#include <AC_Fence/AC_Fence.h>
 #include <AP_ServoRelayEvents/AP_ServoRelayEvents.h>
 #include <SRV_Channel/SRV_Channel.h>
 #include "ardupilot_msgs/msg/ControlStatus.h"
@@ -451,21 +450,10 @@ static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& req
             return vehicle.set_home(loc, false) ? Result::ACCEPTED : Result::DENIED;
         }
 
-    case VehicleCommand::CMD_FENCE_ENABLE: {
-#if AP_FENCE_ENABLED
-        AC_Fence *fence = AP::fence();
-        if (fence != nullptr) {
-            if (!option) {
-                // the fence is the operator's limit on where the
-                // vehicle may go; the companion cannot lift it
-                return Result::DENIED;
-            }
-            fence->enable_configured(true);
-            return Result::ACCEPTED;
-        }
-#endif
-        return Result::UNSUPPORTED;
-    }
+    case VehicleCommand::CMD_FENCE_ENABLE:
+        // Vortex F-19 (S-121): only the station writes the fence. The
+        // companion can set it neither to on nor to off, on each link
+        return Result::DENIED;
 
     case VehicleCommand::CMD_SET_SERVO:
         return set_servo(request.param1, request.param2, servo_mask);

@@ -165,11 +165,12 @@ def pilot_still_outranks_the_client(flight):
 
 
 def heartbeat_watchdog_set_by_the_operator(flight):
-    """Owner ruling S-122: the heartbeat watchdog counts from the start of the control or the last heartbeat.
+    """Owner ruling S-122: the heartbeat watchdog counts from the first setpoint or the last heartbeat.
 
-    The operator sets DDS_HB_TIMEOUT 2000 while the client flies with no
-    heartbeat: the client is lost 2 s after the start of the control or at
-    once, and the vehicle holds. The first
+    The operator sets DDS_HB_TIMEOUT 2000. The client sent nothing since
+    the choice of GUIDED: no loss action. Then the client flies with no
+    heartbeat: it is lost 2 s after its first setpoint, and the vehicle
+    holds. The first
     heartbeat of the client gives the control back. When the heartbeat
     stops, the client is lost again after 2 s. With the watchdog off again,
     a new choice of GUIDED by the station ends the state "companion lost"."""
@@ -178,7 +179,14 @@ def heartbeat_watchdog_set_by_the_operator(flight):
     since = time.monotonic()
     flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
     try:
-        companion.wait_control(False, 3, ControlStatus.REASON_HEARTBEAT_LOST)
+        stays_true(lambda: status(flight).in_control, 3, "no loss action before the client sends a setpoint")
+        check(not flight.gcs.saw_text("companion lost", since), "a loss action occurred with no client")
+        since = time.monotonic()
+        companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(1, 0, 0)))
+        companion.wait_control(False, 4, ControlStatus.REASON_HEARTBEAT_LOST)
+        took = time.monotonic() - since
+        companion.stop_stream()
+        check(1.6 < took < 3.2, f"the client was lost {took:.2f}s after its first setpoint, expected about 2s")
         flight.gcs.wait_text("companion lost, holding", since, "operator was not told the client was lost")
         stays_true(
             lambda: flight.gcs.mode() == GUIDED and (flight.gcs.speed() or 0) < 0.6, 2, "vehicle holds in guided"
@@ -200,6 +208,7 @@ def heartbeat_watchdog_set_by_the_operator(flight):
         lost = time.monotonic() - stopped
         check(1.6 < lost < 3.2, f"the client was lost {lost:.2f}s after its last heartbeat, expected about 2s")
     finally:
+        companion.stop_stream()
         companion.heartbeat_enabled = False
         flight.gcs.param_set("DDS_HB_TIMEOUT", 0)
 

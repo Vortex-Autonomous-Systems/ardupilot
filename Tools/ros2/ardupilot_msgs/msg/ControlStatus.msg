@@ -1,4 +1,4 @@
-# Companion control status (DDS control 0.2.x, owner rulings S-122 to S-126).
+# Companion control status (DDS control 0.2.x).
 #
 # The flight mode is the authority. The companion flies the vehicle (it is
 # "in control") while the vehicle is armed, in GUIDED or in a companion

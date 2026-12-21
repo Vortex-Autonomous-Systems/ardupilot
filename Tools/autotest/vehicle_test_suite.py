@@ -15977,7 +15977,12 @@ switch value'''
         # U-19: the controls of the companion control over DDS. Only a build
         # with DDS has them
         if self.vortex_parameter_exists("DDS_HB_TIMEOUT"):
-            samples.append(sample("DDS_HB_TIMEOUT", 6000, 7000))
+            samples.extend([
+                sample("DDS_HB_TIMEOUT", 6000, 7000),
+                sample("DDS_OPTIONS", 4, 0),
+                sample("DDS_ALT_MIN", -1, 2),
+                sample("DDS_SERVO_MASK", 256, 0),
+            ])
         else:
             self.progress("this build has no DDS: no DDS sample (U-19)")
         return samples
@@ -16040,14 +16045,129 @@ switch value'''
 
     def vortex_write_update_lock(self, conn, value):
         """the companion's link conn writes the update lease DDS_UPD_LOCK
-        (S-150). The vehicle must answer with the value"""
+        (S-150). The vehicle must answer with the value. The vehicle saves a
+        lease two times (the write, then the start of the count), and each
+        save sends a PARAM_VALUE. So an answer to the write before this one
+        can still be in the link: the wait is for the value of this write"""
         conn.mav.param_set_send(self.sysid_thismav(), 1, b"DDS_UPD_LOCK", value,
                                 mavutil.mavlink.MAV_PARAM_TYPE_INT16)
-        m = self.vortex_wait_on(conn, "PARAM_VALUE", 5, lambda m: m.param_id == "DDS_UPD_LOCK")
-        if m is None:
-            raise NotAchievedException("no PARAM_VALUE answer to the write of DDS_UPD_LOCK")
-        if abs(m.param_value - value) > 0.001:
-            raise NotAchievedException("the write of DDS_UPD_LOCK %s gave %s" % (value, m.param_value))
+        seen = []
+
+        def is_answer(m):
+            if m.param_id != "DDS_UPD_LOCK":
+                return False
+            seen.append(m.param_value)
+            return abs(m.param_value - value) < 0.001
+        if self.vortex_wait_on(conn, "PARAM_VALUE", 5, is_answer) is None:
+            raise NotAchievedException("the write of DDS_UPD_LOCK %s got no answer with this value, only %s" %
+                                       (value, seen))
+
+    # the operator-only parameters: (name for people, exact match). A copy of
+    # the registry operator_only of the contract autopilot-mavlink-profile
+    # 0.5.0. A change of the firmware list or of the registry changes this
+    # copy in the same step
+    VORTEX_OPERATOR_ONLY = (
+        ("FENCE_*", r"^FENCE_"),
+        ("FS_*", r"^FS_"),
+        ("BATT*_FS_*", r"^BATT[^_]?_FS_"),
+        ("THR_FS*", r"^THR_FS"),
+        ("THR_FAILSAFE", r"^THR_FAILSAFE"),
+        ("ARMING_*", r"^ARMING_"),
+        ("MAVn_*", r"^MAV[0-9]+_"),
+        ("SERIALn_*", r"^SERIAL[0-9]+_"),
+        ("MAV_CC_PORT", r"^MAV_CC_PORT"),
+        ("MAV_PAY_PORTS", r"^MAV_PAY_PORTS"),
+        ("MAV_ADSB_PORT", r"^MAV_ADSB_PORT"),
+        ("DDS_ENABLE", r"^DDS_ENABLE"),
+        ("DDS_RC_CUT_CH", r"^DDS_RC_CUT_CH"),
+        ("DDS_HB_TIMEOUT", r"^DDS_HB_TIMEOUT"),
+        ("DDS_SP_TIMEOUT", r"^DDS_SP_TIMEOUT"),
+        ("DDS_LOSS_ACT", r"^DDS_LOSS_ACT"),
+        ("DDS_OPTIONS", r"^DDS_OPTIONS"),
+        ("DDS_ALT_MIN", r"^DDS_ALT_MIN"),
+        ("DDS_SERVO_MASK", r"^DDS_SERVO_MASK"),
+        ("NET_*", r"^NET_"),
+        ("DDS_UDP_PORT", r"^DDS_UDP_PORT"),
+        ("DDS_IP*", r"^DDS_IP"),
+        ("DDS_DOMAIN_ID", r"^DDS_DOMAIN_ID"),
+        ("DDS_TIMEOUT_MS", r"^DDS_TIMEOUT_MS"),
+        ("DDS_MAX_RETRY", r"^DDS_MAX_RETRY"),
+    )
+
+    def VortexOperatorOnlyList(self):
+        """CR-0003 (S-128): the firmware list of the operator-only parameters is equal to the list of the contract. The
+        companion writes each parameter of the vehicle with the value that it has. The vehicle must refuse exactly
+        the names on the list. A parameter that is read only for each source is not a difference"""
+        PERMISSION_DENIED = mavutil.mavlink.MAV_PARAM_ERROR_PERMISSION_DENIED
+        REAL32 = mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+        target = self.sysid_thismav()
+        self.context_push()
+        companion = None
+        try:
+            self.set_parameters({
+                "MAV_CC_PORT": 2,
+                "MAV3_OPTIONS": 16385,
+                # the battery failsafe parameters exist only with a monitor
+                "BATT_MONITOR": 4,
+            })
+            self.reboot_sitl()
+            (parameters, _) = self.download_parameters(target, 1)
+            companion = self.vortex_link(5763)
+            companion.wait_heartbeat(timeout=10)
+            self.vortex_assert_answers(companion, "the companion's link at the start")
+
+            def refused_names(conn, names):
+                """write each name with its present value; return the names that the vehicle refused. The vehicle
+                sends PARAM_ERROR before the PARAM_VALUE of a refused write"""
+                refused = set()
+                for start in range(0, len(names), 10):
+                    batch = names[start:start+10]
+                    for name in batch:
+                        conn.mav.param_set_send(target, 1, name.encode(), parameters[name], REAL32)
+                    waiting = set(batch)
+
+                    def is_last(m):
+                        if m.get_type() == "PARAM_ERROR":
+                            if m.error == PERMISSION_DENIED:
+                                refused.add(m.param_id)
+                        elif m.param_index == 65535:
+                            waiting.discard(m.param_id)
+                        return len(waiting) == 0
+                    if self.vortex_wait_on(conn, ["PARAM_ERROR", "PARAM_VALUE"], 10, is_last) is None:
+                        raise NotAchievedException("no answer to the write of %s" % sorted(waiting))
+                return refused
+
+            def on_list(name):
+                return any(re.match(pattern, name) for (_, pattern) in self.VORTEX_OPERATOR_ONLY)
+
+            # a float holds each integer below 2^24: a larger value would
+            # change in the write
+            names = sorted(n for n in parameters if on_list(n) or abs(parameters[n]) < 2**24)
+            self.progress("the companion writes %u of %u parameters with their present values" %
+                          (len(names), len(parameters)))
+            refused = refused_names(companion, names)
+            want = set(n for n in names if on_list(n))
+            missing = sorted(want - refused)
+            if missing:
+                raise NotAchievedException("on the list of the contract, but the vehicle accepts the write: %s" % missing)
+            extra = sorted(refused - want)
+            read_only = refused_names(self.mav, extra) if extra else set()
+            extra = sorted(set(extra) - read_only)
+            if extra:
+                raise NotAchievedException("not on the list of the contract, but the vehicle refuses the write: %s" % extra)
+            self.progress("refused: %u names; read only for each source: %s" % (len(want), sorted(read_only)))
+
+            unused = [code for (code, pattern) in self.VORTEX_OPERATOR_ONLY
+                      if not any(re.match(pattern, n) for n in names)]
+            self.progress("rows of the list with no parameter in this build: %s" % unused)
+            # THR_ is Plane only
+            if "DDS_ENABLE" in parameters and [code for code in unused if not code.startswith("THR_")]:
+                raise NotAchievedException("a DDS build must have a parameter for each row, none for %s" % unused)
+        finally:
+            if companion is not None:
+                companion.close()
+            self.context_pop()
+            self.reboot_sitl()
 
     def VortexUpdateLock(self):
         """S-150: while the update lease DDS_UPD_LOCK is above 0, no source arms the vehicle, the RC included. The
@@ -16709,6 +16829,11 @@ switch value'''
                     raise NotAchievedException("%s changed from %s to %s" % (name, before[name], after[name]))
 
             self.progress("M-19: a mission item on the companion's link does not go into the upload of the station")
+            # the vehicle cancels an upload that gets no item for 8 s of
+            # vehicle time. At a high speedup the minimum wall time of
+            # vortex_wait_on() (0.3 s) is more than that
+            old_speedup = self.get_parameter("SIM_SPEEDUP")
+            self.set_parameter("SIM_SPEEDUP", 1)
             waypoint = (mav.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, mav.MAV_CMD_NAV_WAYPOINT, 0, 0, 0, 0,
                         int(-35.363261 * 1e7), int(149.165230 * 1e7), 20)
             self.mav.mav.mission_count_send(target, 1, 3, MISSION)
@@ -16742,6 +16867,7 @@ switch value'''
                     break
             if result != mav.MAV_MISSION_ACCEPTED:
                 raise NotAchievedException("the station's upload did not complete (result %s)" % result)
+            self.set_parameter("SIM_SPEEDUP", old_speedup)
             self.clear_mission(MISSION)
 
             self.progress("M-24: the texts give the number of refusals, at most one text each 5 s for the link")
@@ -16993,9 +17119,9 @@ switch value'''
     def VortexLinkClassAtBoot(self):
         """F-18 (S-114): the class of a link comes from its settings at boot. The signed station writes bit 0, then
         bit 14, of its own MAVn_OPTIONS: the link keeps its class until the reboot, and the pre-arm text "MAVn: port
-        settings changed, reboot" comes until the value is back. After a reboot the new class applies: bit 0 gives an
-        unsigned link, bit 14 the companion's link (S-121: a tuning parameter is written, an operator-only parameter is
-        refused)"""
+        settings changed, reboot" comes until the value is back. After a reboot with the key stored and no changed
+        value, the signed link is not restricted. After a reboot the new class applies: bit 0 gives an unsigned link,
+        bit 14 the companion's link (S-121: a tuning parameter is written, an operator-only parameter is refused)"""
         mav = mavutil.mavlink
         target = self.sysid_thismav()
         REAL32 = mav.MAV_PARAM_TYPE_REAL32
@@ -17034,6 +17160,15 @@ switch value'''
                 station.mav.param_set_send(target, 1, b"MAV2_OPTIONS", 0, REAL32)
                 self.wait_parameter_value("MAV2_OPTIONS", 0)
                 self.wait_ready_to_arm()
+
+            self.progress("after a reboot with the key stored the signed link is not restricted")
+            station.close()
+            station = None
+            self.reboot_sitl()
+            station = self.vortex_station_link(signed=True)
+            if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
+                raise NotAchievedException("no signed heartbeat on the station's link after the reboot")
+            assert_unrestricted("after a reboot with the key stored")
 
             self.progress("after a reboot with bit 0 the link is an unsigned link")
             station.close()
@@ -18219,28 +18354,40 @@ switch value'''
                 if m.get_type() == "COMMAND_LONG" and m.command in (mav.MAV_CMD_USER_3, mav.MAV_CMD_USER_4):
                     raise NotAchievedException("a broadcast reached the board: %s" % m)
 
-            self.progress("forwarding, companion to board: only MAV_CMD_USER_1 from an onboard-computer id")
+            self.progress("forwarding, companion to board: only the list, and only from an onboard-computer id")
             companion = self.vortex_link(5762)
             companion.mav.heartbeat_send(mav.MAV_TYPE_ONBOARD_CONTROLLER, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0)
             self.vortex_assert_answers(companion, "the companion's link")
             board_compid = self.VORTEX_PAYLOAD_COMPID
-            companion.mav.command_long_send(target, board_compid, mav.MAV_CMD_USER_4, 0, 0, 0, 0, 0, 0, 0, 0)
+            companion.mav.command_long_send(target, board_compid, mav.MAV_CMD_USER_3, 0, 0, 0, 0, 0, 0, 0, 0)
             companion.mav.param_set_send(target, board_compid, b"D_TEST", 1, REAL32)
             companion.mav.srcSystem, companion.mav.srcComponent = 255, 190
             try:
                 companion.mav.command_long_send(target, board_compid, mav.MAV_CMD_USER_1, 0, 255, 0, 0, 0, 0, 0, 0)
+                companion.mav.file_transfer_protocol_send(0, target, board_compid, [255] + [0] * 250)
             finally:
                 companion.mav.srcSystem, companion.mav.srcComponent = target, 191
-            # the last frame is the one on the list: when it is at the
-            # board, each frame before it is there also, or does not come
+            # CR-0007: the frames of a board update
+            update_commands = (mav.MAV_CMD_USER_2, mav.MAV_CMD_USER_4, mav.MAV_CMD_REQUEST_MESSAGE)
+            for command in update_commands:
+                companion.mav.command_long_send(target, board_compid, command, 0, 0, 0, 0, 0, 0, 0, 0)
+            companion.mav.file_transfer_protocol_send(0, target, board_compid, [191] + [0] * 250)
+            # the last frame is on the list: when it is at the board, each
+            # frame before it is there also, or does not come
             companion.mav.command_long_send(target, board_compid, mav.MAV_CMD_USER_1, 0, 191, 0, 0, 0, 0, 0, 0)
             got = self.vortex_payload_pump(board, 3)
             lights = [m for m in got if m.get_type() == "COMMAND_LONG" and m.command == mav.MAV_CMD_USER_1]
             if len(lights) != 1 or int(lights[0].param1) != 191 or lights[0].get_srcComponent() != 191:
                 raise NotAchievedException("want one MAV_CMD_USER_1 from 1/191 at the board, got %s" %
                                            [str(m) for m in lights])
+            for command in update_commands:
+                if len([m for m in got if m.get_type() == "COMMAND_LONG" and m.command == command]) != 1:
+                    raise NotAchievedException("the command %u of a board update did not reach the board one time" % command)
+            transfers = [m.payload[0] for m in got if m.get_type() == "FILE_TRANSFER_PROTOCOL"]
+            if transfers != [191]:
+                raise NotAchievedException("want one FILE_TRANSFER_PROTOCOL from 1/191 at the board, got %s" % transfers)
             for m in got:
-                if m.get_type() == "PARAM_SET" or (m.get_type() == "COMMAND_LONG" and m.command == mav.MAV_CMD_USER_4):
+                if m.get_type() == "PARAM_SET" or (m.get_type() == "COMMAND_LONG" and m.command == mav.MAV_CMD_USER_3):
                     raise NotAchievedException("a companion frame that is not on the list reached the board: %s" % m)
 
             self.progress("forwarding, board to companion: the board's NAMED_VALUE_INT arrives")

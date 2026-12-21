@@ -526,8 +526,11 @@ bool AP_ExternalControl::refresh_control()
             ctrl.following = false;
         }
         if (now && (!was || new_segment)) {
-            // the start of control: the watchdogs start from now
+            // the start of control: the watchdogs start from now. The
+            // companion is present if its last heartbeat is not too old.
+            // Sample the time here: a different thread writes that heartbeat
             ctrl.watch_ms = time_ms;
+            ctrl.present = ctrl.heartbeat_seen && now_ms() - ctrl.last_heartbeat_ms <= config.heartbeat_timeout_ms;
             ctrl.streaming = false;
             ctrl.following = false;
             ctrl.setpoint_type = SetpointType::NONE;
@@ -565,6 +568,7 @@ void AP_ExternalControl::heartbeat(uint32_t counter)
     const uint32_t time_ms = now_ms();
     ctrl.last_heartbeat_ms = time_ms;
     ctrl.watch_ms = time_ms;
+    ctrl.present = true;
     if (ctrl.lost) {
         ctrl.lost = false;
         ctrl.change_count++;
@@ -618,6 +622,14 @@ void AP_ExternalControl::note_setpoint(SetpointType type, bool streaming)
 {
     WITH_SEMAPHORE(sem);
     ctrl.last_setpoint_ms = now_ms();
+    if (!ctrl.present) {
+        // the companion shows itself. In a segment the time limit runs
+        // from the start of the segment
+        ctrl.present = true;
+        if (!ctrl.segment) {
+            ctrl.watch_ms = ctrl.last_setpoint_ms;
+        }
+    }
     ctrl.have_setpoint = true;
     ctrl.following = true;
     ctrl.setpoint_type = type;
@@ -667,6 +679,10 @@ void AP_ExternalControl::do_loss_action(LossAction action)
     time. The companion is then "lost" and not in control
   - a streaming setpoint goes stale: the vehicle holds. The companion
     stays in control and can send setpoints again
+  In GUIDED a companion that did not show itself in this control cannot be
+  lost: the station or the pilot flies the vehicle there, and the loss
+  action must not stop its target. In a segment only the companion flies,
+  so the loss action also acts when the companion never came.
  */
 void AP_ExternalControl::update()
 {
@@ -686,10 +702,11 @@ void AP_ExternalControl::update()
         // the time must be sampled with the semaphore held so that it can
         // never be older than a timestamp written by another thread
         const uint32_t time_ms = now_ms();
+        const bool can_be_lost = ctrl.segment ? config.companion_enabled : ctrl.present;
         if (!now) {
             // A stream only has to be kept up while it flies the vehicle
             ctrl.streaming = false;
-        } else if (link_lost || heartbeat_expired_locked(time_ms)) {
+        } else if (can_be_lost && (link_lost || heartbeat_expired_locked(time_ms))) {
             lost = true;
             ctrl.lost = true;
             set_reason_locked(link_lost ? ControlReason::LINK_LOST : ControlReason::HEARTBEAT_LOST);

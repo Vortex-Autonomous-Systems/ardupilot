@@ -90,13 +90,29 @@ static bool vortex_forward_allowed(GCS_MAVLINK::SourceClass source,
         case MAVLINK_MSG_ID_TUNNEL:
 #endif
             return out_class == SourceClass::UNRESTRICTED && (to_all || to_station);
+        case MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL:
         case MAVLINK_MSG_ID_COMMAND_LONG:
-            // one command to a payload board, and only from an
-            // onboard-computer component id
-            return out_class == SourceClass::PAYLOAD &&
-                   msg.compid >= MAV_COMP_ID_ONBOARD_COMPUTER &&
-                   msg.compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3 &&
-                   mavlink_msg_command_long_get_command(&msg) == MAV_CMD_USER_1;
+            // to a payload board only, and only from an onboard-computer
+            // component id: the commands of the board and the messages
+            // of its update (CR-0007). The board checks the signature of
+            // its new image
+            if (out_class != SourceClass::PAYLOAD ||
+                msg.compid < MAV_COMP_ID_ONBOARD_COMPUTER ||
+                msg.compid > MAV_COMP_ID_ONBOARD_COMPUTER + 3) {
+                return false;
+            }
+            if (msg.msgid == MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL) {
+                return true;
+            }
+            switch (mavlink_msg_command_long_get_command(&msg)) {
+            case MAV_CMD_USER_1:            // the lights request
+            case MAV_CMD_USER_2:            // the status of the board
+            case MAV_CMD_USER_4:            // the install of the new image
+            case MAV_CMD_REQUEST_MESSAGE:   // AUTOPILOT_VERSION: the image and its key
+                return true;
+            default:
+                return false;
+            }
         default:
             break;
         }

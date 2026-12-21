@@ -256,7 +256,7 @@ public:
         uint16_t heartbeat_timeout_ms;  // the heartbeat watchdog, 0 disables
         LossAction loss_action;
         uint8_t rc_cutoff_channel;      // RC channel which locks the companion out when high, 0 disables
-        bool companion_enabled;         // companion control is on (S-90)
+        bool companion_enabled;         // companion control is on (S-90). If not, there is no loss action in a segment
         bool companion_running;         // the DDS client runs: a companion can connect (S-101)
         bool no_rc_by_design;           // the airframe has no RC receiver by design (S-90)
         float alt_min_m;                // floor of a companion position target, m above home, negative disables (S-102)
@@ -634,9 +634,10 @@ private:
         bool have_setpoint;         // a setpoint has been accepted since boot
         bool following;             // the vehicle is acting on something the companion commanded
         bool heartbeat_seen;
+        bool present;               // the companion showed itself in this control: a heartbeat, or an accepted setpoint or command
         uint32_t last_setpoint_ms;
         uint32_t last_heartbeat_ms;
-        uint32_t watch_ms;          // the time base of the heartbeat watchdog: the start of control or the last heartbeat
+        uint32_t watch_ms;          // the time base of the heartbeat watchdog: the start of control, the first setpoint in it or the last heartbeat
         uint32_t last_counter;
         uint32_t accepted_count;
         uint32_t rejected_count;

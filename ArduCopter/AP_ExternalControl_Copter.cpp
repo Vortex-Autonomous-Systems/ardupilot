@@ -212,11 +212,7 @@ bool AP_ExternalControl_Copter::return_to_launch(bool smart, ModeReason reason)
  */
 bool AP_ExternalControl_Copter::in_external_control_mode() const
 {
-#if MODE_GUIDED_NOGPS_ENABLED
-    if (copter.flightmode == &copter.mode_guided_nogps) {
-        return true;
-    }
-#endif
+    // GUIDED_NOGPS is not one of them (S-122): only GUIDED and a companion segment
     return in_position_control_mode();
 }
 

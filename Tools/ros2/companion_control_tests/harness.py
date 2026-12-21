@@ -785,8 +785,8 @@ class GroundStation(threading.Thread):
             0,
         )
 
-    def send_fly_to_here(self):
-        """Operator uses "fly to here" at the vehicle's present position, sent as a guided mission item."""
+    def send_fly_to_here(self, north_m=0):
+        """Operator uses "fly to here" north_m metres north of the vehicle, sent as a guided mission item."""
         position = self.get("GLOBAL_POSITION_INT")
         check(position is not None, "no global position from the vehicle")
         self.mav.mav.mission_item_int_send(
@@ -801,7 +801,7 @@ class GroundStation(threading.Thread):
             0,
             0,
             0,
-            position.lat,
+            position.lat + round(north_m * 1e7 / 111319.5),
             position.lon,
             position.relative_alt / 1000.0,
         )

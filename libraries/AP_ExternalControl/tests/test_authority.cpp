@@ -408,10 +408,11 @@ protected:
         vehicle.heartbeat(++heartbeat_counter);
     }
 
-    // the companion stops its heartbeat. The watchdog acts 5050 ms after
-    // the last heartbeat or the start of control
+    // the companion sends one more heartbeat and stops. The watchdog acts
+    // 5050 ms after it
     void lose_heartbeat()
     {
+        beat();
         advance_ms(5100);
     }
 
@@ -1248,14 +1249,84 @@ TEST_F(CompanionControl, HeartbeatLossHoldsByDefault)
 
 TEST_F(CompanionControl, CompanionThatNeverSendsAHeartbeatLosesControl)
 {
-    // the watchdog counts from the start of control
-    advance_ms(5000);
+    // the station flies in GUIDED for 60 s. Then the companion sends a
+    // setpoint with no heartbeat: the watchdog counts from that setpoint
+    advance_ms(60000);
+    config.setpoint_timeout_ms = 0;
+    reconfigure();
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_ms(2000);
+    // the next setpoint does not move the time
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_ms(3000);
     EXPECT_TRUE(vehicle.in_control());
     advance_ms(50);
     EXPECT_FALSE(vehicle.in_control());
     EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
     EXPECT_FALSE(vehicle.status().heartbeat_seen);
     EXPECT_EQ(vehicle.hold_calls, 1);
+}
+
+// the station or the pilot flies the vehicle in GUIDED and there is no
+// companion: no loss action stops the target of the station
+TEST_F(CompanionControl, NoLossActionWithNoCompanion)
+{
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+    EXPECT_EQ(reason(), Reason::NONE);
+
+    // also when the DDS link stops, and with companion control off
+    vehicle.note_link_lost();
+    advance_ms(100);
+    config.companion_enabled = false;
+    config.companion_running = false;
+    reconfigure();
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+    EXPECT_EQ(reason(), Reason::NONE);
+}
+
+// the companion stopped while the pilot flew. The station then selects
+// GUIDED for its own target
+TEST_F(CompanionControl, NoLossActionWhenTheCompanionStoppedBeforeGuided)
+{
+    advance_with_heartbeat_ms(1000);
+    select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_ms(5100);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_NE(reason(), Reason::HEARTBEAT_LOST);
+
+    // its last heartbeat was not too old at the start of control: the loss
+    // action occurs
+    beat();
+    select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_ms(4000);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_ms(5100);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
+}
+
+// a command that flies the vehicle also shows the companion
+TEST_F(CompanionControl, CommandWithNoHeartbeatIsWatched)
+{
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    advance_ms(10000);
+    ASSERT_EQ(vehicle.companion_command(Command::HOLD), Result::ACCEPTED);
+    advance_ms(5000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
 }
 
 TEST_F(CompanionControl, HeartbeatLossRtl)
@@ -1362,10 +1433,13 @@ TEST_F(CompanionControl, NewEntryIntoGuidedEndsTheLoss)
     vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
     advance_ms(50);
     EXPECT_TRUE(vehicle.in_control());
-    // with no heartbeat, the watchdog acts again from the new start of control
-    advance_ms(5000);
+    // the companion did not come back: the station flies in GUIDED, with no
+    // second loss action
+    advance_ms(30000);
     EXPECT_TRUE(vehicle.in_control());
-    advance_ms(50);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    // it comes back and stops again
+    lose_heartbeat();
     EXPECT_FALSE(vehicle.in_control());
     EXPECT_EQ(vehicle.hold_calls, 2);
 }
@@ -1738,9 +1812,10 @@ TEST_F(CutoffInOneCycle, HeartbeatLoss)
     cutoff_and_update();
     expect_cutoff_won();
 
-    // the switch goes off: control again, and the watchdog counts from now
+    // the switch goes off: control again. The companion comes back, and the
+    // watchdog counts from its heartbeat
     vehicle.rc_pwm[6] = 1100;
-    advance_ms(50);
+    advance_with_heartbeat_ms(50);
     EXPECT_TRUE(vehicle.in_control());
     advance_ms(5000);
     EXPECT_TRUE(vehicle.in_control());
@@ -2120,6 +2195,33 @@ TEST_F(MissionSegment, TakeoffIsNotReadyInASegment)
     vehicle.is_landed = true;
     EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 10), Result::NOT_READY);
     EXPECT_EQ(vehicle.takeoff_calls, 0);
+}
+
+// only the companion flies in a segment: the loss action also occurs when
+// the companion never came. With companion control off, the station flies
+// in the item (upstream) and there is no loss action
+TEST_F(MissionSegment, NoCompanionInTheSegmentDoesTheLossAction)
+{
+    select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_ms(6000);
+    config.companion_enabled = false;
+    config.companion_running = false;
+    reconfigure();
+    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+
+    config.companion_enabled = true;
+    config.companion_running = true;
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    vehicle.segment_id++;
+    advance_ms(50);
+    advance_ms(5000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
 }
 
 TEST_F(MissionSegment, HeartbeatLossInTheSegmentDoesTheLossAction)

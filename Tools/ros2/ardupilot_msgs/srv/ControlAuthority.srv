@@ -1,4 +1,4 @@
-# Ask the station for control (owner ruling S-126).
+# Ask the station for control.
 #
 # The flight mode is the authority: the companion is in control while the
 # vehicle is armed in GUIDED (or in its mission segment) and the RC

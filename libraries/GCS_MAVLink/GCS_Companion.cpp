@@ -522,6 +522,9 @@ static const char *const companion_protected_prefixes[] = {
     "DDS_SP_TIMEOUT",   // the setpoint watchdog
     "DDS_LOSS_ACT",     // the action when the companion is lost
     "DDS_ENABLE",       // DDS and the companion control over DDS
+    "DDS_OPTIONS",      // an airframe with no RC by design, the odometry
+    "DDS_ALT_MIN",      // the altitude floor of a position target
+    "DDS_SERVO_MASK",   // the outputs that the companion can drive
     // Vortex F-19 (owner ruling S-121, the link setup): the DDS link and
     // the network (PPP) of the companion. A wrong value cuts the link
     // that an install and its rollback need

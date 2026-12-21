@@ -244,7 +244,10 @@ bool GCS_MAVLINK::init(uint8_t instance)
         unsigned_seen = true;
     }
 #if AP_MAVLINK_SIGNING_ENABLED
-    if (!signing_enabled() && signing_key_provisioned()) {
+    // read _channel_status and do not call signing_enabled(): gcs().chan()
+    // does not give this link before init() ends, and signing_enabled()
+    // then returns false for a link with a loaded key
+    if (_channel_status.signing == nullptr && signing_key_provisioned()) {
         unsigned_seen = true;
     }
 #endif

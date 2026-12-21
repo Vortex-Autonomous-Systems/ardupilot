@@ -798,10 +798,11 @@ def vehicle_commands(flight):
     )
     stays_true(lambda: abs((_relative_alt(flight) or 0) - height) < 1.0, 2, "home stays where it was")
 
-    # the companion may switch the operator's fence on, but not off
+    # only the station writes the fence (S-121): the companion sets it neither to off nor to on
     _refused_command(flight, denied, "fence disable", request.CMD_FENCE_ENABLE, param1=0)
-    response = companion.command(request.CMD_FENCE_ENABLE, param1=1)
-    check(response.accepted, f"fence enable refused with result {response.result}")
+    _refused_command(flight, denied, "fence enable", request.CMD_FENCE_ENABLE, param1=1)
+    check(flight.gcs.fence_enabled() is not True, "the refused command enabled the fence")
+    flight.gcs.fence_enable(True)
     wait_until(lambda: flight.gcs.fence_enabled(), 5, "fences reported as enabled")
     # a position target outside the operator's fence is refused
     here = flight.gcs.local()
@@ -1302,6 +1303,33 @@ def next_heartbeat_returns_control(flight):
     return f"in control {took:.2f}s after the first new heartbeat"
 
 
+def no_loss_action_without_a_companion(flight):
+    """The companion stopped before the station selected GUIDED. The station flies to its own target, and the
+    loss action does not stop it. Before the correction the vehicle held after DDS_HB_TIMEOUT."""
+    companion = flight.companion
+    flight.gcs.param_set("DDS_LOSS_ACT", 0)
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
+    flight.gcs.set_mode(LOITER)
+    wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode from the station")
+    companion.heartbeat_enabled = False
+    try:
+        # the last heartbeat is older than the time limit
+        time.sleep(3)
+        since = time.monotonic()
+        flight.gcs.set_mode(GUIDED)
+        wait_until(lambda: flight.gcs.mode() == GUIDED, 3, "guided mode from the station")
+        start = flight.gcs.local().x
+        flight.gcs.send_fly_to_here(north_m=30)
+        wait_until(lambda: flight.gcs.local().x - start > 27, 40, "the vehicle to reach the target of the station")
+        took = time.monotonic() - since
+        check(took > 3, f"the flight took only {took:.2f}s: it does not show that the watchdog stays quiet")
+        _wait_stopped(flight)
+        check(not flight.gcs.saw_text("companion lost", since), "a loss action occurred with no companion")
+    finally:
+        companion.heartbeat_enabled = True
+    return f"30 m in {took:.2f}s with no companion"
+
+
 def heartbeat_loss_returns_home(flight):
     """With the loss action set to RTL the vehicle heads home when the companion dies."""
     companion = flight.companion
@@ -1548,6 +1576,7 @@ SCENARIOS = [
     rc_loss_failsafe_while_the_companion_flies,
     heartbeat_loss_holds,
     next_heartbeat_returns_control,
+    no_loss_action_without_a_companion,
     heartbeat_loss_returns_home,
     station_guided_ends_the_return,
     heartbeat_loss_lands,

@@ -9,18 +9,18 @@
       "status": "succeeded",
       "phases": {"companion": 0, "ppp": 0, "vdca": 0},
       "sets": {
-        "copter": {"passed": 55, "total": 55},
+        "copter": {"passed": 56, "total": 56},
         "copter_implicit": {"passed": 9, "total": 9},
         "copter_latch": {"passed": 6, "total": 6},
         "rover": {"passed": 17, "total": 17},
         "quadplane": {"passed": 14, "total": 14},
         "quadplane_fw": {"passed": 10, "total": 10},
-        "copter_serial": {"passed": 53, "total": 53},
+        "copter_serial": {"passed": 54, "total": 54},
         "rover_serial": {"passed": 17, "total": 17},
-        "copter_ppp": {"passed": 63, "total": 63},
+        "copter_ppp": {"passed": 64, "total": 64},
         "rover_ppp": {"passed": 17, "total": 17},
         "quadplane_ppp": {"passed": 14, "total": 14},
-        "copter_vdca": {"passed": 54, "total": 54}
+        "copter_vdca": {"passed": 55, "total": 55}
       },
       "stalls": {
         "copter": 0,

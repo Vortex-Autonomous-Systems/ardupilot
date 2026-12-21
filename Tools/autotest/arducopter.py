@@ -18032,6 +18032,7 @@ return update, 1000
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
             self.VortexCompanionProtectedParameters,
+            self.VortexOperatorOnlyList,
             self.VortexUpdateLock,
             self.VortexCompanionPortWithoutBit14,
             self.VortexRestrictedMessages,

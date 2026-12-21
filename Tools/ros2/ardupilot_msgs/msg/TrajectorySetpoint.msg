@@ -1,8 +1,8 @@
 # Trajectory setpoint for a vehicle under companion control in guided mode.
 #
 # Any combination of position, velocity and acceleration may be commanded.
-# A group is not commanded when any of its components is NaN, and at least
-# one group must be commanded.
+# A group is not commanded when all three of its values are NaN. A group with
+# one or two NaN values is refused. At least one group must be commanded.
 #
 # Position alone is a go-to target and does not need to be repeated.
 # Any setpoint that commands velocity or acceleration must be streamed:
