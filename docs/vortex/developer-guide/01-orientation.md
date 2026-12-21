@@ -33,7 +33,8 @@ git log --no-merges Copter-4.7.3..HEAD        # every Vortex commit
 git log --merges --first-parent Copter-4.7.3..HEAD   # the merges, with their evidence
 ```
 
-On fleet `9e8e22ea3a`, `git diff --dirstat Copter-4.7.3 9e8e22ea3a` gives:
+On the fleet code head `9e8e22ea3a`,
+`git diff --dirstat Copter-4.7.3 9e8e22ea3a` gives:
 
 ```text
   19.5% Tools/autotest/
@@ -55,7 +56,8 @@ commits after `Copter-4.7.3`. Before F-14, the fleet head `e6b86ec658` had
 102 commits that are not merges. F-14, F-12, the items of the integration
 branch, the test fixes and the docs books add the others
 ([chapter 8](08-open-work.md)). A later commit on fleet changes these
-numbers.
+numbers. The fleet head `810072ac39` and the step 1 candidate have more
+commits ([chapter 8](08-open-work.md)).
 
 The books have about 5000 of the added lines. Of the other added lines, more
 than half are tests: autotests, unit tests and the companion control
@@ -66,7 +68,7 @@ flights. The flight code changes are smaller.
 | Subsystem | Files | Request or decision | Chapter |
 |---|---|---|---|
 | Companion control | `libraries/AP_ExternalControl`, `libraries/AP_DDS`, `ArduCopter/AP_ExternalControl_Copter.cpp`, `ArduPlane/AP_ExternalControl_Plane.cpp`, `Rover/AP_ExternalControl_Rover.cpp`, `libraries/AP_Vehicle/AP_Vehicle.cpp` | Companion control, S-64, D-50 | [3.1](03-1-companion-control.md) |
-| MAVLink rules | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `GCS_Signing.cpp`, `GCS_Common.cpp`, `GCS_FTP.cpp`, `GCS_Param.cpp`, `MissionItemProtocol.cpp`, `GCS_config.h` | F-5, F-7, S-64, D-49 | [3.2](03-2-mavlink-rules.md) |
+| MAVLink rules | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `GCS_Signing.cpp`, `GCS_Common.cpp`, `GCS_FTP.cpp`, `GCS_Param.cpp`, `MissionItemProtocol.cpp`, `GCS_config.h` | F-5, F-7, F-11, S-64, D-97 | [3.2](03-2-mavlink-rules.md) |
 | Build identity | `libraries/AP_BuildIdentity`, `libraries/AP_Logger/LogStructure.h`, `libraries/AP_Filesystem/AP_Filesystem_Sys.cpp`, `libraries/AP_HAL_ChibiOS/hwdef/common/common.ld` | F-3 | [3.3](03-3-build-identity.md) |
 | Cloud arming lock | `libraries/AP_Scripting/applets/vortex_cloud_arm_auth.lua`, `libraries/AP_Arming/AP_Arming.cpp`, `libraries/RC_Channel/RC_Channel.cpp`, `libraries/AP_HAL_ChibiOS/hwdef/CubeOrangePlus/hwdef.dat` | F-4 | [3.4](03-4-cloud-arm-auth.md) |
 | Payload port and gripper | `libraries/GCS_MAVLink/GCS_Payload.cpp`, `libraries/GCS_MAVLink/MAVLink_routing.cpp`, `libraries/AP_Gripper` | F-9, D-135 | [3.5](03-5-payload-and-gripper.md) |
@@ -87,7 +89,8 @@ flights. The flight code changes are smaller.
 | Build system | `wscript`, `Tools/ardupilotwaf`, `Tools/scripts/build_ci.sh` | [3.7](03-7-other-changes.md) |
 | ROS 2 packages | `Tools/ros2` | [3.8](03-8-ros2-packages.md) |
 | Autotests | `Tools/autotest/arducopter.py`, `Tools/autotest/arduplane.py`, `Tools/autotest/quadplane.py`, `Tools/autotest/vehicle_test_suite.py` | [4](04-tests.md) |
-| CI | `.github/workflows/vortex_docs.yml`, `.github/workflows/vortex_sim_only.yml`, `.github/workflows/test_dds.yml`, `.github/workflows/colcon.yml` | [4](04-tests.md) |
+| CI | `.github/workflows/vortex_docs.yml`, `.github/workflows/vortex_sim_only.yml`, `.github/workflows/test_dds.yml`, `.github/workflows/colcon.yml`, `.github/workflows/vortex_release_image.yml` | [4](04-tests.md) |
+| Gate tools (F-23) | `Tools/scripts/vortex_fleet_gate.py`, `Tools/scripts/vortex_gate_workflows.json`, `Tools/scripts/vortex_gate_aws_record.example.json`, `Tools/scripts/vortex_gate_fixtures`, `.github/workflows/vortex_gate.yml`, `Tools/scripts/vortex_check_cube_image.sh`, `Tools/ros2/companion_control_tests/aws/fw_e2e_verdict.py` | [4](04-tests.md), [5](05-change-workflow.md) |
 
 ### How to find the Vortex lines in a file
 

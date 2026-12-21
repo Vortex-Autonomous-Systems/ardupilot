@@ -9,10 +9,12 @@ aircraft. It is ArduPilot `Copter-4.7.3` plus the Vortex commits. The branch
 is `vortex/fleet-4.7`. GitHub and GitLab always show the same commit of this
 branch.
 
-This book describes fleet commit 9e8e22ea3a of the branch
-`vortex/fleet-4.7`. It contains the items F-8, F-9, F-9b, F-10, F-12, F-13,
-F-14 and F-16. Item F-11 is not in this build. This build is not a release.
-Refer to [chapter 10](10-limits-and-pending-changes.md).
+This book describes the step 1 candidate of the branch `vortex/fleet-4.7`:
+fleet commit 810072ac39 plus the merged topics F-17, F-23, F-11 and the
+test part of F-26. Fleet commit 810072ac39 contains the items F-8, F-9,
+F-9b, F-10, F-12, F-13, F-14 and F-16. This build is not a release, and its
+gate did not run before this text was written. Refer to
+[chapter 10](10-limits-and-pending-changes.md).
 
 Most aircraft models fly the same fleet build. The setup of each model goes
 on the aircraft, not into the firmware. The setup is the parameters, the RC
@@ -28,8 +30,10 @@ admission steps.
 
 Two aircraft use the fleet firmware: SENTINEL and Ranger. Both are quad X
 multicopters with a Cube Orange+ flight controller. The data in this table
-comes from the parameter files and setup records in the firmware folder of
-the vortex-ap-firmware project.
+comes from the parameter files and setup records in the drone-setup
+repository ([chapter 3](03-from-build-to-aircraft.md)). Item F-25 corrects
+some values of those files. This table shows the files before those
+corrections.
 
 | Item | SENTINEL | Ranger |
 |---|---|---|
@@ -61,7 +65,9 @@ The Vortex commits add these functions to ArduPilot `Copter-4.7.3`:
   autopilot does not arm. Refer to [chapter 4](04-arming.md).
 - **The companion boundary over MAVLink.** A restricted MAVLink link can fly
   the vehicle. It cannot change the signing key, protected parameters or
-  files. Refer to [chapter 5](05-companion-control.md).
+  files. It cannot write the fence: the signed ground station is the only
+  fence writer (item F-11, owner decision D-97). Refer to
+  [chapter 5](05-companion-control.md).
 - **Payload boards on a restricted port.** A payload board (lights, drop
   release) gets a port with strict rules. A new gripper type sends
   `MAV_CMD_DO_GRIPPER` to the board. The autopilot pairs each answer of the
@@ -95,8 +101,9 @@ The Vortex commits add these functions to ArduPilot `Copter-4.7.3`:
   An Aeron external AHRS drops a frame with a value that is not finite or
   is out of range (item F-12). The log list shows only the logs that exist.
 
-The full list of commits is in the output of
-`git log --first-parent Copter-4.7.3..9e8e22ea3a`.
+The full list of commits of the fleet code is in the output of
+`git log --first-parent Copter-4.7.3..9e8e22ea3a`. The step 1 candidate
+adds the merges of F-17, F-23, F-26 and F-11.
 
 ## What is not in this build
 
@@ -109,17 +116,17 @@ The full list of commits is in the output of
 - **No airframe scripts in the image.** Only the cloud arming lock script
   and its MAVLink modules are in the Cube Orange+ image. The airframe scripts
   stay on the microSD card.
-- **No removal of the companion fence right.** The branch of item F-11 is
-  not in this build. Thus the companion can still tighten the fence on the
-  ground (owner decision D-49). The proposed item F-15 has no branch. Refer
+- **No fix of the open items.** The items F-18 to F-22 and F-24 are not in
+  this build. The owner rulings of 2026-12-18 and 2026-12-19 for later
+  builds are not in this build. The proposed item F-15 has no branch. Refer
   to [chapter 10](10-limits-and-pending-changes.md).
 - **No airframe models in simulation.** The simulator flies a generic quad,
   not a SENTINEL or a Ranger model.
 
 ## Status of the aircraft
 
-These facts come from the records in the firmware folder of the
-vortex-ap-firmware project, at the date of this book:
+These facts come from the records in the drone-setup repository, at the
+date of this book:
 
 - SENTINEL flies an earlier Vortex build from commit 410680d9, which has the
   tag flown/sentinel-410680d9. The SENTINEL record names a later reflash to

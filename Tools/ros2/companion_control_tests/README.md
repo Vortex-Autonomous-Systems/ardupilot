@@ -69,6 +69,17 @@ Run a single scenario, together with the ones it depends on:
 python3 run.py --ardupilot ../../.. --out /tmp/e2e copter --only rc_cutoff_switch_locks_the_companion_out
 ```
 
+`--only` with a name that matches no scenario of the flights stops `run.py`
+with a message (Vortex F-23).
+
+Print the expected result names of each flight as JSON. This starts no
+flight. It needs rclpy, `ardupilot_msgs` and pymavlink, and no SITL build:
+
+```bash
+python3 run.py --list
+python3 run.py --list copter rover
+```
+
 The flights run in real time. The Copter flight takes about five minutes.
 Two runs on one network see each other's DDS traffic: run one at a time, or
 in separate containers on separate networks.
@@ -88,6 +99,47 @@ For each flight, in `<out>/<flight>/`:
 
 `<out>/results.json` holds the outcome of every scenario. `run.py` exits with
 a non-zero status if any scenario did not pass.
+
+Since Vortex F-23 a flight is complete only when these are true:
+
+- Each flight has one more result, `harness_never_stalled`. It is PASS only
+  when `stalls.log` exists and is empty. A stall of the harness voids the
+  timing of the flight.
+- Each scenario that was selected gave a result. A scenario with no result
+  gets the result MISSING, and the flight fails.
+- The flight process gave a result file. A flight with no result file
+  fails, also when its process exits with status 0.
+
+`run.py` removes the `results.json` of an earlier run at the start.
+
+Each of the 11 flights of the fw-e2e job has one more result. Thus the
+total of the full suite is 235, not 224: companion 129, ppp 68 and vdca 38.
+No scenario and no time limit changed. A run of a head without F-23 has
+the total 224.
+
+## The fw-e2e job
+
+`aws/fw_e2e_job.sh` runs the flights on AWS for vortex-sim, in the phases
+companion, ppp and vdca (`PHASES`). Since Vortex F-23 the job gives its own
+verdict:
+
+- It refuses an unknown phase name, and a `PHASES` value with no name, at
+  the start, with exit status 2.
+- At the start it removes the old `*.exit_code`, `verdict.json` and
+  `manifest.json` files in `$RESULTS`.
+- At the end, `aws/fw_e2e_verdict.py` writes `$RESULTS/manifest.json` (the
+  facts of the job) and `$RESULTS/verdict.json` ("pass" and the reasons).
+- "pass" is true only when each asked phase has the exit code 0, each
+  flight has passed equal to total with total more than 0, and each
+  `stalls.log` exists and is empty.
+- A dirty fork tree is a failure of the verdict: the job must build the
+  commit as it is.
+- The exit status is 0 only when "pass" is true. If a phase failed, the
+  exit status is the largest phase exit status. Before F-23 the job ended
+  with status 0 also when a phase failed.
+
+`manifest.json` has the form that the gate record tool
+`Tools/scripts/vortex_fleet_gate.py` reads for one AWS run.
 
 Each vehicle flies in its own process and ROS 2 domain (`ROS_DOMAIN_ID` + 1,
 + 2, ...; the vehicle is given the same `DDS_DOMAIN_ID`), so a flight never

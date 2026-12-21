@@ -188,7 +188,7 @@ A restricted message can fly the vehicle. It cannot do these things:
 | Set or change the signing key | `Signing setup refused on MAV<n>` |
 | Change a protected parameter | `Param write denied (<name>): protected` |
 | Write, make, rename or delete a file over MAVLink FTP | The FTP request fails. Read access stays |
-| Upload or clear the fence while armed | `Fence change refused on MAV<n>` |
+| Upload, change or clear the fence, armed or disarmed | `Fence change refused on MAV<n>` |
 | Put a refused command into a mission | `Mission item <n> refused on MAV<n>` |
 | Reset the parameters, flash the bootloader, set the safety switch, or stop or start the scripts | The command gets DENIED |
 | Force an arm or a disarm | The command gets DENIED |
@@ -218,24 +218,28 @@ The full list is `parameter_protected_from_companion()` in
 
 ### The fence
 
-The fence is the operator's limit. The companion can enable the configured
-fences. It can never disable a fence.
+The fence is the operator's limit. The signed ground station is the only
+fence writer (owner decision D-97, item F-11). The companion can enable the
+configured fences. It can never disable a fence, and it can never write a
+fence.
 
-In this build, the companion has one more right on the ground (owner
-decision D-49). While the aircraft is disarmed, a restricted message can
-tighten the fence:
+In this build, a restricted message cannot do these things, armed or
+disarmed:
 
-- `FENCE_ENABLE` to 1;
-- `FENCE_ACTION` to Brake (4);
-- `FENCE_TYPE` to a value that keeps each fence type that is already set;
-- `FENCE_ALT_MAX` and `FENCE_MARGIN` to any value;
-- a fence upload or a fence clear.
+- change a fence parameter (each name that starts with `FENCE_`), over
+  MAVLink or over DDS;
+- upload, change or clear the fence.
 
-CAUTION: This D-49 right lets the companion add the minimum altitude fence
-(`FENCE_TYPE` bit 3) on the ground. The owner rules that no fence floor is
-used. Refer to [chapter 7](07-safety-and-operating-rules.md#the-fence-floor-rule).
-The branch that removes the D-49 right is not in this build. Refer to
-[chapter 10](10-limits-and-pending-changes.md).
+A restricted message can read the fence. For a refused change, the
+operator sees `Param write denied (<name>): protected` or
+`Fence change refused on MAV<n>`.
+
+CAUTION: A build without item F-11, for example fleet commit 810072ac39,
+has one more right for the companion on the ground (owner decision D-49).
+While the aircraft is disarmed, a restricted message can then tighten the
+fence, and add the minimum altitude fence (`FENCE_TYPE` bit 3). The owner
+rules that no fence floor is used. Refer to
+[chapter 7](07-safety-and-operating-rules.md#the-fence-floor-rule).
 
 ## Companion events (F-13)
 

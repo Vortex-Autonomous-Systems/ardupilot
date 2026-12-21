@@ -210,11 +210,19 @@ failed with "no answer" (`dd0911d57d`). The firmware was right.
 **Rule.** Make sure each parameter name in a test exists in this version.
 The docs check does the same for the documents ([chapter 6](06-docs-check.md)).
 
-## 7.11 The fw-e2e job exits 0 when a phase fails
+## 7.11 The fw-e2e job exited 0 when a phase failed
 
-`fw_e2e_job.sh` ends with a `grep` of the exit code files, so its own exit
-status is 0. Read each `<phase>.exit_code` file
+Before F-23, `fw_e2e_job.sh` ended with a `grep` of the exit code files,
+so its own exit status was 0 also when a phase failed. For a run of a head
+without F-23, read each `<phase>.exit_code` file.
+
+F-23 (`20b8324f80`, in the step 1 candidate) corrects this. The job now
+writes `verdict.json` and `manifest.json`, and its exit status is the
+largest phase exit status or the status of the verdict
 ([chapter 4](04-tests.md)).
+
+**Rule.** The result of a gate run must not depend on a person who reads
+files. Make the job give its own verdict and exit status.
 
 ## 7.12 A test harness can stall by itself
 
@@ -223,6 +231,11 @@ harness: an rclpy MultiThreadedExecutor hot loop held the Python GIL. No
 firmware fault was found. The harness now uses a single-threaded executor
 (`d633617189`) and records each stall in `stalls.log` with the stack of each
 thread. A gate run needs an empty `stalls.log`.
+
+Before F-23, the harness wrote `stalls.log` and no program examined it.
+Since F-23 (`83bd18ccdb`), each flight has the result
+`harness_never_stalled`. It is PASS only when `stalls.log` exists and is
+empty ([chapter 4](04-tests.md)).
 
 ## 7.13 The vehicle refuses a message rate above 0.8 times the loop rate
 
@@ -369,3 +382,47 @@ was not set (`4ae4de9682`).
 
 **Rule.** Before a wait, make sure that a command moves the vehicle to
 the value. Read the ARM record to find who disarmed.
+
+## 7.20 A check of one axis must not contain the error of a different axis
+
+**Symptom.** The upstream Blimp test FlyManual failed on its first attempt
+on fleet `9e8e22ea3a` (CI run 50326409268): "Failed to attain Distance want
+0.0, reached 0.6378594317912241", in the last wait of the right leg. Other
+runs of the same code were green.
+
+**Cause.** The simulated blimp (`libraries/SITL/SIM_Blimp.cpp`) has only
+quadratic drag: the force is 0.05 x speed squared, on a mass of 0.07 kg.
+Thus a coast never ends. The right leg started while the coast of the
+forward leg still moved the blimp north. The checks of the right leg used
+the 2D distance to fixed points, with a limit of 0.5 m. Thus they contained
+the north error: 0.43 m in a green run and 0.64 m in the red run. The yaw
+of the blimp in the coast was different in each run.
+
+**Fix.** `ae87d866ed` (F-17): after the forward leg the test selects RTL
+and waits at the start point. It waits for a ground speed of 0.03 m/s or
+less. Then it selects MANUAL again and makes the two points of the right
+leg from the heading of the vehicle at that time. No limit is wider.
+
+**Rule.** Start each leg of a test from rest, or make its check from the
+state at the start of the leg. Find the drag model of the simulated vehicle
+before you write a wait for a stop. A green run with a margin of 0.07 m is
+a warning, not a pass with margin.
+
+## 7.21 Read the runs of a commit, not the runs of a branch
+
+**Symptom.** The gate record of 2026-12-18 called the gate of fleet
+`9e8e22ea3a` met. After fleet moved, the coordinator found a red first
+attempt on that commit: `test blimp` run 50326409268.
+
+**Cause.** The record read only the runs of the rc branch push and of one
+other head. The push of the same commit to `vortex/fleet-4.7` started all
+the workflows again, on the same commit. One of these runs was red. A list
+of runs by branch does not show the runs of other branches and events.
+
+**Fix.** The gate rule of 2026-12-18 and the gate record tool of F-23
+([chapter 5](05-change-workflow.md)): every run on the gated commit
+counts, on all branches and for all events. The tool selects the runs by
+commit.
+
+**Rule.** List the runs by commit, never by branch. Make the record again
+after each push of the same commit. Let a tool make the record.

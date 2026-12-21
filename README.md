@@ -86,22 +86,33 @@ For every commit, run `git log --first-parent Copter-4.7.3..vortex/fleet-4.7`.
 
 ### Release images from CI
 
-Every push that touches the firmware runs the `test dds` workflow. Its
-`cube` job builds Copter with DDS for the Cube Orange+ (the flown
-configuration). The job:
+The image that goes on an aircraft is a controlled build (owner ruling
+S-83). Every push to a `vortex/**` branch runs the workflow
+`vortex release image`. It builds Copter with DDS for the Cube Orange+ (the
+flown configuration) two times from the same commit. The workflow:
 
-- fails if the image does not fit the flash;
+- uses a container that is pinned by its digest and a code generator that
+  is pinned by its commit, with no cache;
+- makes sure that the image carries the real commit hash;
 - fails if the image carries any of the failure-creation code;
-- records the SHA-256 of the `.apj`, `.abin` and `.bin`.
+- compares the two builds byte for byte, and fails if they are different.
 
-It keeps the images as the `vortex-cube-orange-plus-copter-dds` artifact, with a
-`SHA256SUMS` file, for 30 days. Use these images for drones. The build
-identity a drone reports must match the `.bin`'s SHA-256.
+Each build keeps the `.apj`, `.abin` and `.bin` with a `SHA256SUMS` file
+and a `BUILD_INFO.txt` file for 90 days. The artifacts are
+`vortex-cube-orange-plus-release-a` and `vortex-cube-orange-plus-release-b`.
+The build identity a drone reports must match the `.bin`'s SHA-256.
 
 ```bash
-gh run download <run id> -R Vortex-Autonomous-Systems/ardupilot -n vortex-cube-orange-plus-copter-dds
+gh run download <run id> -R Vortex-Autonomous-Systems/ardupilot -n vortex-cube-orange-plus-release-a
 sha256sum -c SHA256SUMS
 ```
+
+Do not take an image from the `cube` job of the `test dds` workflow. That
+build has placeholder values for the git version, so its image was never
+the image of its commit. That job keeps no image now.
+
+A green run of this workflow is not a release. No fleet release exists at
+this time (see [VORTEX.md](VORTEX.md#tags)).
 
 ### Building it yourself
 
@@ -204,7 +215,9 @@ the cloud lock's parameters. The list is
 |---|---|---|
 | Upstream ArduPilot CI plus the Vortex autotests (`Vortex*` in [arducopter.py](Tools/autotest/arducopter.py), [arduplane.py](Tools/autotest/arduplane.py) and [quadplane.py](Tools/autotest/quadplane.py)): the companion is never RC input, the restricted companion link, signing exemptions, signed MAVLink through a lossy 57600 baud radio, the cloud arming lock, the companion events, the simulation additions | [.github/workflows](.github/workflows) | GitHub Actions, every push |
 | Control authority unit tests | [libraries/AP_ExternalControl/tests](libraries/AP_ExternalControl/tests) | `test unit tests and sitl building` |
-| Cube Orange+ image: fits, no failure creation, SHA-256 | `test dds`, job `cube` | every push that touches the firmware |
+| Cube Orange+ image: fits, no failure creation | `test dds`, job `cube` | every push that touches the firmware |
+| Cube Orange+ release image: two builds in a pinned container, byte for byte the same, SHA-256 | [vortex_release_image.yml](.github/workflows/vortex_release_image.yml) | every push to `vortex/**` |
+| The gate record of a commit, from every CI run on it and the AWS record | [vortex_fleet_gate.py](Tools/scripts/vortex_fleet_gate.py), workflow [vortex_gate.yml](.github/workflows/vortex_gate.yml) | on demand, for each candidate head |
 | Simulation changes leave the flight image unchanged | [vortex_sim_only.yml](.github/workflows/vortex_sim_only.yml) | pushes touching SITL |
 | Documentation matches the code | [vortex_check_docs.py](Tools/scripts/vortex_check_docs.py), workflow [vortex_docs.yml](.github/workflows/vortex_docs.yml) | every push to `vortex/**` |
 | End-to-end companion flights over DDS, serial and PPP, with a separate MAVLink ground station checking what the vehicle did | [companion_control_tests](Tools/ros2/companion_control_tests/README.md) | on demand, and as the vortex-sim AWS gate ([fw_e2e_job.sh](Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh)) |
@@ -212,7 +225,10 @@ the cloud lock's parameters. The list is
 
 A change merges into fleet only after the full GitHub CI is green. A change
 to flight code also needs the vortex-sim AWS end-to-end run (see
-[VORTEX.md](VORTEX.md#keeping-fleet-stable)).
+[VORTEX.md](VORTEX.md#keeping-fleet-stable)). Since 2026-12-18 fleet takes
+a candidate head only when the gate record of that head is green: every
+run on the commit counts, and only its first attempt. A green gate is not a
+release.
 
 To run one Vortex autotest locally:
 

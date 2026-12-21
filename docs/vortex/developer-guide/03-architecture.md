@@ -26,7 +26,8 @@ Rules that follow from this model:
   must ask again for authority. It never gets it back automatically.
 - An unsigned link is restricted. It cannot change the signing key, the
   protected parameters or the files, and it cannot send the forced,
-  developer or reset commands.
+  developer or reset commands. It cannot write the fence: the station is
+  the only fence writer (F-11, D-97).
 - USB (channel 0) is the recovery path. It always accepts unsigned messages.
 - The firmware does not decide if a build is trusted. It reports its build
   identity, and Vortex staff admit it.
