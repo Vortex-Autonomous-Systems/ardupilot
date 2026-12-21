@@ -12,16 +12,17 @@ WARNING: This firmware is not a released, flight-tested or certified
 version. A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the
 date of this book, no release tag exists. Owner decisions S-74 and S-27a:
 the firmware is released only as a part of a signed system version with
-every gate green, and aircraft fly only a signed system version. This
-build has not passed the HIL, bench and flight gates. Do not load this build on a real aircraft without
-the approval of the owner.
+every gate green, and aircraft fly only a signed system version. The gate
+of this build did not run before this text was written. The HIL, bench and
+flight gates do not exist yet. Do not load this build on a real aircraft
+without the approval of the owner.
 
 ## Contents
 
 | Chapter | Subject |
 |---|---|
 | [1. Introduction](01-introduction.md) | What the fleet firmware is, the aircraft, the differences from stock ArduPilot, what is not in this build |
-| [2. Versions and build identity](02-versions-and-build-identity.md) | Branches, tags, release images, the boot message, `@SYS/build.json` and the `VBLD` log message |
+| [2. Versions and build identity](02-versions-and-build-identity.md) | Branches, tags, where the images come from, the boot message, `@SYS/build.json` and the `VBLD` log message |
 | [3. From build to aircraft](03-from-build-to-aircraft.md) | Admission in the staff console, firmware load, the aircraft setup files, SENTINEL and Ranger |
 | [4. Arming](04-arming.md) | Each Vortex pre-arm and arming check, its message and the remedy |
 | [5. Companion computer control](05-companion-control.md) | What the companion can and cannot do, authority, the watchdog, how the pilot gets control again |
@@ -29,21 +30,27 @@ the approval of the owner.
 | [7. Safety and operating rules](07-safety-and-operating-rules.md) | Emergency stop, stick disarm, the land detector after a fast touchdown, the fence floor rule, failsafes |
 | [8. Logs and troubleshooting](08-logs-and-troubleshooting.md) | Where the logs are, Vortex log messages, a table of Vortex messages and remedies |
 | [9. Parameter reference](09-parameter-reference.md) | Each parameter that the Vortex commits add or change |
-| [10. Limits and pending changes](10-limits-and-pending-changes.md) | Known problems, work that is not in this build, the status of the test evidence |
+| [10. Limits and pending changes](10-limits-and-pending-changes.md) | Known problems, the status of the test evidence, the open items, the gated steps and the owner rulings for later builds |
 
 ## Scope of this book
 
-- Firmware: fleet commit 9e8e22ea3a on the branch `vortex/fleet-4.7`. This
-  is ArduPilot `Copter-4.7.3` plus approximately 180 Vortex commits. It
-  contains the items F-8, F-9, F-9b, F-10, F-12, F-13, F-14 and F-16, test
-  fixes and these books.
-- In this book, "this build" is fleet commit 9e8e22ea3a. Item F-11 is not in
-  this build. Refer to [chapter 10](10-limits-and-pending-changes.md).
+- Firmware: the step 1 candidate of the branch `vortex/fleet-4.7`. This is
+  fleet commit 810072ac39 plus four merged topics: F-17 (head 9c6f2106b5),
+  F-23 (head 296394c934), the test part of F-26 (head 9a923eea1d) and F-11
+  (head 26000a6071).
+- Fleet commit 810072ac39 is ArduPilot `Copter-4.7.3` plus approximately
+  180 Vortex commits. It contains the items F-8, F-9, F-9b, F-10, F-12,
+  F-13, F-14 and F-16, test fixes and these books.
+- In this book, "this build" is the step 1 candidate. A book cannot name
+  the commit that contains it. The gate record of the candidate names that
+  commit. Refer to [chapter 10](10-limits-and-pending-changes.md).
+- Of the four topics, only F-11 changes the flight code. The others change
+  tests, tools and CI workflows.
 - Aircraft: SENTINEL and Ranger. Both have a Cube Orange+ flight controller
   with a microSD card for the logs.
 - Vehicle: Copter. The Plane and QuadPlane parts apply only to a later Plane
   airframe. At the date of this book, the fleet has no Plane airframe.
-- Date: 2026-12-18.
+- Date: 2026-12-19.
 
 Stock ArduPilot behaviour is not in this book. For it, refer to the
 [Copter documentation](https://ardupilot.org/copter/) and to the
@@ -62,7 +69,7 @@ Stock ArduPilot behaviour is not in this book. For it, refer to the
   The port number is n for SERIALn, and 20 + n for the network port NET_Pn.
   For example, SERIAL2 is 2 and NET_P1 is 21.
 - "The owner" is the person who approves the decisions for the Vortex fleet.
-  Decision numbers (for example D-49, S-59 or F-16) refer to the owner
+  Decision numbers (for example D-97, S-59 or F-16) refer to the owner
   decisions and work items of the Vortex project.
 
 ## Source documents
@@ -81,5 +88,8 @@ the code do not agree, the code is correct. Tell the firmware team.
 | [radio_signing_bench.md](../../../Tools/ros2/companion_setup/radio_signing_bench.md) | Signed MAVLink through a telemetry radio |
 
 The aircraft setup files are not in this repository. They are in the
-firmware folder of the vortex-ap-firmware project, in the autopilot-setup
-folder. [Chapter 3](03-from-build-to-aircraft.md) describes them.
+drone-setup repository, in the autopilot-setup folder. The drone-setup
+repository is a private repository on GitLab only (owner rulings S-84 and
+S-95). Before 2026-12-18 it was the firmware folder of the
+vortex-ap-firmware project. [Chapter 3](03-from-build-to-aircraft.md)
+describes the files.

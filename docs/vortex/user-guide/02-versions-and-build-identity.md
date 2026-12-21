@@ -9,8 +9,8 @@ Next: [3. From build to aircraft](03-from-build-to-aircraft.md)
 |---|---|
 | `vortex/fleet-4.7` | The fleet firmware for every Vortex aircraft. It is protected. Nobody rebases it or force-pushes it |
 | `vortex/model/<name>` | The firmware of one model that needs firmware changes. None exists at this time |
-| `vortex/<topic>` | Work in progress. It merges into the fleet branch after review and green CI |
-| `vortex/fleet-4.7-rc` | The integration branch. Items merge into it before the fleet branch takes them. It stays until item F-11 merges. Do not fly it |
+| `vortex/<topic>` | Work in progress. It merges into a candidate head. The fleet branch takes a candidate head only after the gate of that head is green |
+| `vortex/fleet-4.7-rc` | The integration branch. Items merge into it before the fleet branch takes them. Do not fly it |
 | `ArduPilot-4.7` | Upstream ArduPilot stable 4.7, with no Vortex change |
 | `master` | Upstream ArduPilot `master`, with no Vortex change |
 
@@ -31,29 +31,49 @@ build of the fleet branch is a release.
 
 ## Release images
 
-Each push that changes the firmware starts the `test dds` CI workflow. Its
-`cube` job builds Copter with DDS for the Cube Orange+. This is the
-configuration that flies. The job:
+The image that goes on an aircraft is a controlled build (owner ruling
+S-83). The CI workflow `vortex release image` makes it (item F-23). Each
+push to a `vortex/**` branch starts this workflow. It builds Copter with
+DDS for the Cube Orange+ two times from the same commit. This is the
+configuration that flies. The workflow:
 
-- fails if the image is too large for the flash;
+- uses a build container that is pinned by its digest, and a code generator
+  that is pinned by its commit;
+- uses no build cache;
+- makes sure that the image carries the real commit hash and is not dirty;
 - fails if the image contains the developer failure-creation code;
-- records the SHA-256 of the `.apj`, `.abin` and `.bin` files.
+- compares the two builds byte for byte, and fails if they are different.
 
-The job keeps the images as the CI artifact
-vortex-cube-orange-plus-copter-dds, with a `SHA256SUMS` file, for 30 days.
-Use these images for aircraft.
+Each build keeps the `.apj`, `.abin` and `.bin` files with a `SHA256SUMS`
+file and a `BUILD_INFO.txt` file for 90 days. The CI artifacts are
+vortex-cube-orange-plus-release-a and vortex-cube-orange-plus-release-b.
+
+CAUTION: Do not use an image from the `cube` job of the `test dds`
+workflow. Earlier versions of this book told you to use its artifact
+vortex-cube-orange-plus-copter-dds. That was not correct. That build has
+placeholder values for the git version. Thus its image was never the image
+of its commit. That job keeps no image now.
+
+WARNING: An image from a green run is not a released image. No release
+exists. Do not load an image on a real aircraft without the approval of the
+owner.
 
 To get and check an image, do these steps:
 
-1. Download the artifact of the CI run.
-2. Check the files against `SHA256SUMS`.
+1. Find the run of `vortex release image` on the commit that you want. Make
+   sure that the run is green and that its compare job passed.
+2. Download one of the two artifacts of that run.
+3. Check the files against `SHA256SUMS`.
 
 ```bash
-gh run download <run id> -R Vortex-Autonomous-Systems/ardupilot -n vortex-cube-orange-plus-copter-dds
+gh run download <run id> -R Vortex-Autonomous-Systems/ardupilot -n vortex-cube-orange-plus-release-a
 sha256sum -c SHA256SUMS
+cat BUILD_INFO.txt
 ```
 
-3. Record the SHA-256 of the `.bin` file. The image hash that the aircraft
+4. Read `BUILD_INFO.txt`. Make sure that its commit is the commit that you
+   want.
+5. Record the SHA-256 of the `.bin` file. The image hash that the aircraft
    reports must be the same value.
 
 ## The build identity

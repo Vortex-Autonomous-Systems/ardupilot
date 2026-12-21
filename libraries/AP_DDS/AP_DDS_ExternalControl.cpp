@@ -63,18 +63,15 @@ static bool all_nan(const double x, const double y, const double z)
 }
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
-bool AP_DDS_External_Control::command_allowed(bool deliberate)
+bool AP_DDS_External_Control::command_allowed()
 {
     auto *external_control = AP::externalcontrol();
     if (external_control == nullptr) {
         return false;
     }
-    const Result result = external_control->check_authority(deliberate);
-    if (result != Result::ACCEPTED) {
-        external_control->note_rejected(result);
-        return false;
-    }
-    return true;
+    // Vortex F-19 (script item fault): the front door does the authority
+    // step and the script item check, and it records a refusal
+    return external_control->companion_command_authority() == Result::ACCEPTED;
 }
 
 bool AP_DDS_External_Control::handle_global_position_control(ardupilot_msgs_msg_GlobalPosition& cmd_pos)
@@ -561,12 +558,14 @@ void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_Ve
             break;
 
         default:
-            result = external_control->check_authority();
+            // Vortex F-19 (script item fault): the authority step of the
+            // front door. It records its own refusal
+            result = external_control->companion_command_authority();
             if (result == Result::ACCEPTED) {
                 result = other_command(request, *vehicle, servo_mask);
-            }
-            if (result != Result::ACCEPTED) {
-                external_control->note_rejected(result);
+                if (result != Result::ACCEPTED) {
+                    external_control->note_rejected(result);
+                }
             }
             break;
         }

@@ -22,8 +22,8 @@ protected against force pushes on both hosts.
 
 | Branch | Contents | How it moves |
 |---|---|---|
-| `vortex/fleet-4.7` | The firmware of every Vortex drone: `Copter-4.7.3` plus the Vortex commits | Merge commit or fast-forward from a topic branch, after the merge gate ([chapter 5](05-change-workflow.md)) |
-| `vortex/fleet-4.7-rc` | The integration branch: the fleet plus one merge commit for each item. On 2026-12-18, fleet fast-forwarded to its head `9e8e22ea3a` after the gate of that head was green. It stays until F-11 merges | Takes item merges. Fleet fast-forwards to its head only when the gate of that head is green ([chapter 8](08-open-work.md)) |
+| `vortex/fleet-4.7` | The firmware of every Vortex drone: `Copter-4.7.3` plus the Vortex commits | Fast-forward to a candidate head, after the merge gate of that head ([chapter 5](05-change-workflow.md)) |
+| `vortex/fleet-4.7-rc` | The integration branch: the fleet plus one merge commit for each item. On 2026-12-18, fleet fast-forwarded to its head `9e8e22ea3a`. The gate of that head was later found to be not met ([chapter 8](08-open-work.md)). Owner ruling S-83 makes it a protected branch | Takes item merges. Fleet fast-forwards to a candidate head only when the gate record of that head is GREEN and the owner approves |
 | `vortex/model/<name>` | A model that needs firmware changes. None exists today | Takes fleet changes by a merge, never by a rebase |
 | `vortex/<topic>` | Work in progress | Merges into fleet, then is deleted |
 | `ArduPilot-4.7` | Unmodified upstream stable 4.7 | Fast-forward from upstream `ArduPilot-4.7` only |
@@ -74,11 +74,16 @@ git ls-remote gitlab refs/heads/vortex/fleet-4.7
    a commit on it is cited as evidence.
 
 On 2026-12-18, after fleet took `9e8e22ea3a`, only these Vortex branches
-stay on both remotes:
+stayed on both remotes:
 
 - `vortex/fleet-4.7`;
-- `vortex/fleet-4.7-rc`, which stays until F-11 merges;
-- `vortex/f11-no-companion-fence` (F-11, not merged).
+- `vortex/fleet-4.7-rc`;
+- `vortex/f11-no-companion-fence` (F-11).
+
+The topic branches of step 1 came later: `vortex/f17-blimp-flymanual`,
+`vortex/f23-gate-tools` and `vortex/f26-airframe-test`. The step 1
+candidate contains their heads and the F-11 head
+([section 8.1](08-open-work.md#81-summary)).
 
 The other merged topic branches were deleted on both remotes. Before the
 delete, each head got an annotated archive tag on both remotes. The tag
@@ -168,18 +173,39 @@ Release signing is not in place yet.
 
 ### Where the images come from
 
-The `test dds` workflow has a `cube` job. It builds Copter with DDS for the
-Cube Orange+, the flown configuration (`Tools/scripts/build_ci.sh`, target
-`dds-cube`). The job:
+Owner ruling S-83: the image that goes on an aircraft is a controlled
+build. The workflow `vortex release image`
+(`.github/workflows/vortex_release_image.yml`, item F-23) makes it. It
+builds Copter with DDS for the Cube Orange+ two times from the same commit,
+and compares the two builds byte for byte:
 
-- fails if the image does not fit the flash;
-- fails if the image has any failure-creation code ([chapter 3.2](03-2-mavlink-rules.md));
-- keeps the `.apj`, `.abin` and `.bin` with a `SHA256SUMS` file as the
-  artifact `vortex-cube-orange-plus-copter-dds`, for 30 days.
+- the build container is pinned by its digest;
+- the code generator Micro-XRCE-DDS-Gen is pinned by its commit;
+- the build uses no cache;
+- the image carries the real commit hash, and its dirty flag is 0;
+- the image has no failure-creation code ([chapter 3.2](03-2-mavlink-rules.md));
+- each build keeps the `.apj`, `.abin` and `.bin` with a `SHA256SUMS` file
+  and a `BUILD_INFO.txt` file for 90 days. The artifacts are
+  `vortex-cube-orange-plus-release-a` and
+  `vortex-cube-orange-plus-release-b`.
 
-Use these CI images for drones. Do not use an image that you built on a
-developer PC. The build identity that the drone reports must agree with the
-SHA-256 of the `.bin`.
+[Chapter 4](04-tests.md) gives the full description and the limits. S-83
+pins only this image build.
+
+> **CAUTION:** Do not take an image for an aircraft from the `cube` job of
+> the `test dds` workflow. Before F-23 this book told you to use the
+> artifact vortex-cube-orange-plus-copter-dds of that job. That was not
+> correct. `Tools/scripts/build_ci.sh` puts placeholder values for the git
+> version into that build. Thus an image from that job was never the image
+> of its commit. Since F-23 the job keeps no image.
+
+Use an image only from a green run of `vortex release image` on the commit
+that you want. Do not use an image that you built on a developer PC. The
+build identity that the drone reports must agree with the SHA-256 of the
+`.bin`.
+
+A green run of that workflow is not a release. An image goes on an aircraft
+only by the rules of the next section and with the approval of the owner.
 
 ### A merge is not a release
 
@@ -207,7 +233,22 @@ the autopilot commit of a released system version.
 > `vortex-fleet-<ardupilot version>-r<n>`: a fleet release, tagged on the
 > commit that passed bench and flight tests.
 
-Fleet `9e8e22ea3a` is not released. It passed its merge gate in CI and in
-simulation only. The HIL, bench and flight gates have not run, and the
-vortex-sim `stack.lock.json` has `"releasable": false`. It is not
-certified.
+Owner ruling S-78 (2026-12-18): the target of the current work is a gated
+head, not a release. S-74 and S-27a stay the release rules. A gate record
+always has `"not_released": true`.
+
+Fleet is not released, and the step 1 candidate is not released:
+
+- The gate of the fleet code head `9e8e22ea3a` was not met: a first attempt
+  of `test blimp` on that commit failed ([chapter 8](08-open-work.md)).
+- The gate of the step 1 candidate did not run before this text was
+  written.
+- A green merge gate is CI and simulation evidence only. The SITL flight
+  results are evidence for a generic quad only (S-77). No frame model
+  exists.
+- The SIL fault tests, the HIL gate, the props-off bench gate and the
+  flight card do not exist yet.
+- No release signature exists.
+- The vortex-sim `stack.lock.json` has `"releasable": false`.
+
+No head of this repository is certified.

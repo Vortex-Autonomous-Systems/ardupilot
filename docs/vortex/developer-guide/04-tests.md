@@ -15,10 +15,15 @@
 | SITL autotests | Upstream tests and the Vortex autotests | GitHub CI, `test copter`, `test plane`, others | Merge gate (CI) |
 | ROS 2 DDS tests | `ardupilot_dds_tests` | GitHub CI, `colcon build/test` | Merge gate (CI) |
 | Image checks | Cube image fits, no failure creation, byte-identical after SITL-only changes | GitHub CI, `test dds` (`cube`), `vortex sim-only check` | Merge gate (CI) |
+| Release image | Two builds of the Cube Orange+ image in a pinned container, with a byte compare (F-23, S-83) | GitHub CI, `vortex release image` | Merge gate (CI) |
 | Docs check | Each book page against the code | GitHub CI, `vortex docs check` | Merge gate (CI) |
 | Companion flights (fw-e2e) | The end-to-end flights over UDP, serial and PPP | vortex-sim AWS account | Merge gate for flight code |
 | Item tests | The tests that the item gate names | GitHub CI or AWS | Merge gate for the item |
-| Bench and flight | Props-off bench, flight card | Hardware | Release, not merge |
+| Gate record | The verdict from every run on the gated commit and from the AWS record (F-23) | `Tools/scripts/vortex_fleet_gate.py` ([chapter 5](05-change-workflow.md)) | The merge gate |
+| SIL fault tests, HIL, bench and flight | The end-to-end SIL test with faults, HIL, the props-off bench, the flight card | Simulation and hardware | Release, not merge. These gates do not exist yet |
+
+A green merge gate is not a release. The SITL flight results are evidence
+for a generic quad only (S-77).
 
 ## 4.2 The Vortex autotests
 
@@ -28,7 +33,7 @@ real test.
 
 | Test | Defined in | Runs for | What it proves |
 |---|---|---|---|
-| `VortexAirframeParameters` | `arducopter.py` | Copter | F-8: an airframe parameter file loads with no unknown or refused parameter, pins the identity and the script checksum, passes pre-arm with signing, and arms and disarms with the sticks under the cloud lock |
+| `VortexAirframeParameters` | `arducopter.py` | Copter | F-8: an airframe parameter file loads with no unknown or refused parameter, pins the identity and the script checksum, passes pre-arm with signing, and arms and disarms with the sticks under the cloud lock. F-26: it reads the parameters that a script makes after the scripts loaded |
 | `VortexCloudArmAuthRestartInFlight` | `arducopter.py` | Copter | A restart of the arm-auth script in flight clears `VDCA_ENABLE` and does not affect the flight |
 | `VortexCompanionFenceMask` | `arducopter.py` | Copter | F-13: VX_FENCE reaches only the companion's link, at 1 Hz in each state and within 1 s of a change, with sends at least 100 ms apart |
 | `VortexCompanionCrashEvent` | `arducopter.py` | Copter | F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1) three times at 1 Hz, then every 10 s, only on the companion's link. No event with the crash check off. It proves the emission only, not the crash detection |
@@ -42,7 +47,7 @@ real test.
 | `VortexSimImuSaturation` | `vehicle_test_suite.py` | Copter | F-6: IMU saturation per instance, and the clip count |
 | `VortexSimGpsFixType` | `vehicle_test_suite.py` | Copter | F-6: the simulated GPS fix type |
 | `VortexSigningExemption` | `vehicle_test_suite.py` | Copter | F-5: only the declared ports may accept unsigned MAVLink. A wrong exemption fails pre-arm, forced arming too |
-| `VortexCompanionLinkRestricted` | `vehicle_test_suite.py` | Copter | F-7: the companion boundary over MAVLink |
+| `VortexCompanionLinkRestricted` | `vehicle_test_suite.py` | Copter | F-7: the companion boundary over MAVLink. F-11: a restricted source cannot upload or clear the fence or write a fence parameter, disarmed or armed. The signed station can |
 | `VortexSignedOverRadioBridge` | `vehicle_test_suite.py` | Copter (speedup 1) | F-7: signed MAVLink through a transparent radio at 57600 baud, with lost chunks |
 | `VortexCloudArmAuth` | `vehicle_test_suite.py` | Copter, Plane, QuadPlane | A cloud launch arms only after a valid 3001 from a signed link |
 | `VortexCompanionIsNeverRCInput` | `vehicle_test_suite.py` | Copter | S-64: RC_CHANNELS_OVERRIDE and MANUAL_CONTROL from the companion are refused |
@@ -74,12 +79,15 @@ Other tests that the Vortex work added or changed, without the "Vortex" name:
 | AeronEAHRSInvalidData | `arduplane.py` (group `tests1b`) | F-12: the Aeron driver drops frames with a correct checksum and an invalid value. It fails with a floating point exception without the fix |
 | ScriptStats | `arduplane.py` | Upstream test. The test fix `ebdfa1478a` sets `LOG_DARM_RATEMAX` 0 and `LOG_FILE_RATEMAX` 0 ([chapter 7](07-debug-lessons.md)) |
 | TakeoffAuto1 to TakeoffAuto4, TakeoffTakeoff1 to TakeoffTakeoff4 | `arduplane.py` | Upstream tests. The test fixes `8dcffef76e` and `6b0818080d` read the altitude bands from a 25 Hz GLOBAL_POSITION_INT stream ([chapter 7](07-debug-lessons.md)) |
+| FlyManual | `blimp.py` | Upstream test. The test fixes `ae87d866ed` and `9c6f2106b5` (F-17) start the right leg from rest, keep the 2 m point fixed and put the 4 m point on the course of the coast ([chapter 7](07-debug-lessons.md)) |
 
 ### `VortexAirframeParameters` needs inputs
 
 In GitHub CI this test only prints that `VORTEX_AIRFRAME_PARM` is not set,
-and passes. The airframe files are not in this repository. The fw-e2e
-airframe job on AWS sets these environment variables:
+and passes. The airframe files are not in this repository. They are in the
+drone-setup repository, a private repository on GitLab only (owner rulings
+S-84 and S-95). The fw-e2e airframe job on AWS sets these environment
+variables:
 
 | Variable | Description |
 |---|---|
@@ -92,8 +100,32 @@ airframe job on AWS sets these environment variables:
 The test checks `MAV_GCS_SYSID` 255, the admitted `MAV_SYSID`,
 `SCR_LD_CHECKSUM` against the script set, `SCR_RUN_CHECKSUM` -1, the S-59
 policy, `ARMING_RUDDER`, and the gripper rules ([section 3.5](03-5-payload-and-gripper.md)).
-It then flies the vehicle in SITL with the SITL hardware replacements and
-the S-77 battery scale ([chapter 7](07-debug-lessons.md)).
+It then starts the vehicle in SITL with the SITL hardware replacements and
+the S-77 battery scale ([chapter 7](07-debug-lessons.md)). The test does
+not fly the vehicle. On the ground it does these steps:
+
+1. It loads the file two times, with a reboot between, and reads each
+   parameter back.
+2. It installs the cloud arming lock script and the scripts of the
+   airframe, and reboots.
+3. It waits until the pre-arm checks pass with a signing key.
+4. With the cloud lock on, it arms and disarms with the sticks.
+5. With the policy "none", it arms again, and the signed station sends the
+   forced disarm.
+
+F-26 (`9a923eea1d`) changed two parts of the test:
+
+- A parameter that a script of the airframe makes exists only after the
+  script ran. The test finds the table prefixes in the scripts of the set.
+  It sets and reads such a name after the scripts loaded. A name that does
+  not come in 60 s of simulated time, or a refused value, fails the test.
+- SITL can simulate the battery monitor types 3 and 4 only. For a
+  different type in the airframe file, the simulated vehicle gets
+  `BATT_MONITOR` 4, with a text. The load check still reads the airframe
+  value.
+
+The F-26 change has not run at the date of this text. The fw-e2e airframe
+job on AWS is its first run ([chapter 8](08-open-work.md)).
 
 ### How CI runs an autotest
 
@@ -137,36 +169,105 @@ Inputs, as environment variables: `RESULTS` (default `/results`), `WS`
 (default `/ws`), `AP`, PPP_BUILD (default `/opt/build_ppp`) and `PHASES`
 (default "companion ppp vdca"). The job sources ROS 2 Jazzy.
 
+The job refuses an unknown phase name in `PHASES`, and a `PHASES` value
+with no name. It then stops at the start with a message and exit status 2
+(F-23). Before F-23, a wrong name skipped the phase with no message.
+
 Outputs, in `$RESULTS`:
 
 | File | Contents |
 |---|---|
 | `environment.txt` | Date, fork commit with `git describe --dirty`, host, CPU count, phases |
 | `<phase>.exit_code` | The exit status of each phase |
+| `manifest.json` | The facts of the job: the fork commit and its dirty state, the start and end times, the phases asked, each phase exit code, the passed and total counts of each flight, the byte count of each `stalls.log`, and the Python and ROS versions (F-23) |
+| `verdict.json` | "pass" (true or false) and the list of reasons (F-23) |
 | `job.err` | The last command at any exit of the job |
 | `<phase>/<flight>/` | `flight.csv`, `statustext.log`, `sitl.log`, `agent.log`, `pppd.log`, the dataflash log, `stalls.log`, `link_budget.json` (PPP) |
 | `<phase>/results.json` | The result of every scenario |
 
-> **CAUTION:** The exit status of `fw_e2e_job.sh` does not show a phase
-> failure. Its last command is a `grep` of the exit code files. Read each
-> `<phase>.exit_code` file. The vortex-sim job makers read them (vortex-sim
-> fix 1431a5f).
+At the start, the job removes the old `*.exit_code`, `verdict.json` and
+`manifest.json` files in `$RESULTS`. It removes no other file. `run.py` and
+`aws/vdca_flight.py` remove the `results.json` of an earlier run. Thus the
+results of an earlier run are not read as the results of this run.
+
+### The verdict of the job (F-23)
+
+At the end of the job, `aws/fw_e2e_verdict.py` writes `manifest.json` and
+`verdict.json`. "pass" is true only when all these are true:
+
+- each asked phase has the exit code 0;
+- each flight of each asked phase has a result with passed equal to total,
+  and total more than 0;
+- the `stalls.log` of each such flight exists and is empty;
+- the fork tree is the commit as it is. A dirty fork tree is a failure of
+  the verdict: a tracked file is different from the commit, or git gave no
+  answer.
+
+The first three are the AWS rules of the gate record tool
+([chapter 5](05-change-workflow.md)). The keys "fork_commit", "phases",
+"sets" and "stalls" of `manifest.json` have the form of one run in the AWS
+record of that tool.
+
+| Exit status of the job | Description |
+|---|---|
+| 0 | "pass" is true |
+| The largest phase exit status | A phase failed |
+| 1 | No phase failed, and "pass" is false |
+| 2 | `PHASES` has an unknown name or no name. No phase started |
+
+> **CAUTION:** Before F-23 (`20b8324f80`), the exit status of
+> `fw_e2e_job.sh` was 0 also when a phase failed. Its last command was a
+> `grep` of the exit code files. For a run of a head without F-23, read
+> each `<phase>.exit_code` file and each `stalls.log`. The vortex-sim job
+> makers read them (vortex-sim fix 1431a5f).
+
+### The results of a flight (F-23)
+
+- Each flight has one more result, `harness_never_stalled`. It is PASS only
+  when `stalls.log` exists and is empty. A stall of the harness voids the
+  timing of the flight.
+- After each flight, the runner compares the result names with the expected
+  names. A scenario with no result gets the result MISSING, and the flight
+  fails.
+- A flight process that gives no result file fails the run, also when its
+  exit status is 0.
+- `--only` with a name that matches no scenario of the asked flights stops
+  `run.py` with a message.
+- `run.py --list` and `aws/vdca_flight.py --list` print the expected result
+  names of each flight as JSON. They start no flight. They need the job
+  image, which has rclpy, ardupilot_msgs and pymavlink. They do not need a
+  SITL build.
+
+```bash
+python3 run.py --list
+python3 run.py --list copter rover
+```
+
+> **CAUTION:** The suite total is 235 from the step 1 candidate, not 224:
+> companion 129, ppp 68 and vdca 38. Each of the 11 flights has one more
+> result. No scenario and no time limit changed. A run of a head without
+> F-23 has the total 224: companion 122, ppp 65 and vdca 37. Use the total
+> that applies to the head of the run.
 
 A gate run is green only when all these are true:
 
 - the image is built from the head as it is, with no overlay;
 - every scenario of every phase passes;
 - every `stalls.log` is empty;
-- the head of the run is the merge head (for a merge gate).
+- the verdict of the job is "pass";
+- the head of the run is the gated commit.
 
 The coordination log gives each run an id, for example
-fwe2e-cand-item-20261208T043130Z (suite 224/224). Write that id in the
-merge commit message.
+fwe2e-cand-item-20261208T043130Z (suite 224 of 224; the total was 224 at
+that time). Write that id in the merge commit message.
 
 The vortex-sim session also runs item jobs on AWS: the airframe job
 (`VortexAirframeParameters` with the inputs above), item autotests, and
 STM32 host checks for the payload board. Their scripts are in vortex-sim,
 not here.
+
+At the date of the F-23 commits, the F-23 changes to this job and to the
+flights did not run. The AWS job of the next gate must prove them.
 
 ## 4.6 The GitHub workflows
 
@@ -177,7 +278,7 @@ not here.
 | test rover, test sub, test blimp, test tracker | `test_sitl_rover.yml`, `test_sitl_sub.yml`, `test_sitl_blimp.yml`, `test_sitl_tracker.yml` | Upstream tests on the shared code |
 | test ap_periph | `test_sitl_periph.yml` | DroneCAN and AP_Periph. CANGPSCopterMission found the SITL CAN race |
 | test unit tests and sitl building | `test_unit_tests.yml` | Unit tests, SITL builds |
-| test dds | `test_dds.yml` | DDS builds. The Vortex `cube` job builds and keeps the flown image |
+| test dds | `test_dds.yml` | DDS builds. The Vortex `cube` job proves that the Cube Orange+ image builds, fits the flash and has no failure-creation code. It keeps no image (F-23) |
 | colcon build/test | `colcon.yml` | ROS 2 DDS tests, with Vortex time limits |
 | test chibios | `test_chibios.yml` | Flight controller builds |
 | test scripting | `test_scripting.yml` | Lua checks |
@@ -185,10 +286,91 @@ not here.
 | test size | `test_size.yml` | Image size |
 | vortex docs check | `vortex_docs.yml` | The docs check ([chapter 6](06-docs-check.md)). Each push to `vortex/**` and each pull request |
 | vortex sim-only check | `vortex_sim_only.yml` | The flown image is byte-identical after SITL-only changes, and a one-byte flight code change is caught |
+| vortex release image | `vortex_release_image.yml` | F-23: two builds of the Cube Orange+ image in a pinned container, a byte compare, and the image artifacts. Each push to `vortex/**` |
+| vortex fleet gate | `vortex_gate.yml` | F-23: makes the gate record and the commit status of one commit. workflow_dispatch only ([chapter 5](05-change-workflow.md)) |
 
 The workflow files are in [.github/workflows](../../../.github/workflows).
 Many workflows have path filters. A push that changes only some paths
-starts only some workflows.
+starts only some workflows. For a gate, each expected workflow must have a
+run on the gated commit itself, so a person starts the others with
+workflow_dispatch ([chapter 5](05-change-workflow.md)).
+`Tools/scripts/vortex_gate_workflows.json` has the list of the 23 expected
+workflows. The workflow `test size` is not in that list: it starts only
+for a pull request or with workflow_dispatch.
+
+The workflow `vortex docs check` has a second job since F-23, "gate tool
+self test". It runs the self test of the gate record tool and a syntax
+check of `aws/fw_e2e_verdict.py` on each push.
+
+### The `cube` job of `test dds`
+
+The `cube` config of `test dds` builds Copter with DDS for the Cube Orange+
+through `Tools/scripts/build_ci.sh` (target `dds-cube`). The job fails if
+the image does not fit the flash, or if
+`Tools/scripts/vortex_check_cube_image.sh` finds failure-creation code in
+it.
+
+> **CAUTION:** Do not use an image from this job on an aircraft.
+> `Tools/scripts/build_ci.sh` puts placeholder values for the git version
+> into the build. Thus an image from this job was never the image of its
+> commit. Before F-23 the job kept the image as the artifact
+> vortex-cube-orange-plus-copter-dds. Since F-23 (`317fbf13b8`) it keeps no
+> image. The image for an aircraft comes from `vortex release image`.
+
+### `vortex release image`
+
+Owner ruling S-83: the image that goes on an aircraft is a controlled
+build. The workflow `.github/workflows/vortex_release_image.yml` (F-23,
+`95f7c284d5`) builds Copter with DDS for the Cube Orange+. It starts on
+each push to a `vortex/**` branch, with no path filter, and with
+workflow_dispatch.
+
+Two jobs, build-a and build-b, do the same steps in the same workspace
+path:
+
+- They use the container ardupilot/ardupilot-dev-ros, pinned by its digest.
+- They install the code generator Micro-XRCE-DDS-Gen v4.7.1 and make sure
+  that it is the pinned commit.
+- They use no ccache and no cache action.
+- They make sure that the work tree is clean before the build.
+- They run `./waf configure --board CubeOrangePlus --enable-DDS` and
+  `./waf copter` directly, not through `Tools/scripts/build_ci.sh`. The git
+  version variables of the environment are not set.
+- They make sure that `ap_version.h` has the full commit and the dirty flag
+  0, and that the full commit is in the image. Thus the image carries the
+  real commit hash.
+- They run the image checks of `Tools/scripts/vortex_check_cube_image.sh`.
+- They write `SHA256SUMS` and `BUILD_INFO.txt` (the commit, the container
+  digest, the compiler and the generator commit).
+
+Each job keeps `arducopter.apj`, `arducopter.abin`, `arducopter.bin`,
+`SHA256SUMS` and `BUILD_INFO.txt` for 90 days. The artifacts are
+`vortex-cube-orange-plus-release-a` and `vortex-cube-orange-plus-release-b`.
+
+A third job, compare, compares the `.bin`, `.apj` and `.abin` files of the
+two builds byte for byte. A difference fails the job, and then the images
+must not be used.
+
+```bash
+gh run download <run id> -R Vortex-Autonomous-Systems/ardupilot -n vortex-cube-orange-plus-release-a
+sha256sum -c SHA256SUMS
+cat BUILD_INFO.txt
+```
+
+Limits of this workflow:
+
+- S-83 pins only this image build. The other CI workflows are not pinned.
+- In this workflow, the versions of the GitHub actions are not pinned. The
+  packages that the build of the code generator gets from the network are
+  not pinned.
+- The build does not use `--consistent-builds`. That option replaces the
+  commit by a placeholder and sets the dirty flag.
+- A green run is not a release (S-74, S-27a, S-1). No release signature
+  exists.
+
+The workflow is a gate workflow. For a green run, the gate record names
+the run and its artifacts. The first CI run of this workflow, on the F-23
+topic head, was green, and the two builds were the same.
 
 ### `vortex sim-only check`
 
@@ -211,7 +393,8 @@ The workflow starts on changes to `libraries/SITL`,
    last. For an autotest, search for the text "FAILED:". That line gives
    the test name, the failure text and the path of the test log.
 2. Record the run id, the job name, the head commit and the attempt number.
-   Only the first attempt on a head counts ([chapter 5](05-change-workflow.md)).
+   Only attempt 1 of a run counts, and every run on the commit counts
+   ([chapter 5](05-change-workflow.md)).
 3. Download the artifacts. A failed SITL job keeps `fail-<config>` for
    14 days. Each SITL job keeps `BIN-<config>` (the `.BIN` logs) for 7 days.
 
@@ -272,3 +455,7 @@ and a clean AWS build of the same head runs the unit tests green.
 
 F-14 must fix the root cause of each failure that occurs again and again. Each row of the list
 is then marked "fixed by <sha>".
+
+The gate record tool (F-23) has no exception for this list. A red attempt 1
+of a GitHub run gives the verdict RED ([chapter 5](05-change-workflow.md)).
+Ask the coordination session before you use this list for a gate.

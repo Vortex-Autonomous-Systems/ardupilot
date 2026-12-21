@@ -122,7 +122,10 @@ flies a mission, and checks the published position against the simulator
 | `f8cb347a9e` | `Tools/ardupilotwaf/ardupilotwaf.py` | `AP_BuildIdentity` is built for vehicles |
 | `2fdd8988a7` | `Tools/ardupilotwaf/ardupilotwaf.py` | `ap_find_tests` can build a subset of a tests directory |
 | `b718ee9850` | `wscript`, `Tools/ardupilotwaf/ap_library.py`, `Tools/ardupilotwaf/ardupilotwaf.py` | The DroneCAN generated sources compile once, into a shared target. Before, many libraries wrote the same object paths (upstream fix, F-14) |
-| `01742a4ea2` | `Tools/scripts/build_ci.sh`, `.github/workflows/test_dds.yml` | The `dds-cube` target: Cube Orange+ Copter with DDS, as flown |
+| `01742a4ea2` | `Tools/scripts/build_ci.sh`, `.github/workflows/test_dds.yml` | The `dds-cube` target: Cube Orange+ Copter with DDS. It proves that the image builds. It is not the image for an aircraft ([chapter 4](04-tests.md)) |
+| `a6ecf8a997` | `Tools/scripts/vortex_check_cube_image.sh`, `Tools/scripts/build_ci.sh` | F-23: the image checks of the Cube Orange+ are in one script |
+| `95f7c284d5` | `.github/workflows/vortex_release_image.yml` | F-23, S-83: the release image is built two times in a pinned container and compared |
+| `317fbf13b8` | `.github/workflows/test_dds.yml`, `.github/workflows/vortex_docs.yml` | F-23: the `cube` job keeps no image. The docs workflow runs the self test of the gate tool |
 | `71a35b77b0` | `Tools/scripts/vortex_check_sim_only.sh` | The byte-identical check of the flown image |
 
 `Tools/scripts/build_options.py` and `Tools/scripts/extract_features.py`

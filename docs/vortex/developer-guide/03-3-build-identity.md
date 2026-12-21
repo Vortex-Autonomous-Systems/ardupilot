@@ -90,7 +90,11 @@ are in the library README. Two rules for code that reads them:
 ## The release record
 
 A `--consistent-builds` build always reports dirty. A release image must come
-from a clean checkout in CI ([chapter 2](02-branches-and-releases.md)).
+from a clean checkout in CI. The workflow `vortex release image` (F-23)
+makes it and checks that the image has the full commit and the dirty flag 0
+([chapter 2](02-branches-and-releases.md), [chapter 4](04-tests.md)). An
+image from the `cube` job of `test dds` has placeholder values for the git
+version, so it is not a release image.
 The image SHA-256 that the vehicle reports must be equal to `sha256sum` of
 the released `.bin`. Release signing is not in place yet.
 

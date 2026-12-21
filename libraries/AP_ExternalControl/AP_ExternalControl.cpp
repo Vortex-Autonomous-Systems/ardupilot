@@ -242,10 +242,15 @@ void AP_ExternalControl::run_arm_request()
   The arm has all the arming checks and the method DDS, so the cloud
   arming lock applies. The disarm is accepted only on the ground.
   The authority must exist already: this call never takes it.
+  Vortex F-19 (script item fault, S-116): NOT_READY in a NAV_SCRIPT_TIME
+  item while the vehicle is armed. That is a state, not bad data.
  */
 AP_ExternalControl::Result AP_ExternalControl::companion_arm(bool arm_vehicle)
 {
     Result result = check_held_authority();
+    if (result == Result::ACCEPTED && script_has_control()) {
+        result = Result::NOT_READY;
+    }
     if (result == Result::ACCEPTED) {
         if (arm_vehicle) {
             if (!arm(AP_Arming::Method::DDS, true)) {
@@ -324,9 +329,19 @@ bool AP_ExternalControl::rc_cutoff_active() const
   Vortex F-18, F-19 (S-80, S-81, S-101): true while the companion must
   not act on the vehicle through any link: the RC cut-off is on, or a
   trust latch is set.
+  Vortex F-19 (lock-out fault, S-101): while the DDS client does not run
+  (DDS is not enabled, or the client did not start) there is no companion
+  control to lock out. The gripper of such an airframe stays open to the
+  companion's MAVLink link.
  */
 bool AP_ExternalControl::companion_locked_out() const
 {
+    {
+        WITH_SEMAPHORE(sem);
+        if (!config.companion_running) {
+            return false;
+        }
+    }
     if (rc_cutoff_active()) {
         return true;
     }
@@ -648,9 +663,16 @@ bool AP_ExternalControl::check_segment_end()
   set the trust latch, must be called with the semaphore held. Returns
   true if this call set it. A latch that is set stays. Only CRASH
   replaces a different reason, because it ends later than the others.
+  Vortex F-19 (lock-out fault, S-101): each latch reason comes through
+  here. While the DDS client does not run no latch is set, so that a
+  failsafe of the vehicle does not lock out a companion that cannot
+  connect.
  */
 bool AP_ExternalControl::set_latch_locked(LatchReason reason)
 {
+    if (!config.companion_running) {
+        return false;
+    }
     if (reason == LatchReason::NONE || auth.latch_reason == reason) {
         return false;
     }
@@ -1673,15 +1695,26 @@ AP_ExternalControl::Result AP_ExternalControl::refusal_reason() const
 }
 
 /*
-  the authority check of a setpoint. Vortex F-19 (script item fault): in a
-  NAV_SCRIPT_TIME item of a mission a Lua script flies the vehicle. That is
-  the control of the script, not of the companion: NOT_READY, a state and
-  not bad data. The caller returns a result that is not ACCEPTED
+  Vortex F-19 (script item fault, S-116): in a NAV_SCRIPT_TIME item of a
+  mission a Lua script flies the vehicle. While the vehicle is armed that
+  is the control of the script, not of the companion. Each companion
+  command but the release of the authority gets NOT_READY, a state and
+  not bad data.
+ */
+bool AP_ExternalControl::script_has_control() const
+{
+    return hal.util->get_soft_armed() && in_script_control();
+}
+
+/*
+  the authority check of a setpoint. Vortex F-19 (script item fault):
+  NOT_READY while the script has the control (script_has_control()).
+  The caller returns a result that is not ACCEPTED
  */
 AP_ExternalControl::Result AP_ExternalControl::setpoint_authority()
 {
     Result result = check_authority(false);
-    if (result == Result::ACCEPTED && in_script_control()) {
+    if (result == Result::ACCEPTED && script_has_control()) {
         result = Result::NOT_READY;
     }
     if (result != Result::ACCEPTED) {
@@ -2067,7 +2100,7 @@ AP_ExternalControl::Result AP_ExternalControl::companion_attitude(const Attitude
 AP_ExternalControl::Result AP_ExternalControl::companion_set_mode(uint8_t mode)
 {
     Result result = check_authority();
-    if (result == Result::ACCEPTED && in_script_control()) {
+    if (result == Result::ACCEPTED && script_has_control()) {
         // Vortex F-19 (script item fault): the control of the script
         result = Result::NOT_READY;
     }
@@ -2159,7 +2192,7 @@ AP_ExternalControl::Result AP_ExternalControl::companion_command(Command command
     }
 
     Result result = check_authority();
-    if (result == Result::ACCEPTED && in_script_control()) {
+    if (result == Result::ACCEPTED && script_has_control()) {
         // Vortex F-19 (script item fault): the control of the script
         result = Result::NOT_READY;
     }
@@ -2233,6 +2266,24 @@ AP_ExternalControl::Result AP_ExternalControl::companion_command(Command command
         // climb of a takeoff is the companion's doing, so it is stopped if
         // authority is taken away.
         note_setpoint(SetpointType::NONE, false);
+    }
+    return result;
+}
+
+/*
+  Vortex F-19 (script item fault, S-116): the authority step of a companion
+  command with no front door function of its own (home, fence, servo, and
+  the arm and disarm service). NOT_READY while the script has the control.
+  The release of the authority does not come here: it is always accepted.
+ */
+AP_ExternalControl::Result AP_ExternalControl::companion_command_authority()
+{
+    Result result = check_authority();
+    if (result == Result::ACCEPTED && script_has_control()) {
+        result = Result::NOT_READY;
+    }
+    if (result != Result::ACCEPTED) {
+        note_rejected(result);
     }
     return result;
 }

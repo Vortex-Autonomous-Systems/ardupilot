@@ -106,6 +106,12 @@ in each loop, so a soften is overwritten. A ground deadlock in GUIDED comes
 from the commander's target. The commander lands with LAND, or the station
 uses the forced disarm (`c83f6cd1a6`).
 
+Item F-20 (step 3) continues this work. Owner ruling S-82 gives the target
+rule: the relax applies in every position mode, in one common place, and
+GUIDED gets a bounded ground hold with a parameter for each airframe,
+default off. The step 1 candidate does not have that change
+([chapter 8](08-open-work.md)).
+
 ### The log flag
 
 LDET `Flags` bit 11 is GROUND_CONTACT_MAYBE (`Copter::LandDetectorLoggingFlag`

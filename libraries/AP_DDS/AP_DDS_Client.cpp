@@ -2145,6 +2145,9 @@ void AP_DDS_Client::update_control_config()
         // Vortex F-19 (S-90): companion control is on when the DDS thread
         // runs, and when DDS_ENABLE is set for the next boot
         .companion_enabled = thread_started || enabled.get() != 0,
+        // Vortex F-19 (lock-out fault, S-101): a latch and the lock-out
+        // apply only while the DDS thread runs
+        .companion_running = thread_started,
         .no_rc_by_design = (uint32_t(options.get()) & uint32_t(Option::NO_RC_BY_DESIGN)) != 0,
         .alt_min_m = alt_min_m.get(),
     };

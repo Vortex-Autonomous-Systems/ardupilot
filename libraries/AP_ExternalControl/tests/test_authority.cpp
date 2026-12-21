@@ -336,6 +336,7 @@ protected:
         .implicit_authority = false,
         .rc_cutoff_channel = 0,
         .companion_enabled = true,
+        .companion_running = true,
         .no_rc_by_design = false,
         .alt_min_m = 2.0f,
     };
@@ -490,6 +491,42 @@ protected:
     void reconfigure()
     {
         vehicle.set_config(config);
+    }
+
+    // Vortex F-19 (lock-out fault, S-101): the DDS client does not run. No
+    // event sets a latch and nothing locks the companion out. At the end
+    // the cut-off channel 7 is high
+    void expect_no_lock_out()
+    {
+        // a failsafe while armed: the request of the mode, and the mode change
+        vehicle.note_mode_request(MODE_RTL, ModeReason::RADIO_FAILSAFE);
+        EXPECT_FALSE(vehicle.companion_locked_out());
+        vehicle.set_mode(MODE_RTL, ModeReason::BATTERY_FAILSAFE);
+        advance_ms(50);
+        EXPECT_EQ(vehicle.latch(), Latch::NONE);
+        EXPECT_FALSE(vehicle.companion_locked_out());
+
+        // a failsafe mode change that only the watchdog sees
+        vehicle.mode = MODE_LAND;
+        vehicle.mode_reason = ModeReason::EKF_FAILSAFE;
+        advance_ms(50);
+        EXPECT_EQ(vehicle.latch(), Latch::NONE);
+
+        // a crash event, and bad data
+        vehicle.crash_count++;
+        advance_ms(50);
+        reject(10, 40);
+        advance_ms(50);
+        EXPECT_EQ(vehicle.latch(), Latch::NONE);
+        EXPECT_FALSE(vehicle.companion_locked_out());
+
+        // a cut-off channel that is high
+        config.rc_cutoff_channel = 7;
+        vehicle.rc_pwm[6] = 1900;
+        reconfigure();
+        advance_ms(50);
+        EXPECT_FALSE(vehicle.companion_locked_out());
+        EXPECT_EQ(vehicle.latch(), Latch::NONE);
     }
 };
 
@@ -2636,6 +2673,39 @@ TEST_F(Authority, PrearmPassesWhenCompanionIsOff)
     EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
 }
 
+// Vortex F-19 (lock-out fault, owner ruling S-101): DDS is not enabled. No
+// event sets a latch and the companion is never locked out. The gripper of
+// the companion's MAVLink link stays open on such an airframe
+TEST_F(Authority, NoLockOutWithDdsNotEnabled)
+{
+    config.companion_enabled = false;
+    config.companion_running = false;
+    reconfigure();
+    expect_no_lock_out();
+}
+
+// Vortex F-19 (lock-out fault, owner ruling S-101): DDS_ENABLE is set but
+// the DDS client did not start. Companion control is on for the pre-arm
+// check (S-90), but no companion can connect: no latch and no lock-out
+TEST_F(Authority, NoLockOutWhenTheDdsClientDidNotStart)
+{
+    config.companion_enabled = true;
+    config.companion_running = false;
+    reconfigure();
+    expect_no_lock_out();
+
+    // the client runs: the cut-off and a failsafe lock the companion out
+    config.companion_running = true;
+    reconfigure();
+    EXPECT_TRUE(vehicle.companion_locked_out());
+    vehicle.rc_pwm[6] = 1100;
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.companion_locked_out());
+    vehicle.note_mode_request(MODE_RTL, ModeReason::RADIO_FAILSAFE);
+    EXPECT_TRUE(vehicle.companion_locked_out());
+    EXPECT_EQ(vehicle.latch(), Latch::FAILSAFE);
+}
+
 // ---------------------------------------------------------------------------
 // Vortex F-19 (S-80): the front door. One set of checks for each link
 // ---------------------------------------------------------------------------
@@ -3333,6 +3403,77 @@ TEST_F(FrontDoor, ScriptItemOfAMissionIsNotTheControlOfTheCompanion)
     EXPECT_EQ(vehicle.land_calls, 0);
     EXPECT_EQ(vehicle.hold_calls, 0);
     EXPECT_EQ(vehicle.mode, MODE_AUTO);
+}
+
+// Vortex F-19 (script item fault, S-116): in a NAV_SCRIPT_TIME item while
+// the vehicle is armed, also the commands with no front door function of
+// their own get NOT_READY: home, fence and servo of DDS
+// (companion_command_authority()), and the arm and disarm service. The
+// refusals are not bad data. The release of the authority is accepted
+TEST_F(FrontDoor, ScriptItemRefusesTheOtherCommandsAndTheArmService)
+{
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    start_in(MODE_AUTO, ModeReason::GCS_COMMAND);
+    grant();
+    vehicle.script_item = true;
+    vehicle.is_landed = true;
+
+    // the authority step of the DDS commands home, fence and servo, and of
+    // the DDS arm and disarm service
+    for (uint8_t i = 0; i < 20; i++) {
+        EXPECT_EQ(vehicle.companion_command_authority(), Result::NOT_READY);
+        advance_with_heartbeat_ms(40);
+    }
+    EXPECT_EQ(vehicle.status().last_result, Result::NOT_READY);
+
+    // the arm and the disarm of the front door, also on the ground
+    EXPECT_EQ(vehicle.companion_arm(true), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_arm(false), Result::NOT_READY);
+
+    // the request of a different thread that the main thread does
+    bool result = true;
+    ASSERT_TRUE(vehicle.queue_arm_request(false));
+    advance_with_heartbeat_ms(50);
+    ASSERT_TRUE(vehicle.take_arm_result(result));
+    EXPECT_FALSE(result);
+
+    // nothing reached the vehicle, and the refusals are not bad data
+    EXPECT_EQ(vehicle.arm_calls, 0);
+    EXPECT_EQ(vehicle.disarm_calls, 0);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    EXPECT_FALSE(vehicle.companion_locked_out());
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+
+    // the release of the authority is always accepted
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::RELEASED_BY_COMPANION);
+}
+
+// Vortex F-19 (script item fault, S-116): the rule applies only while the
+// vehicle is armed. Disarmed, the script does not fly the vehicle
+TEST_F(FrontDoor, ScriptItemRuleAppliesOnlyWhileArmed)
+{
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    start_in(MODE_AUTO, ModeReason::GCS_COMMAND);
+    grant();
+    vehicle.script_item = true;
+    vehicle.is_landed = true;
+
+    // the disarm after a landing keeps the authority
+    vehicle.last_disarm = AP_Arming::Method::LANDED;
+    disarm();
+    ASSERT_EQ(vehicle.state(), State::ACTIVE);
+
+    EXPECT_EQ(vehicle.companion_command_authority(), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.companion_arm(true), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.arm_calls, 1);
+
+    // armed again: the script has the control
+    hal.util->set_soft_armed(true);
+    EXPECT_EQ(vehicle.companion_command_authority(), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_arm(false), Result::NOT_READY);
+    EXPECT_EQ(vehicle.disarm_calls, 0);
 }
 
 // Vortex F-19, F-22 (owner ruling S-106): the early end of a companion

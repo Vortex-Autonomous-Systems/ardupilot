@@ -45,11 +45,12 @@ public:
     static bool start_takeoff(float alt_m);
 
     // return true if the companion may command the vehicle.  A refusal is
-    // counted and reported in the control status.  deliberate is true for a
-    // service request and false for a streamed setpoint, see
-    // AP_ExternalControl::check_authority().
+    // counted and reported in the control status.
+    // Vortex F-19 (script item fault): it calls
+    // AP_ExternalControl::companion_command_authority(), which also refuses
+    // a command in a NAV_SCRIPT_TIME item while the vehicle is armed.
     // The caller must hold the scheduler semaphore.
-    static bool command_allowed(bool deliberate = true);
+    static bool command_allowed();
 
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     static bool handle_trajectory(const ardupilot_msgs_msg_TrajectorySetpoint& msg);

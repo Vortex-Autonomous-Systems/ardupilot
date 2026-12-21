@@ -295,7 +295,8 @@ public:
         bool implicit_authority;        // grant authority on the first command instead of requiring a request
         uint8_t rc_cutoff_channel;      // RC channel which locks the companion out when high, 0 disables
         bool companion_enabled;         // companion control is on (S-90)
-        bool no_rc_by_design;           // the airframe has no RC receiver by design (S-90)
+        bool companion_running;         // the DDS client runs: a companion can connect (S-101)
+        bool no_rc_by_design;          // the airframe has no RC receiver by design (S-90)
         float alt_min_m;                // floor of a companion position target, m above home, negative disables (S-102)
     };
 
@@ -390,8 +391,11 @@ public:
     // companion must not act on the vehicle through any link, DDS or
     // MAVLink. That is: the RC cut-off is on, or a trust latch is set.
     // The MAVLink boundary reads this for the companion's commands that
-    // need no control authority (the gripper). It is false when companion
-    // control has no cut-off channel, as on an airframe with DDS off.
+    // need no control authority (the gripper).
+    // Vortex F-19 (lock-out fault, S-101): it is always false while
+    // companion control over DDS is off (Config::companion_running false:
+    // DDS is not enabled or the DDS client did not start). Then no latch
+    // is set.
     // May be called from any thread.
     bool companion_locked_out() const WARN_IF_UNUSED;
 
@@ -417,6 +421,15 @@ public:
 
     // a flight command. param: see Command
     Result companion_command(Command command, float param = 0.0f) WARN_IF_UNUSED;
+
+    // Vortex F-19 (script item fault): the authority step of a companion
+    // command that has no front door function of its own: the vehicle
+    // commands of DDS that do not fly the vehicle (home, fence, servo)
+    // and the arm and disarm service. A command can take the implicit
+    // authority, as check_authority(). NOT_READY in a NAV_SCRIPT_TIME
+    // item while the vehicle is armed. It records a refusal. The caller
+    // does the value checks first
+    Result companion_command_authority() WARN_IF_UNUSED;
 
     // select a flight mode. Only the guided mode of the vehicle is
     // accepted (S-88): each other mode number gives DENIED
@@ -456,7 +469,8 @@ public:
     // arm or disarm for the companion. The arm has all the arming checks
     // and the method DDS: it is never a forced arm. The disarm is
     // accepted only when the vehicle is landed. The companion must have
-    // authority already: this call never takes it. Main thread only: a
+    // authority already: this call never takes it. NOT_READY in a
+    // NAV_SCRIPT_TIME item while the vehicle is armed. Main thread only: a
     // different thread uses arm_from_thread().
     Result companion_arm(bool arm) WARN_IF_UNUSED;
 
@@ -640,7 +654,8 @@ private:
     void release(AuthorityReason reason, bool hold_position);
 
     // set the trust latch. Returns true if this call set it. CRASH
-    // replaces each other reason. Must be called with the semaphore held
+    // replaces each other reason. No latch while the DDS client does not
+    // run. Must be called with the semaphore held
     bool set_latch_locked(LatchReason reason);
 
     // set the trust latch and send the text
@@ -680,9 +695,15 @@ private:
     // record a result and return it
     Result finish(Result result, SetpointType type, bool streaming);
 
-    // the authority check of a setpoint. NOT_READY in a script item. It
-    // records a refusal
+    // the authority check of a setpoint. NOT_READY in a script item while
+    // the vehicle is armed. It records a refusal
     Result setpoint_authority() WARN_IF_UNUSED;
+
+    // Vortex F-19 (script item fault, S-116): true in a NAV_SCRIPT_TIME
+    // item of a mission while the vehicle is armed. The script has the
+    // control there: each companion command but the release of the
+    // authority gets NOT_READY
+    bool script_has_control() const WARN_IF_UNUSED;
 
     // the altitude floor of a position target: INVALID below it, NOT_READY
     // if the height is not known
@@ -712,6 +733,7 @@ private:
         .implicit_authority = false,
         .rc_cutoff_channel = 0,
         .companion_enabled = false,
+        .companion_running = false,
         .no_rc_by_design = false,
         .alt_min_m = 2.0f,
     };

@@ -11,15 +11,22 @@ is for pilots, operators and the staff who prepare and admit an aircraft.
 
 ## Scope and state
 
-The book describes the tree of fleet `9e8e22ea3a`, the head of
-`vortex/fleet-4.7` on 2026-12-18. The fleet moved to it by a fast-forward
-from fleet `34a2c2af50` to the head of the integration branch
-`vortex/fleet-4.7-rc`. Thus the fleet tree is the tree that the gate tested.
+The book describes the tree of the step 1 candidate. That tree is fleet
+`810072ac39` plus four merged topics: F-17 (head `9c6f2106b5`), F-23 (head
+`296394c934`), the test part of F-26 (head `9a923eea1d`) and F-11 (head
+`26000a6071`). A book cannot name the commit that contains it. The gate
+record of the candidate names that commit ([chapter 8](08-open-work.md)).
 
-The fleet contains F-8, F-9, F-9b, F-10, F-12, F-13, F-14, F-16, the CI
-test fixes and these books. Chapter 8 gives the merge commits, the gate
-evidence and the work that is not in this tree (F-11 and F-15). This fleet
-is not a release ([section 2.8](02-branches-and-releases.md#a-merge-is-not-a-release)).
+Fleet `810072ac39` is the fleet code head `9e8e22ea3a` plus three commits
+that change only `docs/vortex`. It contains F-8, F-9, F-9b, F-10, F-12,
+F-13, F-14, F-16, the CI test fixes and these books. The gate of
+`9e8e22ea3a` was later found to be not met. Chapter 8 gives the merge
+commits, that gate, the open items and the four gated steps.
+
+The gate of the step 1 candidate did not run before this text was written.
+This book gives no gate result for it. A green gate is not a release, and
+neither fleet nor the candidate is released
+([section 2.8](02-branches-and-releases.md#a-merge-is-not-a-release)).
 
 The book is in ASD-STE100 Simplified Technical English. The `vortex docs
 check` CI workflow compares each page with the code. Chapter 6 tells you how
@@ -42,16 +49,20 @@ to write a page that passes it.
 | 3.8 [ROS 2 packages](03-8-ros2-packages.md) | The packages under `Tools/ros2` |
 | 3.9 [Companion events](03-9-companion-events.md) | F-13: VX_FENCE and VX_CRASH on the companion's link, `GCS_Companion.cpp` |
 | 3.10 [Land detector ground contact](03-10-land-detector.md) | F-16: `ground_contact_maybe`, LDET bit 11, `AC_PosControl::NE_relax_for_ground_contact()` |
-| 4. [Tests](04-tests.md) | The Vortex autotests, unit tests, ROS 2 tests, the fw-e2e job, the CI workflows, how to read a CI failure |
-| 5. [How to make a change](05-change-workflow.md) | Branch, commit, CI, evidence, the merge gate, the merge, both remotes, documents |
+| 4. [Tests](04-tests.md) | The Vortex autotests, unit tests, ROS 2 tests, the fw-e2e job and its verdict, the CI workflows, the release image workflow, how to read a CI failure |
+| 5. [How to make a change](05-change-workflow.md) | Branch, commit, CI, evidence, the gate rule, the gate record tool, the merge gate, the merge, both remotes, documents |
 | 6. [The docs check](06-docs-check.md) | What `vortex_check_docs.py` checks and how to write a page that passes |
 | 7. [Debug lessons](07-debug-lessons.md) | Faults that cost time, and how to prevent them |
-| 8. [Open work](08-open-work.md) | The merged items with their merge commits, the gate evidence of the fleet, the work that is not merged (F-11, F-15), the archived branches |
+| 8. [Open work](08-open-work.md) | The step 1 candidate, the open items and the four gated steps, the merged items, the gate of fleet `9e8e22ea3a` that was not met, the owner rulings of 2026-12-18 and 2026-12-19, the archived branches |
 
 ## Rules that apply to all chapters
 
 - Only GitHub CI and the vortex-sim AWS account give evidence for the merge
   gate. Do not build or test on the owner's PC (decision M-50).
+- A green gate is not a release. Do not write that a head is released,
+  certified or ready for an aircraft (S-78).
+- For an open fault, write only the fault class, the item number and the
+  target rule in a public document or commit message (S-86, "fix first").
 - Do not rebase, squash or force-push `vortex/fleet-4.7`.
 - Push each fleet change to GitHub and GitLab together.
 - Write all text (documents, commit messages, comments) in ASD-STE100.
