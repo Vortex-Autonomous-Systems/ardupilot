@@ -88,6 +88,13 @@ int SITL::TSYS01::rdwr(I2C::i2c_rdwr_ioctl_data *&data)
     if (data->nmsgs == 1) {
         // incoming write-only command
         const auto &msg = data->msgs[0];
+        if ((msg.flags & I2C_M_RD) || msg.len == 0) {
+            // Vortex F-29: a read with no command, or an empty write, is
+            // not a TSYS01 transfer. Another driver at this address (for
+            // example SHT3x with TEMPn_ADDR 0x77) sends it. buf is then the
+            // receive buffer, not a command: NAK as a real device does
+            return -1;
+        }
         const uint8_t cmd = msg.buf[0];
 
         switch ((Command)cmd) {
