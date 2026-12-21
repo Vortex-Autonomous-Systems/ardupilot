@@ -573,6 +573,7 @@ private:
         bool vtol;              // a QuadPlane segment that hovers; fixed wing if false
         bool end_requested;     // F-22: the companion asked for the end of the segment
         uint16_t index;         // the mission index of the NAV_GUIDED_ENABLE item
+        uint32_t starts;        // F-19: the count of new segment starts. A restart of the same segment does not count
         uint32_t start_ms;      // the start of the segment
         Vector2f start_ne_m;    // the horizontal start position from the EKF origin
         uint32_t timeout_ms;    // the time limit from the mission; zero gives the default

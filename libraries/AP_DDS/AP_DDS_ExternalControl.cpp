@@ -421,9 +421,57 @@ static Result set_servo(const float channel_f, const float pwm_f, const uint32_t
 #endif
 }
 
+// true if a value is in the range -limit to limit. No fabs() on a double
+static bool in_range(const double value, const double limit)
+{
+    return value <= limit && value >= -limit;
+}
+
+/*
+  Vortex F-19 (implicit authority fault): the request check of a vehicle
+  command. It comes before the authority step: the finite values, the
+  ranges and a known command. INVALID or UNSUPPORTED if it refuses.
+ */
+static Result check_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Request& request)
+{
+    if (!isfinite(request.param1) || !isfinite(request.param2)) {
+        return Result::INVALID;
+    }
+    switch (request.command) {
+    case VehicleCommand::CMD_HOLD:
+    case VehicleCommand::CMD_LAND:
+    case VehicleCommand::CMD_RTL:
+    case VehicleCommand::CMD_FENCE_ENABLE:
+    case VehicleCommand::CMD_END_SEGMENT:
+        return Result::ACCEPTED;
+
+    case VehicleCommand::CMD_SET_HOME:
+        if (request.param1 >= 0.5) {
+            // the position of the vehicle: no location in the request
+            return Result::ACCEPTED;
+        }
+        if (!all_finite(request.latitude, request.longitude, request.altitude) ||
+            !in_range(request.latitude, 90) || !in_range(request.longitude, 180) ||
+            !in_range(request.altitude, CONVERT_MAX_ALTITUDE_M)) {
+            return Result::INVALID;
+        }
+        return Result::ACCEPTED;
+
+    case VehicleCommand::CMD_SET_SERVO:
+        if (request.param1 < 1 || request.param1 > NUM_SERVO_CHANNELS) {
+            return Result::INVALID;
+        }
+        return Result::ACCEPTED;
+
+    default:
+        break;
+    }
+    return Result::UNSUPPORTED;
+}
+
 /*
   the commands of the companion that are not flight commands. The caller
-  made the authority check.
+  made the request check and the authority check.
  */
 static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& request, AP_Vehicle &vehicle, uint32_t servo_mask)
 {
@@ -437,13 +485,9 @@ static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& req
         }
         if (option) {
             return vehicle.set_home_to_current_location(false) ? Result::ACCEPTED : Result::DENIED;
-        }
-        if (!all_finite(request.latitude, request.longitude, request.altitude) ||
-            fabs(request.latitude) > 90 || fabs(request.longitude) > 180 ||
-            fabs(request.altitude) > CONVERT_MAX_ALTITUDE_M) {
-            // the range check also keeps the altitude in cm within an int32
-            return Result::INVALID;
         } else {
+            // check_vehicle_command() made the range checks. They also
+            // keep the altitude in cm within an int32
             const Location loc(request.latitude * 1E7, request.longitude * 1E7, request.altitude * 100, Location::AltFrame::ABSOLUTE);
             return vehicle.set_home(loc, false) ? Result::ACCEPTED : Result::DENIED;
         }
@@ -488,10 +532,12 @@ void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_Ve
 
     WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
-    Result result;
-    if (!isfinite(request.param1) || !isfinite(request.param2)) {
-        // NO_AUTHORITY without authority, INVALID with authority
-        result = external_control->companion_malformed(true);
+    // Vortex F-19 (implicit authority fault): the request check comes
+    // first. A request that it refuses never takes authority and never
+    // makes a waiting request
+    Result result = check_vehicle_command(request);
+    if (result != Result::ACCEPTED) {
+        result = external_control->companion_malformed(result);
     } else {
         switch (request.command) {
         // Vortex F-19 (S-80, S-88): the flight commands go through the front door

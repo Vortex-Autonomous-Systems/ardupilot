@@ -145,6 +145,10 @@ public:
     /*
       Return true if the vehicle is in a mode that accepts external control
       setpoints (GUIDED, or guided within AUTO).
+      Vortex F-19 (script item fault): in AUTO this is true only in a
+      companion segment (in_companion_segment()), never in a
+      NAV_SCRIPT_TIME item. The loss action and the hold of the watchdog
+      use this function.
      */
     virtual bool in_external_control_mode() const WARN_IF_UNUSED
     {
@@ -306,7 +310,7 @@ public:
         uint32_t heartbeat_age_ms;      // UINT32_MAX if no heartbeat has been received
         uint32_t accepted_count;
         uint32_t rejected_count;
-        uint16_t change_count;          // increments on every authority state change and on every latch change
+        uint16_t change_count;          // increments at each change of the authority state, the latch, pilot_has_control or request_waiting
         LatchReason latch_reason;
         uint32_t session;               // the session number of the last grant or of the waiting request, 0 if there was none
         bool pilot_has_control;         // S-112: the pilot or the station selected a mode while armed
@@ -399,10 +403,12 @@ public:
     // ------------------------------------------------------------------
     // Vortex F-19 (S-80): the front door for the companion.
     //
-    // Each function does these steps in this order: the authority check
-    // (a mode change by the pilot or the station, the RC cut-off, the
-    // latch, the state), the value checks, the limits of the vehicle, the
-    // call of the vehicle, and the record of the result. DDS calls these
+    // Each function does these steps in this order: the value checks and
+    // the limits of the vehicle (Vortex F-19, implicit authority fault: a
+    // refusal here never takes authority), the authority check (a mode
+    // change by the pilot or the station, the RC cut-off, the latch, the
+    // state), the checks from the state of the vehicle, the call of the
+    // vehicle, and the record of the result. DDS calls these
     // functions. A later MAVLink protocol must call the same functions
     // (S-104), so that the two links have one set of rules.
     //
@@ -436,10 +442,16 @@ public:
     // an airspeed target
     Result companion_airspeed(float airspeed_ms) WARN_IF_UNUSED;
 
-    // record a setpoint (deliberate false) or a command (deliberate true)
-    // that the caller could not convert: NO_AUTHORITY without authority,
-    // INVALID with authority
-    Result companion_malformed(bool deliberate = false);
+    // Vortex F-19 (implicit authority fault): record a setpoint or a
+    // request that the request check refused: a frame or a value that
+    // cannot be converted, a value out of range or above a limit of the
+    // vehicle, a target below the altitude floor (why INVALID),
+    // or a command that is not known (why UNSUPPORTED). The request check
+    // comes before the authority step: this call never takes authority and
+    // never makes a waiting request. Returns NO_AUTHORITY while the RC
+    // cut-off is on or a latch is set, else why. INVALID is bad data only
+    // while the companion holds authority
+    Result companion_malformed(Result why = Result::INVALID);
 
     // arm or disarm for the companion. The arm has all the arming checks
     // and the method DDS: it is never a forced arm. The disarm is
@@ -538,6 +550,23 @@ protected:
         return false;
     }
 
+    // Vortex F-19 (segment fault, S-112 with S-106): the identity of the
+    // companion segment that runs now. It changes at each start of a
+    // segment item, also when the next item is again a segment. The
+    // authority for a segment belongs to the identity at the grant
+    virtual uint32_t companion_segment_id() const WARN_IF_UNUSED
+    {
+        return 0;
+    }
+
+    // Vortex F-19 (script item fault): true in a NAV_SCRIPT_TIME item of a
+    // mission in AUTO. A Lua script flies the vehicle there, not the
+    // companion. in_external_control_mode() is false in such an item
+    virtual bool in_script_control() const WARN_IF_UNUSED
+    {
+        return false;
+    }
+
 private:
     static AP_ExternalControl *singleton;
 
@@ -552,6 +581,10 @@ private:
 
     // carry out the configured heartbeat loss action
     void do_loss_action(LossAction action);
+
+    // true if no valid heartbeat came in the heartbeat time limit. Must be
+    // called with the semaphore held
+    bool heartbeat_expired_locked(uint32_t time_ms) const WARN_IF_UNUSED;
 
     // remember the current flight mode as the one authority applies to
     void sync_mode();
@@ -590,12 +623,17 @@ private:
     // give the companion authority. It starts the heartbeat watchdog.
     // reason HANDOVER_GRANTED keeps the session number of the waiting request.
     // segment true: the authority is only for a companion segment of the
-    // mission of the pilot (S-112 with S-106). The state "pilot has control"
-    // stays, and a waiting request keeps its session number
+    // mission of the pilot (S-112 with S-106), the segment that runs now.
+    // The state "pilot has control" stays, and a waiting request keeps its
+    // session number
     void grant(AuthorityReason reason = AuthorityReason::GRANTED, bool segment = false);
 
     // true if the authority is only for a companion segment of the mission of the pilot
     bool segment_authority() const WARN_IF_UNUSED;
+
+    // end the authority for a segment when its segment ended or a
+    // different segment runs. Returns true if this call ended it
+    bool check_segment_end();
 
     // take the authority away. hold_position false: a failsafe or the
     // loss action has the vehicle
@@ -628,6 +666,10 @@ private:
     // authority by itself
     Result authority_check(bool deliberate, bool implicit_grant);
 
+    // record a refused command or setpoint. bad_data_counts false: an
+    // INVALID result does not count for the bad-data latch
+    void record_rejected(Result why, bool bad_data_counts);
+
     // the companion failed while it had authority: the latch (only when
     // armed), the release and the loss action
     void companion_lost(AuthorityReason reason, LatchReason latch, const char *text);
@@ -638,11 +680,22 @@ private:
     // record a result and return it
     Result finish(Result result, SetpointType type, bool streaming);
 
+    // the authority check of a setpoint. NOT_READY in a script item. It
+    // records a refusal
+    Result setpoint_authority() WARN_IF_UNUSED;
+
+    // the altitude floor of a position target: INVALID below it, NOT_READY
+    // if the height is not known
+    Result check_altitude_floor(const Location &loc, const Limits &limits) const WARN_IF_UNUSED;
+
     // the checks of a position target: the altitude floor and the fence
     Result check_position_target(const Location &loc, const Limits &limits) const;
 
     // the checks of a velocity against the limits of the vehicle
     static bool velocity_within(const Vector3f &velocity_ned_ms, const Limits &limits);
+
+    // the value checks and the limits of a velocity in the earth frame
+    static bool velocity_valid(const Vector3f &velocity_ned_ms, float yaw_rate_rads, const Limits &limits) WARN_IF_UNUSED;
 
     // the common part of the velocity setpoints
     Result velocity_setpoint(const Vector3f &velocity_ned_ms, float yaw_rate_rads);
@@ -724,6 +777,7 @@ private:
         // S-112 with S-106: the authority is only for a companion segment
         // of the mission of the pilot. It ends with the segment
         bool segment_only;
+        uint32_t segment_id;        // companion_segment_id() at the grant for a segment
         // the session
         uint32_t session;
         uint16_t grant_count;

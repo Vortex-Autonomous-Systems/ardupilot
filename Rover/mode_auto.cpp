@@ -791,6 +791,9 @@ void ModeAuto::do_nav_delay(const AP_Mission::Mission_Command& cmd)
 // start guided within auto to allow external navigation system to control vehicle
 void ModeAuto::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
 {
+    // Vortex F-19 (segment fault): each start of the item is a new segment,
+    // also the start of the same item again
+    _nav_guided_starts++;
     if (cmd.p1 > 0) {
         start_guided(cmd.content.location);
     }

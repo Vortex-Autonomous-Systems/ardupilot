@@ -9,7 +9,7 @@
       "status": "succeeded",
       "phases": {"companion": 0, "ppp": 0, "vdca": 0},
       "sets": {
-        "copter": {"passed": 53, "total": 53},
+        "copter": {"passed": 55, "total": 55},
         "copter_implicit": {"passed": 10, "total": 10},
         "copter_latch": {"passed": 6, "total": 6},
         "rover": {"passed": 17, "total": 17},

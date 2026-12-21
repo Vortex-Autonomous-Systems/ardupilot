@@ -284,9 +284,10 @@ def heartbeat_loss_lands(flight):
     return f"landing {took:.2f}s after the companion died"
 
 
-def _mission_with_a_segment(flight, alt, time_limit_s):
-    """A mission with one companion segment, as the autotest VortexQuadPlaneNavGuided has it:
-    1 VTOL take-off, 2 the limits of the segment, 3 the segment, 4 stay a VTOL, 5 loiter."""
+def _mission_with_two_segments(flight, alt, time_limit_s):
+    """A mission with two companion segments one after the other: 1 VTOL take-off, 2 the limits of the
+    segments, 3 the first segment, 4 the second segment, 5 stay a VTOL, 6 loiter. The autotest
+    VortexQuadPlaneNavGuided has one segment."""
     here = flight.gcs.get("GLOBAL_POSITION_INT", max_age=5)
     check(here is not None, "no position for the mission")
     m = mavutil.mavlink
@@ -298,13 +299,16 @@ def _mission_with_a_segment(flight, alt, time_limit_s):
         (relative, m.MAV_CMD_NAV_VTOL_TAKEOFF, 0, 0, 0, 0, here.lat, here.lon, alt),
         (absolute, m.MAV_CMD_DO_GUIDED_LIMITS, time_limit_s, 0, 0, 0, 0, 0, 0),
         (relative, m.MAV_CMD_NAV_GUIDED_ENABLE, 1, 0, 0, 0, here.lat, here.lon, alt),
+        # Vortex F-19 (segment fault): the next item is a segment again
+        (relative, m.MAV_CMD_NAV_GUIDED_ENABLE, 1, 0, 0, 0, here.lat, here.lon, alt),
         (absolute, m.MAV_CMD_DO_VTOL_TRANSITION, m.MAV_VTOL_STATE_MC, 0, 0, 0, 0, 0, 0),
         (relative, m.MAV_CMD_NAV_LOITER_UNLIM, 0, 0, 0, 0, here.lat, here.lon, alt),
     ]
 
 
 SEGMENT_ITEM = 3
-LOITER_ITEM = 5
+SECOND_SEGMENT_ITEM = 4
+LOITER_ITEM = 6
 
 
 def companion_ends_a_mission_segment(flight):
@@ -320,7 +324,13 @@ def companion_ends_a_mission_segment(flight):
     the station permits its companion segment, and only it. The authority in
     the segment ends with the segment. Outside the segment the end command
     gives NO_AUTHORITY now (it gave NOT_READY), and the companion gets
-    GUIDED only with the handover of the station."""
+    GUIDED only with the handover of the station.
+
+    Vortex F-19 (segment fault): the mission has two segments one after the
+    other. The end of the first segment ends its authority with the reason
+    PILOT_HAS_CONTROL, also though the next item is a segment again. A new
+    request in the second segment gets a new grant with a new session
+    number."""
     companion = flight.companion
     request = VehicleCommand.Request
     not_ready = ControlStatus.RESULT_NOT_READY
@@ -329,7 +339,7 @@ def companion_ends_a_mission_segment(flight):
     flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
     companion.wait_latch(ControlStatus.LATCH_NONE, 3)
 
-    result = flight.gcs.mission_upload(_mission_with_a_segment(flight, 20.0, 120))
+    result = flight.gcs.mission_upload(_mission_with_two_segments(flight, 20.0, 120))
     check(result == mavutil.mavlink.MAV_MISSION_ACCEPTED, f"the mission upload gave the result {result}")
     flight.pilot.set(3, 1000)
     flight.gcs.set_mode(AUTO)
@@ -375,10 +385,35 @@ def companion_ends_a_mission_segment(flight):
     )
     # the companion does not leave the mission of the station
     check(not companion.set_mode(GUIDED), "the mode service took the aircraft out of the mission of the station")
+    first_session = response.session
+
+    # the end of the first segment. The next item is a segment again, and
+    # the authority of the first segment ends at the item change
+    ended = time.monotonic()
+    response = companion.command(request.CMD_END_SEGMENT)
+    check(response.accepted, f"end of the first segment gave result {response.result}")
+    wait_until(lambda: flight.gcs.mission_current() == SECOND_SEGMENT_ITEM, 2, "the second segment item")
+    flight.gcs.wait_text("Guided segment started (VTOL)", ended, "the second segment did not start")
+    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_PILOT_HAS_CONTROL)
+    check(status(flight).pilot_has_control, "the end of the first segment ended the state pilot has control")
+    response = companion.command(request.CMD_END_SEGMENT)
+    check(
+        not response.accepted and response.result == ControlStatus.RESULT_NO_AUTHORITY,
+        f"end segment with the grant of the first segment gave result {response.result}, expected NO_AUTHORITY",
+    )
+    stays_true(lambda: flight.gcs.mission_current() == SECOND_SEGMENT_ITEM, 1, "the second segment continues")
+
+    # a new request in the second segment: a new grant and a new session
+    response = companion.request_authority()
+    check(response.granted, f"authority was not granted in the second segment, reason {response.reason}")
+    check(response.session != first_session, f"the second grant has the session {response.session} of the first")
+    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2)
+    session = status(flight).session
+    check(session == response.session, f"the status has the session {session}, not {response.session}")
 
     ended = time.monotonic()
     response = companion.command(request.CMD_END_SEGMENT)
-    check(response.accepted, f"end segment in the segment gave result {response.result}")
+    check(response.accepted, f"end of the second segment gave result {response.result}")
     took = wait_until(lambda: flight.gcs.mission_current() == LOITER_ITEM, 2, "the loiter item as the current item")
     flight.gcs.wait_text("Guided segment: ended by companion", ended, "the station got no text for the early end")
     check(flight.gcs.mode() == AUTO, f"the mode changed to {flight.gcs.mode()} at the end of the segment")

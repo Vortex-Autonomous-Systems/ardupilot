@@ -490,7 +490,10 @@ bool AP_ExternalControl::inside_fence(const Location &loc) const
 
   Vortex F-19 (owner ruling S-112): the state "pilot has control" and the
   waiting request end at the disarm. While the vehicle is disarmed no mode
-  selection gives the state.
+  selection gives the state. A waiting request that the disarm ends gets
+  the reason of the disarm (PILOT_DISARM, GCS_DISARM, AUTOPILOT_DISARM).
+  The disarm methods that keep the authority (DDS, LANDED, DISARMDELAY,
+  AUTOLANDED) do not change the reason of the status.
  */
 void AP_ExternalControl::check_disarm()
 {
@@ -546,7 +549,10 @@ void AP_ExternalControl::check_disarm()
         }
     }
 
-    end_pilot_state(reason);
+    // Vortex F-19 (status fault): the disarm after a landing and the
+    // companion's own disarm are a normal end of a flight. A waiting request
+    // ends, and the reason of the status does not change
+    end_pilot_state(keep_authority ? AuthorityReason::NONE : reason);
 
     if (latch != LatchReason::NONE && latch != LatchReason::CRASH) {
         clear_latch();
@@ -610,6 +616,32 @@ bool AP_ExternalControl::segment_authority() const
 {
     WITH_SEMAPHORE(sem);
     return auth.segment_only;
+}
+
+/*
+  Vortex F-19 (S-112 with S-106, segment fault): the authority for a
+  companion segment of the mission of the pilot belongs to one segment,
+  the segment at the grant. It ends when that segment ends (its time
+  limit, the end command, the next item), also when the next item is again
+  a companion segment. The pilot has control again, and the mission
+  continues: no hold, no latch. The companion asks again for the next
+  segment. Returns true if this call ended the authority.
+ */
+bool AP_ExternalControl::check_segment_end()
+{
+    uint32_t segment_id;
+    {
+        WITH_SEMAPHORE(sem);
+        if (!auth.segment_only || auth.state == AuthorityState::RELEASED) {
+            return false;
+        }
+        segment_id = auth.segment_id;
+    }
+    if (in_companion_segment() && companion_segment_id() == segment_id) {
+        return false;
+    }
+    release(AuthorityReason::PILOT_HAS_CONTROL, false);
+    return true;
 }
 
 /*
@@ -734,6 +766,9 @@ void AP_ExternalControl::grant(AuthorityReason reason, bool segment)
     // changes from before this moment must not count against the companion.
     sync_mode();
     ensure_nonce();
+    // Vortex F-19 (segment fault): the authority for a segment belongs to
+    // the segment that runs now
+    const uint32_t segment_id = segment ? companion_segment_id() : 0;
 
     WITH_SEMAPHORE(sem);
     const bool keep_session = (reason == AuthorityReason::HANDOVER_GRANTED || segment) &&
@@ -749,6 +784,7 @@ void AP_ExternalControl::grant(AuthorityReason reason, bool segment)
         auth.choice_event = false;
     }
     auth.segment_only = segment;
+    auth.segment_id = segment_id;
     auth.waiting = false;
     if (!keep_session) {
         new_session_locked();
@@ -796,15 +832,11 @@ void AP_ExternalControl::check_waiting(bool cutoff)
             return;
         }
         const uint32_t time_ms = now_ms();
-        // with implicit authority the heartbeat is only enforced once the
-        // companion has shown that it sends one
-        const bool heartbeat_required = !config.implicit_authority || auth.heartbeat_seen;
         if (auth.latch_reason != LatchReason::NONE) {
             end_waiting_locked(AuthorityReason::NONE);
         } else if (cutoff) {
             end_waiting_locked(AuthorityReason::RC_CUTOFF);
-        } else if (config.heartbeat_timeout_ms != 0 && heartbeat_required &&
-                   time_ms - auth.last_heartbeat_ms > config.heartbeat_timeout_ms) {
+        } else if (heartbeat_expired_locked(time_ms)) {
             end_waiting_locked(AuthorityReason::HEARTBEAT_TIMEOUT);
         } else if (time_ms - auth.waiting_ms > WAITING_REQUEST_MS) {
             // the state "pilot has control" continues: the reason stays
@@ -1065,6 +1097,9 @@ bool AP_ExternalControl::request_authority(AuthorityReason &deny_reason, uint32_
     // a mode request of the pilot or the station that the watchdog has not
     // looked at yet acts before this request (S-112)
     UNUSED_RESULT(check_mode_change());
+    // Vortex F-19 (segment fault): the end of the segment of a grant acts
+    // before this request. A request in the next segment gets a new grant
+    UNUSED_RESULT(check_segment_end());
 
     if (sample_cutoff()) {
         deny_reason = AuthorityReason::RC_CUTOFF;
@@ -1174,6 +1209,18 @@ void AP_ExternalControl::heartbeat(uint32_t session, uint32_t counter)
     auth.heartbeat_seen = true;
 }
 
+/*
+  true if no valid heartbeat came in the heartbeat time limit. With
+  implicit authority the heartbeat is only enforced once the companion has
+  shown that it sends one. Must be called with the semaphore held.
+ */
+bool AP_ExternalControl::heartbeat_expired_locked(uint32_t time_ms) const
+{
+    const bool heartbeat_required = !config.implicit_authority || auth.heartbeat_seen;
+    return config.heartbeat_timeout_ms != 0 && heartbeat_required &&
+           time_ms - auth.last_heartbeat_ms > config.heartbeat_timeout_ms;
+}
+
 bool AP_ExternalControl::has_authority() const
 {
     WITH_SEMAPHORE(sem);
@@ -1197,6 +1244,9 @@ AP_ExternalControl::Result AP_ExternalControl::authority_check(bool deliberate, 
     if (!check_mode_change()) {
         return Result::NO_AUTHORITY;
     }
+    // Vortex F-19 (segment fault): the end of the segment of a grant that
+    // the watchdog has not looked at yet acts before this command
+    UNUSED_RESULT(check_segment_end());
 
     if (sample_cutoff()) {
         return Result::NO_AUTHORITY;
@@ -1281,12 +1331,17 @@ void AP_ExternalControl::note_setpoint(SetpointType type, bool streaming)
  */
 void AP_ExternalControl::note_rejected(Result why)
 {
+    record_rejected(why, true);
+}
+
+void AP_ExternalControl::record_rejected(Result why, bool bad_data_counts)
+{
     const bool armed = hal.util->get_soft_armed();
 
     WITH_SEMAPHORE(sem);
     auth.last_result = why;
     auth.rejected_count++;
-    if (!armed || why != Result::INVALID) {
+    if (!armed || why != Result::INVALID || !bad_data_counts) {
         return;
     }
     const uint32_t time_ms = now_ms();
@@ -1438,6 +1493,25 @@ void AP_ExternalControl::update()
     }
 
     if (cutoff) {
+        // Vortex F-19 (latch fault, S-81): the cut-off wins. The pilot has
+        // control, so the vehicle does no loss action. A failure of the
+        // companion in the same cycle still sets its latch while the
+        // vehicle is armed (decision Q-13). note_rejected() set the
+        // bad-data latch already
+        if (hal.util->get_soft_armed()) {
+            LatchReason latch = LatchReason::NONE;
+            {
+                WITH_SEMAPHORE(sem);
+                if (link_lost) {
+                    latch = LatchReason::LINK_LOST;
+                } else if (heartbeat_expired_locked(now_ms())) {
+                    latch = LatchReason::HEARTBEAT_TIMEOUT;
+                }
+            }
+            if (latch != LatchReason::NONE) {
+                set_latch(latch);
+            }
+        }
         release_authority(AuthorityReason::RC_CUTOFF);
         return;
     }
@@ -1452,10 +1526,10 @@ void AP_ExternalControl::update()
     }
 
     // Vortex F-19 (S-112 with S-106): the companion segment of the mission
-    // of the pilot ended (its time limit, the end command, the next item).
-    // The pilot has control again. The mission continues: no hold
-    if (segment_authority() && !in_companion_segment()) {
-        release(AuthorityReason::PILOT_HAS_CONTROL, false);
+    // of the pilot ended (its time limit, the end command, the next item),
+    // or a different segment runs. The pilot has control again. The
+    // mission continues: no hold
+    if (check_segment_end()) {
         return;
     }
 
@@ -1476,11 +1550,7 @@ void AP_ExternalControl::update()
             auth.streaming = false;
         }
 
-        // with implicit authority the heartbeat is only enforced once the
-        // companion has shown that it sends one
-        const bool heartbeat_required = !config.implicit_authority || auth.heartbeat_seen;
-        if (config.heartbeat_timeout_ms != 0 && heartbeat_required &&
-            time_ms - auth.last_heartbeat_ms > config.heartbeat_timeout_ms) {
+        if (heartbeat_expired_locked(time_ms)) {
             heartbeat_lost = true;
         } else if (config.setpoint_timeout_ms != 0 &&
                    auth.state == AuthorityState::ACTIVE &&
@@ -1602,6 +1672,24 @@ AP_ExternalControl::Result AP_ExternalControl::refusal_reason() const
     return Result::DENIED;
 }
 
+/*
+  the authority check of a setpoint. Vortex F-19 (script item fault): in a
+  NAV_SCRIPT_TIME item of a mission a Lua script flies the vehicle. That is
+  the control of the script, not of the companion: NOT_READY, a state and
+  not bad data. The caller returns a result that is not ACCEPTED
+ */
+AP_ExternalControl::Result AP_ExternalControl::setpoint_authority()
+{
+    Result result = check_authority(false);
+    if (result == Result::ACCEPTED && in_script_control()) {
+        result = Result::NOT_READY;
+    }
+    if (result != Result::ACCEPTED) {
+        note_rejected(result);
+    }
+    return result;
+}
+
 // record the result of a setpoint and return it
 AP_ExternalControl::Result AP_ExternalControl::finish(Result result, SetpointType type, bool streaming)
 {
@@ -1614,30 +1702,39 @@ AP_ExternalControl::Result AP_ExternalControl::finish(Result result, SetpointTyp
 }
 
 /*
-  the checks of a position target (EC-07, EC-14):
-  - the altitude floor of the companion (S-102). It is not a fence and it
-    does not act on the pilot. A target below the floor is INVALID. A
-    height above the terrain is compared with the floor as it is.
-  - each fence that is on, for each vehicle.
+  the altitude floor of the companion (S-102). It is not a fence and it
+  does not act on the pilot. INVALID below the floor. NOT_READY if the
+  height is not known: that is a state, it is not bad data. A height above
+  the terrain is compared with the floor as it is.
  */
-AP_ExternalControl::Result AP_ExternalControl::check_position_target(const Location &loc, const Limits &limits) const
+AP_ExternalControl::Result AP_ExternalControl::check_altitude_floor(const Location &loc, const Limits &limits) const
 {
     float alt_min_m;
     {
         WITH_SEMAPHORE(sem);
         alt_min_m = config.alt_min_m;
     }
-    if (limits.altitude_floor && !is_negative(alt_min_m)) {
-        float height_m;
-        if (loc.get_alt_frame() == Location::AltFrame::ABOVE_TERRAIN) {
-            height_m = loc.alt * 0.01f;
-        } else if (!height_above_home_m(loc, height_m)) {
-            // the height is not known: this is a state, it is not bad data
-            return Result::NOT_READY;
-        }
-        if (height_m < alt_min_m) {
-            return Result::INVALID;
-        }
+    if (!limits.altitude_floor || is_negative(alt_min_m)) {
+        return Result::ACCEPTED;
+    }
+    float height_m;
+    if (loc.get_alt_frame() == Location::AltFrame::ABOVE_TERRAIN) {
+        height_m = loc.alt * 0.01f;
+    } else if (!height_above_home_m(loc, height_m)) {
+        return Result::NOT_READY;
+    }
+    return height_m < alt_min_m ? Result::INVALID : Result::ACCEPTED;
+}
+
+/*
+  the checks of a position target (EC-07, EC-14): the altitude floor of
+  the companion, and each fence that is on, for each vehicle.
+ */
+AP_ExternalControl::Result AP_ExternalControl::check_position_target(const Location &loc, const Limits &limits) const
+{
+    const Result floor = check_altitude_floor(loc, limits);
+    if (floor != Result::ACCEPTED) {
+        return floor;
     }
     if (!inside_fence(loc)) {
         return refusal_reason();
@@ -1660,24 +1757,50 @@ bool AP_ExternalControl::velocity_within(const Vector3f &velocity_ned_ms, const 
     return true;
 }
 
-AP_ExternalControl::Result AP_ExternalControl::companion_malformed(bool deliberate)
+/*
+  the value checks and the limits of a velocity in the earth frame. NaN
+  for the yaw rate means "do not control yaw"
+ */
+bool AP_ExternalControl::velocity_valid(const Vector3f &velocity_ned_ms, float yaw_rate_rads, const Limits &limits)
 {
-    Result result = check_authority(deliberate);
-    if (result == Result::ACCEPTED) {
-        result = Result::INVALID;
+    if (!within(velocity_ned_ms.x, velocity_ned_ms.y, velocity_ned_ms.z, SETPOINT_MAX_VELOCITY_MS) ||
+        (!isnan(yaw_rate_rads) && !within(yaw_rate_rads, SETPOINT_MAX_RATE_RADS))) {
+        return false;
     }
-    note_rejected(result);
-    return result;
+    return velocity_within(velocity_ned_ms, limits);
 }
 
-AP_ExternalControl::Result AP_ExternalControl::companion_trajectory(const TrajectorySetpoint &setpoint)
+/*
+  Vortex F-19 (implicit authority fault): the result of a request that the
+  request check refused. The check comes before the authority step, so
+  the request never takes authority and never makes a waiting request.
+ */
+AP_ExternalControl::Result AP_ExternalControl::companion_malformed(Result why)
 {
-    const Result authority = check_authority(false);
-    if (authority != Result::ACCEPTED) {
+    // the held authority only. A mode change of the pilot or the station,
+    // the RC cut-off and the latch act first
+    const Result authority = check_held_authority();
+    if (authority != Result::ACCEPTED && companion_locked_out()) {
+        // the lock-out gives NO_AUTHORITY to each message of the companion
         note_rejected(authority);
         return authority;
     }
+    // INVALID is bad data only while the companion holds authority
+    record_rejected(why, authority == Result::ACCEPTED);
+    return why;
+}
 
+/*
+  Vortex F-19 (implicit authority fault): in each setpoint function the
+  value checks and the limits of the vehicle come before the authority
+  step. A setpoint that fails them goes to companion_malformed(): it never
+  takes authority, and its INVALID is bad data only while the companion
+  holds authority. The checks that come from the state of the vehicle (an
+  unknown origin or home, the fence, on the ground) stay after the
+  authority step.
+ */
+AP_ExternalControl::Result AP_ExternalControl::companion_trajectory(const TrajectorySetpoint &setpoint)
+{
     TrajectorySetpoint sp = setpoint;
     SetpointType type = SetpointType::TRAJECTORY;
     if (sp.use_position && !sp.use_velocity && !sp.use_acceleration) {
@@ -1710,7 +1833,7 @@ AP_ExternalControl::Result AP_ExternalControl::companion_trajectory(const Trajec
         valid = valid && within(sp.yaw_rate_rads, SETPOINT_MAX_RATE_RADS);
     }
     if (!valid) {
-        return finish(Result::INVALID, type, streaming);
+        return companion_malformed();
     }
     // the vehicle gets no value that is not commanded
     if (!sp.use_position) {
@@ -1730,21 +1853,33 @@ AP_ExternalControl::Result AP_ExternalControl::companion_trajectory(const Trajec
     // the limits of the vehicle (EC-14)
     const Limits limits = vehicle_limits();
     if (sp.use_velocity && !velocity_within(sp.velocity_ned_ms, limits)) {
-        return finish(Result::INVALID, type, streaming);
+        return companion_malformed();
     }
     if (sp.use_acceleration) {
         if (is_positive(limits.accel_ne_mss) && sp.acceleration_ned_mss.xy().length() > limits.accel_ne_mss * LIMIT_TOLERANCE) {
-            return finish(Result::INVALID, type, streaming);
+            return companion_malformed();
         }
         if (is_positive(limits.accel_d_mss) && fabsf(sp.acceleration_ned_mss.z) > limits.accel_d_mss * LIMIT_TOLERANCE) {
-            return finish(Result::INVALID, type, streaming);
+            return companion_malformed();
         }
+    }
+
+    // a position target below the altitude floor. When the origin or the
+    // height is not known, the check after the authority step gives NOT_READY
+    Location loc;
+    const bool have_loc = sp.use_position && local_position_to_location(sp.position_ned_m, loc);
+    if (have_loc && check_altitude_floor(loc, limits) == Result::INVALID) {
+        return companion_malformed();
+    }
+
+    const Result authority = setpoint_authority();
+    if (authority != Result::ACCEPTED) {
+        return authority;
     }
 
     // a position target: the altitude floor and the fence
     if (sp.use_position) {
-        Location loc;
-        if (!local_position_to_location(sp.position_ned_m, loc)) {
+        if (!have_loc) {
             return finish(refusal_reason(), type, streaming);
         }
         const Result target = check_position_target(loc, limits);
@@ -1761,18 +1896,23 @@ AP_ExternalControl::Result AP_ExternalControl::companion_trajectory(const Trajec
 
 AP_ExternalControl::Result AP_ExternalControl::companion_global_position(const Location &loc)
 {
-    const Result authority = check_authority(false);
-    if (authority != Result::ACCEPTED) {
-        note_rejected(authority);
-        return authority;
-    }
     const SetpointType type = SetpointType::GLOBAL_POSITION;
     // Vortex F-19 (target fault): latitude, longitude and altitude all
     // zero is a location that is not initialised. It is malformed
     if (!loc.check_latlng() || !loc.initialised()) {
-        return finish(Result::INVALID, type, false);
+        return companion_malformed();
     }
-    const Result target = check_position_target(loc, vehicle_limits());
+    // below the altitude floor. An unknown height of home gives NOT_READY
+    // after the authority step
+    const Limits limits = vehicle_limits();
+    if (check_altitude_floor(loc, limits) == Result::INVALID) {
+        return companion_malformed();
+    }
+    const Result authority = setpoint_authority();
+    if (authority != Result::ACCEPTED) {
+        return authority;
+    }
+    const Result target = check_position_target(loc, limits);
     if (target != Result::ACCEPTED) {
         return finish(target, type, false);
     }
@@ -1782,18 +1922,11 @@ AP_ExternalControl::Result AP_ExternalControl::companion_global_position(const L
     return finish(Result::ACCEPTED, type, false);
 }
 
-// the common part of the velocity setpoints. The caller made the authority check
+// the common part of the velocity setpoints. The caller made the value
+// checks and the authority check
 AP_ExternalControl::Result AP_ExternalControl::velocity_setpoint(const Vector3f &velocity_ned_ms, float yaw_rate_rads)
 {
     const SetpointType type = SetpointType::VELOCITY;
-    // NaN for the yaw rate means "do not control yaw"
-    if (!within(velocity_ned_ms.x, velocity_ned_ms.y, velocity_ned_ms.z, SETPOINT_MAX_VELOCITY_MS) ||
-        (!isnan(yaw_rate_rads) && !within(yaw_rate_rads, SETPOINT_MAX_RATE_RADS))) {
-        return finish(Result::INVALID, type, true);
-    }
-    if (!velocity_within(velocity_ned_ms, vehicle_limits())) {
-        return finish(Result::INVALID, type, true);
-    }
     if (!set_linear_velocity_and_yaw_rate(velocity_ned_ms, yaw_rate_rads)) {
         return finish(refusal_reason(), type, true);
     }
@@ -1802,9 +1935,11 @@ AP_ExternalControl::Result AP_ExternalControl::velocity_setpoint(const Vector3f 
 
 AP_ExternalControl::Result AP_ExternalControl::companion_velocity(const Vector3f &velocity_ned_ms, float yaw_rate_rads)
 {
-    const Result authority = check_authority(false);
+    if (!velocity_valid(velocity_ned_ms, yaw_rate_rads, vehicle_limits())) {
+        return companion_malformed();
+    }
+    const Result authority = setpoint_authority();
     if (authority != Result::ACCEPTED) {
-        note_rejected(authority);
         return authority;
     }
     return velocity_setpoint(velocity_ned_ms, yaw_rate_rads);
@@ -1812,29 +1947,35 @@ AP_ExternalControl::Result AP_ExternalControl::companion_velocity(const Vector3f
 
 AP_ExternalControl::Result AP_ExternalControl::companion_body_velocity(const Vector3f &velocity_frd_ms, float yaw_rate_rads)
 {
-    const Result authority = check_authority(false);
+    // the value checks use the velocity in the earth frame. When the yaw
+    // angle is not known they use the velocity as it is, and the vehicle
+    // refuses after the authority step (NOT_READY). A value that is not
+    // finite stays not finite in the turn
+    float yaw_rad;
+    const bool have_yaw = get_yaw_rad(yaw_rad);
+    const Vector3f velocity_ned_ms = have_yaw ? heading_frame_to_ned(velocity_frd_ms, yaw_rad) : velocity_frd_ms;
+    if (!velocity_valid(velocity_ned_ms, yaw_rate_rads, vehicle_limits())) {
+        return companion_malformed();
+    }
+    const Result authority = setpoint_authority();
     if (authority != Result::ACCEPTED) {
-        note_rejected(authority);
         return authority;
     }
-    float yaw_rad;
-    if (!get_yaw_rad(yaw_rad)) {
+    if (!have_yaw) {
         return finish(refusal_reason(), SetpointType::VELOCITY, true);
     }
-    // a value that is not finite stays not finite, and the common part refuses it
-    return velocity_setpoint(heading_frame_to_ned(velocity_frd_ms, yaw_rad), yaw_rate_rads);
+    return velocity_setpoint(velocity_ned_ms, yaw_rate_rads);
 }
 
 AP_ExternalControl::Result AP_ExternalControl::companion_airspeed(float airspeed_ms)
 {
-    const Result authority = check_authority(false);
-    if (authority != Result::ACCEPTED) {
-        note_rejected(authority);
-        return authority;
-    }
     const SetpointType type = SetpointType::AIRSPEED;
     if (!within(airspeed_ms, SETPOINT_MAX_VELOCITY_MS)) {
-        return finish(Result::INVALID, type, false);
+        return companion_malformed();
+    }
+    const Result authority = setpoint_authority();
+    if (authority != Result::ACCEPTED) {
+        return authority;
     }
     if (!set_airspeed(airspeed_ms)) {
         return finish(refusal_reason(), type, false);
@@ -1844,12 +1985,6 @@ AP_ExternalControl::Result AP_ExternalControl::companion_airspeed(float airspeed
 
 AP_ExternalControl::Result AP_ExternalControl::companion_attitude(const AttitudeSetpoint &setpoint)
 {
-    const Result authority = check_authority(false);
-    if (authority != Result::ACCEPTED) {
-        note_rejected(authority);
-        return authority;
-    }
-
     AttitudeSetpoint sp = setpoint;
     const SetpointType type = sp.use_body_rates ? SetpointType::BODY_RATE : SetpointType::ATTITUDE;
 
@@ -1872,7 +2007,7 @@ AP_ExternalControl::Result AP_ExternalControl::companion_attitude(const Attitude
         valid = valid && within(sp.climb_rate_ms, SETPOINT_MAX_VELOCITY_MS);
     }
     if (!valid) {
-        return finish(Result::INVALID, type, true);
+        return companion_malformed();
     }
     // the vehicle gets no value that is not commanded
     if (sp.use_thrust) {
@@ -1888,25 +2023,30 @@ AP_ExternalControl::Result AP_ExternalControl::companion_attitude(const Attitude
         sp.attitude.to_euler(roll_rad, pitch_rad, yaw_rad);
         const float tilt_rad = acosf(constrain_float(cosf(roll_rad) * cosf(pitch_rad), -1.0f, 1.0f));
         if (tilt_rad > limits.lean_max_rad * LIMIT_TOLERANCE) {
-            return finish(Result::INVALID, type, true);
+            return companion_malformed();
         }
     }
     for (uint8_t i = 0; i < 3; i++) {
         if (is_positive(limits.rate_max_rads[i]) && fabsf(sp.body_rates_rads[i]) > limits.rate_max_rads[i] * LIMIT_TOLERANCE) {
-            return finish(Result::INVALID, type, true);
+            return companion_malformed();
         }
     }
     if (sp.use_thrust) {
         if (is_positive(limits.thrust_max) && (sp.thrust < limits.thrust_min || sp.thrust > limits.thrust_max)) {
-            return finish(Result::INVALID, type, true);
+            return companion_malformed();
         }
     } else {
         if (is_positive(limits.speed_up_ms) && sp.climb_rate_ms > limits.speed_up_ms * LIMIT_TOLERANCE) {
-            return finish(Result::INVALID, type, true);
+            return companion_malformed();
         }
         if (is_positive(limits.speed_down_ms) && -sp.climb_rate_ms > limits.speed_down_ms * LIMIT_TOLERANCE) {
-            return finish(Result::INVALID, type, true);
+            return companion_malformed();
         }
+    }
+
+    const Result authority = setpoint_authority();
+    if (authority != Result::ACCEPTED) {
+        return authority;
     }
 
     // a vehicle on the ground goes into the air only with the takeoff command
@@ -1927,6 +2067,10 @@ AP_ExternalControl::Result AP_ExternalControl::companion_attitude(const Attitude
 AP_ExternalControl::Result AP_ExternalControl::companion_set_mode(uint8_t mode)
 {
     Result result = check_authority();
+    if (result == Result::ACCEPTED && in_script_control()) {
+        // Vortex F-19 (script item fault): the control of the script
+        result = Result::NOT_READY;
+    }
     if (result == Result::ACCEPTED && segment_authority()) {
         // Vortex F-19 (S-112 with S-106): the companion does not leave the
         // mission of the pilot. A refusal from the state: not bad data
@@ -1987,9 +2131,37 @@ AP_ExternalControl::Result AP_ExternalControl::takeoff_command(float alt_m)
 
 AP_ExternalControl::Result AP_ExternalControl::companion_command(Command command, float param)
 {
+    // Vortex F-19 (implicit authority fault): the request check comes
+    // before the authority step. A request that it refuses never takes
+    // authority and never makes a waiting request
+    Result request = Result::ACCEPTED;
+    switch (command) {
+    case Command::HOLD:
+    case Command::LAND:
+    case Command::RTL:
+    case Command::GUIDED:
+    case Command::END_SEGMENT:
+        break;
+    case Command::TAKEOFF:
+        if (!is_positive(param) || param > SETPOINT_MAX_POSITION_M) {
+            request = Result::INVALID;
+        }
+        break;
+    default:
+        request = Result::UNSUPPORTED;
+        break;
+    }
+    if (!isfinite(param)) {
+        request = Result::INVALID;
+    }
+    if (request != Result::ACCEPTED) {
+        return companion_malformed(request);
+    }
+
     Result result = check_authority();
-    if (result == Result::ACCEPTED && !isfinite(param)) {
-        result = Result::INVALID;
+    if (result == Result::ACCEPTED && in_script_control()) {
+        // Vortex F-19 (script item fault): the control of the script
+        result = Result::NOT_READY;
     }
     // Vortex F-19 (S-112 with S-106): with the authority for a segment of
     // the mission of the pilot, the companion does not change the mode

@@ -31,7 +31,12 @@ bool AP_ExternalControl_Rover::set_linear_velocity_and_yaw_rate(const Vector3f &
 
 bool AP_ExternalControl_Rover::set_global_position(const Location& loc)
 {
-    // set_target_location only checks if the rover is in guided mode or not
+    // set_target_location only checks if the rover is in guided mode or
+    // not. Vortex F-19 (script item fault): that check is also true in a
+    // NAV_SCRIPT_TIME item
+    if (!in_external_control_mode()) {
+        return false;
+    }
     return rover.set_target_location(loc);
 }
 
@@ -40,7 +45,9 @@ bool AP_ExternalControl_Rover::set_global_position(const Location& loc)
 */
 bool AP_ExternalControl_Rover::set_trajectory(const TrajectorySetpoint &sp)
 {
-    if (sp.use_acceleration) {
+    // Vortex F-19 (script item fault): set_target_location() below also
+    // accepts a target in a NAV_SCRIPT_TIME item
+    if (sp.use_acceleration || !in_external_control_mode()) {
         return false;
     }
 
@@ -89,7 +96,7 @@ bool AP_ExternalControl_Rover::set_trajectory(const TrajectorySetpoint &sp)
 
 bool AP_ExternalControl_Rover::hold()
 {
-    if (!rover.control_mode->in_guided_mode()) {
+    if (!in_external_control_mode()) {
         return false;
     }
     rover.mode_guided.start_stop();
@@ -104,9 +111,14 @@ bool AP_ExternalControl_Rover::return_to_launch(bool smart, ModeReason reason)
     return rover.set_mode(rover.mode_rtl, reason);
 }
 
+/*
+  the modes the companion flies: GUIDED, and a companion segment in AUTO.
+  Vortex F-19 (script item fault): the guided sub-mode of a NAV_SCRIPT_TIME
+  item belongs to the script, not to the companion
+ */
 bool AP_ExternalControl_Rover::in_external_control_mode() const
 {
-    return rover.control_mode->in_guided_mode();
+    return rover.control_mode == &rover.mode_guided || in_companion_segment();
 }
 
 /*
@@ -117,6 +129,27 @@ bool AP_ExternalControl_Rover::in_companion_segment() const
 {
     return rover.control_mode == &rover.mode_auto && rover.control_mode->in_guided_mode() &&
            rover.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_GUIDED_ENABLE;
+}
+
+/*
+  Vortex F-19 (segment fault): the count of the starts of a
+  NAV_GUIDED_ENABLE item. It is a better identity than the mission index:
+  a DO_JUMP can start the same item again with no other navigation item
+  between, and the index then does not change
+ */
+uint32_t AP_ExternalControl_Rover::companion_segment_id() const
+{
+    return rover.mode_auto.nav_guided_starts();
+}
+
+/*
+  Vortex F-19 (script item fault): a NAV_SCRIPT_TIME item of the mission
+  runs in AUTO. A Lua script drives the vehicle
+ */
+bool AP_ExternalControl_Rover::in_script_control() const
+{
+    return rover.control_mode == &rover.mode_auto &&
+           rover.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
 }
 
 /*
@@ -140,7 +173,7 @@ bool AP_ExternalControl_Rover::companion_mode(uint8_t &mode) const
 
 bool AP_ExternalControl_Rover::ready_for_external_control()
 {
-    return rover.control_mode->in_guided_mode() && rover.arming.is_armed();
+    return in_external_control_mode() && rover.arming.is_armed();
 }
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

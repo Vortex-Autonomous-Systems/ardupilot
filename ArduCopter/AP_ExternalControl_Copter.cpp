@@ -190,16 +190,17 @@ bool AP_ExternalControl_Copter::return_to_launch(bool smart, ModeReason reason)
   modes are built on Guided and share its targets, but they belong to ADS-B
   avoidance, the follow library and scripts: entering one takes authority
   away (check_mode_change) and the companion's setpoints are refused there.
+  Vortex F-19 (script item fault): in AUTO only a companion segment. The
+  guided sub-mode of a NAV_SCRIPT_TIME item belongs to the script
  */
 bool AP_ExternalControl_Copter::in_external_control_mode() const
 {
-    const Mode *mode = copter.flightmode;
 #if MODE_GUIDED_NOGPS_ENABLED
-    if (mode == &copter.mode_guided_nogps) {
+    if (copter.flightmode == &copter.mode_guided_nogps) {
         return true;
     }
 #endif
-    return mode == static_cast<const Mode *>(&copter.mode_guided) || in_position_control_mode();
+    return in_position_control_mode();
 }
 
 /*
@@ -217,19 +218,42 @@ bool AP_ExternalControl_Copter::in_companion_segment() const
 #endif
 }
 
-// Guided itself, or an Auto mission handing control over (NAV_GUIDED_ENABLE)
+/*
+  Vortex F-19 (segment fault): the count of the starts of a
+  NAV_GUIDED_ENABLE item. It is a better identity than the mission index:
+  a DO_JUMP can start the same item again with no other navigation item
+  between, and the index then does not change
+ */
+uint32_t AP_ExternalControl_Copter::companion_segment_id() const
+{
+#if MODE_AUTO_ENABLED
+    return copter.mode_auto.nav_guided_starts();
+#else
+    return 0;
+#endif
+}
+
+/*
+  Vortex F-19 (script item fault): a NAV_SCRIPT_TIME item of the mission
+  runs in AUTO. A Lua script flies the vehicle
+ */
+bool AP_ExternalControl_Copter::in_script_control() const
+{
+#if MODE_AUTO_ENABLED
+    return copter.flightmode == static_cast<const Mode *>(&copter.mode_auto) &&
+           copter.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
+#else
+    return false;
+#endif
+}
+
+// Guided itself, or a companion segment of an Auto mission (NAV_GUIDED_ENABLE)
 bool AP_ExternalControl_Copter::in_position_control_mode() const
 {
-    const Mode *mode = copter.flightmode;
-    if (mode == static_cast<const Mode *>(&copter.mode_guided)) {
+    if (copter.flightmode == static_cast<const Mode *>(&copter.mode_guided)) {
         return true;
     }
-#if MODE_AUTO_ENABLED
-    if (mode == static_cast<const Mode *>(&copter.mode_auto)) {
-        return mode->in_guided_mode();
-    }
-#endif
-    return false;
+    return in_companion_segment();
 }
 
 bool AP_ExternalControl_Copter::ready_for_external_control()

@@ -55,7 +55,7 @@ uint32 heartbeat_age_ms # time since the last heartbeat, AGE_NONE if there has b
 
 uint32 accepted_count # setpoints accepted since boot
 uint32 rejected_count # commands and setpoints refused since boot
-uint16 change_count # increments on every authority state change and on every latch change
+uint16 change_count # increments at each change of the authority state, the latch, pilot_has_control or request_waiting
 
 uint16 setpoint_timeout_ms # DDS_SP_TIMEOUT
 uint16 heartbeat_timeout_ms # DDS_HB_TIMEOUT

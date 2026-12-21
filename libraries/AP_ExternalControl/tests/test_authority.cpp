@@ -69,6 +69,8 @@ public:
     bool mode_change_works = true;
     bool takeoff_works = true;
     bool segment_active = false;
+    uint32_t segment_id = 1;            // changes at each start of a segment item
+    bool script_item = false;           // a NAV_SCRIPT_TIME item of the mission in AUTO
     bool abandon_inside_arm = false;    // model a thread that gives up while the main thread arms
     uint32_t arm_delay_ms = 0;          // model an arm that waits for the logger
     uint32_t beat_session_inside_arm = 0;   // model a heartbeat from a different thread at the end of the arm
@@ -286,6 +288,15 @@ protected:
     {
         return mode == MODE_AUTO && segment_active;
     }
+    uint32_t companion_segment_id() const override
+    {
+        return segment_id;
+    }
+    // as each vehicle: in a script item in_external_control_mode() is false
+    bool in_script_control() const override
+    {
+        return mode == MODE_AUTO && script_item;
+    }
     uint16_t rc_input_pwm(uint8_t channel) const override
     {
         return (channel >= 1 && channel <= 16) ? rc_pwm[channel - 1] : 0;
@@ -439,6 +450,30 @@ protected:
         advance_ms(50);
         hal.util->set_soft_armed(true);
         advance_ms(50);
+    }
+
+    // Vortex F-19 (status fault): a disarm after a landing ends the waiting
+    // request. It is a normal end of a flight: the reason of the status
+    // does not change
+    void expect_landing_disarm_keeps_the_reason(AP_Arming::Method method)
+    {
+        grant();
+        vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+        advance_with_heartbeat_ms(50);
+        session = expect_pilot_has_control();
+        const uint16_t changes = vehicle.status().change_count;
+        vehicle.last_disarm = method;
+        disarm();
+        EXPECT_FALSE(vehicle.status().pilot_has_control);
+        EXPECT_FALSE(vehicle.status().request_waiting);
+        EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+        EXPECT_EQ(vehicle.state(), State::RELEASED);
+        EXPECT_EQ(vehicle.latch(), Latch::NONE);
+        // the end of the request and of the state goes to the companion
+        EXPECT_GT(vehicle.status().change_count, changes);
+        // on the ground the companion gets the authority
+        grant();
+        EXPECT_EQ(vehicle.reason(), Reason::GRANTED);
     }
 
     // refused setpoints or commands at an interval
@@ -2113,6 +2148,72 @@ TEST_F(Authority, MalformedSetpointsAreBadData)
     EXPECT_EQ(vehicle.companion_malformed(), Result::NO_AUTHORITY);
 }
 
+// Vortex F-19 (implicit authority fault): the request check comes before
+// the authority step
+TEST_F(Authority, MalformedRequestNeverTakesImplicitAuthority)
+{
+    config.implicit_authority = true;
+    reconfigure();
+    // a value that the converter refused, a command that is not known, a
+    // parameter that is not finite, a take-off height out of range
+    EXPECT_EQ(vehicle.companion_malformed(), Result::INVALID);
+    EXPECT_EQ(vehicle.companion_malformed(Result::UNSUPPORTED), Result::UNSUPPORTED);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND, NAN), Result::INVALID);
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, -5), Result::INVALID);
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 2.0e6f), Result::INVALID);
+    EXPECT_EQ(vehicle.companion_command(Command(99)), Result::UNSUPPORTED);
+    EXPECT_EQ(vehicle.status().last_result, Result::UNSUPPORTED);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::NONE);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.takeoff_calls, 0);
+
+    // without authority INVALID is not bad data
+    for (uint8_t i = 0; i < 12; i++) {
+        EXPECT_EQ(vehicle.companion_malformed(), Result::INVALID);
+    }
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+
+    // a correct command takes the implicit authority, as before
+    EXPECT_EQ(vehicle.check_authority(true), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
+
+TEST_F(Authority, MalformedRequestMakesNoWaitingRequest)
+{
+    config.implicit_authority = true;
+    reconfigure();
+    ASSERT_EQ(vehicle.check_authority(false), Result::ACCEPTED);
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_ms(50);
+    ASSERT_TRUE(vehicle.status().pilot_has_control);
+
+    EXPECT_EQ(vehicle.companion_malformed(), Result::INVALID);
+    EXPECT_EQ(vehicle.companion_command(Command::HOLD, NAN), Result::INVALID);
+    EXPECT_EQ(vehicle.companion_command(Command(99)), Result::UNSUPPORTED);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.request_texts, 0);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+
+    // a correct deliberate command waits, as before (S-112)
+    EXPECT_EQ(vehicle.check_authority(true), Result::NO_AUTHORITY);
+    EXPECT_TRUE(vehicle.status().request_waiting);
+}
+
+TEST_F(Authority, MalformedRequestWhileLockedOutIsNoAuthority)
+{
+    config.rc_cutoff_channel = 7;
+    reconfigure();
+    vehicle.rc_pwm[6] = 1900;
+    advance_ms(50);
+    EXPECT_EQ(vehicle.companion_malformed(), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_command(Command(99)), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND, NAN), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+}
+
 TEST_F(Authority, LatchRefusesRequestWithReasonLatched)
 {
     vehicle.set_mode(MODE_RTL, ModeReason::GCS_FAILSAFE);
@@ -2180,6 +2281,89 @@ TEST_F(Authority, LinkLostWithoutAuthorityDoesNothing)
     grant();
     advance_with_heartbeat_ms(200);
     EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
+
+// Vortex F-19 (latch fault, S-81): the RC cut-off and a failure of the
+// companion in the same cycle. The cut-off wins: no loss action. The latch
+// of the failure is still set
+class CutoffInOneCycle : public Authority
+{
+protected:
+    void SetUp() override
+    {
+        Authority::SetUp();
+        config.rc_cutoff_channel = 7;
+        config.loss_action = LossAction::RTL;
+        // no stage 1: each hold in these tests is the hold of the cut-off
+        config.setpoint_timeout_ms = 0;
+        reconfigure();
+        vehicle.rc_pwm[6] = 1100;
+        advance_ms(50);
+        grant();
+        vehicle.note_setpoint(Setpoint::VELOCITY, true);
+        advance_with_heartbeat_ms(100);
+    }
+
+    // the cut-off, then one run of the watchdog
+    void cutoff_and_update()
+    {
+        vehicle.rc_pwm[6] = 1900;
+        advance_ms(50);
+    }
+
+    // the cut-off released the authority, with its own hold and no loss
+    // action. The latch stays after the cut-off goes off, until the disarm
+    void expect_cutoff_and_latch(Latch latch)
+    {
+        EXPECT_EQ(vehicle.state(), State::RELEASED);
+        EXPECT_EQ(vehicle.reason(), Reason::RC_CUTOFF);
+        EXPECT_EQ(vehicle.latch(), latch);
+        EXPECT_EQ(vehicle.rtl_calls, 0);
+        EXPECT_EQ(vehicle.land_calls, 0);
+        EXPECT_EQ(vehicle.hold_calls, 1);
+        EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+        vehicle.rc_pwm[6] = 1100;
+        advance_ms(50);
+        expect_latched();
+        disarm();
+        EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    }
+};
+
+TEST_F(CutoffInOneCycle, LinkLossKeepsItsLatch)
+{
+    vehicle.note_link_lost();
+    cutoff_and_update();
+    expect_cutoff_and_latch(Latch::LINK_LOST);
+}
+
+TEST_F(CutoffInOneCycle, BadDataKeepsItsLatch)
+{
+    // nine bad results, then the cut-off and the tenth in one cycle
+    reject(9, 100);
+    ASSERT_EQ(vehicle.latch(), Latch::NONE);
+    vehicle.note_rejected(Result::INVALID);
+    cutoff_and_update();
+    expect_cutoff_and_latch(Latch::BAD_DATA);
+}
+
+TEST_F(CutoffInOneCycle, HeartbeatLossKeepsItsLatch)
+{
+    // the last heartbeat came at the end of SetUp(). 5000 ms after it the
+    // limit is not passed yet. It passes in the cycle of the cut-off
+    advance_ms(5000);
+    ASSERT_EQ(vehicle.state(), State::ACTIVE);
+    cutoff_and_update();
+    expect_cutoff_and_latch(Latch::HEARTBEAT_TIMEOUT);
+}
+
+TEST_F(CutoffInOneCycle, CutoffAloneSetsNoLatch)
+{
+    cutoff_and_update();
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::RC_CUTOFF);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2694,6 +2878,44 @@ TEST_F(FrontDoor, PositionOutsideTheFenceIsDenied)
     EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
 }
 
+// Vortex F-19 (EC-07): a target outside the fence is a refusal from the
+// state of the vehicle. When the vehicle is not armed, or not in the
+// guided mode or a segment, the result is NOT_READY, not DENIED. It is
+// not bad data
+TEST_F(FrontDoor, PositionOutsideTheFenceIsNotReadyWhenTheVehicleIsNotReady)
+{
+    vehicle.fence_ok = false;
+    const Location far_away(100000000, 0, 1000, Location::AltFrame::ABOVE_HOME);
+
+    // not armed
+    hal.util->set_soft_armed(false);
+    EXPECT_EQ(vehicle.companion_trajectory(position(500, 0, -10)), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_global_position(far_away), Result::NOT_READY);
+    EXPECT_EQ(vehicle.status().last_result, Result::NOT_READY);
+    hal.util->set_soft_armed(true);
+
+    // armed, in a mode that the companion selected but that is not the
+    // guided mode: its own landing keeps the authority
+    ASSERT_EQ(vehicle.companion_command(Command::LAND), Result::ACCEPTED);
+    ASSERT_EQ(vehicle.mode, MODE_LAND);
+    ASSERT_EQ(vehicle.state(), State::ACTIVE);
+    for (uint8_t i = 0; i < 12; i++) {
+        EXPECT_EQ(vehicle.companion_trajectory(position(500, 0, -10)), Result::NOT_READY);
+        EXPECT_EQ(vehicle.companion_global_position(far_away), Result::NOT_READY);
+    }
+
+    // nothing reached the vehicle, and the refusals are not bad data
+    EXPECT_EQ(vehicle.trajectory_calls, 0);
+    EXPECT_EQ(vehicle.position_calls, 0);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+
+    // in the guided mode the same target is DENIED
+    ASSERT_EQ(vehicle.companion_command(Command::GUIDED), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.companion_trajectory(position(500, 0, -10)), Result::DENIED);
+}
+
 TEST_F(FrontDoor, ValuesThatAreNotFiniteAreInvalid)
 {
     EXPECT_EQ(vehicle.companion_velocity(Vector3f(NAN, 0, 0), NAN), Result::INVALID);
@@ -2938,6 +3160,179 @@ TEST_F(FrontDoor, HoldDoesNotTakeTheVehicleFromAMissionOfThePilot)
     EXPECT_EQ(vehicle.mode, MODE_AUTO);
     EXPECT_EQ(vehicle.set_mode_calls, 0);
     EXPECT_EQ(vehicle.hold_calls, 0);
+}
+
+// Vortex F-19 (implicit authority fault): the value checks and the limits
+// of each setpoint type come before the authority step. An invalid first
+// setpoint of an implicit client takes no authority, and without authority
+// its INVALID is not bad data
+class ImplicitFrontDoor : public FrontDoor
+{
+protected:
+    void SetUp() override
+    {
+        FrontDoor::SetUp();
+        // the companion gave the authority up: a stream can take it again
+        vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+        config.implicit_authority = true;
+        reconfigure();
+        ASSERT_EQ(vehicle.state(), State::RELEASED);
+    }
+
+    // twelve refusals with no authority: INVALID, and no latch
+    template <typename F>
+    void expect_invalid_takes_no_authority(F setpoint)
+    {
+        for (uint8_t i = 0; i < 12; i++) {
+            EXPECT_EQ(setpoint(), Result::INVALID);
+        }
+        EXPECT_EQ(vehicle.state(), State::RELEASED);
+        EXPECT_EQ(vehicle.reason(), Reason::RELEASED_BY_COMPANION);
+        EXPECT_EQ(vehicle.latch(), Latch::NONE);
+        EXPECT_EQ(vehicle.status().last_result, Result::INVALID);
+    }
+
+    // a valid setpoint then takes the implicit authority, as before
+    void expect_valid_takes_authority(Result result)
+    {
+        EXPECT_EQ(result, Result::ACCEPTED);
+        EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    }
+};
+
+TEST_F(ImplicitFrontDoor, InvalidVelocityTakesNoAuthority)
+{
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_velocity(Vector3f(NAN, 0, 0), NAN); });
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_velocity(Vector3f(20, 0, 0), NAN); });
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_velocity(Vector3f(1, 0, 0), INFINITY); });
+    EXPECT_EQ(vehicle.velocity_calls, 0);
+    expect_valid_takes_authority(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN));
+}
+
+TEST_F(ImplicitFrontDoor, InvalidBodyVelocityTakesNoAuthority)
+{
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_body_velocity(Vector3f(0, NAN, 0), NAN); });
+    // above the climb limit of the vehicle
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_body_velocity(Vector3f(0, 0, -5), NAN); });
+    EXPECT_EQ(vehicle.velocity_calls, 0);
+    expect_valid_takes_authority(vehicle.companion_body_velocity(Vector3f(1, 0, 0), NAN));
+}
+
+TEST_F(ImplicitFrontDoor, InvalidTrajectoryTakesNoAuthority)
+{
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_trajectory(AP_ExternalControl::TrajectorySetpoint {}); });
+    AP_ExternalControl::TrajectorySetpoint nan_position = position(0, 0, -10);
+    nan_position.position_ned_m.y = NAN;
+    expect_invalid_takes_no_authority([nan_position, this] { return vehicle.companion_trajectory(nan_position); });
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_trajectory(velocity(20, 0, 0)); });
+    AP_ExternalControl::TrajectorySetpoint accel {};
+    accel.use_acceleration = true;
+    accel.acceleration_ned_mss = Vector3f(5, 0, 0);
+    expect_invalid_takes_no_authority([accel, this] { return vehicle.companion_trajectory(accel); });
+    // below the altitude floor
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_trajectory(position(0, 0, -1)); });
+    EXPECT_EQ(vehicle.trajectory_calls, 0);
+    expect_valid_takes_authority(vehicle.companion_trajectory(position(0, 0, -10)));
+}
+
+TEST_F(ImplicitFrontDoor, InvalidGlobalPositionTakesNoAuthority)
+{
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_global_position(Location()); });
+    // below the altitude floor
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_global_position(Location(0, 0, 100, Location::AltFrame::ABOVE_HOME)); });
+    EXPECT_EQ(vehicle.position_calls, 0);
+    expect_valid_takes_authority(vehicle.companion_global_position(Location(0, 0, 1000, Location::AltFrame::ABOVE_HOME)));
+}
+
+TEST_F(ImplicitFrontDoor, InvalidAttitudeTakesNoAuthority)
+{
+    // a lean above the limit, a rate above the limit, a thrust outside the
+    // band, a quaternion that is not a rotation
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_attitude(attitude(45, 0)); });
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_attitude(rates(radians(400.0f), 0, 0)); });
+    AP_ExternalControl::AttitudeSetpoint thrust = attitude(0, 0);
+    thrust.thrust = 0.95f;
+    expect_invalid_takes_no_authority([thrust, this] { return vehicle.companion_attitude(thrust); });
+    AP_ExternalControl::AttitudeSetpoint not_rotation = attitude(0, 0);
+    not_rotation.attitude = Quaternion(2, 0, 0, 0);
+    expect_invalid_takes_no_authority([not_rotation, this] { return vehicle.companion_attitude(not_rotation); });
+    EXPECT_EQ(vehicle.attitude_calls, 0);
+    expect_valid_takes_authority(vehicle.companion_attitude(attitude(0, 0)));
+}
+
+TEST_F(ImplicitFrontDoor, InvalidAirspeedTakesNoAuthority)
+{
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_airspeed(NAN); });
+    expect_invalid_takes_no_authority([this] { return vehicle.companion_airspeed(2000); });
+    EXPECT_EQ(vehicle.airspeed_calls, 0);
+    expect_valid_takes_authority(vehicle.companion_airspeed(20));
+}
+
+// with authority the same setpoints are bad data, as before
+TEST_F(FrontDoor, InvalidSetpointsWithAuthorityAreBadData)
+{
+    for (uint8_t i = 0; i < 10; i++) {
+        EXPECT_EQ(vehicle.companion_velocity(Vector3f(20, 0, 0), NAN), Result::INVALID);
+        advance_with_heartbeat_ms(40);
+    }
+    EXPECT_EQ(vehicle.latch(), Latch::BAD_DATA);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::BAD_DATA);
+}
+
+// Vortex F-19 (script item fault): in a NAV_SCRIPT_TIME item of a mission
+// a Lua script flies the vehicle. The companion has authority (the station
+// selected AUTO before the arm), but each setpoint and each command gets
+// NOT_READY, and a heartbeat loss gives no loss action
+TEST_F(FrontDoor, ScriptItemOfAMissionIsNotTheControlOfTheCompanion)
+{
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    start_in(MODE_AUTO, ModeReason::GCS_COMMAND);
+    grant();
+    vehicle.script_item = true;
+    ASSERT_FALSE(vehicle.in_external_control_mode());
+
+    AP_ExternalControl::TrajectorySetpoint sp = velocity(1, 0, 0);
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_body_velocity(Vector3f(1, 0, 0), NAN), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_trajectory(sp), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_trajectory(position(0, 0, -10)), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_attitude(attitude(0, 0)), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_global_position(Location(0, 0, 1000, Location::AltFrame::ABOVE_HOME)), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_airspeed(20), Result::NOT_READY);
+    for (const Command command : { Command::HOLD, Command::LAND, Command::RTL, Command::GUIDED, Command::TAKEOFF, Command::END_SEGMENT }) {
+        EXPECT_EQ(vehicle.companion_command(command, 10), Result::NOT_READY) << "command " << unsigned(command);
+    }
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::NOT_READY);
+
+    // nothing reached the vehicle, and the refusals are not bad data
+    EXPECT_EQ(vehicle.velocity_calls, 0);
+    EXPECT_EQ(vehicle.trajectory_calls, 0);
+    EXPECT_EQ(vehicle.attitude_calls, 0);
+    EXPECT_EQ(vehicle.position_calls, 0);
+    EXPECT_EQ(vehicle.airspeed_calls, 0);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.takeoff_calls, 0);
+    EXPECT_EQ(vehicle.set_mode_calls, 0);
+    EXPECT_EQ(vehicle.end_segment_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_AUTO);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+
+    // the heartbeat stops: the authority and the latch as always, but the
+    // script keeps the vehicle. No loss action
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    advance_ms(6000);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::HEARTBEAT_TIMEOUT);
+    EXPECT_EQ(vehicle.latch(), Latch::HEARTBEAT_TIMEOUT);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_AUTO);
 }
 
 // Vortex F-19, F-22 (owner ruling S-106): the early end of a companion
@@ -3213,6 +3608,23 @@ TEST_F(Authority, PilotHasControlEndsAtTheDisarm)
     arm();
     advance_with_heartbeat_ms(500);
     EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
+
+// Vortex F-19 (status fault): a disarm after a landing ends a waiting
+// request with no change of the reason
+TEST_F(Authority, LandedDisarmKeepsTheReasonOfAWaitingRequest)
+{
+    expect_landing_disarm_keeps_the_reason(AP_Arming::Method::LANDED);
+}
+
+TEST_F(Authority, DisarmDelayKeepsTheReasonOfAWaitingRequest)
+{
+    expect_landing_disarm_keeps_the_reason(AP_Arming::Method::DISARMDELAY);
+}
+
+TEST_F(Authority, AutoLandedDisarmKeepsTheReasonOfAWaitingRequest)
+{
+    expect_landing_disarm_keeps_the_reason(AP_Arming::Method::AUTOLANDED);
 }
 
 TEST_F(Authority, EachMovingCommandIsRefusedWhilePilotHasControl)
@@ -3526,7 +3938,117 @@ protected:
     {
         vehicle.segment_active = true;
     }
+
+    // the mission goes to its next item, and that item is again a
+    // companion segment. The vehicle starts a new segment
+    void next_item_is_a_segment()
+    {
+        vehicle.segment_id++;
+    }
 };
+
+// Vortex F-19 (segment fault, S-116 "that item only"): the authority for a
+// segment belongs to one segment item
+TEST_F(PilotMission, AuthorityEndsWhenTheNextItemIsAgainASegment)
+{
+    segment_starts();
+    advance_with_heartbeat_ms(50);
+    grant();
+    const uint32_t first_session = session;
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+
+    next_item_is_a_segment();
+    advance_with_heartbeat_ms(50);
+    // as at a normal end of a segment: the pilot has control, no hold, no latch
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    EXPECT_EQ(vehicle.mode, MODE_AUTO);
+
+    // no grant in the second item without a new request
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NO_AUTHORITY);
+
+    // a new request in the second item: a new grant, only for that item
+    grant();
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.reason(), Reason::GRANTED);
+    EXPECT_NE(session, first_session);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    // the stream stops: stage 1 holds, and the authority stays
+    advance_with_heartbeat_ms(1000);
+    EXPECT_NE(vehicle.state(), State::RELEASED);
+    const uint16_t holds = vehicle.hold_calls;
+
+    // and it ends at the end of the second item, with no hold
+    vehicle.segment_active = false;
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+    EXPECT_EQ(vehicle.hold_calls, holds);
+}
+
+TEST_F(PilotMission, CommandAtTheItemChangeIsRefusedBeforeTheWatchdogRuns)
+{
+    segment_starts();
+    advance_with_heartbeat_ms(50);
+    grant();
+    next_item_is_a_segment();
+    // a setpoint and a command come before the watchdog runs
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_command(Command::HOLD), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+    EXPECT_EQ(vehicle.velocity_calls, 0);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    // a request at the same time gets a new grant for the second item
+    const uint32_t first_session = session;
+    grant();
+    EXPECT_NE(session, first_session);
+    advance_with_heartbeat_ms(200);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
+
+TEST_F(PilotMission, WaitingRequestIsGrantedForOneSegmentItemOnly)
+{
+    session = expect_pilot_has_control();
+    segment_starts();
+    advance_with_heartbeat_ms(50);
+    ASSERT_EQ(vehicle.state(), State::ACTIVE);
+    ASSERT_FALSE(vehicle.status().request_waiting);
+
+    next_item_is_a_segment();
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+    // the companion must ask for each segment: no grant at the start of
+    // the second item
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    grant();
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
+
+TEST_F(PilotMission, ImplicitAuthorityIsForOneSegmentItem)
+{
+    config.implicit_authority = true;
+    reconfigure();
+    segment_starts();
+    ASSERT_EQ(vehicle.check_authority(true), Result::ACCEPTED);
+    next_item_is_a_segment();
+    // a stream does not take the authority in the second item
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+    // a deliberate command asks again: a new grant for the second item
+    EXPECT_EQ(vehicle.check_authority(true), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
 
 TEST_F(PilotMission, OtherItemsOfTheMissionStayPilotHasControl)
 {

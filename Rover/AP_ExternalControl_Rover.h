@@ -49,6 +49,10 @@ protected:
     bool companion_mode(uint8_t &mode) const override WARN_IF_UNUSED;
     // Vortex F-19 (S-112 with S-106): a companion segment of a mission runs
     bool in_companion_segment() const override WARN_IF_UNUSED;
+    // Vortex F-19: the identity of the companion segment that runs now
+    uint32_t companion_segment_id() const override WARN_IF_UNUSED;
+    // Vortex F-19: a Lua script drives a NAV_SCRIPT_TIME item of a mission
+    bool in_script_control() const override WARN_IF_UNUSED;
 
 private:
     /*

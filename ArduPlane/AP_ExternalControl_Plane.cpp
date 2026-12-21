@@ -147,6 +147,29 @@ bool AP_ExternalControl_Plane::in_companion_segment() const
     return plane.nav_guided_active();
 }
 
+/*
+  Vortex F-19 (segment fault): the count of the new segment starts. It
+  follows the segment of F-22: a restart of the item of the active segment
+  (a resume of AUTO, a new selection of the same item) continues the same
+  segment and does not count. Each other start counts, also a start of the
+  same item after its end (a DO_JUMP). The mission index does not see that
+ */
+uint32_t AP_ExternalControl_Plane::companion_segment_id() const
+{
+    return plane.nav_guided.starts;
+}
+
+/*
+  Vortex F-19 (script item fault): a NAV_SCRIPT_TIME item of the mission
+  runs in AUTO. A Lua script flies the vehicle. in_external_control_mode()
+  is already false there. This check also refuses the commands
+ */
+bool AP_ExternalControl_Plane::in_script_control() const
+{
+    return plane.control_mode == &plane.mode_auto &&
+           plane.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
+}
+
 // the only mode that the companion can select (S-88)
 bool AP_ExternalControl_Plane::companion_mode(uint8_t &mode) const
 {

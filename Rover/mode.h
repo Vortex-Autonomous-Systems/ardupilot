@@ -265,6 +265,11 @@ public:
     // return if external control is allowed in this mode (Guided or Guided-within-Auto)
     bool in_guided_mode() const override { return _submode == SubMode::Guided || _submode == SubMode::NavScriptTime; }
 
+    // Vortex F-19 (segment fault): the count of the starts of a
+    // NAV_GUIDED_ENABLE item. The authority of the companion for a segment
+    // belongs to one start
+    uint32_t nav_guided_starts() const { return _nav_guided_starts; }
+
     // return heading (in degrees) and cross track error (in meters) for reporting to ground station (NAV_CONTROLLER_OUTPUT message)
     float wp_bearing() const override;
     float nav_bearing() const override;
@@ -325,6 +330,9 @@ protected:
     } _submode;
 
 private:
+
+    // Vortex F-19 (segment fault): see nav_guided_starts()
+    uint32_t _nav_guided_starts = 0;
 
     bool check_trigger(void);
     bool start_loiter();

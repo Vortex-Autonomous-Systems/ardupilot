@@ -1896,6 +1896,9 @@ bool ModeAuto::get_spline_from_cmd(const AP_Mission::Mission_Command& cmd, const
 // do_nav_guided_enable - initiate accepting commands from external nav computer
 void ModeAuto::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
 {
+    // Vortex F-19 (segment fault): each start of the item is a new segment,
+    // also the start of the same item again
+    _nav_guided_starts++;
     if (cmd.p1 > 0) {
         // start guided within auto
         nav_guided_start();

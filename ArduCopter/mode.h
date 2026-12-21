@@ -594,6 +594,11 @@ public:
     void circle_start();
     void nav_guided_start();
 
+    // Vortex F-19 (segment fault): the count of the starts of a
+    // NAV_GUIDED_ENABLE item. The authority of the companion for a segment
+    // belongs to one start
+    uint32_t nav_guided_starts() const { return _nav_guided_starts; }
+
     bool is_landing() const override;
 
     bool is_taking_off() const override;
@@ -683,6 +688,9 @@ private:
     bool get_loc_from_cmd(const AP_Mission::Mission_Command& cmd, const Location& default_loc, Location& loc) const WARN_IF_UNUSED;
 
     SubMode _mode = SubMode::TAKEOFF;   // controls which auto controller is run
+
+    // Vortex F-19 (segment fault): see nav_guided_starts()
+    uint32_t _nav_guided_starts = 0;
 
     // subtract position controller offsets from target location
     // should be used when the location will be used as a target for the position controller
