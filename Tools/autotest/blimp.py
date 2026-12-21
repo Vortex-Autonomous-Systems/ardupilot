@@ -4,11 +4,13 @@ Fly Blimp in SITL
 AP_FLAKE8_CLEAN
 '''
 
+import math
 import os
 import shutil
 
 from pymavlink import mavutil
 
+from vehicle_test_suite import NotAchievedException
 from vehicle_test_suite import TestSuite
 
 # get location of scripts
@@ -127,30 +129,51 @@ class AutoTestBlimp(TestSuite):
         self.set_rc(2, 1500)
         self.wait_distance_to_location(ttl, 0, acc, timeout=15)
 
-        # Vortex (F-17): the right leg starts from rest, and its two points
-        # are to the right of the blimp at that moment.
+        # Vortex (F-17): the right leg starts from rest, its 2 m point is to
+        # the right of the blimp at that moment, and its 4 m point is on the
+        # track that the blimp coasts on after the stick release.
         #
-        # The only drag in SIM_Blimp.cpp is quadratic (0.05 * speed^2 on a
-        # mass of 0.07 kg), so a coast in MANUAL never ends: from the stick
-        # release of the forward leg (1.8 m, 0.376 m/s) the blimp is still at
-        # 0.11 m/s when the 4 m check passes, and it moves about 1 m more in
-        # the next 20 s. The right leg came directly after that check, and
-        # its 2D checks against fixed points (4 m north) then included this
-        # coast: the north error at the last point was 0.43 m in a run that
-        # passed and 0.64 m in a run that failed, against the 0.5 m limit
-        # (CI run 50326409268, positions from the logs). The yaw of the
-        # blimp in the coast is different in each run, so the result was
-        # not repeatable.
+        # Two properties of SIM_Blimp.cpp made the upstream checks of this
+        # leg (two fixed points, 4 m north of the start) not repeatable.
         #
-        # So the blimp first goes back to the start point in RTL, and waits
-        # there for a ground speed of 0.03 m/s or less for 2 s (the RTL
-        # position controller of the 5 s hold alone leaves about 0.05 m/s).
-        # The stick acts in the body frame, so the 2 m and 4 m points of the
-        # right leg come from the position and the heading at its start.
-        # The cross error is then at most the residual speed (0.03 m/s for
-        # the 2 s before the drag of the push acts, then a decay at
-        # 0.714 * speed per second: about 0.2 m) plus the heading change in
-        # the push (2 degrees at 4.4 m: 0.15 m). The limit stays 0.5 m.
+        # 1. The only drag is quadratic (0.05 * speed^2 on a mass of 0.07 kg),
+        #    so a coast in MANUAL never ends. From the stick release of the
+        #    forward leg the blimp is still at 0.11 m/s when the 4 m check
+        #    passes, and it moves about 1 m more in the next 20 s. The right
+        #    leg came directly after that check, so its checks included this
+        #    coast: the north error at the last point was 0.43 m in a run
+        #    that passed and 0.64 m in a run that failed (CI run 50326409268,
+        #    positions from the logs). So the blimp first goes back to the
+        #    start point in RTL and waits there for a ground speed of
+        #    0.03 m/s or less for 2 s.
+        #
+        # 2. The right stick moves only the left fin (Blimp/Fins.cpp), and
+        #    that fin also gives a yaw moment in the model (fin[3].Fx and
+        #    rot_T.z in SIM_Blimp.cpp). MANUAL holds no heading, and the
+        #    rotation drag is quadratic too. In 19 flights of this leg from
+        #    rest the yaw changed by -29 to +32 degrees (simulator truth),
+        #    with a different sign in different flights. The stick acts in
+        #    the body frame, so the track is not a straight line. Against a
+        #    fixed point at 4 m the cross error was -0.42 to +0.29 m, and one
+        #    flight of 20 missed the 0.5 m circle (0.554 m). At the 2 m point
+        #    the cross error was 0.24 m at most.
+        #
+        # So the checks are:
+        # - 2 m: a fixed point to the right of the heading at the start,
+        #   limit 0.5 m as upstream. This is the check of the direction
+        #   while the fin gives thrust.
+        # - 4 m: after the stick release there is no thrust, and the drag
+        #   acts along the earth-frame velocity, so the coast is a straight
+        #   line whatever the yaw does. The test waits 1 s (the fin goes to
+        #   its centre), takes the mean velocity of the next 1 s, and puts
+        #   the 4 m point on that course, 4 m from the start of the leg.
+        #   The limit stays 0.5 m. In 19 flights on AWS (simulator truth)
+        #   the coast was straight: the track was 0.053 to 0.095 m from
+        #   this line at the old 4 m pass. The blimp coasts at 0.246 to
+        #   0.255 m/s when the wait starts, and the quadratic drag slows it,
+        #   so it gets into the 0.5 m circle 9 to 10 s after the start of
+        #   the wait. The time limit is 15 s, as the upstream limit of
+        #   this point, which gives 5 s of margin.
         self.change_mode('RTL')
         self.wait_distance_to_location(bl, 0, 0.5, timeout=30, minimum_duration=5)
         self.wait_groundspeed(0, 0.03, timeout=60, minimum_duration=2)
@@ -160,11 +183,36 @@ class AutoTestBlimp(TestSuite):
         bearing_right = (heading + 90) % 360
         self.progress("Right leg: start heading %u deg" % heading)
         tr = self.offset_location_heading_distance(start, bearing_right, 2)
-        ttr = self.offset_location_heading_distance(start, bearing_right, 4)
 
         self.set_rc(1, 2000)
         self.wait_distance_to_location(tr, 0, acc, timeout=10)
         self.set_rc(1, 1500)
+
+        self.delay_sim_time(1)
+        tstart = self.get_sim_time()
+        vn = 0.0
+        ve = 0.0
+        count = 0
+        while count == 0 or self.get_sim_time_cached() - tstart < 1:
+            m = self.assert_receive_message('GLOBAL_POSITION_INT', timeout=5)
+            vn += m.vx * 0.01
+            ve += m.vy * 0.01
+            count += 1
+        vn /= count
+        ve /= count
+        speed = math.sqrt(vn * vn + ve * ve)
+        here = self.mav.location()
+        travelled = self.get_distance(start, here)
+        self.progress("Right leg: coast at %.3f m/s, %.2f m from its start, heading %u deg" %
+                      (speed, travelled, self.get_heading()))
+        if speed < 0.05:
+            raise NotAchievedException("Right leg: the blimp does not coast after the stick release (%.3f m/s)" % speed)
+        if travelled >= 4:
+            raise NotAchievedException("Right leg: %.2f m from the start before the 4 m check" % travelled)
+        course = math.degrees(math.atan2(ve, vn)) % 360
+        self.progress("Right leg: coast course %.1f deg, %.1f deg from the start bearing" %
+                      (course, (course - bearing_right + 180) % 360 - 180))
+        ttr = self.offset_location_heading_distance(here, course, 4 - travelled)
         self.wait_distance_to_location(ttr, 0, acc, timeout=15)
         self.change_mode('RTL')
         self.wait_distance_to_location(bl, 0, 0.5, timeout=30, minimum_duration=5) # make sure it can hold position
