@@ -34,6 +34,8 @@ vortex-sim eb53231). Keep them the same:
    and total more than 0.
  - The stalls.log of each such flight exists and is empty. A stall voids
    the timing of the flight.
+ - The fork tree is the commit as it is: git names the commit, and no
+   tracked file is different from it (this rule is of this job only).
 
 Exit status: 0 if "pass" is true, 1 if not.
 """
@@ -147,10 +149,15 @@ def make(results, ardupilot, phases_asked, flights, started):
                 reasons.append(f"the flight {flight} has no stalls.log")
             elif size != 0:
                 reasons.append(f"the stalls.log of the flight {flight} has {size} bytes; a stall voids the timing")
+    # The flights must come from the commit as it is. A result from a tree
+    # with a changed tracked file, or from a tree that git cannot name, is
+    # not a result of fork_commit, so it fails the verdict.
     if commit is None:
-        warnings.append("git gave no fork commit")
-    if manifest["fork_dirty"] is not False:
-        warnings.append("the fork tree is not the commit as it is (a tracked file is different, or git gave no answer)")
+        reasons.append("git gave no fork commit")
+    if manifest["fork_dirty"] is None:
+        reasons.append("git gave no answer on the state of the fork tree")
+    elif manifest["fork_dirty"]:
+        reasons.append("the fork tree is not the commit as it is: a tracked file is different")
     verdict = {
         "schema_version": 1,
         "pass": not reasons,
