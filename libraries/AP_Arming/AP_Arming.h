@@ -227,6 +227,9 @@ protected:
 
     bool rc_in_calibration_check(bool report);
 
+    // fail while a button that selects a flight mode is high (S-93)
+    bool rc_mode_button_checks(bool report);
+
     bool rc_arm_checks(AP_Arming::Method method);
 
     bool manual_transmitter_checks(bool report);

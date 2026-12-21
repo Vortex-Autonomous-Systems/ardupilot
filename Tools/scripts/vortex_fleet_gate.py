@@ -127,6 +127,7 @@ AWS_PHASE_SETS = {
         "copter",
         "copter_implicit",
         "copter_latch",
+        "copter_failsafe",
         "rover",
         "quadplane",
         "quadplane_fw",

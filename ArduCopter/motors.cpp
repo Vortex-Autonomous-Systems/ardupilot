@@ -19,6 +19,17 @@ void Copter::auto_disarm_check()
         return;
     }
 
+    // If throttle interlock is used and disengaged, or Emergency Stop is active, the motors may be stopped
+    const bool motors_may_be_stopped = (ap.using_interlock && !motors->get_interlock()) || SRV_Channels::get_emergency_stop();
+
+    // Vortex F-20: the armed ground hold after a landing in GUIDED sets the
+    // time of the disarm, also when DISARM_DELAY is shorter. When the motors
+    // may be stopped the hold has no use, so the normal delay applies too.
+    if (guided_ground_hold.active && !motors_may_be_stopped) {
+        auto_disarm_begin = tnow_ms;
+        return;
+    }
+
     // If takeoff/spool-up is being requested (desired spool state beyond ground idle),
     // inhibit auto-disarm (current spool state may lag during delays/checks).
     if (motors->get_desired_spool_state() > AP_Motors::DesiredSpoolState::GROUND_IDLE
@@ -29,7 +40,7 @@ void Copter::auto_disarm_check()
 
     // If throttle interlock is used and disengaged, or Emergency Stop is active,
     // shorten the auto-disarm delay (motors may be stopped so arming is less obvious)
-    if ((ap.using_interlock && !motors->get_interlock()) || SRV_Channels::get_emergency_stop()) {
+    if (motors_may_be_stopped) {
 #if FRAME_CONFIG != HELI_FRAME
         // Shorten delay when motors may be stopped (interlock off / e-stop), since arming is less obvious.
         disarm_delay_ms /= 2;
@@ -54,6 +65,60 @@ void Copter::auto_disarm_check()
     if ((tnow_ms-auto_disarm_begin) >= disarm_delay_ms) {
         arming.disarm(AP_Arming::Method::DISARMDELAY);
         auto_disarm_begin = tnow_ms;
+    }
+}
+
+// Vortex F-20: time (ms) of the armed ground hold after a landing in GUIDED.
+// Zero is no hold. Tradheli has no hold: on the ground in GUIDED it does not
+// go to ground idle (see make_safe_ground_handling()).
+uint32_t Copter::guided_ground_hold_ms() const
+{
+#if MODE_GUIDED_ENABLED && FRAME_CONFIG != HELI_FRAME
+    return uint32_t(constrain_float(g2.guided_land_hold_s, 0.0f, GUIDED_LAND_HOLD_MAX_S) * 1000.0f);
+#else
+    return 0;
+#endif
+}
+
+// Vortex F-20: starts the armed ground hold if the mode is GUIDED. The land
+// detector calls it when it detects a landing of an armed vehicle.
+void Copter::guided_ground_hold_start()
+{
+    const uint32_t hold_ms = guided_ground_hold_ms();
+    if (flightmode->mode_number() != Mode::Number::GUIDED || hold_ms == 0) {
+        return;
+    }
+    guided_ground_hold.active = true;
+    guided_ground_hold.start_ms = millis();
+    gcs().send_text(MAV_SEVERITY_WARNING, "Landed in Guided: armed for %u s", unsigned(hold_ms / 1000));
+}
+
+// Vortex F-20: ends the armed ground hold and disarms the vehicle after its
+// time, for each position of the throttle stick. Called at the main loop
+// rate, after the flight mode, so a takeoff that is accepted before this
+// loop has already selected its spool state.
+void Copter::guided_ground_hold_update()
+{
+    if (!guided_ground_hold.active) {
+        return;
+    }
+
+    const uint32_t hold_ms = guided_ground_hold_ms();
+    if (!motors->armed() || !ap.land_complete || flightmode->mode_number() != Mode::Number::GUIDED || hold_ms == 0) {
+        // disarmed, in the air again, or a different mode: the normal rules apply
+        guided_ground_hold.active = false;
+        return;
+    }
+
+    if (motors->get_desired_spool_state() > AP_Motors::DesiredSpoolState::GROUND_IDLE
+        || motors->get_spool_state() > AP_Motors::SpoolState::GROUND_IDLE) {
+        // a takeoff is in progress, or the motors still go to ground idle
+        return;
+    }
+
+    if (millis() - guided_ground_hold.start_ms >= hold_ms) {
+        guided_ground_hold.active = false;
+        arming.disarm(AP_Arming::Method::DISARMDELAY);
     }
 }
 

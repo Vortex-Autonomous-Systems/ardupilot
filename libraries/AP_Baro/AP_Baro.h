@@ -98,6 +98,9 @@ public:
     // calibrate, while disarmed, a sensor that gave no data during the
     // boot calibration (called from update())
     void update_late_calibration(void);
+
+    // start the late calibration window of a sensor again (BARO-1)
+    void late_calibration_restart(uint8_t instance);
 #endif
 
     // get current altitude in meters relative to altitude at the time
@@ -304,6 +307,12 @@ private:
         bool alt_ok;                    // true if calculated altitude is ok
         bool calibrated;                // true if calculated calibrated successfully
         uint32_t late_cal_start_ms;     // start of healthy data of a sensor not calibrated at boot (0: none)
+        uint32_t late_cal_last_ms;      // last_update_ms of the last sample that the late calibration took
+        uint16_t late_cal_count;        // number of good samples in the late calibration window
+        float late_cal_first;           // pressure of the first sample of the window, in Pascal
+        float late_cal_sum;             // sum of (pressure - late_cal_first) over the window, in Pascal
+        float late_cal_min;             // lowest (pressure - late_cal_first) in the window, in Pascal
+        float late_cal_max;             // highest (pressure - late_cal_first) in the window, in Pascal
         AP_Int32 bus_id;
 #if HAL_BARO_WIND_COMP_ENABLED
         WindCoeff wind_coeff;

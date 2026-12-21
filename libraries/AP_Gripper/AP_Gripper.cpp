@@ -74,7 +74,7 @@ const AP_Param::GroupInfo AP_Gripper::var_info[] = {
 
     // @Param: AUTOCLOSE
     // @DisplayName: Gripper Autoclose time
-    // @Description: Time in seconds that gripper close the gripper after opening; 0 to disable
+    // @Description: Time in seconds that gripper close the gripper after opening; 0 to disable. It has no effect with GRIP_TYPE 3 (MAVLink). This type never acts by itself.
     // @User: Advanced
     // @Range: 0.25 255
     // @Units: s
@@ -183,6 +183,14 @@ PASS_TO_BACKEND(released)
 PASS_TO_BACKEND(grabbed)
 
 #undef PASS_TO_BACKEND
+
+bool AP_Gripper::release_needs_confirmation() const
+{
+    if (!enabled() || backend == nullptr) {
+        return false;
+    }
+    return backend->release_needs_confirmation();
+}
 
 #if AP_GRIPPER_MAVLINK_ENABLED
 void AP_Gripper::handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid, uint8_t channel)

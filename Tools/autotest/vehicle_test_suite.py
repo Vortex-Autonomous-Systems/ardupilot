@@ -16092,6 +16092,7 @@ switch value'''
         ("DDS_DOMAIN_ID", r"^DDS_DOMAIN_ID"),
         ("DDS_TIMEOUT_MS", r"^DDS_TIMEOUT_MS"),
         ("DDS_MAX_RETRY", r"^DDS_MAX_RETRY"),
+        ("VDCA_*", r"^VDCA_"),
     )
 
     def VortexOperatorOnlyList(self):
@@ -16160,8 +16161,9 @@ switch value'''
             unused = [code for (code, pattern) in self.VORTEX_OPERATOR_ONLY
                       if not any(re.match(pattern, n) for n in names)]
             self.progress("rows of the list with no parameter in this build: %s" % unused)
-            # THR_ is Plane only
-            if "DDS_ENABLE" in parameters and [code for code in unused if not code.startswith("THR_")]:
+            # THR_ is Plane only. VDCA_ exists only while the cloud lock
+            # script runs: VortexCloudArmAuthCompanion examines it
+            if "DDS_ENABLE" in parameters and [code for code in unused if not code.startswith(("THR_", "VDCA_"))]:
                 raise NotAchievedException("a DDS build must have a parameter for each row, none for %s" % unused)
         finally:
             if companion is not None:
@@ -18856,8 +18858,9 @@ switch value'''
     def VortexPayloadGripperAcks(self):
         """F-9 (payload-mcu-mavlink SPEC 8.1): MAV_CMD_DO_GRIPPER from a MAVLink requester with GRIP_TYPE 3 is a
         long-running command: IN_PROGRESS at once, then one final COMMAND_ACK with the board's answer, or FAILED after
-        3 s with no answer. In the asked state already: ACCEPTED with result_param2 1 and nothing sent. One request at
-        a time: a second one is TEMPORARILY_REJECTED. The STATUSTEXT report comes for each request"""
+        3 s with no answer. In the asked state already: the command goes to the board again (F-21, GR-2), so the board
+        decides. One request at a time: a second one is TEMPORARILY_REJECTED. The STATUSTEXT report comes for each
+        request"""
         mav = mavutil.mavlink
         target = self.sysid_thismav()
         RELEASE = mav.GRIPPER_ACTION_RELEASE
@@ -18900,16 +18903,30 @@ switch value'''
             self.wait_statustext("Gripper load releasing", check_context=True, timeout=5)
             self.wait_statustext("Gripper load released", check_context=True, timeout=5)
 
-            self.progress("a release while released: ACCEPTED with result_param2 1, nothing sent, the report text")
+            self.progress("a release while released (F-21, GR-2): sent to the board again, IN_PROGRESS, then ACCEPTED")
             self.context_clear_collection("STATUSTEXT")
             request(RELEASE)
             acks, got = self.vortex_pump_with_station(board, station, 3)
-            check(acks, [(ACCEPTED, 1)], "release while released")
-            if self.vortex_gripper_commands(got):
-                raise NotAchievedException("a command reached the board for a release while released")
+            check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "release while released")
+            if len(self.vortex_gripper_commands(got, RELEASE)) != 1:
+                raise NotAchievedException("the release while released did not reach the board one time")
+            self.wait_statustext("Gripper load releasing", check_context=True, timeout=5)
             self.wait_statustext("Gripper load released", check_context=True, timeout=5)
-            if self.statustext_in_collections("Gripper load releasing"):
-                raise NotAchievedException("a release while released reported releasing")
+
+            self.progress("a grab while released is a grab, and then a grab while grabbed is sent to the board again")
+            for what in ("grab while released", "grab while grabbed"):
+                self.context_clear_collection("STATUSTEXT")
+                request(GRAB)
+                acks, got = self.vortex_pump_with_station(board, station, 3)
+                check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], what)
+                if len(self.vortex_gripper_commands(got, GRAB)) != 1:
+                    raise NotAchievedException("the %s did not reach the board one time" % what)
+                self.wait_statustext("Gripper load grabbed", check_context=True, timeout=5)
+            self.progress("a release again, for the cases that follow")
+            self.context_clear_collection("STATUSTEXT")
+            request(RELEASE)
+            acks, got = self.vortex_pump_with_station(board, station, 3)
+            check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "release after the grab")
 
             self.progress("a grab that the board refuses: IN_PROGRESS, then the board's DENIED")
             self.context_clear_collection("STATUSTEXT")
@@ -19201,7 +19218,7 @@ switch value'''
             self.vortex_assert_gripper_report("released", "Gripper load released")
 
             self.progress("(e) the reverse of (a): an RC grab replaces a waiting release; late ACCEPTED, then DENIED")
-            # a grab first, so that the release of this case is sent (a release while released sends nothing)
+            # a grab first, so that the state of this case is a known one
             request(GRAB)
             acks, got = self.vortex_pump_with_station(board, station, 3)
             check(acks, [(IN_PROGRESS, 0), (ACCEPTED, 0)], "(e) the grab before the case")
@@ -19231,6 +19248,426 @@ switch value'''
             check(acks, [], "at the end")
             if self.vortex_gripper_commands(got):
                 raise NotAchievedException("a gripper command was sent again at the end")
+        finally:
+            for conn in (board, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(RC_GRIPPER_CHANNEL, 1500)
+            self.vortex_set_signing_key(bytes(32))
+            self.context_pop()
+            self.reboot_sitl()
+
+    # ---- F-21 (S-91): the MAVLink gripper and the Copter payload place. One block of tests ----
+
+    VORTEX_MISSION_STATE_ACTIVE = 3  # MISSION_STATE_ACTIVE; the vehicle sends NOT_STARTED (2) for a stopped mission
+
+    def vortex_scripted_board(self, board, seconds, policy, st, station=None, until=None):
+        """run sim time forward for seconds, or until until() is true. The board sends its HEARTBEAT at 1 Hz and
+        keeps a DO_GRIPPER command in st["commands"] as (number, action, sim time). The answer to the command with
+        this number (counted from 1 in st["count"]) is what policy(number, action) gives: None (no answer), a
+        MAV_RESULT (answered at once) or (delay in seconds, MAV_RESULT) (answered later, in sim time). If a station
+        is given, its DO_GRIPPER COMMAND_ACKs are kept in st["acks"], each with the sim time of its arrival in
+        _vortex_t. Returns True if until() became true"""
+        mav = mavutil.mavlink
+        tstart = self.get_sim_time()
+        next_heartbeat = tstart
+        while True:
+            now = self.get_sim_time_cached()
+            if until is not None and until():
+                return True
+            if now - tstart >= seconds:
+                return False
+            if now >= next_heartbeat:
+                board.mav.heartbeat_send(mav.MAV_TYPE_GENERIC, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+                next_heartbeat = now + 1
+            late = [x for x in st["late"] if x[0] <= now]
+            st["late"] = [x for x in st["late"] if x[0] > now]
+            for (_, result) in late:
+                board.mav.command_ack_send(mav.MAV_CMD_DO_GRIPPER, result, 0, 0, self.sysid_thismav(), 1)
+            while True:
+                m = board.recv_match(blocking=False)
+                if m is None:
+                    break
+                if m.get_type() != "COMMAND_LONG" or m.command != mav.MAV_CMD_DO_GRIPPER:
+                    continue
+                if m.target_component != board.mav.srcComponent:
+                    continue
+                st["count"] += 1
+                st["commands"].append((st["count"], int(m.param2), now))
+                what = policy(st["count"], int(m.param2))
+                if what is None:
+                    continue
+                if isinstance(what, tuple):
+                    st["late"].append((now + what[0], what[1]))
+                    continue
+                board.mav.command_ack_send(mav.MAV_CMD_DO_GRIPPER, what, 0, 0, m.get_srcSystem(), m.get_srcComponent())
+            if station is not None:
+                while True:
+                    m = station.recv_match(type="COMMAND_ACK", blocking=False)
+                    if m is None:
+                        break
+                    if m.command == mav.MAV_CMD_DO_GRIPPER:
+                        m._vortex_t = self.get_sim_time_cached()
+                        st["acks"].append(m)
+            self.get_sim_time(drain_mav=True)
+
+    @staticmethod
+    def vortex_new_board_state():
+        return {"count": 0, "commands": [], "late": [], "acks": []}
+
+    def vortex_collect_timed_texts(self):
+        """a message hook that keeps each STATUSTEXT of the vehicle as (sim time, text), in the order received"""
+        got = []
+
+        def hook(mav, m):
+            if m.get_type() == "STATUSTEXT":
+                got.append((self.get_sim_time_cached(), m.text))
+        self.install_message_hook_context(hook)
+        return got
+
+    def VortexPayloadPlaceRelease(self):
+        """F-21 (S-91, CR-0015 rules 5 and 6): AUTO payload place with the MAVLink gripper (payload board). A confirmed
+        release: the mission goes on. A release that the board refuses, that it does not answer, or that it answers
+        too late (after the 3 s of the gripper): a warning 5 s after the release starts, then the aircraft climbs to the
+        start altitude of the descent, the mission stops at the place item, and the aircraft holds in AUTO. After a mode
+        change and a return to AUTO the item starts again. An old RELEASED state (a release of the pilot) does not
+        stop the new release command: it goes to the board, and a refusal fails the place"""
+        mav = mavutil.mavlink
+        RELEASE = mav.GRIPPER_ACTION_RELEASE
+        ACCEPTED = mav.MAV_RESULT_ACCEPTED
+        DENIED = mav.MAV_RESULT_DENIED
+        RC_GRIPPER_CHANNEL = 9
+        START_ALT = 10      # m: the takeoff item, and so the start altitude of the descent
+        PLACE_ITEM = 2      # the payload place item (the item 0 is home)
+        NEXT_ITEM = 3
+        # 10 m of height with 1.5 m for the takeoff accuracy and the barometer noise of SITL
+        ALT_TOLERANCE = 1.5
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        board = None
+        try:
+            self.set_rc(RC_GRIPPER_CHANNEL, 1500)
+            self.set_parameters({
+                "RC%u_OPTION" % RC_GRIPPER_CHANNEL: 19,
+                "AUTO_OPTIONS": 3,
+                "PLDP_SPEED_DN": 1,
+            })
+            self.set_analog_rangefinder_parameters()
+            self.vortex_payload_setup(gripper=True)
+            board = self.vortex_payload_board()
+            texts = self.vortex_collect_timed_texts()
+
+            def rel_alt():
+                m = self.mav.messages.get("GLOBAL_POSITION_INT")
+                return None if m is None else m.relative_alt * 0.001
+
+            def current():
+                m = self.mav.messages.get("MISSION_CURRENT")
+                return None if m is None else (m.seq, m.mission_state)
+
+            def seen(text):
+                return [t for (t, x) in texts if text.lower() in x.lower()]
+
+            def run_board(seconds, st, policy, until=None):
+                return self.vortex_scripted_board(board, seconds, policy, st, until=until)
+
+            def wait_board(what, timeout, st, policy, until):
+                if not run_board(timeout, st, policy, until):
+                    raise NotAchievedException("%s (not seen in %u s)" % (what, timeout))
+
+            def start_flight(st, policy):
+                del texts[:]
+                self.start_flying_simple_relhome_mission([
+                    (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, START_ALT),
+                    (mav.MAV_CMD_NAV_PAYLOAD_PLACE, 0, 0, 0),
+                    (mav.MAV_CMD_NAV_WAYPOINT, 20, 0, START_ALT),
+                    (mav.MAV_CMD_NAV_LAND, 0, 0, 0),
+                ])
+                wait_board("the place did not release", 150, st, policy, lambda: seen("Releasing the gripper"))
+
+            def end_flight(st, policy):
+                self.change_mode("LAND")
+                wait_board("the aircraft did not disarm", 150, st, policy, lambda: not self.armed(cached=True))
+
+            def check_failed(st, policy, what, max_released=0):
+                """the place failed: the warning 5 s after the release started, a climb to the start altitude, the
+                mission stopped at the place item, and a hold in AUTO with no more commands to the board"""
+                release_t = seen("Releasing the gripper")[0]
+                wait_board("%s: no release failed warning" % what, 20, st, policy, lambda: seen("release failed"))
+                failed_t = seen("release failed")[0]
+                self.progress("%s: the warning came %.1f s after the release started" % (what, failed_t - release_t))
+                # the gripper is not asked for 5 s, and the warning is not later than the 5 s and the loop of 0.5 s
+                if failed_t - release_t < 4.5 or failed_t - release_t > 8:
+                    raise NotAchievedException("%s: the warning came %.1f s after the release, want 5 s" %
+                                               (what, failed_t - release_t))
+                wait_board("%s: no climb to the start altitude" % what, 60, st, policy,
+                           lambda: rel_alt() is not None and rel_alt() >= START_ALT - ALT_TOLERANCE)
+                wait_board("%s: the mission did not stop" % what, 30, st, policy, lambda: seen("mission stopped, holding"))
+                if len(seen("Gripper load released")) > max_released:
+                    raise NotAchievedException("%s: the board's refusal or silence gave a released state" % what)
+                commands = len(st["commands"])
+                alt_a = rel_alt()
+                run_board(10, st, policy)
+                alt_b = rel_alt()
+                self.progress("%s: hold, altitude %.1f m then %.1f m" % (what, alt_a, alt_b))
+                if not self.mode_is("AUTO", cached=True):
+                    raise NotAchievedException("%s: the mode is not AUTO in the hold" % what)
+                seq, state = current()
+                if seq != PLACE_ITEM or state == self.VORTEX_MISSION_STATE_ACTIVE:
+                    raise NotAchievedException("%s: want the place item %u stopped, got item %u and state %u" %
+                                               (what, PLACE_ITEM, seq, state))
+                for alt in (alt_a, alt_b):
+                    if abs(alt - START_ALT) > ALT_TOLERANCE:
+                        raise NotAchievedException("%s: the hold altitude %.1f m is not the start altitude %u m" %
+                                                   (what, alt, START_ALT))
+                if abs(alt_a - alt_b) > 1:
+                    raise NotAchievedException("%s: the altitude changed in the hold, %.1f m to %.1f m" %
+                                               (what, alt_a, alt_b))
+                if len(st["commands"]) != commands:
+                    raise NotAchievedException("%s: the vehicle sent a gripper command in the hold" % what)
+
+            self.progress("(1) a confirmed release: the mission goes on to the next item")
+            st = self.vortex_new_board_state()
+
+            def accept(number, action):
+                return ACCEPTED
+            start_flight(st, accept)
+            wait_board("the mission did not go to the next item", 120, st, accept,
+                       lambda: current() is not None and current()[0] == NEXT_ITEM)
+            if [a for (_, a, _) in st["commands"]] != [RELEASE]:
+                raise NotAchievedException("want one release at the board, got %s" % st["commands"])
+            if not seen("Gripper load released") or seen("release failed"):
+                raise NotAchievedException("the confirmed release gave no 'released' text or gave a failure")
+            end_flight(st, accept)
+
+            self.progress("(2) the board refuses the release: failure, hold, and a return to AUTO starts the item again")
+            st = self.vortex_new_board_state()
+
+            def refuse(number, action):
+                return DENIED
+            start_flight(st, refuse)
+            check_failed(st, refuse, "refused")
+            if not seen("Gripper: payload board refused (%u)" % DENIED):
+                raise NotAchievedException("no refusal text of the gripper")
+            self.progress("(2) the pilot changes the mode: the hold ends")
+            self.change_mode("LOITER")
+            run_board(2, st, refuse)
+            if self.mode_is("AUTO", cached=True):
+                raise NotAchievedException("the mode did not change from the hold")
+            self.progress("(2) a return to AUTO: the mission runs again at the place item")
+            self.change_mode("AUTO")
+            wait_board("the mission did not run again after the return to AUTO", 20, st, refuse,
+                       lambda: current() is not None and current()[1] == self.VORTEX_MISSION_STATE_ACTIVE)
+            if current()[0] != PLACE_ITEM:
+                raise NotAchievedException("after the return to AUTO the item is %u, want %u" % (current()[0], PLACE_ITEM))
+            end_flight(st, refuse)
+
+            self.progress("(3) no answer from the board: failure")
+            st = self.vortex_new_board_state()
+
+            def silent(number, action):
+                return None
+            start_flight(st, silent)
+            check_failed(st, silent, "no answer")
+            if not seen("Gripper: no answer from payload board %u" % self.VORTEX_PAYLOAD_COMPID):
+                raise NotAchievedException("no 'no answer' text of the gripper")
+            end_flight(st, silent)
+
+            self.progress("(4) a late answer (4 s: after the 3 s of the gripper) gives no release: failure")
+            st = self.vortex_new_board_state()
+
+            def late(number, action):
+                return (4.0, ACCEPTED)
+            start_flight(st, late)
+            check_failed(st, late, "late answer")
+            end_flight(st, late)
+
+            self.progress("(5) an old RELEASED state: the pilot's release is accepted, the new release goes to the board")
+            st = self.vortex_new_board_state()
+
+            def accept_first_refuse_second(number, action):
+                return ACCEPTED if number == 1 else DENIED
+            del texts[:]
+            self.start_flying_simple_relhome_mission([
+                (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, START_ALT),
+                (mav.MAV_CMD_NAV_PAYLOAD_PLACE, 0, 0, 0),
+                (mav.MAV_CMD_NAV_WAYPOINT, 20, 0, START_ALT),
+                (mav.MAV_CMD_NAV_LAND, 0, 0, 0),
+            ])
+            # in the descent of the place, well above the ground
+            wait_board("the descent did not start", 100, st, accept_first_refuse_second,
+                       lambda: rel_alt() is not None and rel_alt() < START_ALT - 2)
+            self.rc_queue.put({RC_GRIPPER_CHANNEL: 1000})
+            wait_board("the second release did not reach the board", 20, st, accept_first_refuse_second,
+                       lambda: len(st["commands"]) >= 2)
+            if [a for (_, a, _) in st["commands"]] != [RELEASE, RELEASE]:
+                raise NotAchievedException("want two releases at the board, got %s" % st["commands"])
+            if not seen("Manual release"):
+                raise NotAchievedException("the place did not see the release of the pilot")
+            # the first release is the pilot's: the place did not start its own release before that
+            if not seen("Gripper load released") or seen("Gripper load released")[0] > seen("Releasing the gripper")[0]:
+                raise NotAchievedException("the place released before the pilot's release was confirmed")
+            # one 'released' is allowed: the pilot's release, which the board accepted
+            check_failed(st, accept_first_refuse_second, "old released state", max_released=1)
+            self.rc_queue.put({RC_GRIPPER_CHANNEL: 1500})
+            end_flight(st, accept_first_refuse_second)
+        finally:
+            if board is not None:
+                board.close()
+            self.set_rc(RC_GRIPPER_CHANNEL, 1500)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexPayloadGripperLostAnswers(self):
+        """F-21 (GR-3, GR-4): the MAVLink gripper pairs the answers of the payload board with its commands by order, and
+        the board does not echo the action. One lost answer does not make the next command of the same action fail (the
+        answer of the retry pairs with the older entry, which asked the same action, so it is a true answer). A lost
+        answer that is followed by the other action gives no state: the next command ends with no answer, and the
+        state is never a false 'released' or 'grabbed'. Five commands within the 5 s of the list (it keeps four) do not
+        shift the pairing of the answers"""
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        RELEASE = mav.GRIPPER_ACTION_RELEASE
+        GRAB = mav.GRIPPER_ACTION_GRAB
+        IN_PROGRESS = mav.MAV_RESULT_IN_PROGRESS
+        ACCEPTED = mav.MAV_RESULT_ACCEPTED
+        DENIED = mav.MAV_RESULT_DENIED
+        FAILED = mav.MAV_RESULT_FAILED
+        RC_GRIPPER_CHANNEL = 9
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        board = None
+        station = None
+        try:
+            self.set_rc(RC_GRIPPER_CHANNEL, 1500)
+            self.set_parameter("RC%u_OPTION" % RC_GRIPPER_CHANNEL, 19)
+            self.vortex_payload_setup(gripper=True)
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            board = self.vortex_payload_board()
+            self.vortex_payload_pump(board, 5)
+            station = self.vortex_signed_station()
+            texts = self.vortex_collect_timed_texts()
+            NO_ANSWER = "Gripper: no answer from payload board %u" % self.VORTEX_PAYLOAD_COMPID
+
+            def request(action):
+                station.mav.command_long_send(target, 1, mav.MAV_CMD_DO_GRIPPER, 0, 1, action, 0, 0, 0, 0, 0)
+
+            def run(seconds, st, policy):
+                self.vortex_scripted_board(board, seconds, policy, st, station=station)
+
+            def take_acks(st):
+                acks = st["acks"]
+                st["acks"] = []
+                return acks
+
+            def check(acks, want, what):
+                got = [(int(a.result), int(a.result_param2)) for a in acks]
+                if got != want:
+                    raise NotAchievedException("%s: want ACKs %s, got %s" % (what, want, got))
+                if len(acks) > 1 and int(acks[0].result) == IN_PROGRESS:
+                    dt = acks[-1]._vortex_t - acks[0]._vortex_t
+                    self.progress("%s: final ACK %.1f s after IN_PROGRESS" % (what, dt))
+                    if dt > self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE:
+                        raise NotAchievedException("%s: final ACK %.1f s after IN_PROGRESS, deadline %.1f s" %
+                                                   (what, dt, self.VORTEX_GRIPPER_FINAL_ACK_DEADLINE))
+
+            def count(text, since):
+                return len([x for (_, x) in texts[since:] if x == text])
+
+            def actions(st):
+                return [a for (_, a, _) in st["commands"]]
+
+            self.progress("(1) the answer to a release is lost; the same release again (4 s later) gets its answer")
+            st = self.vortex_new_board_state()
+
+            def second_answered(number, action):
+                return None if number == 1 else ACCEPTED
+            since = len(texts)
+            request(RELEASE)
+            run(3.8, st, second_answered)
+            check(take_acks(st), [(IN_PROGRESS, 0), (FAILED, 0)], "(1) the release with a lost answer")
+            request(RELEASE)
+            run(3, st, second_answered)
+            check(take_acks(st), [(IN_PROGRESS, 0), (ACCEPTED, 0)], "(1) the release again")
+            if actions(st) != [RELEASE, RELEASE]:
+                raise NotAchievedException("(1) want two releases at the board, got %s" % actions(st))
+            if count(NO_ANSWER, since) != 1 or count("Gripper load released", since) != 1:
+                raise NotAchievedException("(1) want one 'no answer' and one 'released' text")
+
+            self.progress("(2) the answer to a release is lost; a grab follows: unclear, so no answer, no false state")
+            st = self.vortex_new_board_state()
+
+            def second_and_third_answered(number, action):
+                return None if number == 1 else ACCEPTED
+            since = len(texts)
+            request(RELEASE)
+            run(3.8, st, second_and_third_answered)
+            check(take_acks(st), [(IN_PROGRESS, 0), (FAILED, 0)], "(2) the release with a lost answer")
+            request(GRAB)
+            run(3.8, st, second_and_third_answered)
+            check(take_acks(st), [(IN_PROGRESS, 0), (FAILED, 0)], "(2) the grab after the lost answer")
+            if count("Gripper load grabbed", since) or count("Gripper load released", since):
+                raise NotAchievedException("(2) the unclear answer gave a grabbed or released state")
+            if count(NO_ANSWER, since) != 2:
+                raise NotAchievedException("(2) want two 'no answer' texts, got %u" % count(NO_ANSWER, since))
+            self.progress("(2) the grab again: its answer pairs with the older grab, the same action, so it counts")
+            request(GRAB)
+            run(3, st, second_and_third_answered)
+            check(take_acks(st), [(IN_PROGRESS, 0), (ACCEPTED, 0)], "(2) the grab again")
+            if count("Gripper load grabbed", since) != 1:
+                raise NotAchievedException("(2) want one 'grabbed' text, got %u" % count("Gripper load grabbed", since))
+            if actions(st) != [RELEASE, GRAB, GRAB]:
+                raise NotAchievedException("(2) want the commands release, grab, grab, got %s" % actions(st))
+
+            self.progress("(3) a retry after the 5 s of the list: the old entry is gone, the answer is the retry's")
+            st = self.vortex_new_board_state()
+            since = len(texts)
+            request(RELEASE)
+            run(5.5, st, second_answered)
+            check(take_acks(st), [(IN_PROGRESS, 0), (FAILED, 0)], "(3) the release with a lost answer")
+            request(RELEASE)
+            run(3, st, second_answered)
+            check(take_acks(st), [(IN_PROGRESS, 0), (ACCEPTED, 0)], "(3) the release after 5 s")
+            if count("Gripper load released", since) != 1:
+                raise NotAchievedException("(3) want one 'released' text")
+
+            self.progress("(4) five commands in a few seconds (the list keeps four): each answer keeps its command")
+            st = self.vortex_new_board_state()
+
+            def silent(number, action):
+                return None
+            since = len(texts)
+            sequence = [(2000, GRAB), (1000, RELEASE), (2000, GRAB), (1000, RELEASE), (2000, GRAB)]
+            for (pwm, action) in sequence:
+                before = len(st["commands"])
+                self.rc_queue.put({RC_GRIPPER_CHANNEL: pwm})
+                if not self.vortex_scripted_board(board, 5, silent, st, station=station,
+                                                  until=lambda: len(st["commands"]) > before):
+                    raise NotAchievedException("(4) the command %u did not reach the board" % (before + 1))
+                if st["commands"][-1][1] != action:
+                    raise NotAchievedException("(4) command %u: want action %u, got %u" %
+                                               (before + 1, action, st["commands"][-1][1]))
+            # the commands must be inside the 5 s of the list, or the oldest entry expires and the case is another one
+            span = st["commands"][-1][2] - st["commands"][0][2]
+            if span > 4:
+                raise NotAchievedException("(4) the five commands took %.1f s, want 4 s at most" % span)
+            # the board answers the five commands in order, at once: the first four ACCEPTED, the fifth DENIED
+            for result in (ACCEPTED, ACCEPTED, ACCEPTED, ACCEPTED, DENIED):
+                board.mav.command_ack_send(mav.MAV_CMD_DO_GRIPPER, result, 0, 0, target, 1)
+            run(2, st, silent)
+            if count("Gripper: payload board refused (%u)" % DENIED, since) != 1:
+                raise NotAchievedException("(4) the refusal of the fifth command was not reported")
+            if count("Gripper load grabbed", since) or count("Gripper load released", since):
+                raise NotAchievedException("(4) an answer of an older command gave a grabbed or released state")
+            self.rc_queue.put({RC_GRIPPER_CHANNEL: 1500})
+            run(1, st, silent)
+            take_acks(st)
+
+            self.progress("nothing more")
+            st = self.vortex_new_board_state()
+            run(4, st, silent)
+            if st["commands"] or take_acks(st):
+                raise NotAchievedException("a gripper command or ACK came at the end")
         finally:
             for conn in (board, station):
                 if conn is not None:
@@ -19351,6 +19788,59 @@ switch value'''
         if self.armed():
             self.disarm_vehicle(force=True)
             raise NotAchievedException("armed with the sticks past another script's arming check")
+
+    def VortexCloudArmAuthCompanion(self):
+        """CR-0003 (owner ruling 2026-12-22): the companion cannot remove the cloud arming lock. While VDCA_ENABLE is 1,
+        a write of VDCA_ENABLE 0 from the companion's link is refused, and MAV_CMD_SCRIPTING from it gets DENIED. The
+        script continues, the lock stays and a station arm is refused. The station's write of 0 removes the lock"""
+        mav = mavutil.mavlink
+        self.context_push()
+        companion = None
+        try:
+            # SERIAL2 (TCP 5763, MAV3) is the companion's link
+            self.set_parameters({
+                "SCR_ENABLE": 1,
+                "MAV_CC_PORT": 2,
+                "MAV3_OPTIONS": 16385,
+            })
+            self.vortex_install_cloud_arm_auth()
+            self.reboot_sitl()
+            self.vortex_wait_cloud_arm_auth_loaded()
+            self.wait_ready_to_arm()
+            companion = self.vortex_link(5763)
+            companion.wait_heartbeat(timeout=10)
+            self.vortex_assert_answers(companion, "the companion's link at the start")
+
+            self.set_parameter("VDCA_ENABLE", 1)
+            self.wait_parameter_value("VDCA_STATE", 1, timeout=10)
+
+            self.progress("the companion cannot write the lock")
+            self.vortex_assert_param_write_refused(companion, "VDCA_ENABLE", 0, "companion link")
+
+            for (what, value) in (("restart", mav.SCRIPTING_CMD_STOP_AND_RESTART), ("stop", mav.SCRIPTING_CMD_STOP)):
+                self.progress("the companion cannot %s the scripts" % what)
+                result = self.vortex_command_result(companion, mav.MAV_CMD_SCRIPTING, value)
+                if result != mav.MAV_RESULT_DENIED:
+                    raise NotAchievedException("the %s of the scripts gave %s, want DENIED" % (what, result))
+
+            self.progress("the lock stays: the script did not restart")
+            # a restart clears VDCA_ENABLE in less time than this
+            self.delay_sim_time(10)
+            self.assert_parameter_value("VDCA_ENABLE", 1)
+            self.assert_parameter_value("VDCA_STATE", 1)
+            self.try_arm(result=False, expect_msg="Cloud: launch not authorised")
+
+            self.progress("positive control: the station removes the lock")
+            self.set_parameter("VDCA_ENABLE", 0)
+            self.wait_parameter_value("VDCA_STATE", 0, timeout=10)
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+        finally:
+            if companion is not None:
+                companion.close()
+            self.context_pop()
+            self.reboot_sitl()
 
     def VortexCloudArmAuthPilotScope(self):
         """the sticks skip only the cloud arming lock: other scripts' arming checks still apply to them"""

@@ -72,14 +72,23 @@ protected:
     // type-specific periodic updates: the answer timeout
     void update_gripper() override;
 
+    // GRIP_AUTOCLOSE has no effect: this type never acts by itself, and
+    // an automatic grab would latch the board with no request (F-21, GR-5)
+    bool autoclose_allowed() const override { return false; }
+
+    // the payload board's COMMAND_ACK confirms a release (F-21, GR-1)
+    bool release_needs_confirmation() const override { return true; }
+
 private:
 
     // send MAV_CMD_DO_GRIPPER with this action (GRIPPER_ACTIONS) to the
     // board one time; a MAV_RESULT (ACCEPTED when sent)
     uint8_t send_command(uint8_t action);
 
-    // a grab or release from any source; the MAV_RESULT for a requester
-    uint8_t request(uint8_t action, bool &already);
+    // a grab or release from any source; the MAV_RESULT for a requester.
+    // The command goes to the board also when the state is already the
+    // asked one (F-21, GR-2)
+    uint8_t request(uint8_t action);
 
     // the final COMMAND_ACK to the MAVLink requester, if there is one
     // result_param2: 0, or 2 when a request with no MAVLink requester
@@ -99,6 +108,7 @@ private:
     struct SentCommand {
         uint32_t seq;       // the command's number (command_seq when sent)
         uint32_t sent_ms;   // when it was sent
+        uint8_t action;     // GRIPPER_ACTIONS: what the command asked
     };
     static constexpr uint8_t SENT_MAX = 4;
     SentCommand sent_commands[SENT_MAX] {};
@@ -107,13 +117,21 @@ private:
     // command whose answer is expected (valid while waiting_for_answer)
     uint32_t command_seq = 0;
     uint32_t current_seq = 0;
+    // F-21 (GR-4): the entries that push_sent() dropped when the list was
+    // full. Their answers can still come, and each one must be used up
+    // first, so that it cannot pair with a newer command. skipped_ms is
+    // the send time of the newest one
+    uint8_t skipped_answers = 0;
+    uint32_t skipped_ms = 0;
 
     // remove the entries older than GRIPPER_MAVLINK_STALE_MS from the front
     void expire_sent(uint32_t now_ms);
     // add an entry at the back; when the list is full, drop the oldest
-    void push_sent(uint32_t seq, uint32_t now_ms);
+    void push_sent(uint32_t seq, uint8_t action, uint32_t now_ms);
     // remove the front entry; false if the list is empty
     bool pop_sent(SentCommand &entry);
+    // true if each entry in the list asked this action
+    bool all_sent_are(uint8_t action) const;
     // the MAVLink channel of the board when the command was sent
     uint8_t command_channel = 0;
     // the MAVLink requester of the command that waits for its answer

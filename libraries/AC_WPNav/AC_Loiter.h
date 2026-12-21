@@ -28,10 +28,6 @@ public:
     // Internally softens horizontal control gains.
     void soften_for_landing();
 
-    // Vortex: relaxes the horizontal controller on suspected ground
-    // contact (AC_PosControl::NE_relax_for_ground_contact())
-    void relax_for_ground_contact();
-
     // Sets pilot desired acceleration using Euler angles in centidegrees.
     // See set_pilot_desired_acceleration_rad() for full details.
     void set_pilot_desired_acceleration_cd(float euler_roll_angle_cd, float euler_pitch_angle_cd);

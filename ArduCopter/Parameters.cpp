@@ -1169,6 +1169,18 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
     // @Increment: 0.1
     AP_GROUPINFO("PILOT_TKO_ALT_M", 20, ParametersG2, pilot_takeoff_alt_m, PILOT_TKO_ALT_M_DEFAULT),
 
+#if MODE_GUIDED_ENABLED
+    // the Vortex parameters start at index 60 and go down, so that they do not use the next index of upstream
+    // @Param: GUID_LAND_HOLD
+    // @DisplayName: Guided mode armed time after a landing
+    // @Description: Time that the vehicle stays armed at ground idle after it detects a landing in Guided mode. In this time a takeoff command lifts the vehicle again. At the end of this time the vehicle disarms, for each position of the throttle stick, and DISARM_DELAY does not disarm it before. A change of the flight mode ends this time and the normal disarm rules apply. If 0, the vehicle uses only the normal disarm rules. This parameter has no effect on traditional helicopters.
+    // @Units: s
+    // @Range: 0 120
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO("GUID_LAND_HOLD", 60, ParametersG2, guided_land_hold_s, 0),
+#endif
+
     // ID 62 is reserved for the AP_SUBGROUPEXTENSION
 
     AP_GROUPEND

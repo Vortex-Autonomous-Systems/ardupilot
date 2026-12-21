@@ -1276,13 +1276,33 @@ void ModeAuto::nav_attitude_time_run()
 }
 
 #if AC_PAYLOAD_PLACE_ENABLED
+// Vortex F-21 (GR-1): the release did not complete. Warn, then climb to the start
+// altitude of the descent (Ascent_Start). The Ascent state then stops the mission.
+void PayloadPlace::fail_release(const char *prefix_str, const char *reason)
+{
+    gcs().send_text(MAV_SEVERITY_WARNING, "%s release failed, %s", prefix_str, reason);
+    release_failed = true;
+    state = State::Ascent_Start;
+    // the aircraft can have been on the ground: it takes off again, as the take-off code does
+    copter.set_land_complete(false);
+}
+
 // auto_payload_place_run - places an object in auto mode
 //      called by auto_run at 100hz or more
 void PayloadPlace::run()
 {
     const char* prefix_str = "PayloadPlace:";
 
-    if (copter.flightmode->is_disarmed_or_landed()) {
+    // Vortex F-21 (GR-1): a release that a payload board must confirm, and the climb of a failed
+    // release, run also when the land detector says landed. The wait for the board is 5 s on the
+    // ground. If the state machine stopped there, the place would not end.
+    bool run_when_landed = release_failed;
+#if AP_GRIPPER_ENABLED
+    if (state == State::Releasing && AP::gripper().release_needs_confirmation()) {
+        run_when_landed = true;
+    }
+#endif
+    if (!copter.motors->armed() || !copter.ap.auto_armed || (copter.ap.land_complete && !run_when_landed)) {
         copter.flightmode->make_safe_ground_handling();
         return;
     }
@@ -1292,6 +1312,9 @@ void PayloadPlace::run()
 
     const uint32_t descent_thrust_cal_duration_ms = 2000; // milliseconds
     const uint32_t placed_check_duration_ms = 500; // how long we have to be below a throttle threshold before considering placed
+#if AP_GRIPPER_ENABLED
+    const uint32_t release_confirm_timeout_ms = 5000; // Vortex F-21: how long a payload board has to confirm a release
+#endif
 
     auto &g2 = copter.g2;
     auto *attitude_control = copter.attitude_control;
@@ -1301,13 +1324,6 @@ void PayloadPlace::run()
     // Vertical thrust is taken from the attitude controller before angle boost is added
     const float thrust_level = attitude_control->get_throttle_in();
     const uint32_t now_ms = AP_HAL::millis();
-
-    // Vortex: on the ground the lean demand can wind up and block the land
-    // detector (see Copter::update_land_detector()); the release below
-    // still needs land_complete_maybe
-    if (!copter.ap.land_complete && !copter.ap.land_complete_maybe && copter.ground_contact_maybe) {
-        pos_control->NE_relax_for_ground_contact();
-    }
 
     // relax position target if we might be landed
     // if we discover we've landed then immediately release the load:
@@ -1330,6 +1346,7 @@ void PayloadPlace::run()
         case State::Ascent_Start:
         case State::Ascent:
         case State::Done:
+        case State::Failed:
             break;
         }
     }
@@ -1355,6 +1372,7 @@ void PayloadPlace::run()
         case State::Ascent_Start:
         case State::Ascent:
         case State::Done:
+        case State::Failed:
             break;
         }
     }
@@ -1429,11 +1447,16 @@ void PayloadPlace::run()
     case State::Release:
         // Reinitialise vertical position controller to remove discontinuity due to touch down of payload
         pos_control->D_init_controller_no_descent();
+        // Vortex F-21 (GR-1): the 5 s limit of the release starts here
+        release_start_ms = now_ms;
 #if AP_GRIPPER_ENABLED
         if (AP::gripper().valid()) {
             gcs().send_text(MAV_SEVERITY_INFO, "%s Releasing the gripper", prefix_str);
             AP::gripper().release();
             state = State::Releasing;
+        } else if (AP::gripper().release_needs_confirmation()) {
+            // a payload board is the gripper, and it has no link: no release is possible
+            fail_release(prefix_str, "no link to the payload board");
         } else {
             state = State::Delay;
         }
@@ -1444,7 +1467,16 @@ void PayloadPlace::run()
 
     case State::Releasing:
 #if AP_GRIPPER_ENABLED
-        if (AP::gripper().valid() && !AP::gripper().released()) {
+        if (AP::gripper().release_needs_confirmation()) {
+            // Vortex F-21 (GR-1): a payload board must confirm the release in 5 s. A link that
+            // is lost meanwhile is not a release.
+            if (!AP::gripper().released()) {
+                if (now_ms - release_start_ms >= release_confirm_timeout_ms) {
+                    fail_release(prefix_str, "no confirmed release in 5 s");
+                }
+                break;
+            }
+        } else if (AP::gripper().valid() && !AP::gripper().released()) {
             break;
         }
 #endif
@@ -1470,11 +1502,21 @@ void PayloadPlace::run()
         const float stop_distance_m = 0.5 * sq(vel_threshold_fraction * copter.pos_control->get_max_speed_up_ms()) / copter.pos_control->D_get_max_accel_mss();
         bool reached_altitude = pos_control->get_pos_desired_U_m() >= descent_start_altitude_m - stop_distance_m;
         if (reached_altitude) {
-            state = State::Done;
+            if (release_failed) {
+                // Vortex F-21 (GR-1): stop the mission, so that it does not go to the next item.
+                // The aircraft holds here in AUTO. A mode change ends the hold. A return to AUTO
+                // or MAV_CMD_MISSION_START resumes the mission at this item, which starts again.
+                state = State::Failed;
+                copter.mode_auto.mission.stop();
+                gcs().send_text(MAV_SEVERITY_WARNING, "%s mission stopped, holding", prefix_str);
+            } else {
+                state = State::Done;
+            }
         }
         break;
     }
     case State::Done:
+    case State::Failed:
         break;
     default:
         // this should never happen
@@ -1502,6 +1544,7 @@ void PayloadPlace::run()
         break;
     case State::Ascent:
     case State::Done:
+    case State::Failed:
         float vel_d_zero = 0.0;
         copter.flightmode->land_run_horizontal_control();
         float pos_d_m = -descent_start_altitude_m;
@@ -2083,6 +2126,9 @@ void ModeAuto::do_winch(const AP_Mission::Mission_Command& cmd)
 // do_payload_place - initiate placing procedure
 void ModeAuto::do_payload_place(const AP_Mission::Mission_Command& cmd)
 {
+    // Vortex F-21: a new start of this item, also after a resume, has no failed release
+    payload_place.reset_release_failure();
+
     // if location provided we fly to that location first
     if (cmd.content.location.lat != 0 || cmd.content.location.lng != 0 || cmd.content.location.alt != 0) {
         // set state to fly to location
@@ -2191,6 +2237,7 @@ bool PayloadPlace::verify()
     case State::Delay:
     case State::Ascent_Start:
     case State::Ascent:
+    case State::Failed:
         return false;
     case State::Done:
         return true;

@@ -534,6 +534,8 @@ static const char *const companion_protected_prefixes[] = {
     "DDS_TIMEOUT_MS",   // the DDS ping time limit
     "DDS_MAX_RETRY",    // the DDS ping retries
     "NET_",             // the network: addresses, PPP and the ports
+    // owner ruling 2026-12-22 (CR-0003): the cloud arming lock
+    "VDCA_",            // vortex_cloud_arm_auth.lua
 };
 
 // true if name starts with prefix, then one or more digits, then "_"
@@ -697,6 +699,12 @@ bool GCS_MAVLINK::companion_command_refused(const mavlink_command_int_t &packet,
     case MAV_CMD_PREFLIGHT_STORAGE:
         // S-128: a reset of the parameters writes the operator-only
         // parameters
+        return true;
+
+    case MAV_CMD_SCRIPTING:
+        // owner ruling 2026-12-22 (CR-0003): a stop or a restart of the
+        // scripts clears the cloud arming lock. A script that the companion
+        // installs starts at the next boot
         return true;
 
     // S-104: flight commands and targets. The companion flies through DDS only

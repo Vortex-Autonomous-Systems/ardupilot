@@ -38,6 +38,11 @@ VEHICLES = {
     "copter_implicit": dict(module="scenarios_copter_implicit", binary="arducopter", model="+", defaults="copter.parm"),
     # Vortex F-19: the failsafe and crash cases of the companion control. The last scenario releases a parachute
     "copter_latch": dict(module="scenarios_copter_latch", binary="arducopter", model="+", defaults="copter.parm"),
+    # Vortex F-24: a failsafe takes the vehicle from the companion (RC loss, GPS loss, EKF, fence, battery). The last
+    # scenario lands the vehicle
+    "copter_failsafe": dict(
+        module="scenarios_copter_failsafe", binary="arducopter", model="+", defaults="copter.parm"
+    ),
     "rover": dict(module="scenarios_rover", binary="ardurover", model="rover", defaults="rover.parm"),
     "quadplane": dict(module="scenarios_quadplane", binary="arduplane", model="quadplane", defaults="quadplane.parm"),
     # a QuadPlane with the default Q_GUIDED_MODE, through forward flight

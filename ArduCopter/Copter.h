@@ -391,13 +391,21 @@ private:
     AirMode air_mode; // air mode is 0 = not-configured ; 1 = disabled; 2 = enabled;
     bool force_flying; // force flying is enabled when true;
 
-    // Vortex: true while the vehicle may be on the ground, from the
+    // Vortex: true while the vehicle is possibly on the ground, from the
     // land-detector signs that do not use the lean demand (motors at the
-    // lower limit, no acceleration, low vertical speed). The modes then
-    // relax the horizontal controller, so that a lean demand from
-    // controller windup cannot block the land detector. Never true when
-    // disarmed or land_complete. See update_land_detector()
+    // lower limit, no acceleration, low vertical speed) and a real descent
+    // demand. The position controller then relaxes its horizontal demand in
+    // each mode, so that a lean demand from controller windup cannot block
+    // the land detector. Never true when disarmed or land_complete. See
+    // update_land_detector()
     bool ground_contact_maybe;
+
+    // Vortex F-20: armed ground hold after a landing in GUIDED. See
+    // GUID_LAND_HOLD and guided_ground_hold_update()
+    struct {
+        bool active;
+        uint32_t start_ms;
+    } guided_ground_hold;
 
     // This is the state of the flight control system
     // There are multiple states defined such as STABILIZE, ACRO,
@@ -954,6 +962,9 @@ private:
 
     // motors.cpp
     void auto_disarm_check();
+    uint32_t guided_ground_hold_ms() const;
+    void guided_ground_hold_start();
+    void guided_ground_hold_update();
     void motors_output(bool full_push = true);
     void motors_output_main();
     void lost_vehicle_check();

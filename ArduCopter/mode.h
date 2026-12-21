@@ -52,13 +52,23 @@ public:
         Ascent_Start,
         Ascent,
         Done,
+        Failed,     // Vortex F-21: the release failed; hold at the start altitude with the mission stopped
     };
 
     // these are set by the Mission code:
     State state = State::Descent_Start; // records state of payload place
     float descent_max_m;
 
+    // Vortex F-21: the Mission code calls this when the place item starts
+    void reset_release_failure() { release_failed = false; }
+
 private:
+
+    // Vortex F-21: the release did not complete: climb to the start altitude, then stop the mission
+    void fail_release(const char *prefix_str, const char *reason);
+
+    uint32_t release_start_ms = 0;  // Vortex F-21: when the release started (milliseconds)
+    bool release_failed = false;    // Vortex F-21: the climb that follows is the climb of a failed release
 
     uint32_t descent_established_time_ms; // milliseconds
     uint32_t place_start_time_ms; // milliseconds

@@ -3242,8 +3242,8 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
 
     def VortexBaroLateCalibration(self):
         '''a baro that gives no data during the boot calibration is calibrated when its data starts, only while
-        disarmed (the cause of the VectorNavEAHRS "PreArm: Baro: not healthy" failure); a baro that is never
-        healthy still blocks arming'''
+        disarmed, from 2 s of steady data (the cause of the VectorNavEAHRS "PreArm: Baro: not healthy" failure);
+        a baro that is never healthy still blocks arming'''
         # An external AHRS baro (VectorNav) can start after the boot baro
         # calibration. Before the fix the sensor stayed uncalibrated, and
         # arming was refused until a reboot. SIM_BAR2_DISABLE gives the
@@ -3265,7 +3265,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
 
             self.progress("a baro that is never healthy: no late calibration, and arming stays blocked")
             self.context_clear_collection('STATUSTEXT')
-            self.delay_sim_time(10)  # ten times the 1 s of good data that a late calibration needs
+            self.delay_sim_time(10)  # five times the 2 s of good data that a late calibration needs
             if late_count() != 0:
                 raise NotAchievedException("a baro with no data was calibrated")
             self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
@@ -3278,7 +3278,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             if late_count() != 0:
                 raise NotAchievedException("baro 2 was calibrated while armed")
 
-            self.progress("disarmed: baro 2 is calibrated after 1 s of good data, the text comes once, and the "
+            self.progress("disarmed: baro 2 is calibrated after 2 s of good data, the text comes once, and the "
                           "vehicle can arm")
             self.disarm_vehicle(force=True)
             self.wait_statustext(LATE, check_context=True, timeout=10)
@@ -3287,6 +3287,144 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
                 raise NotAchievedException("want the late calibration text exactly once, got %u" % late_count())
             self.wait_ready_to_arm()
         finally:
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    # ---- F-26 tests (one block) ----
+
+    def VortexBaroLateCalibrationSpread(self):
+        '''BARO-1 (F-26 B): a baro that starts late is calibrated only from a steady window of at least 2 s;
+        noise that is more than the 50 Pa spread limit keeps the window from completing'''
+        # SIM_BAR2_RND is the noise in metres: 50 m is a spread of about 1200 Pa, so a window of 8 samples is
+        # within 50 Pa with a probability of about 2e-9. SIM_BAR2_DISABLE gives the same boot condition as in
+        # VortexBaroLateCalibration
+        LATE = "Baro2: late calibration"
+        MIN_WINDOW_S = 2.0   # LATE_CAL_MIN_MS in AP_Baro.cpp
+
+        def late_count():
+            return len([m for m in self.context_collection('STATUSTEXT') if m.text == LATE])
+
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        try:
+            self.set_parameters({
+                "SIM_BAR2_DISABLE": 1,
+                "SIM_BAR2_RND": 50,
+            })
+            self.reboot_sitl()
+            self.delay_sim_time(5)
+            self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
+
+            self.progress("the data starts, but the noise is far over the spread limit: no calibration")
+            self.context_clear_collection('STATUSTEXT')
+            self.set_parameter("SIM_BAR2_DISABLE", 0)
+            self.delay_sim_time(15)  # seven times the minimum window
+            if late_count() != 0:
+                raise NotAchievedException("a noisy baro was calibrated")
+            self.assert_prearm_failure("Baro: not healthy", other_prearm_failures_fatal=False)
+
+            self.progress("the noise goes: the calibration comes, not before the minimum window")
+            t_before = self.get_sim_time()
+            self.set_parameter("SIM_BAR2_RND", 0.2)
+            self.wait_statustext(LATE, check_context=True, timeout=15)
+            elapsed = self.get_sim_time() - t_before
+            self.progress("late calibration %.1f s after the noise went" % elapsed)
+            if elapsed < MIN_WINDOW_S:
+                raise NotAchievedException(
+                    "late calibration after %.2f s, want at least %.1f s of steady data" % (elapsed, MIN_WINDOW_S))
+            self.delay_sim_time(3)
+            if late_count() != 1:
+                raise NotAchievedException("want the late calibration text exactly once, got %u" % late_count())
+            self.wait_ready_to_arm()
+        finally:
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexPlaneCrashEvent(self):
+        '''F-26 E (EV-2): the Plane crash detection (CRASH_DETECT, AUTO only) gives one VX_CRASH event with cause 1
+        for each detected crash, three times at 1 Hz, only on the companion's link. With CRASH_DETECT 0 there is no
+        detection and no event'''
+        # The vehicle flies a take-off and an unlimited loiter in AUTO. THR_MAX 0 removes the thrust, so it glides to
+        # the ground and the ground friction of SITL stops it (an exponential decay with a time constant of 3.3 s).
+        # Then is_flying() is false while the vehicle is armed in AUTO, and the detection fires.
+        # LIMIT: QuadPlane in a VTOL stage has no crash detection (flight stage VTOL), so it gives no event
+        EVENT = (1 << 24) | 1  # cause 1, count 1
+        companion = None
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+
+        def companion_events(seconds=0):
+            """read the companion's link for seconds of vehicle time and return the VX_CRASH messages as
+            (value, time_boot_ms). With 0 seconds: only what is there now. Reading also keeps the send buffer
+            of the link empty"""
+            events = []
+            tend = self.get_sim_time() + seconds
+            while True:
+                while True:
+                    m = companion.recv_match(blocking=False)
+                    if m is None:
+                        break
+                    if m.get_type() == "NAMED_VALUE_INT" and m.name == "VX_CRASH":
+                        events.append((m.value, m.time_boot_ms))
+                if self.get_sim_time() >= tend:
+                    return events
+
+        try:
+            self.set_parameters({
+                "MAV_CC_PORT": 2,
+                "MAV3_OPTIONS": 16385,  # bit 0: no signing, bit 14: the companion's link
+                "CRASH_DETECT": 0,
+            })
+            self.reboot_sitl()
+            companion = self.vortex_link(5763)
+            companion.wait_heartbeat(timeout=10)
+            self.upload_simple_relhome_mission([
+                (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 30),
+                (mavutil.mavlink.MAV_CMD_NAV_LOITER_UNLIM, 0, 0, 30),
+            ])
+            self.change_mode("AUTO")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.wait_altitude(25, 40, relative=True, timeout=120)
+
+            self.progress("a vehicle that flies in AUTO: no event")
+            events = companion_events(5)
+            if events:
+                raise NotAchievedException("VX_CRASH in flight: %s" % events)
+
+            self.progress("no thrust: the vehicle glides to the ground and stops")
+            # the take-off roll can give a "SIM Hit ground" text: start the collection again
+            self.context_clear_collection('STATUSTEXT')
+            self.set_parameter("THR_MAX", 0)
+            self.wait_statustext("SIM Hit ground", timeout=180, check_context=True)
+            companion_events()
+            self.wait_groundspeed(0, 0.5, timeout=120)
+
+            self.progress("CRASH_DETECT 0: no detection, no text, no event")
+            events = companion_events(10)
+            if events:
+                raise NotAchievedException("VX_CRASH with CRASH_DETECT 0: %s" % events)
+            if [m for m in self.context_collection('STATUSTEXT') if "Crash detected" in m.text]:
+                raise NotAchievedException("Crash detected with CRASH_DETECT 0")
+
+            self.progress("CRASH_DETECT 1: one crash, one event with cause 1")
+            self.set_parameter("CRASH_DETECT", 1)
+            self.wait_statustext("Crash detected", timeout=30, check_context=True)
+            events = companion_events(4)
+            self.progress("VX_CRASH: %s" % events)
+            if len(events) != 3:
+                raise NotAchievedException("want 3 sends of one event at 1 Hz, got %u: %s" % (len(events), events))
+            for (value, time_boot_ms) in events:
+                if value != EVENT or time_boot_ms != events[0][1]:
+                    raise NotAchievedException("VX_CRASH %#x at %u ms, want %#x at %u ms (one event)" %
+                                               (value, time_boot_ms, EVENT, events[0][1]))
+        finally:
+            if companion is not None:
+                companion.close()
             if self.armed():
                 self.disarm_vehicle(force=True)
             self.context_pop()
@@ -8283,6 +8421,8 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.TerrainLoiter,
             self.VectorNavEAHRS,
             self.VortexBaroLateCalibration,
+            self.VortexBaroLateCalibrationSpread,
+            self.VortexPlaneCrashEvent,
             self.VectorNavEAHRSInvalidData,
             self.MicroStrainEAHRS5,
             self.MicroStrainEAHRS7,
@@ -8326,6 +8466,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.VortexCloudArmAuthChecksum,
             self.VortexCloudArmAuthFailOpen,
             self.VortexCloudArmAuthPilotScope,
+            self.VortexCloudArmAuthCompanion,
             self.VortexCloudArmAuthPilotOnly,
             self.VortexPlaneNavGuided,
             self.VortexCompanionProtectedParameters,

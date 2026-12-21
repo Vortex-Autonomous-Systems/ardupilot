@@ -538,19 +538,47 @@ void AC_PosControl::NE_soften_for_landing()
     NE_set_externally_limited();
 }
 
-// Vortex: relaxes the NE controller on suspected ground contact. The
-// position error decays as in NE_soften_for_landing(), and the NE velocity
-// I term decays to zero with time constant POSCONTROL_GROUND_CONTACT_I_TC.
-// The I term is limited only by its IMAX (10 m/s/s by default, about 45
-// degrees of lean), so without this decay a wound-up I term holds a lean
-// demand on the ground after the position error is gone.
-void AC_PosControl::NE_relax_for_ground_contact()
+// Vortex F-20: the ground-contact relax. NE_update_controller() calls it
+// after the lean limit and before the conversion to lean angles. So it
+// applies to each caller and each type of target (position, velocity,
+// acceleration and path). A soften of the position target is not
+// sufficient: many modes write their target again in each loop.
+//
+// - A scale moves from 1 to 0 with a first-order filter while the contact
+//   is true, and back to 1 when it ends. So the demand has no step.
+// - The part of the demand that the scale removes is replaced with a
+//   velocity damping with a limit. On the ground the velocity is zero, so
+//   the demand goes to zero. If the vehicle is in the air, the damping
+//   limits the drift.
+// - The I term decays, and the limit vector stops its growth and the
+//   movement of the path away from the vehicle. The I term has only its
+//   IMAX as a limit (10 m/s/s by default, about 45 degrees of lean).
+void AC_PosControl::NE_apply_ground_contact()
 {
-    NE_soften_for_landing();
-    if (is_positive(_dt_s)) {
-        const float i_decay = 1.0f - _dt_s / (_dt_s + POSCONTROL_GROUND_CONTACT_I_TC);
-        _pid_vel_ne_m.set_integrator(_pid_vel_ne_m.get_i() * i_decay);
+    const float alpha = is_positive(_dt_s) ? _dt_s / (_dt_s + POSCONTROL_GROUND_CONTACT_TC) : 0.0f;
+
+    if (_ne_ground_contact) {
+        _limit_vector_ned.xy() = _accel_target_ned_mss.xy();
+        _pid_vel_ne_m.set_integrator(_pid_vel_ne_m.get_i() * (1.0f - alpha));
+        _ne_ground_contact_scale -= _ne_ground_contact_scale * alpha;
+    } else if (_ne_ground_contact_scale < 1.0f) {
+        _ne_ground_contact_scale += (1.0f - _ne_ground_contact_scale) * alpha;
+        if (_ne_ground_contact_scale > 0.99f) {
+            _ne_ground_contact_scale = 1.0f;
+        }
     }
+
+    if (_ne_ground_contact_scale >= 1.0f) {
+        // no relax: the demand of the upstream controller does not change
+        return;
+    }
+
+    const float vel_p = _pid_vel_ne_m.kP();
+    Vector2f damping_ne_mss = _vel_estimate_ned_ms.xy() * (-vel_p);
+    damping_ne_mss.limit_length(POSCONTROL_GROUND_CONTACT_DAMP_MAX_MSS);
+
+    _accel_target_ned_mss.xy() *= _ne_ground_contact_scale;
+    _accel_target_ned_mss.xy() += damping_ne_mss * (1.0f - _ne_ground_contact_scale);
 }
 
 // Fully initializes the NE controller with current position, velocity, acceleration, and attitude.
@@ -592,6 +620,10 @@ void AC_PosControl::NE_init_controller()
     // initialise the I term to (_accel_target_ned_mss - _accel_desired_ned_mss)
     // _accel_desired_ned_mss is zero and can be removed from the equation
     _pid_vel_ne_m.set_integrator((_accel_target_ned_mss.xy() - _vel_target_ned_ms.xy() * _pid_vel_ne_m.ff()));
+
+    // Vortex F-20: the I term now holds the full output demand, so the
+    // ground-contact relax starts again with no effect (no step)
+    _ne_ground_contact_scale = 1.0f;
 
     // initialise ekf xy reset handler
     NE_init_ekf_reset();
@@ -783,6 +815,9 @@ void AC_PosControl::NE_update_controller()
         // _accel_target_ned_mss was not limited so we can zero the xy limit vector
         _limit_vector_ned.xy().zero();
     }
+
+    // Vortex F-20: relax the demand while the vehicle is possibly on the ground
+    NE_apply_ground_contact();
 
     // Convert acceleration to roll/pitch angle targets (used by attitude controller)
     accel_NE_mss_to_lean_angles_rad(_accel_target_ned_mss.x, _accel_target_ned_mss.y, _roll_target_rad, _pitch_target_rad);

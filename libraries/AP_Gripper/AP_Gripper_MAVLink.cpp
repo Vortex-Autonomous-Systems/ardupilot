@@ -30,6 +30,10 @@ void AP_Gripper_MAVLink::expire_sent(uint32_t now_ms)
     while (n < sent_count && now_ms - sent_commands[n].sent_ms > GRIPPER_MAVLINK_STALE_MS) {
         n++;
     }
+    if (skipped_answers > 0 && now_ms - skipped_ms > GRIPPER_MAVLINK_STALE_MS) {
+        // the same expiry for the dropped entries
+        skipped_answers = 0;
+    }
     if (n == 0) {
         return;
     }
@@ -39,9 +43,16 @@ void AP_Gripper_MAVLink::expire_sent(uint32_t now_ms)
     sent_count -= n;
 }
 
-void AP_Gripper_MAVLink::push_sent(uint32_t seq, uint32_t now_ms)
+void AP_Gripper_MAVLink::push_sent(uint32_t seq, uint8_t action, uint32_t now_ms)
 {
     if (sent_count == SENT_MAX) {
+        // F-21 (GR-4): the board still answers the dropped command, in
+        // order. Count it, so that its answer is used up and the later
+        // answers keep their own commands
+        if (skipped_answers < 255) {
+            skipped_answers++;
+        }
+        skipped_ms = sent_commands[0].sent_ms;
         for (uint8_t i = 1; i < sent_count; i++) {
             sent_commands[i - 1] = sent_commands[i];
         }
@@ -49,7 +60,18 @@ void AP_Gripper_MAVLink::push_sent(uint32_t seq, uint32_t now_ms)
     }
     sent_commands[sent_count].seq = seq;
     sent_commands[sent_count].sent_ms = now_ms;
+    sent_commands[sent_count].action = action;
     sent_count++;
+}
+
+bool AP_Gripper_MAVLink::all_sent_are(uint8_t action) const
+{
+    for (uint8_t i = 0; i < sent_count; i++) {
+        if (sent_commands[i].action != action) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool AP_Gripper_MAVLink::pop_sent(SentCommand &entry)
@@ -102,7 +124,7 @@ uint8_t AP_Gripper_MAVLink::send_command(uint8_t action)
     const uint32_t now_ms = AP_HAL::millis();
     expire_sent(now_ms);
     command_seq++;
-    push_sent(command_seq, now_ms);
+    push_sent(command_seq, action, now_ms);
     current_seq = command_seq;
 
     pending_action = action;
@@ -116,29 +138,23 @@ uint8_t AP_Gripper_MAVLink::send_command(uint8_t action)
   a grab or release from any source. Returns the MAV_RESULT of a MAVLink
   requester's first COMMAND_ACK:
   - MAV_RESULT_IN_PROGRESS: the command is sent to the board
-  - MAV_RESULT_ACCEPTED with already true: the state is already the asked
-    one; nothing is sent
   - MAV_RESULT_TEMPORARILY_REJECTED: the same action still waits for its
     answer, or the board's link is busy; nothing is sent
   - MAV_RESULT_FAILED: no link to the board; nothing is sent
+  Vortex F-21 (GR-2): the command goes to the board also when the state is
+  already the asked one. The state is only what the vehicle believes. The
+  board can have restarted (it is then not ready), or a person can have
+  latched the pin again. The board decides: it accepts a second release
+  of an open pin (the pin does not move again), and it refuses a release
+  when it is not ready. A second grab is always accepted.
   The STATUSTEXT texts are the gripper report of payload-mcu-mavlink
   (SPEC 8.1, registry gripper_reports) and do not change.
  */
-uint8_t AP_Gripper_MAVLink::request(uint8_t action, bool &already)
+uint8_t AP_Gripper_MAVLink::request(uint8_t action)
 {
-    already = false;
     const bool release = action == GRIPPER_ACTION_RELEASE;
     if (config.state == (release ? AP_Gripper::STATE_RELEASING : AP_Gripper::STATE_GRABBING)) {
         return MAV_RESULT_TEMPORARILY_REJECTED;
-    }
-    if (config.state == (release ? AP_Gripper::STATE_RELEASED : AP_Gripper::STATE_GRABBED)) {
-        if (release) {
-            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Gripper load released");
-        } else {
-            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Gripper load grabbed");
-        }
-        already = true;
-        return MAV_RESULT_ACCEPTED;
     }
     const uint8_t sent = send_command(action);
     if (sent != MAV_RESULT_ACCEPTED) {
@@ -158,14 +174,12 @@ uint8_t AP_Gripper_MAVLink::request(uint8_t action, bool &already)
 
 void AP_Gripper_MAVLink::grab()
 {
-    bool already;
-    request(GRIPPER_ACTION_GRAB, already);
+    request(GRIPPER_ACTION_GRAB);
 }
 
 void AP_Gripper_MAVLink::release()
 {
-    bool already;
-    request(GRIPPER_ACTION_RELEASE, already);
+    request(GRIPPER_ACTION_RELEASE);
 }
 
 /*
@@ -182,11 +196,7 @@ uint8_t AP_Gripper_MAVLink::command_from(uint8_t action, uint8_t channel, uint8_
     if (waiting_for_answer) {
         return MAV_RESULT_TEMPORARILY_REJECTED;
     }
-    bool already;
-    const uint8_t result = request(action, already);
-    if (already) {
-        result_param2 = 1;
-    }
+    const uint8_t result = request(action);
     if (result == MAV_RESULT_IN_PROGRESS) {
         has_requester = true;
         requester_channel = channel;
@@ -230,17 +240,40 @@ void AP_Gripper_MAVLink::handle_command_ack(uint16_t command, uint8_t result, ui
     // also when no answer is expected now: a late answer must use up its
     // own entry, so that it cannot be taken as the answer to a newer command
     expire_sent(AP_HAL::millis());
+    if (skipped_answers > 0) {
+        // the answer to a command that was dropped from a full list
+        skipped_answers--;
+        return;
+    }
     SentCommand entry {};
     if (!pop_sent(entry)) {
         // an answer to no command that the vehicle sent
         return;
     }
-    if (!waiting_for_answer || entry.seq != current_seq) {
+    if (!waiting_for_answer) {
         // the answer to a replaced or timed-out command: it changes no
-        // state and sends no text. When the answer of the newer command
-        // is lost, the newer command times out ("no answer", the state is
-        // not known): never a false success
+        // state and sends no text
         return;
+    }
+    if (entry.seq != current_seq) {
+        // The answer pairs with an older entry. The board answers at
+        // once, so the older answer was lost (or the board never got that
+        // command), and this answer can be the one of the waiting command.
+        // It is a true answer for the waiting command only if the older
+        // entry and each entry up to the waiting command asked the same
+        // action: the board then did, or refused, that action, whichever
+        // command this answer belongs to. A different action in between
+        // (for example a release that lost its answer, then a grab) makes
+        // the answer unclear. The waiting command then times out ("no
+        // answer", the state is not known): never a false success.
+        // F-21 (GR-3). A wire change that echoes the action in the ACK
+        // would remove this limit.
+        if (entry.action != pending_action || !all_sent_are(pending_action)) {
+            return;
+        }
+        // the same action: the rest of the list is the same action and
+        // ends at the waiting command, so use all of it up
+        sent_count = 0;
     }
     waiting_for_answer = false;
     if (result != MAV_RESULT_ACCEPTED) {

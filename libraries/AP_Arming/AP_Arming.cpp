@@ -900,6 +900,22 @@ bool AP_Arming::rc_calibration_checks(bool report)
     return check_passed;
 }
 
+// fail while an aux function that selects a flight mode is high. The
+// function acts on an edge, so a high switch at arming makes the first
+// push do nothing. No failure when the RC input is not valid.
+bool AP_Arming::rc_mode_button_checks(bool report)
+{
+    if (!rc().has_valid_input()) {
+        return true;
+    }
+    const RC_Channel *c = rc().find_high_mode_button();
+    if (c == nullptr) {
+        return true;
+    }
+    check_failed(Check::RC, report, "RC%d: mode button is high", c->ch());
+    return false;
+}
+
 bool AP_Arming::rc_in_calibration_check(bool report)
 {
     if (rc().calibrating()) {
@@ -919,6 +935,10 @@ bool AP_Arming::manual_transmitter_checks(bool report)
         }
 
         if (!rc_calibration_checks(report)) {
+            return false;
+        }
+
+        if (!rc_mode_button_checks(report)) {
             return false;
         }
     }

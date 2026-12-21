@@ -3,6 +3,15 @@ name: vortex sim-only check
 # Vortex (S-22, F-6): changes to the simulation must not change the flown
 # firmware. Builds Cube Orange+ Copter with and without this branch's
 # simulation-only changes and requires identical images.
+#
+# F-26 F (CI-1): the build has the configuration of the release image: the
+# same container (by its digest), the same Micro-XRCE-DDS-Gen (by its
+# commit) and --enable-DDS. Keep the container and the generator equal to
+# the ones of vortex_release_image.yml. The comparison base is the merge base
+# with the fleet branch. When that gives no simulation-only difference (the
+# fleet branch itself, or a topic branch without a SITL change) the script
+# uses the tag Copter-4.7.3. If it finds no difference at all, it exits with
+# 3, and the step fails: nothing was compared, and that is not a pass.
 
 on:
   push:
@@ -25,22 +34,50 @@ concurrency:
   group: ci-${{github.workflow}}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   cube-identical:
     runs-on: ubuntu-22.04
-    container: ardupilot/ardupilot-dev-chibios:v0.1.3
+    # the container of vortex_release_image.yml (it has the tools for DDS)
+    container:
+      image: ardupilot/ardupilot-dev-ros@sha256:b9f5984572a0c5a949856d1f3e83a559455e0af9afb1ade87f623be349615b0a
+      options: --user 1001
+    env:
+      # Micro-XRCE-DDS-Gen tag v4.7.1, as in vortex_release_image.yml
+      GENERATOR_TAG: v4.7.1
+      GENERATOR_COMMIT: f5b96777802bee3b41c3b2a725eeccc8a79dc3f7
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           submodules: 'recursive'
+
+      - name: Install Micro-XRCE-DDS-Gen at the pinned commit
+        shell: bash
+        run: |
+          set -ex
+          cd /tmp
+          git clone --depth 1 --recurse-submodules --branch "$GENERATOR_TAG" https://github.com/ardupilot/Micro-XRCE-DDS-Gen.git
+          cd Micro-XRCE-DDS-Gen
+          found=$(git rev-parse HEAD)
+          if [ "$found" != "$GENERATOR_COMMIT" ]; then
+            echo "::error::Micro-XRCE-DDS-Gen $GENERATOR_TAG is $found, not the pinned commit $GENERATOR_COMMIT"
+            exit 1
+          fi
+          ./gradlew assemble
       - name: Check the Cube Orange+ firmware is unchanged
         shell: bash
         run: |
           set -ex
           git config --global --add safe.directory ${GITHUB_WORKSPACE}
           PATH="/github/home/.local/bin:$PATH"
+          PATH="/tmp/Micro-XRCE-DDS-Gen/scripts:$PATH"
           git fetch -q origin vortex/fleet-4.7
+          # the fallback base of the script, for a branch with no SITL change
+          git rev-parse -q --verify 'Copter-4.7.3^{commit}' > /dev/null || git fetch -q origin tag Copter-4.7.3
+          # exit 3: nothing was compared. The step fails: that is not a pass
           OUT=$GITHUB_WORKSPACE/sim_only_check Tools/scripts/vortex_check_sim_only.sh origin/vortex/fleet-4.7
       - name: Prove the check catches a change to the flown firmware
         shell: bash
@@ -48,6 +85,7 @@ jobs:
           set -ex
           git config --global --add safe.directory ${GITHUB_WORKSPACE}
           PATH="/github/home/.local/bin:$PATH"
+          PATH="/tmp/Micro-XRCE-DDS-Gen/scripts:$PATH"
           # a one-byte change to a string the Copter firmware contains,
           # presented to the check as if it were simulation-only
           sed -i 's/configured for RC input/configured for RC inpuT/' libraries/AP_Arming/AP_Arming.cpp

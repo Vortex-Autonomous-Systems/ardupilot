@@ -57,6 +57,12 @@ public:
     // valid - returns true if we have a gripper and it should work
     bool valid() const;
 
+    // Vortex F-21 (GR-1): returns true if a release is complete only when
+    // a payload board confirms it (GRIP_TYPE 3). A release can then fail:
+    // the board refuses it, or it does not answer, or it has no link.
+    // This is true also while valid() is false (no link to the board)
+    bool release_needs_confirmation() const;
+
 #if AP_GRIPPER_MAVLINK_ENABLED
     // Vortex F-9: a COMMAND_ACK that this vehicle received on a MAVLink
     // channel

@@ -190,6 +190,9 @@ bool ModeGuided::do_user_takeoff_start_m(float takeoff_alt_m)
 
     guided_mode = SubMode::TakeOff;
 
+    // Vortex F-20: a pause from before the landing must not stop the takeoff
+    _paused = false;
+
     // initialise yaw
     auto_yaw.set_mode(AutoYaw::Mode::HOLD);
 

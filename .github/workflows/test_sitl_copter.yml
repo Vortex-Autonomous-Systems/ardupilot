@@ -223,6 +223,7 @@ jobs:
             sitltest-copter-tests1e,
             sitltest-copter-tests2a,
             sitltest-copter-tests2b,
+            sitltest-copter-tests3a,
         ]
 
     steps:

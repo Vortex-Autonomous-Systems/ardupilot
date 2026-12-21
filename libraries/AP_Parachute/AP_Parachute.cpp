@@ -109,8 +109,13 @@ void AP_Parachute::release()
     LOGGER_WRITE_EVENT(LogEvent::PARACHUTE_RELEASED);
 
 #if HAL_GCS_ENABLED
-    if (!_release_initiated) {
-        // Vortex (F-13): tell the companion (VX_CRASH), once per release
+    if (_release_time == 0) {
+        // Vortex (F-13, EV-1): tell the companion (VX_CRASH), one time for
+        // each release. _release_time is 0 when no release runs: this call
+        // starts a new one (below). _release_initiated stays true after the
+        // first release until the next boot, so it cannot show a new release.
+        // A call while a release runs (the delay, or the pulse) is the same
+        // release, and with the option "hold open" the release does not end
         gcs().vortex_crash_event(GCS::VortexCrashCause::PARACHUTE_RELEASE);
     }
 #endif

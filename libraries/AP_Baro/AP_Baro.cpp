@@ -357,6 +357,7 @@ void AP_Baro::calibrate(bool save)
         if (count[i] == 0) {
             sensors[i].calibrated = false;
             sensors[i].late_cal_start_ms = 0;
+            sensors[i].late_cal_count = 0;
             _late_cal_allowed = true;
         } else {
             if (save) {
@@ -384,39 +385,109 @@ void AP_Baro::calibrate(bool save)
 
 #ifndef HAL_BUILD_AP_PERIPH
 /*
-  calibrate a sensor that calibrate() left uncalibrated because it gave
-  no healthy sample during the boot calibration, for example the baro of
-  an external AHRS that starts after the autopilot. Without this the
-  sensor is never healthy, and arming is refused ("Baro: not healthy")
-  until a reboot. Only while disarmed, and only after the sensor gives
-  healthy data for one second. The ground pressure is set in the same way
-  as update_calibration() does it.
+  Late calibration (BARO-1). A sensor that calibrate() left uncalibrated
+  gave no healthy sample during the boot calibration, for example the
+  baro of an external AHRS that starts after the autopilot. Without a
+  late calibration the sensor is never healthy, and arming is refused
+  ("Baro: not healthy") until a reboot.
+
+  One sample is not enough: a sensor can start with a wrong first
+  value. The late calibration takes the mean of the window of good
+  samples, as the boot calibration does. The rules are:
+   - the window has at least LATE_CAL_MIN_MS of time and
+     LATE_CAL_MIN_SAMPLES samples. A sample is new when last_update_ms
+     changes. The slowest vehicle task that calls update() runs at
+     5 Hz, so the time limit gives at least 10 samples.
+   - the window starts again on a sample that is not good: the sensor
+     is not healthy, the altitude is not ok, or the pressure is not a
+     positive finite number.
+   - the window starts again when its spread (highest minus lowest
+     pressure) is more than LATE_CAL_MAX_SPREAD_PA. A vehicle at rest
+     on the ground sees a few Pascal of noise and a slow weather change
+     (about 100 Pa in one hour). 1 m of height is 12 Pa
+     (air density 1.225 kg/m3 times 9.81 m/s2), so 50 Pa is about 4 m,
+     more than the noise of a baro and a gust, and less than a floor of
+     a building and a vehicle that is carried.
+  Only while disarmed. The ground pressure is set as update_calibration()
+  does it.
 */
+static constexpr uint32_t LATE_CAL_MIN_MS = 2000;
+static constexpr uint16_t LATE_CAL_MIN_SAMPLES = 8;
+static constexpr float LATE_CAL_MAX_SPREAD_PA = 50.0f;
+
+void AP_Baro::late_calibration_restart(const uint8_t instance)
+{
+    sensors[instance].late_cal_start_ms = 0;
+    sensors[instance].late_cal_last_ms = 0;
+    sensors[instance].late_cal_count = 0;
+    sensors[instance].late_cal_first = 0;
+    sensors[instance].late_cal_sum = 0;
+    sensors[instance].late_cal_min = 0;
+    sensors[instance].late_cal_max = 0;
+}
+
 void AP_Baro::update_late_calibration()
 {
-    if (!_late_cal_allowed || hal.util->get_soft_armed()) {
+    if (!_late_cal_allowed) {
         return;
     }
-    const uint32_t now_ms = AP_HAL::millis();
+    if (hal.util->get_soft_armed()) {
+        // no calibration while armed, and no old window after the disarm
+        for (uint8_t i=0; i<_num_sensors; i++) {
+            late_calibration_restart(i);
+        }
+        return;
+    }
     for (uint8_t i=0; i<_num_sensors; i++) {
         if (sensors[i].calibrated) {
             continue;
         }
         if (!sensors[i].healthy || !sensors[i].alt_ok) {
-            sensors[i].late_cal_start_ms = 0;
+            late_calibration_restart(i);
             continue;
         }
-        if (sensors[i].late_cal_start_ms == 0) {
-            sensors[i].late_cal_start_ms = MAX(now_ms, 1U);
+        const uint32_t stamp_ms = sensors[i].last_update_ms;
+        if (sensors[i].late_cal_count != 0 && stamp_ms == sensors[i].late_cal_last_ms) {
+            // no new sample since the last call
             continue;
         }
-        if (now_ms - sensors[i].late_cal_start_ms < 1000) {
+        const float pressure = sensors[i].pressure + sensors[i].p_correction;
+        if (isnan(pressure) || isinf(pressure) || !is_positive(pressure)) {
+            late_calibration_restart(i);
             continue;
         }
-        const float corrected_pressure = get_sealevel_pressure(get_pressure(i) + sensors[i].p_correction, _field_elevation_active);
-        sensors[i].ground_pressure.set(corrected_pressure);
+        if (sensors[i].late_cal_count == 0) {
+            // the first sample of a window
+            sensors[i].late_cal_start_ms = MAX(stamp_ms, 1U);
+            sensors[i].late_cal_last_ms = stamp_ms;
+            sensors[i].late_cal_first = pressure;
+            sensors[i].late_cal_sum = 0;
+            sensors[i].late_cal_min = 0;
+            sensors[i].late_cal_max = 0;
+            sensors[i].late_cal_count = 1;
+            continue;
+        }
+        const float deviation = pressure - sensors[i].late_cal_first;
+        sensors[i].late_cal_last_ms = stamp_ms;
+        sensors[i].late_cal_sum += deviation;
+        sensors[i].late_cal_min = MIN(sensors[i].late_cal_min, deviation);
+        sensors[i].late_cal_max = MAX(sensors[i].late_cal_max, deviation);
+        if (sensors[i].late_cal_count < UINT16_MAX) {
+            sensors[i].late_cal_count++;
+        }
+        if (sensors[i].late_cal_max - sensors[i].late_cal_min > LATE_CAL_MAX_SPREAD_PA) {
+            // the pressure moves too much for a vehicle at rest
+            late_calibration_restart(i);
+            continue;
+        }
+        if (stamp_ms - sensors[i].late_cal_start_ms < LATE_CAL_MIN_MS ||
+            sensors[i].late_cal_count < LATE_CAL_MIN_SAMPLES) {
+            continue;
+        }
+        const float mean_pressure = sensors[i].late_cal_first + sensors[i].late_cal_sum / sensors[i].late_cal_count;
+        sensors[i].ground_pressure.set(get_sealevel_pressure(mean_pressure, _field_elevation_active));
         sensors[i].calibrated = true;
-        sensors[i].late_cal_start_ms = 0;
+        late_calibration_restart(i);
         // a text of its own, so a GCS and a test can tell a late
         // calibration from the boot calibration
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Baro%u: late calibration", unsigned(i+1));

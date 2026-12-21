@@ -81,6 +81,33 @@ RC_Channel * RC_Channels_Rover::get_arming_channel(void) const
     return rover.channel_steer;
 }
 
+// aux_function_selects_mode - true if the aux function selects a drive
+// mode when its switch goes high. Keep this list in step with the
+// functions that call do_aux_function_change_mode.
+bool RC_Channel_Rover::aux_function_selects_mode(const AUX_FUNC ch_option) const
+{
+    switch (ch_option) {
+    case AUX_FUNC::MANUAL:
+    case AUX_FUNC::ACRO:
+    case AUX_FUNC::STEERING:
+    case AUX_FUNC::HOLD:
+    case AUX_FUNC::AUTO:
+    case AUX_FUNC::RTL:
+    case AUX_FUNC::SMART_RTL:
+    case AUX_FUNC::GUIDED:
+    case AUX_FUNC::LOITER:
+    case AUX_FUNC::SIMPLE:
+    case AUX_FUNC::CIRCLE:
+        return true;
+#if MODE_FOLLOW_ENABLED
+    case AUX_FUNC::FOLLOW:
+        return true;
+#endif
+    default:
+        return false;
+    }
+}
+
 void RC_Channel_Rover::do_aux_function_change_mode(Mode &mode,
         const AuxSwitchPos ch_flag)
 {

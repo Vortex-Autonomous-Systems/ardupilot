@@ -12,6 +12,8 @@
 static uint32_t land_detector_count = 0;
 // Vortex: count of loops with the ground-contact signs (see update_land_detector())
 static uint32_t ground_contact_count = 0;
+// Vortex F-20: time of the last real descent demand (see update_land_detector())
+static uint32_t ground_contact_descent_ms = 0;
 
 // run land and crash detectors
 // called at MAIN_LOOP_RATE
@@ -28,6 +30,9 @@ void Copter::update_land_and_crash_detectors()
     // check parachute
     parachute_check();
 #endif
+
+    // Vortex F-20: end of the armed ground hold after a landing in GUIDED
+    guided_ground_hold_update();
 
     crash_check();
     thrust_loss_check();
@@ -147,40 +152,60 @@ void Copter::update_land_detector()
 #endif
         SET_LOG_FLAG(WoW_check, LandDetectorLoggingFlag::WOW);
 
-        // Vortex: the signs of ground contact that do not use the lean
-        // demand. In a fast descent close to the ground the horizontal
-        // position error can grow, so the vehicle can touch down with a
-        // lean demand over 15 degrees. On the ground the vehicle cannot
-        // move: the error stays (the P term of the position and velocity
-        // controller) and the velocity I term winds up, until the demand
-        // is at the position controller lean limit (ATC_ANGLE_MAX, 30
-        // degrees by default; LOIT_ANG_MAX limits only the pilot
-        // acceleration). large_angle_request (and large_angle_error) then
-        // stay true and throttle_mix_at_min false. The horizontal
-        // controller is softened only when land_complete_maybe is true, and
-        // that needs these same checks, so the vehicle stays armed on the
-        // ground (a deadlock). The crash check does not help: it needs an
-        // actual lean over 15 degrees (crash_check.cpp
-        // CRASH_CHECK_ANGLE_MIN_DEG), and the vehicle is level on the
-        // ground. With the motors at the lower limit, no acceleration and a
-        // low vertical speed for LAND_DETECTOR_MAYBE_TRIGGER_SEC, the modes
-        // relax the horizontal controller (ground_contact_maybe): the soften
-        // moves the position target to the vehicle (the P term goes) and
-        // the I term decays, so the demand decays and the full checks below
-        // can detect the landing.
-        // A descent must also be demanded (or the mode is landing), as in
-        // update_throttle_mix(): a vehicle that holds its altitude in a
-        // strong updraft can have the motors at the lower limit with no
-        // acceleration and no vertical speed, and must not relax.
-        const bool descent_demanded = flightmode->is_landing() || pos_control->get_vel_desired_U_ms() < 0.0f;
-        ground_contact_signs = motor_at_lower_limit && accel_stationary && descent_rate_low && rangefinder_check &&
-                               WoW_check && descent_demanded;
+        // Vortex F-16, F-20: the signs of ground contact that do not use the
+        // lean demand. The vehicle can touch down with a lean demand over 15
+        // degrees, for example after a fast descent while it moves. On the
+        // ground the vehicle cannot move: the position or velocity error
+        // stays and the velocity I term winds up, until the demand is at the
+        // lean limit of the position controller (ATC_ANGLE_MAX, 30 degrees by
+        // default; LOIT_ANG_MAX limits only the pilot acceleration).
+        // large_angle_request (and large_angle_error) then stay true and
+        // throttle_mix_at_min false. The upstream soften needs
+        // land_complete_maybe, which needs these same checks, so the vehicle
+        // stays armed on the ground (a deadlock). The crash check does not
+        // help: it needs an actual lean over 15 degrees (crash_check.cpp
+        // CRASH_CHECK_ANGLE_MIN_DEG), and the vehicle is level on the ground.
+        //
+        // When the signs stay true for LAND_DETECTOR_MAYBE_TRIGGER_SEC,
+        // ground_contact_maybe is true. The position controller then relaxes
+        // its horizontal demand in each mode
+        // (AC_PosControl::NE_set_ground_contact()), and update_throttle_mix()
+        // selects the minimum mix. So the full checks below can detect the
+        // landing.
+        //
+        // The signs can also be true in the air: in a strong updraft a
+        // vehicle that holds its altitude can have the motors at the lower
+        // limit with no acceleration and no vertical speed. So a contact can
+        // start only while a real descent is demanded. The sign of the
+        // desired speed is not sufficient: after a descent the speed decays
+        // to zero and keeps its sign for many seconds. A mode that lands can
+        // also hold its altitude, so is_landing() is not sufficient.
+        //
+        // The demand can end on the ground, for example when a position
+        // target below the ground is reached by the shaped path. A contact
+        // that started continues then for GROUND_CONTACT_HOLD_MS, so that the
+        // checks have the time to detect the landing. The time is short,
+        // because the vehicle can also be in the air.
+        //
+        // The desired speed is valid only while the vertical controller
+        // runs, and the relax acts only in the horizontal controller.
+        const uint32_t now_ms = millis();
+        const bool descent_demanded = pos_control->get_vel_desired_U_ms() < -GROUND_CONTACT_DESCENT_MIN_MS;
+        if (descent_demanded) {
+            ground_contact_descent_ms = now_ms;
+        }
+        const bool contact_continues = ground_contact_maybe && (now_ms - ground_contact_descent_ms < GROUND_CONTACT_HOLD_MS);
+        ground_contact_signs = motor_at_lower_limit && accel_stationary && descent_rate_low && rangefinder_check && WoW_check &&
+                               pos_control->NE_is_active() && pos_control->D_is_active() &&
+                               (descent_demanded || contact_continues);
 
         if (motor_at_lower_limit && throttle_mix_at_min && !large_angle_request && !large_angle_error && accel_stationary && descent_rate_low && rangefinder_check && WoW_check) {
             // landed criteria met - increment the counter and check if we've triggered
             if( land_detector_count < land_trigger_sec*scheduler.get_loop_rate_hz()) {
                 land_detector_count++;
             } else {
+                // Vortex F-20: before set_land_complete(), which can disarm
+                guided_ground_hold_start();
                 set_land_complete(true);
             }
         } else {
@@ -200,6 +225,10 @@ void Copter::update_land_detector()
         ground_contact_count = 0;
     }
     ground_contact_maybe = !ap.land_complete && (ground_contact_count >= LAND_DETECTOR_MAYBE_TRIGGER_SEC*scheduler.get_loop_rate_hz());
+
+    // Vortex F-20: the one place that relaxes the horizontal controller, for
+    // each mode
+    pos_control->NE_set_ground_contact(ground_contact_maybe);
 
 #if HAL_LOGGING_ENABLED
 // @LoggerMessage: LDET
@@ -275,6 +304,12 @@ void Copter::set_land_complete(bool b)
 
     if (!b) {
         // not landed, no further action
+        return;
+    }
+
+    // Vortex F-20: the armed ground hold after a landing in GUIDED disarms
+    // the vehicle after its time, so disarm-on-land does not
+    if (guided_ground_hold.active) {
         return;
     }
 
@@ -358,6 +393,15 @@ void Copter::update_throttle_mix()
 
         // check if landing
         const bool landing = flightmode->is_landing();
+
+        // Vortex F-20: on suspected ground contact, a lean demand and the end
+        // of the descent demand do not select the maximum mix. The land
+        // detector needs the minimum mix, and the motors are at the lower
+        // limit. The other conditions stay
+        if (ground_contact_maybe) {
+            large_angle_request = false;
+            descent_not_demanded = false;
+        }
 
         if (((large_angle_request || get_force_flying()) && !landing) || large_angle_error || accel_moving || descent_not_demanded) {
             attitude_control->set_throttle_mix_max(pos_control->get_vel_D_control_ratio());
