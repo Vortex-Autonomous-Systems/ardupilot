@@ -162,8 +162,9 @@ bool GCS::signing_exemption_prearm_check(char *failure_msg, uint8_t failure_msg_
         if (port >= 0 && (port == mav_cc_port.get() || port == mav_adsb_port.get())) {
             continue;
         }
-        if (c->is_payload_link()) {
-            // Vortex F-9
+        if (port > 0 && port <= 31 && (payload_ports_live() & (1UL << port)) != 0) {
+            // Vortex F-9. F-18: the value now, as for the other two
+            // ports: this check tells the state at the next boot
             continue;
         }
         if (port >= 20) {
@@ -209,8 +210,10 @@ void GCS_MAVLINK::load_signing_key(void)
 {
     struct SigningKey key;
     if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED)) {
-        // Vortex F-18: this link does not check signatures. It is a
-        // restricted link until the next boot (GCS_Companion.cpp)
+        // Vortex F-18: this link does not check signatures. It is an
+        // unsigned link until the next boot (GCS_Companion.cpp). The
+        // class and the signature check agree: both change only here
+        // and at boot
         unsigned_seen = true;
         return;
     }

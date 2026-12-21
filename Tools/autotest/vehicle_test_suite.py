@@ -15423,14 +15423,29 @@ switch value'''
             return
         raise NotAchievedException("no COMMAND_ACK for 3001")
 
+    def vortex_service_own_link(self, conn=None):
+        """the service that the autotest's own link gets in each of its
+        waits (idle_hook, message_hook): read the SITL output and send the
+        autotest's heartbeats. A wait on another link must do the same. At
+        speedup 100 a wait of 3 s of wall time on another link is 300 s of
+        vehicle time with no heartbeat of the autotest and no read of the
+        SITL output"""
+        self.idle_hook(conn)
+        self.do_heartbeats()
+
+    def vortex_add_service(self, conn):
+        """give conn the idle hook of vortex_service_own_link(); return conn"""
+        conn.idle_hooks.append(self.vortex_service_own_link)
+        return conn
+
     def vortex_station_link(self, signed):
         """channel 1 (SERIAL1, MAV2_OPTIONS): the station's radio link"""
-        conn = mavutil.mavlink_connection(
+        conn = self.vortex_add_service(mavutil.mavlink_connection(
             "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
             source_system=250,
             source_component=190,
             dialect="all",
-        )
+        ))
         if signed:
             self.vortex_sign(conn)
         return conn
@@ -15606,12 +15621,12 @@ switch value'''
         5763, ...), optionally signing (with key, by default
         VORTEX_SIGNING_KEY), and return whether the vehicle answers a
         parameter read on it"""
-        conn = mavutil.mavlink_connection(
+        conn = self.vortex_add_service(mavutil.mavlink_connection(
             "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(port),
             source_system=250,
             source_component=191,
             dialect="all",
-        )
+        ))
         try:
             if signed:
                 self.vortex_sign(conn, key)
@@ -15656,7 +15671,10 @@ switch value'''
             self.disarm_vehicle()
 
             self.progress("bit 0 on an undeclared port fails the pre-arm checks")
+            # S-114: the class inputs of a link are read at boot, so each
+            # change of them below has a reboot after it
             self.set_parameter("MAV2_OPTIONS", 1)
+            self.reboot_sitl()
             self.assert_prearm_failure(MISPLACED_SERIAL1, other_prearm_failures_fatal=False)
             self.progress("forced arming is refused too (mandatory check)")
             self.run_cmd(
@@ -15667,10 +15685,14 @@ switch value'''
             )
             self.progress("declaring the port as the ADS-B receiver's makes it acceptable")
             self.set_parameter("MAV_ADSB_PORT", 1)
+            self.reboot_sitl()
             self.wait_ready_to_arm()
             self.set_parameters({"MAV_ADSB_PORT": -1, "MAV2_OPTIONS": 0})
+            self.reboot_sitl()
             self.wait_ready_to_arm()
 
+            # no reboot here: the check tells the state at the next boot.
+            # The pre-arm failure of S-114 also comes, and is not fatal
             self.progress("an exemption in force since boot counts even after bit 0 is cleared")
             self.set_parameters({"MAV3_OPTIONS": 0, "MAV_CC_PORT": -1})
             self.assert_prearm_failure("MAV3 unsigned, SERIAL2 not exempt port", other_prearm_failures_fatal=False)
@@ -15722,14 +15744,42 @@ switch value'''
         conn.mav.command_long_send(self.sysid_thismav(), 1, command, 0, *p)
         tstart = time.time()
         while time.time() - tstart < timeout:
+            if conn is not self.mav:
+                self.vortex_service_own_link()
             m = conn.recv_match(type="COMMAND_ACK", blocking=True, timeout=0.5)
             if m is not None and m.command == command:
                 return m.result
         return None
 
-    def vortex_ftp(self, conn, opcode, data=b"", session=0, offset=0, size=None, timeout=3):
-        """send one MAVLink FTP request on conn; return (opcode, data) of the
-        reply, or (None, b"") if none came"""
+    def vortex_assert_no_answer(self, conn, types, sends, where):
+        """send each frame of sends (callables) on conn; no message of types
+        may answer them. There is no blind wait: the positive control
+        (vortex_assert_answers) shows that the vehicle processed each frame
+        before it. An answer from another thread (an FTP reply) can come
+        after the control, so the check reads conn again after 1 s of
+        vehicle time. A hook records each answer, whichever reader of conn
+        gets it"""
+        names = [types] if isinstance(types, str) else list(types)
+        answered = []
+
+        def record_answer(link, m):
+            if m.get_type() in names:
+                answered.append(m)
+        self.vortex_drain(conn)
+        conn.message_hooks.append(record_answer)
+        try:
+            for send in sends:
+                send()
+            self.vortex_assert_answers(conn, where)
+            self.delay_sim_time(1)
+            self.vortex_drain(conn)
+        finally:
+            conn.message_hooks.remove(record_answer)
+        if answered:
+            raise NotAchievedException("%s: a refused frame was answered: %s" % (where, answered[0]))
+
+    def vortex_ftp_send(self, conn, opcode, data=b"", session=0, offset=0, size=None):
+        """send one MAVLink FTP request on conn; return its sequence number"""
         self.vortex_ftp_seq = getattr(self, "vortex_ftp_seq", 0) + 2
         seq = self.vortex_ftp_seq & 0xFFFF
         if size is None:
@@ -15737,8 +15787,17 @@ switch value'''
         payload = struct.pack("<HBBBBBBI", seq, session, opcode, size, 0, 0, 0, offset) + data
         payload = payload + bytes(251 - len(payload))
         conn.mav.file_transfer_protocol_send(0, self.sysid_thismav(), 1, list(payload))
+        return seq
+
+    def vortex_ftp(self, conn, opcode, data=b"", session=0, offset=0, size=None, timeout=3):
+        """send one MAVLink FTP request on conn; return (opcode, data) of the
+        reply, or (None, b"") if none came. For a request that must get no
+        answer, use vortex_assert_no_answer(): it has no blind wait"""
+        seq = self.vortex_ftp_send(conn, opcode, data, session=session, offset=offset, size=size)
         tstart = time.time()
         while time.time() - tstart < timeout:
+            if conn is not self.mav:
+                self.vortex_service_own_link()
             m = conn.recv_match(type="FILE_TRANSFER_PROTOCOL", blocking=True, timeout=0.5)
             if m is None:
                 continue
@@ -15808,12 +15867,12 @@ switch value'''
         """open SITL TCP port (5762 SERIAL1, 5763 SERIAL2) as sysid/compid.
         The default is the identity of the companion: this vehicle's system
         id and the first onboard-computer component id"""
-        return mavutil.mavlink_connection(
+        return self.vortex_add_service(mavutil.mavlink_connection(
             "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(port),
             source_system=self.sysid_thismav() if sysid is None else sysid,
             source_component=compid,
             dialect="all",
-        )
+        ))
 
     def vortex_assert_answers(self, conn, what):
         """the positive control of a "no answer" or "no effect" check on conn:
@@ -15991,16 +16050,14 @@ switch value'''
             self.progress("(4) no file transfer: a read, a list and a write get no answer")
             # the list and the read: inverted by design (S-88). F-7 permitted
             # each read, also of the file that holds the stored data
-            for opcode, path in ((mav.MAV_FTP_OPCODE_LISTDIRECTORY, b"@SYS"),
-                                 (mav.MAV_FTP_OPCODE_OPENFILERO, b"@SYS/storage.bin"),
-                                 (mav.MAV_FTP_OPCODE_CREATEFILE, b"vortex_f18.txt"),
-                                 (mav.MAV_FTP_OPCODE_OPENFILEWO, b"@PARAM/param.pck"),
-                                 (mav.MAV_FTP_OPCODE_REMOVEFILE, b"APM/scripts/vortex.lua")):
-                op, data = self.vortex_ftp(companion, opcode, path, timeout=1.5)
-                if op is not None:
-                    raise NotAchievedException("FTP opcode %u on %s from the companion was answered (%s)" %
-                                               (opcode, path, op))
-            self.vortex_assert_answers(companion, "after the FTP requests")
+            self.vortex_assert_no_answer(companion, "FILE_TRANSFER_PROTOCOL", [
+                (lambda opcode=opcode, path=path: self.vortex_ftp_send(companion, opcode, path))
+                for opcode, path in ((mav.MAV_FTP_OPCODE_LISTDIRECTORY, b"@SYS"),
+                                     (mav.MAV_FTP_OPCODE_OPENFILERO, b"@SYS/storage.bin"),
+                                     (mav.MAV_FTP_OPCODE_CREATEFILE, b"vortex_f18.txt"),
+                                     (mav.MAV_FTP_OPCODE_OPENFILEWO, b"@PARAM/param.pck"),
+                                     (mav.MAV_FTP_OPCODE_REMOVEFILE, b"APM/scripts/vortex.lua"))
+            ], "after the FTP requests")
 
             self.progress("(5) each command that is not on the list is DENIED, and has no effect")
             self.wait_ready_to_arm()
@@ -16602,11 +16659,10 @@ switch value'''
                     result = self.vortex_command_result(conn, command, *params)
                     if result != DENIED:
                         raise NotAchievedException("%s: %s gave %s, want DENIED" % (where, what, result))
-                conn.mav.set_mode_send(target, mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4)
-                op, _ = self.vortex_ftp(conn, mav.MAV_FTP_OPCODE_LISTDIRECTORY, b"@SYS")
-                if op is not None:
-                    raise NotAchievedException("%s: an FTP request was answered (%s)" % (where, op))
-                self.vortex_assert_answers(conn, where)
+                self.vortex_assert_no_answer(conn, "FILE_TRANSFER_PROTOCOL", (
+                    lambda: conn.mav.set_mode_send(target, mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4),
+                    lambda: self.vortex_ftp_send(conn, mav.MAV_FTP_OPCODE_LISTDIRECTORY, b"@SYS"),
+                ), "%s, after SET_MODE and an FTP request" % where)
                 self.delay_sim_time(2)
                 if self.armed():
                     raise NotAchievedException("%s: the vehicle armed" % where)
@@ -16632,6 +16688,85 @@ switch value'''
         finally:
             if conn is not None:
                 conn.close()
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexLinkClassAtBoot(self):
+        """F-18 (S-114): the class of a link comes from its settings at boot. The signed station writes bit 0, then
+        bit 14, of its own MAVn_OPTIONS: the link keeps its class until the reboot, and the pre-arm text "MAVn: port
+        settings changed, reboot" comes until the value is back. After a reboot the new class applies"""
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        REAL32 = mav.MAV_PARAM_TYPE_REAL32
+        WINDOW = mav.MAV_CMD_USER_5
+        CHANGED = "MAV2: port settings changed, reboot"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        station = None
+        try:
+            # SERIAL1 (TCP 5762, MAV2) is the signed station's link
+            self.set_parameters({
+                "MAV2_OPTIONS": 0,
+                "LOG_DISARMED": 0,
+            })
+            self.reboot_sitl()
+            self.wait_ready_to_arm()
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            station = self.vortex_station_link(signed=True)
+            if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
+                raise NotAchievedException("no signed heartbeat on the station's link")
+
+            def assert_unrestricted(where):
+                """only an unrestricted signed link writes a parameter and opens the maintenance window"""
+                value = 1 - self.get_parameter("LOG_DISARMED")
+                station.mav.param_set_send(target, 1, b"LOG_DISARMED", value, REAL32)
+                self.wait_parameter_value("LOG_DISARMED", value)
+                for p1 in (1, 0):
+                    result = self.vortex_command_result(station, WINDOW, p1, 60)
+                    if result != mav.MAV_RESULT_ACCEPTED:
+                        raise NotAchievedException("%s: the window command %u of the station gave %s" %
+                                                   (where, p1, result))
+
+            assert_unrestricted("at the start")
+            for (what, value) in (("bit 0", 1), ("bit 14", 1 << 14)):
+                self.progress("the signed station writes %s of its own MAV2_OPTIONS, with no reboot" % what)
+                station.mav.param_set_send(target, 1, b"MAV2_OPTIONS", value, REAL32)
+                self.wait_parameter_value("MAV2_OPTIONS", value)
+                self.progress("%s: the link keeps its class, and the pre-arm check fails" % what)
+                assert_unrestricted("%s written" % what)
+                self.assert_prearm_failure(CHANGED, other_prearm_failures_fatal=False)
+                self.progress("%s: the station writes the old value; the pre-arm check passes" % what)
+                station.mav.param_set_send(target, 1, b"MAV2_OPTIONS", 0, REAL32)
+                self.wait_parameter_value("MAV2_OPTIONS", 0)
+                self.wait_ready_to_arm()
+
+            self.progress("after a reboot with bit 0 the link is an unsigned link")
+            station.close()
+            station = None
+            self.set_parameter("MAV2_OPTIONS", 1)
+            self.reboot_sitl()
+            station = self.vortex_link(5762, sysid=250, compid=190)
+            station.wait_heartbeat(timeout=10)
+            self.vortex_assert_param_write_refused(station, "LOG_DISARMED", 1 - self.get_parameter("LOG_DISARMED"),
+                                                   "bit 0 at boot")
+            result = self.vortex_command_result(station, WINDOW, 1, 60)
+            if result != mav.MAV_RESULT_DENIED:
+                raise NotAchievedException("bit 0 at boot: the window command gave %s, want DENIED" % result)
+
+            self.progress("after a reboot with bit 14 the link is the companion's link")
+            station.close()
+            station = None
+            self.set_parameter("MAV2_OPTIONS", 1 << 14)
+            self.reboot_sitl()
+            station = self.vortex_station_link(signed=True)
+            if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
+                raise NotAchievedException("no signed heartbeat on the station's link")
+            self.vortex_assert_param_write_refused(station, "LOG_DISARMED", 1 - self.get_parameter("LOG_DISARMED"),
+                                                   "bit 14 at boot")
+        finally:
+            if station is not None:
+                station.close()
+            self.vortex_set_signing_key(bytes(32))
             self.context_pop()
             self.reboot_sitl()
 
@@ -16784,27 +16919,27 @@ switch value'''
             self.progress("a station connects after that: the vehicle forwards a frame for it")
             station = self.vortex_link(5762, sysid=240, compid=190)
             station.wait_heartbeat(timeout=10)
-            got = None
-            tstart = self.get_sim_time()
-            while got is None:
-                if self.get_sim_time() - tstart > 10:
-                    raise NotAchievedException("a frame for the station did not arrive: no route to it")
-                station.mav.heartbeat_send(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0)
-                self.mav.mav.command_long_send(240, 190, mav.MAV_CMD_USER_3, 0, 23, 0, 0, 0, 0, 0, 0)
-                got = station.recv_match(type="COMMAND_LONG", blocking=True, timeout=0.5)
-                if got is not None and (got.command != mav.MAV_CMD_USER_3 or got.get_srcSystem() != 250):
-                    got = None
+            # the route comes from the first frame of the station. The
+            # vehicle reads the autotest's link (channel 0) before the
+            # station's link (channel 1) in each pass (GCS::update_receive),
+            # so a frame for the station that comes in the same pass as the
+            # station's first heartbeat finds no route. The positive control
+            # on the station's link shows that its heartbeat was processed
+            station.mav.heartbeat_send(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+            self.vortex_assert_answers(station, "the station's link after its heartbeat")
+            self.vortex_drain(station)
+            self.mav.mav.command_long_send(240, 190, mav.MAV_CMD_USER_3, 0, 23, 0, 0, 0, 0, 0, 0)
+            got = self.vortex_wait_on(station, "COMMAND_LONG", 5,
+                                      lambda m: m.command == mav.MAV_CMD_USER_3 and m.get_srcSystem() == 250)
+            if got is None:
+                raise NotAchievedException("a frame for the station did not arrive: no route to it")
 
             self.progress("the identity of the companion has its route: a frame for 1/191 arrives on its link")
-            got = None
-            tstart = self.get_sim_time()
-            while got is None:
-                if self.get_sim_time() - tstart > 10:
-                    raise NotAchievedException("a frame for the companion did not arrive on its link")
-                self.mav.mav.command_long_send(self.sysid_thismav(), 191, mav.MAV_CMD_USER_3, 0, 24, 0, 0, 0, 0, 0, 0)
-                got = companion.recv_match(type="COMMAND_LONG", blocking=True, timeout=0.5)
-                if got is not None and got.command != mav.MAV_CMD_USER_3:
-                    got = None
+            self.vortex_drain(companion)
+            self.mav.mav.command_long_send(self.sysid_thismav(), 191, mav.MAV_CMD_USER_3, 0, 24, 0, 0, 0, 0, 0, 0)
+            got = self.vortex_wait_on(companion, "COMMAND_LONG", 5, lambda m: m.command == mav.MAV_CMD_USER_3)
+            if got is None:
+                raise NotAchievedException("a frame for the companion did not arrive on its link")
 
             self.progress("no route to an identity that is not the companion's: a frame for 100/1 does not arrive")
             while companion.recv_match(blocking=False) is not None:
@@ -16821,10 +16956,12 @@ switch value'''
             self.reboot_sitl()
 
     def VortexMaintenanceWindow(self):
-        """F-18 (S-100): the maintenance window. It is closed by default. A restricted source cannot open it. An armed
-        vehicle refuses it. While it is open the companion's link writes a parameter and transfers a file, but sends no
-        flight command, gives no RC input and does not change the signing key. It closes at the close command, at an
-        arm and at the time limit, and the companion's link is then restricted again"""
+        """F-18 (S-100, S-111): the maintenance window. It is closed by default. A restricted source cannot open it. An
+        armed vehicle refuses it. While it is open the companion's link writes a tuning parameter and reads files, but
+        writes no boundary parameter and no file, sends no flight command, gives no RC input, gives no station credit
+        and does not change the signing key. It closes at the close command, at an arm (also with a disarm in the same
+        receive pass) and at the time limit, and the companion's link is then restricted again, with no new route.
+        The signed station on SERIAL1 opens it; SERIAL1 with no key does not"""
         mav = mavutil.mavlink
         target = self.sysid_thismav()
         DENIED = mav.MAV_RESULT_DENIED
@@ -16834,12 +16971,17 @@ switch value'''
         companion = None
         try:
             # SERIAL2 (TCP 5763, MAV3) is the companion's link. The station
-            # is the autotest's own link (channel 0)
+            # is the autotest's own link (channel 0). SERIAL1 (TCP 5762,
+            # MAV2) is an unsigned link until the last part of the test
             self.set_parameters({
                 "MAV_CC_PORT": 2,
                 "MAV3_OPTIONS": 16385,
+                "MAV2_OPTIONS": 1,
                 "MAV_GCS_SYSID": 250,
                 "GUID_TIMEOUT": 3,
+                # the companion's link writes it in the window: the context
+                # sets it back
+                "ATC_RAT_RLL_P": self.get_parameter("ATC_RAT_RLL_P"),
                 # the vehicle stays armed on the ground for the armed check
                 "DISARM_DELAY": 0,
             })
@@ -16907,6 +17049,78 @@ switch value'''
                 raise NotAchievedException("window open: the companion's link could not list a directory (reply %s)" % op)
             self.vortex_ftp(companion, mav.MAV_FTP_OPCODE_RESETSESSION)
 
+            self.progress("S-111: in the window the companion's link writes a tuning parameter")
+            rll_p = self.get_parameter("ATC_RAT_RLL_P") + 0.01
+            companion.mav.param_set_send(target, 1, b"ATC_RAT_RLL_P", rll_p, mav.MAV_PARAM_TYPE_REAL32)
+            self.wait_parameter_value("ATC_RAT_RLL_P", rll_p)
+
+            self.progress("S-111: in the window the companion's link writes no boundary parameter")
+            # inverted by design (S-111): S-100 alone let the window write each parameter
+            for name, value in (("ARMING_SKIPCHK", -1),
+                                ("SCR_ENABLE", 0 if self.get_parameter("SCR_ENABLE") else 1),
+                                ("MAV_CC_PORT", -1),
+                                ("MAV3_OPTIONS", 1),
+                                ("SERIAL2_PROTOCOL", 0),
+                                ("FENCE_ENABLE", 1 - self.get_parameter("FENCE_ENABLE")),
+                                ("FS_GCS_ENABLE", 2),
+                                ("BATT_FS_LOW_ACT", self.get_parameter("BATT_FS_LOW_ACT") + 1),
+                                ("FLTMODE1", self.get_parameter("FLTMODE1") + 1),
+                                ("RC9_OPTION", self.get_parameter("RC9_OPTION") + 1),
+                                ("RCMAP_THROTTLE", self.get_parameter("RCMAP_THROTTLE") + 1),
+                                ("SERVO1_FUNCTION", self.get_parameter("SERVO1_FUNCTION") + 1),
+                                ("BATT_LOW_VOLT", self.get_parameter("BATT_LOW_VOLT") + 1),
+                                ("BATT_CRT_MAH", self.get_parameter("BATT_CRT_MAH") + 100),
+                                ("LOG_DISARMED", 1 - self.get_parameter("LOG_DISARMED")),
+                                ("FORMAT_VERSION", 0)):
+                self.vortex_assert_param_write_refused(companion, name, value, "window open")
+
+            self.progress("S-111: in the window FTP on the companion's link is read only")
+            # inverted by design (S-111): S-100 alone let the window write files
+            for opcode, path in ((mav.MAV_FTP_OPCODE_CREATEFILE, b"vortex_s111.txt"),
+                                 (mav.MAV_FTP_OPCODE_OPENFILEWO, b"@PARAM/param.pck"),
+                                 (mav.MAV_FTP_OPCODE_REMOVEFILE, b"scripts/vortex.lua"),
+                                 (mav.MAV_FTP_OPCODE_CREATEDIRECTORY, b"vortex_s111"),
+                                 (mav.MAV_FTP_OPCODE_CALCFILECRC32, b"@PARAM/param.pck")):
+                op, data = self.vortex_ftp(companion, opcode, path)
+                if op != mav.MAV_FTP_OPCODE_NAK or len(data) < 1 or data[0] != mav.MAV_FTP_ERR_FILEPROTECTED:
+                    raise NotAchievedException("window open: FTP opcode %u on %s gave %s %s, want NAK file protected" %
+                                               (opcode, path, op, list(data)))
+            op, _ = self.vortex_ftp(companion, mav.MAV_FTP_OPCODE_LISTDIRECTORY, b"@SYS")
+            if op != mav.MAV_FTP_OPCODE_ACK:
+                raise NotAchievedException("window open: the list after the refused writes gave %s" % op)
+            self.vortex_ftp(companion, mav.MAV_FTP_OPCODE_RESETSESSION)
+
+            self.progress("S-111: in the window component 191 on USB and each source on an unsigned link stay restricted")
+            self.mav.mav.srcComponent = 191
+            try:
+                self.vortex_assert_param_write_refused(self.mav, "GUID_TIMEOUT", 5, "191 on USB, window open")
+            finally:
+                self.mav.mav.srcComponent = 250
+            radio = self.vortex_link(5762, sysid=250, compid=190)
+            try:
+                radio.wait_heartbeat(timeout=10)
+                for (sysid, compid) in ((250, 190), (target, 191)):
+                    radio.mav.srcSystem, radio.mav.srcComponent = sysid, compid
+                    self.vortex_assert_param_write_refused(radio, "GUID_TIMEOUT", 5,
+                                                           "%u/%u on the unsigned link, window open" % (sysid, compid))
+            finally:
+                radio.close()
+
+            self.progress("F-18: in the window the companion's link does not change the current mission item")
+            home = (mav.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, mav.MAV_CMD_NAV_WAYPOINT, 0, 0, 0, 0,
+                    int(-35.363261 * 1e7), int(149.165230 * 1e7), 0)
+            if self.vortex_mission_upload_result(self.mav, mav.MAV_MISSION_TYPE_MISSION, [home] * 3) != \
+                    mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("test error: the station's mission upload was refused")
+            current = self.assert_receive_message("MISSION_CURRENT", timeout=5).seq
+            companion.mav.mission_set_current_send(target, 1, 2 if current != 2 else 1)
+            self.vortex_assert_answers(companion, "window open, after MISSION_SET_CURRENT")
+            self.delay_sim_time(1)
+            if self.assert_receive_message("MISSION_CURRENT", timeout=5).seq != current:
+                raise NotAchievedException("window open: MISSION_SET_CURRENT from the companion's link changed the "
+                                           "current item")
+            self.clear_mission(mav.MAV_MISSION_TYPE_MISSION)
+
             self.progress("also while the window is open: no arm, no mode change, no motor test, no RC input, no new key")
             mode_before = self.mav.flightmode
             for what, command, params in (
@@ -16916,6 +17130,25 @@ switch value'''
                     ("mode change", mav.MAV_CMD_DO_SET_MODE, (mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4)),
                     ("takeoff", mav.MAV_CMD_NAV_TAKEOFF, (0, 0, 0, 0, 0, 0, 5)),
                     ("motor test", mav.MAV_CMD_DO_MOTOR_TEST, (1, mav.MOTOR_TEST_THROTTLE_PERCENT, 20, 30, 1)),
+                    # F-18: the motor compass calibration arms the motors
+                    ("motor compass calibration", mav.MAV_CMD_PREFLIGHT_CALIBRATION, (0, 0, 0, 0, 0, 1)),
+                    # S-111: these write each parameter or remove each file
+                    ("parameter reset", mav.MAV_CMD_PREFLIGHT_STORAGE, (2,)),
+                    ("storage format", mav.MAV_CMD_STORAGE_FORMAT, (1, 1)),
+                    # S-111: no actuator and no boundary command
+                    ("servo output", mav.MAV_CMD_DO_SET_SERVO, (9, 1700)),
+                    ("repeated servo output", mav.MAV_CMD_DO_REPEAT_SERVO, (9, 1700, 1, 1)),
+                    ("relay", mav.MAV_CMD_DO_SET_RELAY, (0, 1)),
+                    ("repeated relay", mav.MAV_CMD_DO_REPEAT_RELAY, (0, 1, 1)),
+                    ("actuator output", mav.MAV_CMD_DO_SET_ACTUATOR, (0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0)),
+                    ("winch", mav.MAV_CMD_DO_WINCH, (1, 1, 1, 1)),
+                    ("sprayer", mav.MAV_CMD_DO_SPRAYER, (1,)),
+                    ("fence enable", mav.MAV_CMD_DO_FENCE_ENABLE, (1,)),
+                    ("safety switch", mav.MAV_CMD_DO_SET_SAFETY_SWITCH_STATE, (1,)),
+                    ("receiver bind", mav.MAV_CMD_START_RX_PAIR, (0, 0)),
+                    ("script stop", mav.MAV_CMD_SCRIPTING, (3,)),
+                    ("message to the scripts", mav.MAV_CMD_DO_SEND_SCRIPT_MESSAGE, (1,)),
+                    ("bootloader flash", mav.MAV_CMD_FLASH_BOOTLOADER, (0, 0, 0, 0, 290876)),
                     ("a new open command", WINDOW, (1, 60)),
                     ("the close command", WINDOW, (0,)),
             ):
@@ -16923,6 +17156,33 @@ switch value'''
                 if result != DENIED:
                     raise NotAchievedException("window open: %s from the companion's link gave %s, want DENIED" %
                                                (what, result))
+            self.progress("S-111: in the window no raw serial or bus write, no log erase and no OSD parameter setup; "
+                          "each refusal counts")
+            self.mav.mav.log_request_list_send(target, 1, 0, 0xFFFF)
+            logs_before = self.assert_receive_message("LOG_ENTRY", timeout=5).num_logs
+            # the text of the earlier refusals comes in 5 s at most
+            self.delay_sim_time(6)
+            batch = self.vortex_collect_refusal_texts()
+            self.vortex_assert_no_answer(companion, ["SERIAL_CONTROL", "DEVICE_OP_WRITE_REPLY", "OSD_PARAM_CONFIG_REPLY"], (
+                lambda: companion.mav.serial_control_send(
+                    mav.SERIAL_CONTROL_SERIAL0 + 1, mav.SERIAL_CONTROL_FLAG_EXCLUSIVE, 0, 0, 0, [0] * 70),
+                lambda: companion.mav.device_op_write_send(
+                    target, 1, 77, mav.DEVICE_OP_BUSTYPE_I2C, 0, 0x1E, b"", 0, 1, [0] * 128),
+                lambda: companion.mav.log_erase_send(target, 1),
+                # target, request id, screen, index, parameter, type, min, max, step
+                lambda: companion.mav.osd_param_config_send(target, 1, 78, 1, 1, b"GUID_TIMEOUT",
+                                                            mav.OSD_PARAM_NONE, 0, 10, 1),
+            ), "window open, the refused messages")
+            self.delay_sim_time(6)
+            if batch.count(3) != 4:
+                raise NotAchievedException("window open: the refusal texts count %u for the 4 refused messages (%s)" %
+                                           (batch.count(3), batch.all()))
+            self.mav.mav.log_request_list_send(target, 1, 0, 0xFFFF)
+            if self.assert_receive_message("LOG_ENTRY", timeout=5).num_logs != logs_before:
+                raise NotAchievedException("window open: LOG_ERASE from the companion's link erased the logs")
+            if not self.vortex_link_answers(5762, signed=False):
+                raise NotAchievedException("window open: SERIAL_CONTROL from the companion's link locked SERIAL1")
+
             companion.mav.set_mode_send(target, mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4)
             companion.mav.setup_signing_send(target, 1, self.VORTEX_SIGNING_KEY, self.vortex_signing_timestamp())
             companion.mav.srcSystem, companion.mav.srcComponent = 250, 190
@@ -16953,6 +17213,49 @@ switch value'''
             finally:
                 self.disarm_vehicle()
             assert_closed("after an arm and a disarm")
+
+            self.progress("F-18: an arm and a disarm in one receive pass also close the window")
+            open_window(0, 600)
+            companion_writes(4, "window open before the arm and the disarm")
+            # the two commands arrive together, so the vehicle can process
+            # them in one pass of its receive loop
+            self.mav.mav.command_long_send(target, 1, mav.MAV_CMD_COMPONENT_ARM_DISARM, 0, 1, 0, 0, 0, 0, 0, 0)
+            self.mav.mav.command_long_send(target, 1, mav.MAV_CMD_COMPONENT_ARM_DISARM, 0, 0, 0, 0, 0, 0, 0, 0)
+            self.wait_statustext("Maintenance window closed: armed", check_context=True, timeout=5)
+            self.wait_disarmed()
+            assert_closed("after an arm and a disarm in one pass")
+
+            self.progress("F-18: in the window a heartbeat with the station's system id on the companion's link gives "
+                          "no station credit, and its route does not stay after the window")
+            open_window(0, 600)
+            self.set_parameter("FS_GCS_ENABLE", 1)
+            # the vehicle has seen the station: the failsafe timer runs
+            self.delay_sim_time(3)
+            self.context_clear_collection("STATUSTEXT")
+            companion.mav.srcSystem, companion.mav.srcComponent = 250, 190
+            try:
+                self.set_heartbeat_rate(0)
+                self.wait_statustext(
+                    "GCS Failsafe", check_context=True, timeout=15,
+                    the_function=lambda: companion.mav.heartbeat_send(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID,
+                                                                      0, 0, 0))
+                self.set_heartbeat_rate(self.speedup)
+                self.wait_statustext("GCS Failsafe Cleared", check_context=True, timeout=60)
+                # an identity that is not the companion's, in the window
+                companion.mav.srcSystem, companion.mav.srcComponent = 100, 1
+                companion.mav.heartbeat_send(mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+            finally:
+                self.set_heartbeat_rate(self.speedup)
+                companion.mav.srcSystem, companion.mav.srcComponent = target, 191
+            self.vortex_assert_answers(companion, "window open, after the heartbeats")
+            self.set_parameter("FS_GCS_ENABLE", 0)
+            self.run_cmd(WINDOW, p1=0)
+            self.wait_statustext("Maintenance window closed: command", check_context=True, timeout=5)
+            self.vortex_drain(companion)
+            self.mav.mav.command_long_send(100, 1, mav.MAV_CMD_USER_3, 0, 25, 0, 0, 0, 0, 0, 0)
+            m = self.vortex_wait_on(companion, "COMMAND_LONG", 3, lambda m: m.command == mav.MAV_CMD_USER_3)
+            if m is not None:
+                raise NotAchievedException("after the window a frame for 100/1 reached the companion's link: %s" % m)
 
             self.progress("param2 0 gives 600 s; the close command closes the window")
             open_window(0, 600)
@@ -16986,6 +17289,37 @@ switch value'''
                 if abs(measured - want) > 0.5:
                     raise NotAchievedException("%s %.1f s after the open command, want %.1f s" % (what, measured, want))
             assert_closed("after the time limit")
+
+            self.progress("T1: SERIAL1 with no key cannot open the window; the signed station on SERIAL1 can")
+            companion.close()
+            companion = None
+            self.set_parameter("MAV2_OPTIONS", 0)
+            self.reboot_sitl()
+            station = self.vortex_link(5762, sysid=250, compid=190)
+            try:
+                station.wait_heartbeat(timeout=10)
+                result = self.vortex_command_result(station, WINDOW, 1, 60)
+            finally:
+                station.close()
+            if result != DENIED:
+                raise NotAchievedException("the open command on SERIAL1 with no key gave %s, want DENIED" % result)
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            station = self.vortex_station_link(signed=True)
+            try:
+                if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
+                    raise NotAchievedException("no signed heartbeat on the station's link")
+                self.context_clear_collection("STATUSTEXT")
+                result = self.vortex_command_result(station, WINDOW, 1, 60)
+                if result != mav.MAV_RESULT_ACCEPTED:
+                    raise NotAchievedException("the open command of the signed station gave %s, want ACCEPTED" %
+                                               result)
+                self.wait_statustext("Maintenance window open, 60 s", check_context=True, timeout=5)
+                result = self.vortex_command_result(station, WINDOW, 0)
+                if result != mav.MAV_RESULT_ACCEPTED:
+                    raise NotAchievedException("the close command of the signed station gave %s" % result)
+                self.wait_statustext("Maintenance window closed: command", check_context=True, timeout=5)
+            finally:
+                station.close()
         finally:
             self.mav.mav.srcComponent = 250
             if companion is not None:
@@ -17139,14 +17473,24 @@ switch value'''
             radio = self.vortex_link(5762, sysid=240, compid=190)
             radio.wait_heartbeat(timeout=10)
             for action, pwm in ((mav.GRIPPER_ACTION_GRAB, 2000), (mav.GRIPPER_ACTION_RELEASE, 1000)):
-                self.progress("gripper action %u from the unsigned link is DENIED" % action)
-                result = self.vortex_command_result(radio, mav.MAV_CMD_DO_GRIPPER, 1, action)
-                if result != mav.MAV_RESULT_DENIED:
-                    raise NotAchievedException("gripper action %u from the unsigned link gave %s, want DENIED" %
-                                               (action, result))
-                self.delay_sim_time(1)
-                if self.assert_receive_message("SERVO_OUTPUT_RAW", timeout=5).servo8_raw == pwm:
-                    raise NotAchievedException("gripper action %u from the unsigned link moved the gripper" % action)
+                # F-18: the companion's identity (1/191) on the unsigned
+                # link has the list of the unsigned link, not the list of
+                # the companion
+                for (sysid, compid) in ((240, 190), (self.sysid_thismav(), 191)):
+                    self.progress("gripper action %u from %u/%u on the unsigned link is DENIED" %
+                                  (action, sysid, compid))
+                    radio.mav.srcSystem, radio.mav.srcComponent = sysid, compid
+                    try:
+                        result = self.vortex_command_result(radio, mav.MAV_CMD_DO_GRIPPER, 1, action)
+                    finally:
+                        radio.mav.srcSystem, radio.mav.srcComponent = 240, 190
+                    if result != mav.MAV_RESULT_DENIED:
+                        raise NotAchievedException("gripper action %u from %u/%u on the unsigned link gave %s, "
+                                                   "want DENIED" % (action, sysid, compid, result))
+                    self.delay_sim_time(1)
+                    if self.assert_receive_message("SERVO_OUTPUT_RAW", timeout=5).servo8_raw == pwm:
+                        raise NotAchievedException("gripper action %u from %u/%u on the unsigned link moved the "
+                                                   "gripper" % (action, sysid, compid))
                 self.progress("gripper action %u from the companion's link is ACCEPTED" % action)
                 result = self.vortex_command_result(companion, mav.MAV_CMD_DO_GRIPPER, 1, action)
                 if result != mav.MAV_RESULT_ACCEPTED:
@@ -17764,7 +18108,17 @@ switch value'''
             )
             if not self.vortex_rc_input_applied(lambda: override_roll(conn.mav), 1, ROLL_RIGHT):
                 raise NotAchievedException("override on channel 1 not applied before marking it (positive control)")
+            # S-114: bit 14 is read at boot
             self.set_parameter("MAV2_OPTIONS", 1 << 14)
+            conn.close()
+            conn = None
+            self.reboot_sitl()
+            conn = mavutil.mavlink_connection(
+                "tcp:127.0.0.1:%u" % self.adjust_ardupilot_port(5762),
+                source_system=250,
+                source_component=250,
+                dialect="all",
+            )
             if self.vortex_rc_input_applied(lambda: override_roll(conn.mav), 1, ROLL_RIGHT, seconds=2):
                 raise NotAchievedException("override on the companion link became RC input")
             if self.vortex_rc_input_applied(lambda: manual_roll(conn.mav), 1, ROLL_RIGHT, seconds=2):

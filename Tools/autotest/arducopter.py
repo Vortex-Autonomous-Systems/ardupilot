@@ -14227,12 +14227,25 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.vortex_assert_vx_fence_stream(companion, PRESENT, others)
 
             self.progress("the companion's link is MAV_CC_PORT or bit 14; with neither it gets no VX_FENCE")
-            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 1})
+
+            def links_after_reboot(params):
+                """S-114: the class of a link comes from its settings at
+                boot. Set params, reboot and open the two links again"""
+                for conn in (companion, station):
+                    conn.close()
+                self.set_parameters(params)
+                self.reboot_sitl()
+                return (self.vortex_companion_link(), self.vortex_station_link(signed=False))
+
+            (companion, station) = links_after_reboot({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 1})
+            others = (station,)
             change_ms = int(self.get_sim_time() * 1000)
-            self.vortex_assert_no_vx_for((companion, station), 4, change_ms + 100)
-            self.set_parameters({"MAV_CC_PORT": 2, "MAV3_OPTIONS": 1})
+            self.vortex_assert_no_vx_for((companion, station), 4, change_ms)
+            (companion, station) = links_after_reboot({"MAV_CC_PORT": 2, "MAV3_OPTIONS": 1})
+            others = (station,)
             self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=2)
-            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 16385})
+            (companion, station) = links_after_reboot({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 16385})
+            others = (station,)
             self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=2)
         finally:
             for conn in (companion, station):
@@ -18018,6 +18031,7 @@ return update, 1000
             self.VortexRestrictedMessages,
             self.VortexRestrictedFlightRefused,
             self.VortexUnsignedLinkRestricted,
+            self.VortexLinkClassAtBoot,
             self.VortexAdsbPortRestricted,
             self.VortexRouteTableLimit,
             self.VortexCompanionForward,

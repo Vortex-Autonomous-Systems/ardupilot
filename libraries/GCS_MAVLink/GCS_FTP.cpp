@@ -58,7 +58,7 @@ bool GCS_FTP::init(void)
 /*
   handle a FILE_TRANSFER_PROTOCOL message
  */
-void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan)
+void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool read_only)
 {
 #if !defined(HAL_BUILD_AP_PERIPH)
     // check if ftp is disabled for memory savings
@@ -90,6 +90,7 @@ void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlin
         request.offset = le32toh_ptr(&packet.payload[8]);
         request.sysid = msg.sysid;
         request.compid = msg.compid;
+        request.read_only = read_only;
         memcpy(request.data, &packet.payload[12], sizeof(packet.payload) - 12);
 
         // if the push fails we drop the message
@@ -754,6 +755,15 @@ void GCS_FTP::worker(void)
                     s.close();   // error code ignored
                 }
             }
+        }
+
+        if (request.read_only && !GCS_MAVLINK::ftp_read_only_opcode(static_cast<uint8_t>(request.opcode))) {
+            // Vortex F-18 (S-111): this request changes a file, and its
+            // link is read only. The NAK is the answer; no session acts
+            setup_reply(request, reply);
+            error(reply, FTP_ERROR::FileProtected);
+            send_reply(reply);
+            continue;
         }
 
         if (request.opcode == FTP_OP::ResetSessions) {

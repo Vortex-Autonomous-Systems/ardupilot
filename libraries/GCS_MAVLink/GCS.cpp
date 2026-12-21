@@ -285,6 +285,13 @@ MissionItemProtocol *GCS::missionitemprotocols[3];
 void GCS::init()
 {
     mavlink_system.sysid = sysid_this_mav();
+
+    // Vortex F-18 (S-114): the port parameters that give the class of a link are
+    // read one time, at boot, before the links start
+    // (GCS_Companion.cpp). A change takes effect at the next boot
+    boot_ports.cc_port = companion_port_live();
+    boot_ports.adsb_port = adsb_port_live();
+    boot_ports.pay_ports = payload_ports_live();
 }
 
 /*

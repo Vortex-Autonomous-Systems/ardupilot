@@ -1746,6 +1746,24 @@ bool AP_Arming::signing_exemption_checks(bool display_failure)
 }
 
 /*
+  Vortex F-18 (S-114): the class of each MAVLink link comes from the link
+  parameters at boot. A changed value acts only after a reboot. Until
+  then the vehicle must not arm: the operator expects the new value.
+  Mandatory, as the signing check above.
+ */
+bool AP_Arming::port_settings_checks(bool display_failure)
+{
+#if HAL_GCS_ENABLED
+    char failure_msg[50] = {};
+    if (!gcs().port_settings_prearm_check(failure_msg, ARRAY_SIZE(failure_msg))) {
+        check_failed(display_failure, "%s", failure_msg);
+        return false;
+    }
+#endif
+    return true;
+}
+
+/*
   Vortex F-19 (owner rulings S-90 and S-105): a vehicle with companion
   control on and with no RC cut-off channel must not arm. The cut-off
   switch is the one control of the pilot that the companion cannot pass.
@@ -1877,6 +1895,7 @@ bool AP_Arming::pre_arm_checks(bool report)
 #endif
         &  serial_protocol_checks(report)
         &  signing_exemption_checks(report)
+        &  port_settings_checks(report)
         &  companion_cutoff_checks(report)
         &  estop_checks(report);
 
@@ -1981,6 +2000,7 @@ bool AP_Arming::mandatory_checks(bool report)
     ret &= rc_in_calibration_check(report);
     ret &= serial_protocol_checks(report);
     ret &= signing_exemption_checks(report);
+    ret &= port_settings_checks(report);
     ret &= companion_cutoff_checks(report);
     return ret;
 }
@@ -2009,6 +2029,10 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
     if ((!do_arming_checks && mandatory_checks(true)) || (pre_arm_checks(true) && arm_checks(method))) {
         armed = true;
         last_arm_time_us = AP_HAL::micros64();
+#if HAL_GCS_ENABLED
+        // Vortex F-18 (S-100): each arm ends the maintenance window
+        gcs().maintenance_window_note_arm();
+#endif
 
         _last_arm_method = method;
 

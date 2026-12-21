@@ -512,9 +512,12 @@ public:
         ADSB         = 3,
         UNSIGNED     = 4,
     };
-    // Vortex F-18: the class of this link. The link parameters give it.
-    // A maintenance window does not change it.
+    // Vortex F-18: the class of this link. The link parameters give it,
+    // with their values at boot. A maintenance window does not change it.
     SourceClass link_class() const;
+    // Vortex F-18: true if a link parameter now has a value that gives
+    // this link a different class at the next boot
+    bool port_settings_changed() const;
     // Vortex F-18: the class of the source of msg on this link. It is the
     // class of the link, or COMPANION for an onboard-computer component
     // id (191 to 194). While the maintenance window is open, a message on
@@ -688,7 +691,12 @@ protected:
     // while the maintenance window is open (S-100, S-104)
     static bool maintenance_refused_message(const mavlink_message_t &msg);
     // the same for a command
-    static bool maintenance_refused_command(uint16_t command);
+    static bool maintenance_refused_command(const mavlink_command_int_t &packet);
+    // Vortex F-18 (S-111): true for a boundary parameter, which the
+    // companion's link never writes, also while the window is open
+    static bool maintenance_boundary_parameter(const char *name);
+    // Vortex F-18 (S-111): true for an FTP opcode that changes no file
+    static bool ftp_read_only_opcode(uint8_t opcode);
     // the open and close command of the maintenance window
     MAV_RESULT handle_command_maintenance_window(const mavlink_command_int_t &packet, const mavlink_message_t &msg);
     void handle_system_time_message(const mavlink_message_t &msg);
@@ -896,9 +904,20 @@ private:
 
     const AP_SerialManager::UARTState *uartstate;
 
-    // Vortex F-18: true after bit 0 of MAVn_OPTIONS (accept unsigned
-    // messages) was seen on this link. It stays true until the next boot
+    // Vortex F-18: true if this link checks no signature: bit 0 of
+    // MAVn_OPTIONS (accept unsigned messages) at boot, or a stored key
+    // that is not loaded on this channel. Only init() and
+    // load_signing_key() set it. It stays true until the next boot
     bool unsigned_seen;
+    // Vortex F-18 (S-114): MAVn_OPTIONS at boot. link_class() reads bit 14 here,
+    // not the value now: a parameter write must not change the class of
+    // a link that operates (GCS_Companion.cpp)
+    uint16_t boot_options;
+    bool boot_option(Option option) const {
+        return (boot_options & static_cast<uint16_t>(option)) != 0;
+    }
+    // Vortex F-18: the inputs of link_class() for these values, as bits
+    uint8_t class_inputs(uint16_t opts, int8_t cc_port, int8_t adsb_port, uint32_t pay_ports) const;
     // Vortex F-18: refusals since the last refusal text, and the time of
     // that text (0 for none)
     uint16_t restricted_refused_count;
@@ -1420,15 +1439,24 @@ public:
     uint32_t telem_delay() const { return mav_telem_delay; }
 
     // Vortex (F-9): the ports of the payload boards (MAV_PAY_PORTS), as a
-    // bitmask of serial indexes (SERIALn = bit n, NET_Pn = bit 20 + n)
-    uint32_t payload_ports() const { return uint32_t(mav_pay_ports.get()); }
+    // bitmask of serial indexes (SERIALn = bit n, NET_Pn = bit 20 + n).
+    // Vortex F-18: the value at boot; payload_ports_live() is the value now
+    uint32_t payload_ports() const { return boot_ports.pay_ports; }
+    uint32_t payload_ports_live() const { return uint32_t(mav_pay_ports.get()); }
 
     // Vortex (F-13): the companion's port (MAV_CC_PORT), as a serial index
-    // (SERIALn = n, NET_Pn = 20 + n); -1 for none
-    int8_t companion_port() const;
+    // (SERIALn = n, NET_Pn = 20 + n); -1 for none. F-18: the value at boot
+    int8_t companion_port() const { return boot_ports.cc_port; }
+    int8_t companion_port_live() const;
     // Vortex F-18: the ADS-B receiver's port (MAV_ADSB_PORT), as a serial
-    // index; -1 for none
-    int8_t adsb_port() const;
+    // index; -1 for none. The value at boot
+    int8_t adsb_port() const { return boot_ports.adsb_port; }
+    int8_t adsb_port_live() const;
+
+    // Vortex F-18: false, with "MAVn: port settings changed, reboot" in
+    // failure_msg, if a link parameter now has a value that gives a link
+    // a different class at the next boot
+    bool port_settings_prearm_check(char *failure_msg, uint8_t failure_msg_len) const;
 
     // Vortex F-18 (S-100): the maintenance window. The station opens it
     // with one command. While it is open and the vehicle is disarmed, the
@@ -1447,6 +1475,10 @@ public:
     // closes the window at an arm and at the time limit, and repeats the
     // status text
     void maintenance_window_update();
+    // Vortex F-18: AP_Arming::arm() calls this at each arm, from each
+    // thread. The window is then not active, also if a disarm comes
+    // before maintenance_window_update() runs
+    void maintenance_window_note_arm() { maintenance_window.armed_seen = true; }
 
     // Vortex (F-13): the causes of a VX_CRASH event. A cause is less than
     // 128, so that the event value (cause << 24 | count) is positive.
@@ -1505,6 +1537,14 @@ protected:
 
 private:
 
+    // Vortex F-18: the port parameters at boot (init()). The class of a
+    // link comes from these values, not from the values now
+    struct {
+        int8_t cc_port = -1;
+        int8_t adsb_port = -1;
+        uint32_t pay_ports;
+    } boot_ports;
+
     // Vortex (F-13): the last crash event, see vortex_crash_event()
     HAL_Semaphore vortex_crash_sem;
     uint32_t vortex_crash_count;
@@ -1518,6 +1558,8 @@ private:
         uint32_t limit_ms;      // time limit from start_ms
         uint32_t text_ms;       // time of the last status text
         bool open;
+        // an arm since the open command (maintenance_window_note_arm())
+        volatile bool armed_seen;
     } maintenance_window;
     void maintenance_window_log(bool open, uint16_t limit_s, uint8_t reason) const;
 

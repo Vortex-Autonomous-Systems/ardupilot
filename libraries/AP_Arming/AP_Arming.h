@@ -268,6 +268,8 @@ protected:
     bool serial_protocol_checks(bool display_failure);
     // Vortex (F-5): no MAVLink channel accepts unsigned messages on an undeclared port
     bool signing_exemption_checks(bool display_failure);
+    // Vortex F-18: no link parameter changed since the boot
+    bool port_settings_checks(bool display_failure);
     // Vortex (F-19): companion control is not on without an RC cut-off channel
     bool companion_cutoff_checks(bool display_failure);
     

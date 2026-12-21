@@ -551,7 +551,8 @@ bool MAVLink_routing::find_payload_component(uint8_t compid, mavlink_channel_t &
   arrived on in_link. The class of the link gives the limit:
 
   - the companion's link: only the identity of the companion (6 ids at
-    most). While the maintenance window is open the link has no limit
+    most), also while the maintenance window is open (F-18): a route
+    learned in the window must not stay after it
   - a payload board's link: 4 routes
   - the ADS-B receiver's link: 1 route
   - an unsigned link: 2 routes
@@ -563,10 +564,6 @@ bool MAVLink_routing::restricted_route_allowed(const GCS_MAVLINK &in_link, const
     case GCS_MAVLINK::SourceClass::UNRESTRICTED:
         return true;
     case GCS_MAVLINK::SourceClass::COMPANION:
-        if (in_link.source_class(msg) == GCS_MAVLINK::SourceClass::UNRESTRICTED) {
-            // the maintenance window is open
-            return true;
-        }
         return GCS_MAVLINK::companion_identity_valid(msg);
     case GCS_MAVLINK::SourceClass::PAYLOAD:
         max_routes = 4;

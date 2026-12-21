@@ -262,6 +262,20 @@ bool GCS_MAVLINK::init(uint8_t instance)
         _channel_status.flags |= MAVLINK_STATUS_FLAG_OUT_MAVLINK1;
     }
 
+    // Vortex F-18 (S-114): the inputs of the class of this link are read here,
+    // one time at boot (GCS_Companion.cpp). A link that checks no
+    // signature is an unsigned link: bit 0 of MAVn_OPTIONS, or a stored
+    // key that is not loaded on this channel (a MAVLink1 port)
+    boot_options = uint16_t(options.get());
+    if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED)) {
+        unsigned_seen = true;
+    }
+#if AP_MAVLINK_SIGNING_ENABLED
+    if (!signing_enabled() && signing_key_provisioned()) {
+        unsigned_seen = true;
+    }
+#endif
+
 #if HAL_HIGH_LATENCY2_ENABLED
     if (mavlink_protocol == AP_SerialManager::SerialProtocol_MAVLinkHL) {
         is_high_latency_link = true;
@@ -1980,8 +1994,11 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
     }
 #if GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
     // the ground station outranks a companion computer: a guided mode
-    // target from the ground station takes control away from the companion
-    if (gcs().sysid_is_gcs(msg.sysid)) {
+    // target from the ground station takes control away from the companion.
+    // Vortex F-18: only on an unrestricted link. On the companion's link
+    // (the maintenance window is open) the station's system id is not
+    // the station
+    if (link_class() == SourceClass::UNRESTRICTED && gcs().sysid_is_gcs(msg.sysid)) {
         bool guided_target = false;
         switch (msg.msgid) {
         case MAVLINK_MSG_ID_SET_POSITION_TARGET_LOCAL_NED:
@@ -2023,12 +2040,6 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
 void
 GCS_MAVLINK::update_receive(uint32_t max_time_us)
 {
-    // Vortex F-18: a link that accepts unsigned messages at some time is
-    // a restricted link until the next boot (GCS_Companion.cpp)
-    if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED)) {
-        unsigned_seen = true;
-    }
-
     // do absolutely nothing if we are locked
     if (locked()) {
         return;
@@ -4472,7 +4483,10 @@ void GCS_MAVLINK::handle_heartbeat(const mavlink_message_t &msg)
 {
     // if the heartbeat is from our GCS then we don't failsafe for
     // now...
-    if (gcs().sysid_is_gcs(msg.sysid)) {
+    // Vortex F-18: only on an unrestricted link, as for RC input
+    // (is_companion_rc_input()). A heartbeat on the companion's link,
+    // also while the maintenance window is open, gives no credit
+    if (link_class() == SourceClass::UNRESTRICTED && gcs().sysid_is_gcs(msg.sysid)) {
         sysid_mygcs_seen(AP_HAL::millis());
     }
 }
@@ -4537,7 +4551,18 @@ void GCS_MAVLINK::handle_message(const mavlink_message_t &msg)
         // Vortex F-18: no file transfer for a restricted source. The
         // gate refuses it before this point; this is the second test
         if (source_class(msg) == SourceClass::UNRESTRICTED) {
-            GCS_FTP::handle_file_transfer_protocol(msg, chan);
+            // F-18 (S-111): on the companion's link (the maintenance
+            // window is open) FTP is read only. GCS_FTP sends the NAK of
+            // a request that changes a file; the refusal counts here
+            const bool read_only = link_class() != SourceClass::UNRESTRICTED;
+            if (read_only) {
+                mavlink_file_transfer_protocol_t ftp_packet;
+                mavlink_msg_file_transfer_protocol_decode(&msg, &ftp_packet);
+                if (!ftp_read_only_opcode(ftp_packet.payload[3])) {
+                    restricted_refusal(msg, false);
+                }
+            }
+            GCS_FTP::handle_file_transfer_protocol(msg, chan, read_only);
         }
         break;
 #endif
