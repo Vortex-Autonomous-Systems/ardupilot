@@ -203,6 +203,11 @@ public:
         AUTOPILOT_DISARM      = 13,  // a disarm that is not from the pilot, the station or the companion
         BAD_DATA              = 14,  // too many refused setpoints or commands
         LATCHED               = 15,  // a request was refused because a trust latch is set
+        // Vortex F-19 (owner ruling S-112): the pilot or the station selected a
+        // mode while the vehicle was armed. A request of the companion is
+        // refused and waits for the handover
+        PILOT_HAS_CONTROL     = 16,
+        HANDOVER_GRANTED      = 17,  // the station or the pilot selected the guided mode for a waiting request
     };
 
     /*
@@ -303,7 +308,9 @@ public:
         uint32_t rejected_count;
         uint16_t change_count;          // increments on every authority state change and on every latch change
         LatchReason latch_reason;
-        uint32_t session;               // the session number of the last grant, 0 if there was none
+        uint32_t session;               // the session number of the last grant or of the waiting request, 0 if there was none
+        bool pilot_has_control;         // S-112: the pilot or the station selected a mode while armed
+        bool request_waiting;           // S-112: a request of the companion waits for the handover
     };
 
     // set the watchdog configuration.  May be called from any thread.
@@ -312,12 +319,20 @@ public:
     // request authority for the companion.  On refusal deny_reason gives the cause.
     // Vortex F-19: each accepted request makes a new session number. The
     // companion must put that number in each heartbeat. A request is
-    // refused while a trust latch is set (deny_reason LATCHED).
+    // refused while a trust latch is set (deny_reason LATCHED). A request
+    // does not move the time of the heartbeat watchdog: only a grant
+    // starts it.
+    // Vortex F-19 (owner ruling S-112): in the state "pilot has control" a
+    // request is refused (deny_reason PILOT_HAS_CONTROL) and kept as a
+    // waiting request. session then gives the session number of the
+    // waiting request: heartbeats with it keep the request valid.
     // The caller must hold the scheduler semaphore if it is not the main thread.
     bool request_authority(AuthorityReason &deny_reason, uint32_t &session) WARN_IF_UNUSED;
 
     // give up or take away authority.  If the vehicle was following anything
     // the companion commanded it is told to hold position.
+    // Vortex F-19 (S-112): the reason RELEASED_BY_COMPANION also cancels a
+    // waiting request. It is always accepted.
     // The caller must hold the scheduler semaphore if it is not the main thread.
     void release_authority(AuthorityReason reason);
 
@@ -346,9 +361,9 @@ public:
     // attitude, rates) and false for "go to" targets.
     void note_setpoint(SetpointType type, bool streaming);
 
-    // record a refused command or setpoint. Vortex F-19: the results
-    // INVALID, UNSUPPORTED and DENIED are bad data. Ten of them in five
-    // seconds while the vehicle is armed set the latch BAD_DATA.
+    // record a refused command or setpoint. Vortex F-19 (owner ruling S-113):
+    // only the result INVALID is bad data. Ten of them in five seconds
+    // while the vehicle is armed set the latch BAD_DATA.
     // May be called from any thread.
     void note_rejected(Result why);
 
@@ -436,13 +451,17 @@ public:
     // Any thread. These functions only set a flag. update() and
     // check_authority() act on it.
     // note_mode_request(): the vehicle calls it at the start of each
-    // request for a flight mode, also when the request fails later.
-    void note_mode_request(ModeReason reason);
+    // request for a flight mode, also when the request fails later and
+    // when the mode is the mode of the vehicle already. mode is the number
+    // of the requested mode.
+    void note_mode_request(uint8_t mode, ModeReason reason);
     // note_link_lost(): the link to the companion stopped
     void note_link_lost();
 
     // Vortex F-19 (S-90, S-105): companion control with no RC cut-off
-    // channel must not arm, unless the airframe has no RC by design.
+    // channel must not arm, unless the airframe has no RC by design. A
+    // cut-off channel that gives no input (no channel, or below 800) also
+    // stops the arm.
     // Returns false and writes the message if the vehicle must not arm.
     // May be called from any thread.
     bool prearm_check(char *failure_msg, uint8_t failure_msg_len) const WARN_IF_UNUSED;
@@ -508,6 +527,16 @@ protected:
     // true if a location is inside each fence that is on
     virtual bool inside_fence(const Location &loc) const WARN_IF_UNUSED;
 
+    // Vortex F-19 (S-112): tell the stations that the companion asks for
+    // control. The caller sends it at most one time in 10 s
+    virtual void send_control_request_text();
+
+    // Vortex F-19 (owner ruling S-112 with S-106): true while a companion
+    // segment of a mission runs: a NAV_GUIDED_ENABLE item in AUTO
+    virtual bool in_companion_segment() const WARN_IF_UNUSED {
+        return false;
+    }
+
 private:
     static AP_ExternalControl *singleton;
 
@@ -537,12 +566,35 @@ private:
     // carry out an arming request queued by another thread
     void run_arm_request();
 
+    // Vortex F-19 (S-112): the state "pilot has control" and the waiting request
+    // make the waiting request, or give the one that exists. Returns its session number
+    uint32_t make_waiting_request();
+    // the waiting request ends. reason NONE keeps the reason of the status.
+    // Must be called with the semaphore held
+    void end_waiting_locked(AuthorityReason reason);
+    // the state "pilot has control" and the waiting request end (the disarm)
+    void end_pilot_state(AuthorityReason reason);
+    // end the waiting request at its time limit, at the heartbeat loss, at
+    // a latch or at the RC cut-off
+    void check_waiting(bool cutoff);
+    // a selection of the guided mode by the station or the pilot grants the waiting request
+    void handover();
+    // the text to the stations, at most one time in 10 s
+    void report_control_request();
+
     // stop the vehicle acting on what the companion last asked for.  hold
     // is false when the caller moves the vehicle itself.
     void stop_following_companion(bool commanded, bool hold_position);
 
-    // give the companion authority
-    void grant();
+    // give the companion authority. It starts the heartbeat watchdog.
+    // reason HANDOVER_GRANTED keeps the session number of the waiting request.
+    // segment true: the authority is only for a companion segment of the
+    // mission of the pilot (S-112 with S-106). The state "pilot has control"
+    // stays, and a waiting request keeps its session number
+    void grant(AuthorityReason reason = AuthorityReason::GRANTED, bool segment = false);
+
+    // true if the authority is only for a companion segment of the mission of the pilot
+    bool segment_authority() const WARN_IF_UNUSED;
 
     // take the authority away. hold_position false: a failsafe or the
     // loss action has the vehicle
@@ -658,6 +710,19 @@ private:
         bool pilot_request;
         AuthorityReason pilot_request_reason;
         bool link_lost_event;
+        // Vortex F-19 (S-112): the state "pilot has control", the waiting
+        // request, and the last mode request of the pilot or the station
+        bool pilot_control;
+        bool waiting;
+        uint32_t waiting_ms;        // the time of the waiting request
+        bool choice_event;          // a mode request of the pilot or the station that check_mode_change() did not see yet
+        uint8_t choice_mode;
+        ModeReason choice_reason;
+        bool request_text_sent;
+        uint32_t request_text_ms;
+        // S-112 with S-106: the authority is only for a companion segment
+        // of the mission of the pilot. It ends with the segment
+        bool segment_only;
         // the session
         uint32_t session;
         uint16_t grant_count;

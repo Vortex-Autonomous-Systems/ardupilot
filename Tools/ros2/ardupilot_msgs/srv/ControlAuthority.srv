@@ -4,10 +4,21 @@
 # and setpoints. Authority is refused while the RC cut-off switch is on
 # (reason REASON_RC_CUTOFF) and while a trust latch is set (reason
 # REASON_LATCHED, see ControlStatus latch_reason).
+#
+# Owner ruling S-112: after a mode selection of the pilot or the station
+# while the vehicle is armed, a request is refused with reason
+# REASON_PILOT_HAS_CONTROL. The request then waits, and the response gives
+# the session number of the waiting request. Put it in each heartbeat: the
+# heartbeats keep the waiting request valid. When the station or the pilot
+# selects GUIDED, the vehicle grants the waiting request at once, with the
+# same session number (ControlStatus reason REASON_HANDOVER_GRANTED). The
+# vehicle also sends the text "Companion requests control" to the stations,
+# at most one time in 10 s. A release (acquire false) is always accepted,
+# and it cancels a waiting request.
 
 bool acquire # true to request authority, false to release it
 ---
 bool granted # true if the companion holds authority after this call
 uint8 authority # see ControlStatus AUTHORITY_*
 uint8 reason # see ControlStatus REASON_*
-uint32 session # the session number of this grant, 0 if not granted. Put it in each CompanionHeartbeat
+uint32 session # the session number of this grant, or of the waiting request (REASON_PILOT_HAS_CONTROL), else 0. Put it in each CompanionHeartbeat

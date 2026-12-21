@@ -23,6 +23,7 @@ from helpers import (
     ensure_control,
     expect_locked_out,
     keep_pace,
+    pace_mark,
     relaunch,
 )
 from helpers import expect_refused as _expect_refused
@@ -77,13 +78,13 @@ def _relaunch(flight):
 
 def _refused_command(flight, expected_result, description, command, **arguments):
     """Send a command that the vehicle must refuse, at the pace of the bad-data rule."""
-    sent = time.monotonic()
+    sent = pace_mark(flight)
     response = flight.companion.command(command, **arguments)
     check(
         not response.accepted and response.result == expected_result,
         f"{description} gave result {response.result}, expected {expected_result}",
     )
-    keep_pace(sent)
+    keep_pace(flight, sent)
 
 
 def _relative_alt(flight):
@@ -385,7 +386,7 @@ def invalid_setpoints_are_refused(flight):
     """Malformed setpoints never reach the flight controller and never wake the vehicle from a hold.
 
     Vortex F-19: one message for each case, at the pace of the bad-data rule
-    (helpers.BAD_DATA_PACE), so that this scenario sets no latch."""
+    (helpers.BAD_DATA_PACE, in vehicle time), so that this scenario sets no latch."""
     companion = flight.companion
     check(_status(flight).authority == ControlStatus.AUTHORITY_HOLD, "scenario expects the vehicle to be holding")
     invalid = ControlStatus.RESULT_INVALID
@@ -720,7 +721,7 @@ def takeoff_is_refused_in_flight(flight):
     _ensure_control(flight)
     start = flight.gcs.local()
     before = _rejected(flight)
-    sent = time.monotonic()
+    sent = pace_mark(flight)
     check(not companion.takeoff(5), "take-off was accepted in flight")
     wait_until(lambda: _rejected(flight) > before, 2, "the refusal in the control status")
     result = _status(flight).last_result
@@ -728,7 +729,7 @@ def takeoff_is_refused_in_flight(flight):
     stays_true(
         lambda: abs(flight.gcs.local().z - start.z) < 0.5, 5, "vehicle keeps its height after the refused take-off"
     )
-    keep_pace(sent)
+    keep_pace(flight, sent)
 
 
 def mode_service_accepts_only_guided(flight):
@@ -795,8 +796,23 @@ def vehicle_commands(flight):
     check(latch == ControlStatus.LATCH_NONE, f"the paced refusals set the latch {latch}")
 
 
+# Vortex F-19 (watchdog fault): in the burst, a heartbeat with the session
+# of the last response after each BURST_BEAT_EVERY requests, and a pause of
+# BURST_BEAT_PAUSE s with no request in the air, so that the heartbeat
+# arrives before the next request makes a new session
+BURST_BEAT_EVERY = 20
+BURST_BEAT_PAUSE = 0.2
+
+
 def a_burst_of_requests_is_all_answered(flight):
-    """Service requests sent back to back, on top of the telemetry, each get their answer."""
+    """Service requests sent back to back, on top of the telemetry, each get their answer.
+
+    Vortex F-19 (watchdog fault): a request does not move the time of the
+    heartbeat watchdog now. Before the change, the requests of a burst kept
+    the authority with no heartbeat. Now the companion sends heartbeats with
+    the session number of its last response in the burst, as a companion
+    must. The heartbeats of the timer can carry a session number that a
+    request in the air makes old: they do not count."""
     companion = flight.companion
     _ensure_control(flight)
     # One call at a time, as a companion makes them.  Overlapping calls on one
@@ -810,8 +826,11 @@ def a_burst_of_requests_is_all_answered(flight):
             response = companion.request_authority()
         except CheckFailed as error:
             raise CheckFailed(f"request {number + 1} of {total}: {error}") from None
-        check(response.granted, f"request {number + 1} of {total} was refused")
+        check(response.granted, f"request {number + 1} of {total} was refused; {companion.describe()}")
         sessions.add(response.session)
+        if (number + 1) % BURST_BEAT_EVERY == 0:
+            companion.send_heartbeat()
+            time.sleep(BURST_BEAT_PAUSE)
     took = time.monotonic() - since
     # Vortex F-19: each grant has its own session number, never zero
     check(len(sessions) == total, f"{total} grants gave only {len(sessions)} different session numbers")
@@ -893,12 +912,19 @@ def pilot_mode_switch_takes_control(flight):
     companion.stop_stream()
     _wait_stopped(flight)
     # Vortex F-19 (S-81): a pilot takeover sets no latch, and a stream that
-    # continues is not bad data. The companion can ask again
+    # continues is not bad data
     latch = _status(flight).latch_reason
     check(latch == ControlStatus.LATCH_NONE, f"a pilot takeover set the latch {latch}")
+    # Vortex F-19 (owner ruling S-112): inverted by design (S-112). Before
+    # S-112 a new request gave the authority back at once. Now the pilot has
+    # control: the request is refused, and it waits for the handover
     response = companion.request_authority()
-    check(response.granted, f"authority was not granted after a pilot takeover, reason {response.reason}")
-    stays_true(lambda: flight.gcs.mode() == LOITER, 1, "a grant changes no mode")
+    check(not response.granted, f"authority was granted after a pilot takeover; {companion.describe()}")
+    check(
+        response.reason == ControlStatus.REASON_PILOT_HAS_CONTROL,
+        f"the request was refused with reason {response.reason}, expected PILOT_HAS_CONTROL",
+    )
+    stays_true(lambda: flight.gcs.mode() == LOITER, 1, "a refused request changes no mode")
     return f"authority released {took:.2f}s after the switch"
 
 
@@ -915,7 +941,12 @@ def a_pilot_change_to_guided_takes_control(flight):
     """Vortex F-19 (EC-12, decision C-5): the pilot selects GUIDED with the mode switch while the companion
     flies the vehicle in GUIDED. The pilot has the vehicle then: it stops. No latch is set.
 
-    Before F-19 this request changed nothing, and the companion kept the vehicle."""
+    Before F-19 this request changed nothing, and the companion kept the vehicle.
+
+    Owner ruling S-112: the last part is inverted by design (S-112). The
+    request of the companion is refused (PILOT_HAS_CONTROL) and waits. The
+    pilot moves the mode switch away from GUIDED and back: that selection of
+    GUIDED grants the waiting request at once (HANDOVER_GRANTED)."""
     companion = flight.companion
     check(flight.gcs.mode() == LOITER, f"scenario expects the mode LOITER of the pilot, the mode is {flight.gcs.mode()}")
     _ensure_control(flight)
@@ -938,17 +969,42 @@ def a_pilot_change_to_guided_takes_control(flight):
         check(result == ControlStatus.RESULT_NO_AUTHORITY, f"the stream was refused with result {result}")
         latch = _status(flight).latch_reason
         check(latch == ControlStatus.LATCH_NONE, f"a mode change by the pilot set the latch {latch}")
+        companion.stop_stream()
+
+        # inverted by design (S-112): the pilot selected GUIDED before the
+        # request, so the request waits
+        response = companion.request_authority()
+        check(
+            not response.granted and response.reason == ControlStatus.REASON_PILOT_HAS_CONTROL,
+            f"the request after the pilot selected GUIDED gave granted={response.granted} reason={response.reason}",
+        )
+        stays_true(
+            lambda: _status(flight).authority == ControlStatus.AUTHORITY_RELEASED, 2, "the request waits"
+        )
+        # the pilot moves the switch away and back to GUIDED: the handover
+        flight.pilot.set(MODE_CHANNEL, PWM_LOITER)
+        wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode on the ground station")
+        check(_status(flight).request_waiting, f"the pilot's loiter ended the waiting request; {companion.describe()}")
+        selected = time.monotonic()
+        flight.pilot.set(MODE_CHANNEL, PWM_GUIDED)
+        companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2, ControlStatus.REASON_HANDOVER_GRANTED)
+        handed = time.monotonic() - selected
+        check(_status(flight).session == response.session, "the handover did not keep the session of the request")
     finally:
         companion.stop_stream()
-        # the pilot puts the switch back
+        # the pilot puts the switch back: the pilot has control again
         flight.pilot.set(MODE_CHANNEL, PWM_LOITER)
     wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode on the ground station")
-    return f"authority released {took:.2f}s after the switch"
+    return f"authority released {took:.2f}s after the switch; handover {handed:.2f}s after the switch to GUIDED"
 
 
 def a_station_change_to_guided_takes_control(flight):
     """Vortex F-19 (EC-12, decision C-5): the station selects GUIDED while the companion has the vehicle
-    in GUIDED. The station has the vehicle then. No latch is set."""
+    in GUIDED. The station has the vehicle then. No latch is set.
+
+    Owner ruling S-112: the station has control. A request of the companion
+    after the selection is refused (PILOT_HAS_CONTROL): a selection before
+    the request does not grant it."""
     companion = flight.companion
     _ensure_control(flight)
     flight.gcs.set_mode(GUIDED)
@@ -956,9 +1012,133 @@ def a_station_change_to_guided_takes_control(flight):
     check(flight.gcs.mode() == GUIDED, f"mode changed to {flight.gcs.mode()}")
     latch = _status(flight).latch_reason
     check(latch == ControlStatus.LATCH_NONE, f"a mode change by the station set the latch {latch}")
+    check(_status(flight).pilot_has_control, f"the station selection gave no pilot has control; {companion.describe()}")
+    response = companion.request_authority()
+    check(
+        not response.granted and response.reason == ControlStatus.REASON_PILOT_HAS_CONTROL,
+        f"the request after the station selected GUIDED gave granted={response.granted} reason={response.reason}",
+    )
     stays_true(
         lambda: _status(flight).authority == ControlStatus.AUTHORITY_RELEASED, 2, "authority stays with the station"
     )
+
+
+REQUEST_TEXT = "Companion requests control"
+
+
+def pilot_has_control_refuses_the_companion(flight):
+    """Vortex F-19 (owner ruling S-112): after a mode selection of the station in flight the station has
+    control. The request of the companion is refused with the reason PILOT_HAS_CONTROL and waits. Each
+    command that changes the mode or moves the vehicle is refused. The stations get the text
+    "Companion requests control", at most one time in 10 s. No latch is set."""
+    companion = flight.companion
+    check(flight.gcs.mode() == LOITER, f"scenario expects the mode LOITER of the station, the mode is {flight.gcs.mode()}")
+    check(_status(flight).pilot_has_control, f"scenario expects the state pilot has control; {companion.describe()}")
+    since = time.monotonic()
+    response = companion.request_authority()
+    check(not response.granted, f"authority was granted while the station has control; {companion.describe()}")
+    check(
+        response.reason == ControlStatus.REASON_PILOT_HAS_CONTROL,
+        f"the request was refused with reason {response.reason}, expected PILOT_HAS_CONTROL",
+    )
+    check(response.session != 0, "the refusal gave no session number for the waiting request")
+    wait_until(
+        lambda: _status(flight).request_waiting and _status(flight).reason == ControlStatus.REASON_PILOT_HAS_CONTROL,
+        2,
+        "the waiting request in the control status",
+    )
+
+    # the text. An earlier request in the last 10 s can delay it: ask again each 2 s
+    def text_seen():
+        if flight.gcs.saw_text(REQUEST_TEXT, since):
+            return True
+        companion.request_authority()
+        return False
+
+    wait_until(text_seen, 12, f"the text '{REQUEST_TEXT}' to the stations", period=2.0)
+    first_text = time.monotonic()
+
+    # the commands that change the mode or move the vehicle
+    request = VehicleCommand.Request
+    check(not companion.set_mode(GUIDED), "the mode service accepted GUIDED while the station has control")
+    for command in (request.CMD_HOLD, request.CMD_LAND, request.CMD_RTL):
+        result = companion.command(command)
+        check(
+            not result.accepted and result.result == ControlStatus.RESULT_NO_AUTHORITY,
+            f"command {command} gave accepted={result.accepted} result={result.result}",
+        )
+    check(not companion.takeoff(5), "the take-off service was accepted while the station has control")
+    velocity = companion.trajectory(NED, velocity=(2, 0, 0))
+    _expect_refused(
+        flight, lambda: companion.pub_traj.publish(velocity), ControlStatus.RESULT_NO_AUTHORITY, "a velocity setpoint"
+    )
+    stays_true(
+        lambda: flight.gcs.mode() == LOITER and (flight.gcs.speed() or 0) < 0.6, 2, "the vehicle obeys the station"
+    )
+
+    # a second request in 10 s: the same waiting request, and no second text
+    check(time.monotonic() - first_text < 8, "the scenario took too long for the check of the text interval")
+    again = companion.request_authority()
+    check(again.session == response.session, f"a second request gave the session {again.session}, not {response.session}")
+    time.sleep(1.0)
+    texts = flight.gcs.count_text(REQUEST_TEXT, since)
+    check(texts == 1, f"the stations got the text {texts} times in less than 10 s")
+    message = _status(flight)
+    check(message.latch_reason == ControlStatus.LATCH_NONE, f"the refusals set the latch {message.latch_reason}")
+    check(message.request_waiting, f"the commands ended the waiting request; {companion.describe()}")
+    return f"refused with PILOT_HAS_CONTROL, text {first_text - since:.1f}s after the first request"
+
+
+def station_guided_grants_the_waiting_request(flight):
+    """Vortex F-19 (owner ruling S-112): the station shows the request to the pilot, the pilot confirms, and
+    the station selects GUIDED. The vehicle grants the waiting request at once, with the session number of
+    the request (HANDOVER_GRANTED). The companion flies at once."""
+    companion = flight.companion
+    message = _status(flight)
+    check(message.request_waiting, f"scenario expects a waiting request; {companion.describe()}")
+    session = companion.session
+    check(session == message.session, f"the heartbeats carry {session}, the waiting request has {message.session}")
+    selected = time.monotonic()
+    flight.gcs.set_mode(GUIDED)
+    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2, ControlStatus.REASON_HANDOVER_GRANTED)
+    took = time.monotonic() - selected
+    message = _status(flight)
+    check(message.session == session, f"the handover gave the session {message.session}, not {session}")
+    check(not message.pilot_has_control and not message.request_waiting, f"the state continues; {companion.describe()}")
+    check(flight.gcs.mode() == GUIDED, f"the mode is {flight.gcs.mode()}, expected GUIDED")
+    # the companion flies with no new request, and its heartbeats keep the authority
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(2, 0, 0)))
+    wait_until(lambda: flight.gcs.local().vx > 1.5, 10, "vehicle under companion control after the handover")
+    companion.stop_stream()
+    companion.wait_authority(ControlStatus.AUTHORITY_HOLD, 2)
+    _wait_stopped(flight)
+    stays_true(
+        lambda: _status(flight).authority != ControlStatus.AUTHORITY_RELEASED,
+        6,
+        "the heartbeats with the session of the request keep the authority",
+    )
+    return f"granted {took:.2f}s after the station selected GUIDED"
+
+
+def pilot_has_control_ends_at_the_disarm(flight):
+    """Vortex F-19 (owner ruling S-112): the state "pilot has control" ends at the disarm. The station lands
+    the vehicle. On the ground the companion gets the authority with a normal request, and flies again."""
+    companion = flight.companion
+    check(_status(flight).pilot_has_control, f"scenario expects the state pilot has control; {companion.describe()}")
+    flight.gcs.set_mode(LAND)
+    wait_until(lambda: flight.gcs.mode() == LAND, 5, "the land mode from the station")
+    wait_until(lambda: not flight.gcs.armed(), 90, "vehicle to land and disarm")
+    wait_until(
+        lambda: not _status(flight).pilot_has_control and not _status(flight).request_waiting,
+        3,
+        "the end of the state at the disarm",
+    )
+    response = companion.request_authority()
+    check(response.granted, f"authority was not granted on the ground after the disarm, reason {response.reason}")
+    check(response.reason == ControlStatus.REASON_GRANTED, f"the grant gave the reason {response.reason}")
+    # the take-off again, as after a latch
+    relaunch(flight, GUIDED, LAND, TAKEOFF_ALT)
+    return "the state ended at the disarm; control again on the ground"
 
 
 def ground_station_guided_target_takes_control(flight):
@@ -1431,7 +1611,10 @@ SCENARIOS = [
     pilot_mode_switch_takes_control,
     a_pilot_change_to_guided_takes_control,
     ground_station_mode_change_takes_control,
+    pilot_has_control_refuses_the_companion,
+    station_guided_grants_the_waiting_request,
     a_station_change_to_guided_takes_control,
+    pilot_has_control_ends_at_the_disarm,
     ground_station_guided_target_takes_control,
     rc_cutoff_switch_locks_the_companion_out,
     losing_control_stops_a_position_target,

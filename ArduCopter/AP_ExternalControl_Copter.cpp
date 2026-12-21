@@ -202,6 +202,21 @@ bool AP_ExternalControl_Copter::in_external_control_mode() const
     return mode == static_cast<const Mode *>(&copter.mode_guided) || in_position_control_mode();
 }
 
+/*
+  Vortex F-19 (owner ruling S-112 with S-106): a NAV_GUIDED_ENABLE item of
+  the mission runs in AUTO. A NAV_SCRIPT_TIME item is not a companion segment
+ */
+bool AP_ExternalControl_Copter::in_companion_segment() const
+{
+#if MODE_AUTO_ENABLED
+    const Mode *mode = copter.flightmode;
+    return mode == static_cast<const Mode *>(&copter.mode_auto) && mode->in_guided_mode() &&
+           copter.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_GUIDED_ENABLE;
+#else
+    return false;
+#endif
+}
+
 // Guided itself, or an Auto mission handing control over (NAV_GUIDED_ENABLE)
 bool AP_ExternalControl_Copter::in_position_control_mode() const
 {

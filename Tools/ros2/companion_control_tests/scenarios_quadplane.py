@@ -18,6 +18,7 @@ from helpers import (
     ensure_control,
     expect_locked_out,
     expect_refused,
+    handover,
     rejected,
     relaunch,
     status,
@@ -312,7 +313,14 @@ def companion_ends_a_mission_segment(flight):
 
     The aircraft is on the ground and disarmed at the start. The station
     uploads the mission, selects AUTO and arms: a mission is the work of
-    the operator. The companion only ends its segment."""
+    the operator. The companion only ends its segment.
+
+    Owner ruling S-112 with S-106: the station selects AUTO again in flight,
+    before the segment. That gives "pilot has control", and the mission of
+    the station permits its companion segment, and only it. The authority in
+    the segment ends with the segment. Outside the segment the end command
+    gives NO_AUTHORITY now (it gave NOT_READY), and the companion gets
+    GUIDED only with the handover of the station."""
     companion = flight.companion
     request = VehicleCommand.Request
     not_ready = ControlStatus.RESULT_NOT_READY
@@ -334,6 +342,12 @@ def companion_ends_a_mission_segment(flight):
         return flight.gcs.armed()
 
     wait_until(station_arms, 180, "the arm from the station", period=2.0)
+    # S-112 with S-106: AUTO from the station in flight, before the segment
+    wait_until(lambda: _height(flight) > 5.0, 90, "the take-off above 5 m")
+    current = flight.gcs.mission_current()
+    check(current == 1, f"the mission is at item {current}, expected the take-off item before the segment")
+    flight.gcs.set_mode(AUTO)
+    wait_until(lambda: status(flight).pilot_has_control, 3, "pilot has control after AUTO from the station in flight")
     # the take-off to 20 m, then the segment starts with no companion
     flight.gcs.wait_text("Guided segment started (VTOL)", since, "the segment did not start", timeout=180)
     flight.pilot.set(3, 1500)
@@ -348,15 +362,19 @@ def companion_ends_a_mission_segment(flight):
     )
     stays_true(lambda: flight.gcs.mission_current() == SEGMENT_ITEM, 2, "the segment continues")
 
-    # authority is given in AUTO while the segment is active
+    # authority is given in AUTO while the segment is active (S-112 with
+    # S-106: the mission of the station permits it)
     companion.heartbeat_enabled = True
     response = companion.request_authority()
     check(response.granted, f"authority was not granted in the segment, reason {response.reason}")
+    check(status(flight).pilot_has_control, "the grant in the segment ended the state pilot has control")
     stays_true(
         lambda: flight.gcs.mode() == AUTO and flight.gcs.mission_current() == SEGMENT_ITEM,
         2,
         "the grant changes no mode and no mission item",
     )
+    # the companion does not leave the mission of the station
+    check(not companion.set_mode(GUIDED), "the mode service took the aircraft out of the mission of the station")
 
     ended = time.monotonic()
     response = companion.command(request.CMD_END_SEGMENT)
@@ -365,11 +383,13 @@ def companion_ends_a_mission_segment(flight):
     flight.gcs.wait_text("Guided segment: ended by companion", ended, "the station got no text for the early end")
     check(flight.gcs.mode() == AUTO, f"the mode changed to {flight.gcs.mode()} at the end of the segment")
 
-    # outside a segment: NOT_READY, and the mission item does not change
+    # the end of the segment ends the authority: the station has control again
+    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_PILOT_HAS_CONTROL)
+    # outside a segment: NO_AUTHORITY, and the mission item does not change
     response = companion.command(request.CMD_END_SEGMENT)
     check(
-        not response.accepted and response.result == not_ready,
-        f"end segment outside a segment gave result {response.result}, expected NOT_READY",
+        not response.accepted and response.result == ControlStatus.RESULT_NO_AUTHORITY,
+        f"end segment outside a segment gave result {response.result}, expected NO_AUTHORITY",
     )
     stays_true(
         lambda: flight.gcs.mode() == AUTO and flight.gcs.mission_current() == LOITER_ITEM,
@@ -379,8 +399,10 @@ def companion_ends_a_mission_segment(flight):
     texts = flight.gcs.count_text("Guided segment: ended by companion", ended)
     check(texts == 1, f"the station got the text of the early end {texts} times")
 
-    # in GUIDED: NOT_READY
-    check(companion.set_mode(GUIDED), "could not switch to guided")
+    # in GUIDED: NOT_READY. The companion gets GUIDED with the handover of the station (S-112)
+    response = companion.request_authority()
+    check(not response.granted, "authority was granted outside the segment of the mission of the station")
+    handover(flight, GUIDED, response)
     wait_until(lambda: flight.gcs.mode() == GUIDED, 5, "guided mode")
     response = companion.command(request.CMD_END_SEGMENT)
     check(

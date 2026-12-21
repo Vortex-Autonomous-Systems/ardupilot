@@ -25,6 +25,11 @@ static constexpr uint32_t ARM_REQUEST_TIMEOUT_MS = 5000;
 // Vortex F-19 (S-81): BAD_DATA_COUNT bad-data results in this time set the latch
 static constexpr uint32_t BAD_DATA_WINDOW_MS = 5000;
 
+// Vortex F-19 (owner ruling S-112): the time limit of a waiting request, and
+// the shortest time between two texts "Companion requests control"
+static constexpr uint32_t WAITING_REQUEST_MS = 120000;
+static constexpr uint32_t CONTROL_REQUEST_TEXT_MS = 10000;
+
 // Largest magnitudes accepted in a setpoint.  They are far beyond what any
 // vehicle can do: their job is to keep nonsense, and values that overflow
 // when narrowed to single precision, away from the flight code.
@@ -85,22 +90,46 @@ static bool is_failsafe_reason(const ModeReason reason)
 }
 
 /*
-  the mode reasons of the pilot and of the ground station. Returns the
-  authority reason for the release, NONE for each other mode reason.
+  the mode reasons of a choice of a person: the pilot or the ground
+  station. This is the one list of them. Each other reason is the
+  companion, a failsafe or the autopilot itself.
+  Returns the authority reason for the release, NONE for each other mode
+  reason.
+  Vortex F-19 (owner ruling S-112): while the vehicle is armed, a mode
+  request with one of these reasons gives the state "pilot has control".
  */
 static AP_ExternalControl::AuthorityReason pilot_or_gcs_reason(const ModeReason reason)
 {
     switch (reason) {
-    case ModeReason::RC_COMMAND:
-    case ModeReason::AUX_FUNCTION:
-    case ModeReason::THROTTLE_LAND_ESCAPE:
+    case ModeReason::RC_COMMAND:            // the mode switch of the pilot
+    case ModeReason::AUX_FUNCTION:          // an RC switch of the pilot with a mode function
+    case ModeReason::THROTTLE_LAND_ESCAPE:  // the pilot moved the throttle in a landing
+    case ModeReason::TOY_MODE:              // a button of the pilot (toy mode)
+    case ModeReason::FRSKY_COMMAND:         // the transmitter of the pilot (FrSky telemetry)
         return AP_ExternalControl::AuthorityReason::PILOT_MODE_CHANGE;
-    case ModeReason::GCS_COMMAND:
+    case ModeReason::GCS_COMMAND:           // the ground station
         return AP_ExternalControl::AuthorityReason::GCS_MODE_CHANGE;
     default:
         break;
     }
     return AP_ExternalControl::AuthorityReason::NONE;
+}
+
+/*
+  Vortex F-19 (S-112): the mode reasons whose selection of the guided mode
+  grants a waiting request: the station and the mode switch of the pilot.
+ */
+static bool is_handover_reason(const ModeReason reason)
+{
+    switch (reason) {
+    case ModeReason::GCS_COMMAND:
+    case ModeReason::RC_COMMAND:
+    case ModeReason::AUX_FUNCTION:
+        return true;
+    default:
+        break;
+    }
+    return false;
 }
 
 bool AP_ExternalControl::arm(AP_Arming::Method method, bool do_arming_checks)
@@ -186,12 +215,22 @@ void AP_ExternalControl::run_arm_request()
 
     // authority may have been taken away since the request was made:
     // companion_arm() makes the authority check again
+    const uint32_t start_ms = now_ms();
     const bool result = companion_arm(arm_vehicle) == Result::ACCEPTED;
+    const uint32_t end_ms = now_ms();
+
+    WITH_SEMAPHORE(sem);
+    // Vortex F-19 (watchdog fault): the arm can wait for the logger. The
+    // thread of the companion waits for the result in that time and reads
+    // no heartbeat. The time of the arm thus does not count for the
+    // heartbeat watchdog. A heartbeat that came in that time stays as it is.
+    if (int32_t(auth.last_heartbeat_ms - start_ms) < 0) {
+        auth.last_heartbeat_ms += end_ms - start_ms;
+    }
 
     // Vortex F-19 (EC-16): the other thread can abandon this request and
     // queue a new one while the main thread arms. The result is only for
     // the request with the same number.
-    WITH_SEMAPHORE(sem);
     if (arm_request.pending && arm_request.id == id) {
         arm_request.result = result;
         arm_request.done = true;
@@ -448,6 +487,10 @@ bool AP_ExternalControl::inside_fence(const Location &loc) const
   latch. A crash-check disarm or a parachute release sets the crash latch.
   The crash latch ends at the next arm. The companion cannot arm while a
   latch is set, so that arm is the arm of a person.
+
+  Vortex F-19 (owner ruling S-112): the state "pilot has control" and the
+  waiting request end at the disarm. While the vehicle is disarmed no mode
+  selection gives the state.
  */
 void AP_ExternalControl::check_disarm()
 {
@@ -468,6 +511,9 @@ void AP_ExternalControl::check_disarm()
     }
 
     if (just_armed) {
+        // the state "pilot has control" is not ended here: a mode
+        // selection of the pilot right after the arm can come before
+        // this function sees the arm
         if (latch == LatchReason::CRASH) {
             clear_latch();
         }
@@ -477,25 +523,17 @@ void AP_ExternalControl::check_disarm()
     AP_Arming::Method method = AP_Arming::Method::UNKNOWN;
     const bool have_method = get_last_disarm_method(method);
 
-    if (latch != LatchReason::NONE && latch != LatchReason::CRASH) {
-        clear_latch();
-    }
-    if (have_method && (method == AP_Arming::Method::CRASH || method == AP_Arming::Method::PARACHUTE_RELEASE)) {
-        set_latch(LatchReason::CRASH);
-    }
-
-    if (!has_authority()) {
-        return;
-    }
     AuthorityReason reason = AuthorityReason::AUTOPILOT_DISARM;
+    // the companion's own disarm, or the end of a landing, leaves the authority
+    bool keep_authority = false;
     if (have_method) {
         switch (method) {
         case AP_Arming::Method::DDS:
         case AP_Arming::Method::LANDED:
         case AP_Arming::Method::DISARMDELAY:
         case AP_Arming::Method::AUTOLANDED:
-            // the companion's own disarm, or the end of a landing
-            return;
+            keep_authority = true;
+            break;
         case AP_Arming::Method::RUDDER:
         case AP_Arming::Method::AUXSWITCH:
             reason = AuthorityReason::PILOT_DISARM;
@@ -507,7 +545,52 @@ void AP_ExternalControl::check_disarm()
             break;
         }
     }
+
+    end_pilot_state(reason);
+
+    if (latch != LatchReason::NONE && latch != LatchReason::CRASH) {
+        clear_latch();
+    }
+    if (have_method && (method == AP_Arming::Method::CRASH || method == AP_Arming::Method::PARACHUTE_RELEASE)) {
+        set_latch(LatchReason::CRASH);
+    }
+
+    if (keep_authority || !has_authority()) {
+        return;
+    }
     release_authority(reason);
+}
+
+/*
+  Vortex F-19 (S-112): end the state "pilot has control" and the waiting
+  request. reason is the reason of the status if a request was waiting,
+  NONE keeps the reason.
+ */
+void AP_ExternalControl::end_pilot_state(AuthorityReason reason)
+{
+    WITH_SEMAPHORE(sem);
+    if (auth.waiting) {
+        end_waiting_locked(reason);
+    }
+    if (auth.pilot_control) {
+        auth.pilot_control = false;
+        auth.change_count++;
+    }
+    auth.choice_event = false;
+}
+
+// the waiting request ends. Must be called with the semaphore held
+void AP_ExternalControl::end_waiting_locked(AuthorityReason reason)
+{
+    if (!auth.waiting) {
+        return;
+    }
+    auth.waiting = false;
+    if (reason != AuthorityReason::NONE) {
+        auth.reason = reason;
+    }
+    // the control status goes to the companion at once
+    auth.change_count++;
 }
 
 // change the authority state, must be called with the semaphore held
@@ -518,6 +601,15 @@ void AP_ExternalControl::set_state(AuthorityState new_state, AuthorityReason new
     }
     auth.state = new_state;
     auth.reason = new_reason;
+    if (new_state == AuthorityState::RELEASED) {
+        auth.segment_only = false;
+    }
+}
+
+bool AP_ExternalControl::segment_authority() const
+{
+    WITH_SEMAPHORE(sem);
+    return auth.segment_only;
 }
 
 /*
@@ -607,8 +699,10 @@ void AP_ExternalControl::ensure_nonce()
 
 /*
   Vortex F-19: make a new session number. Must be called with the
-  semaphore held. The number is never zero. The heartbeat watchdog starts
-  again: a heartbeat with an old session number does not count.
+  semaphore held. The number is never zero. A heartbeat with an old
+  session number does not count.
+  Vortex F-19 (watchdog fault): this function does not move the time of
+  the heartbeat watchdog. Only grant() starts it.
   The number protects against a failure (a companion process that starts
   again and continues to send heartbeats). It does not protect against
   bad intent: the number is also in the control status.
@@ -622,12 +716,19 @@ void AP_ExternalControl::new_session_locked()
     auth.session = (uint32_t(auth.boot_nonce) << 16) | auth.grant_count;
     auth.heartbeat_seen = false;
     auth.have_counter = false;
-    // the heartbeat watchdog runs from the moment authority is granted
-    auth.last_heartbeat_ms = now_ms();
 }
 
-// give the companion authority
-void AP_ExternalControl::grant()
+/*
+  give the companion authority.
+  Vortex F-19 (S-112): a grant ends the state "pilot has control" and the
+  waiting request. The handover (reason HANDOVER_GRANTED) keeps the
+  session number of the waiting request, so that the heartbeats of the
+  companion continue to count.
+  Vortex F-19 (S-112 with S-106): a grant for a companion segment of the
+  mission of the pilot (segment true) ends the waiting request, and it
+  keeps its session number. The state "pilot has control" stays.
+ */
+void AP_ExternalControl::grant(AuthorityReason reason, bool segment)
 {
     // authority applies from the flight mode the vehicle is in now.  Mode
     // changes from before this moment must not count against the companion.
@@ -635,13 +736,127 @@ void AP_ExternalControl::grant()
     ensure_nonce();
 
     WITH_SEMAPHORE(sem);
-    set_state(AuthorityState::ACTIVE, AuthorityReason::GRANTED);
+    const bool keep_session = (reason == AuthorityReason::HANDOVER_GRANTED || segment) &&
+                              auth.waiting && auth.session != 0;
+    set_state(AuthorityState::ACTIVE, reason);
     auth.streaming = false;
     auth.have_setpoint = false;
     auth.following = false;
     auth.setpoint_type = SetpointType::NONE;
     auth.pilot_request = false;
-    new_session_locked();
+    if (!segment) {
+        auth.pilot_control = false;
+        auth.choice_event = false;
+    }
+    auth.segment_only = segment;
+    auth.waiting = false;
+    if (!keep_session) {
+        new_session_locked();
+    }
+    // the heartbeat watchdog runs from the moment authority is granted
+    auth.last_heartbeat_ms = now_ms();
+}
+
+/*
+  Vortex F-19 (S-112): keep a refused request of the companion as a waiting
+  request, or give the waiting request that exists. Returns its session
+  number. The heartbeats of the companion carry it: they keep the request
+  valid. A repeated request does not move the time of the request, and
+  it does not move the time of the heartbeat watchdog.
+ */
+uint32_t AP_ExternalControl::make_waiting_request()
+{
+    ensure_nonce();
+
+    WITH_SEMAPHORE(sem);
+    if (!auth.waiting) {
+        auth.waiting = true;
+        auth.waiting_ms = now_ms();
+        new_session_locked();
+        // the heartbeat watchdog of the waiting request starts with the request
+        auth.last_heartbeat_ms = auth.waiting_ms;
+        auth.reason = AuthorityReason::PILOT_HAS_CONTROL;
+        // the control status goes to the companion at once
+        auth.change_count++;
+    }
+    return auth.session;
+}
+
+/*
+  Vortex F-19 (S-112): end the waiting request at a latch, at the RC
+  cut-off, at the heartbeat loss and at its time limit. A waiting request
+  does not fly the vehicle: its end sets no latch. Main thread only.
+ */
+void AP_ExternalControl::check_waiting(bool cutoff)
+{
+    bool expired = false;
+    {
+        WITH_SEMAPHORE(sem);
+        if (!auth.waiting) {
+            return;
+        }
+        const uint32_t time_ms = now_ms();
+        // with implicit authority the heartbeat is only enforced once the
+        // companion has shown that it sends one
+        const bool heartbeat_required = !config.implicit_authority || auth.heartbeat_seen;
+        if (auth.latch_reason != LatchReason::NONE) {
+            end_waiting_locked(AuthorityReason::NONE);
+        } else if (cutoff) {
+            end_waiting_locked(AuthorityReason::RC_CUTOFF);
+        } else if (config.heartbeat_timeout_ms != 0 && heartbeat_required &&
+                   time_ms - auth.last_heartbeat_ms > config.heartbeat_timeout_ms) {
+            end_waiting_locked(AuthorityReason::HEARTBEAT_TIMEOUT);
+        } else if (time_ms - auth.waiting_ms > WAITING_REQUEST_MS) {
+            // the state "pilot has control" continues: the reason stays
+            end_waiting_locked(AuthorityReason::NONE);
+            expired = true;
+        }
+    }
+    if (expired) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ExtCtrl: companion request expired");
+    }
+}
+
+/*
+  Vortex F-19 (S-112): the station or the pilot selected the guided mode
+  after the request of the companion. The waiting request is granted at
+  once. A request that is not valid now is not granted.
+ */
+void AP_ExternalControl::handover()
+{
+    const bool cutoff = sample_cutoff();
+    check_waiting(cutoff);
+    {
+        WITH_SEMAPHORE(sem);
+        if (!auth.waiting || cutoff || auth.latch_reason != LatchReason::NONE) {
+            return;
+        }
+    }
+    grant(AuthorityReason::HANDOVER_GRANTED);
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ExtCtrl: companion control handed over");
+}
+
+/*
+  Vortex F-19 (S-112): the fallback for a station that does not show the
+  request of the companion. At most one text in CONTROL_REQUEST_TEXT_MS.
+ */
+void AP_ExternalControl::report_control_request()
+{
+    const uint32_t time_ms = now_ms();
+    {
+        WITH_SEMAPHORE(sem);
+        if (auth.request_text_sent && time_ms - auth.request_text_ms < CONTROL_REQUEST_TEXT_MS) {
+            return;
+        }
+        auth.request_text_sent = true;
+        auth.request_text_ms = time_ms;
+    }
+    send_control_request_text();
+}
+
+void AP_ExternalControl::send_control_request_text()
+{
+    GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Companion requests control");
 }
 
 // remember the current flight mode as the one authority applies to
@@ -680,9 +895,13 @@ void AP_ExternalControl::companion_changed_mode()
   - A reason of the pilot or of the ground station is recorded, so that
     the authority goes also when the request fails or asks for the guided
     mode (EC-12). It sets no latch.
+  - Vortex F-19 (owner ruling S-112): while the vehicle is armed, a reason of
+    the pilot or of the ground station gives the state "pilot has control"
+    at once. The requested mode is kept: check_mode_change() grants a
+    waiting request when it is the guided mode.
   It must not call the vehicle: it runs inside the mode change.
  */
-void AP_ExternalControl::note_mode_request(ModeReason reason)
+void AP_ExternalControl::note_mode_request(uint8_t mode, ModeReason reason)
 {
     if (is_failsafe_reason(reason)) {
         if (!hal.util->get_soft_armed()) {
@@ -697,10 +916,20 @@ void AP_ExternalControl::note_mode_request(ModeReason reason)
     if (authority_reason == AuthorityReason::NONE) {
         return;
     }
+    const bool armed = hal.util->get_soft_armed();
     WITH_SEMAPHORE(sem);
     if (auth.state != AuthorityState::RELEASED) {
         auth.pilot_request = true;
         auth.pilot_request_reason = authority_reason;
+    }
+    if (armed) {
+        if (!auth.pilot_control) {
+            auth.pilot_control = true;
+            auth.change_count++;
+        }
+        auth.choice_event = true;
+        auth.choice_mode = mode;
+        auth.choice_reason = reason;
     }
 }
 
@@ -724,6 +953,8 @@ bool AP_ExternalControl::check_mode_change()
         return false;
     }
 
+    const bool armed = hal.util->get_soft_armed();
+
     // A different reason for the same mode is also a change: the mode was
     // left and entered again between two looks.
     bool mode_changed;
@@ -731,6 +962,9 @@ bool AP_ExternalControl::check_mode_change()
     bool failsafe_event;
     bool pilot_request;
     AuthorityReason pilot_request_reason;
+    bool choice_event;
+    uint8_t choice_mode;
+    ModeReason choice_reason;
     {
         WITH_SEMAPHORE(sem);
         mode_changed = auth.have_last_mode && (mode != auth.last_mode || mode_reason != auth.last_mode_reason);
@@ -743,16 +977,33 @@ bool AP_ExternalControl::check_mode_change()
         pilot_request = auth.pilot_request;
         pilot_request_reason = auth.pilot_request_reason;
         auth.pilot_request = false;
+        choice_event = auth.choice_event;
+        choice_mode = auth.choice_mode;
+        choice_reason = auth.choice_reason;
+        auth.choice_event = false;
+        // Vortex F-19 (S-112): a vehicle with no call of note_mode_request()
+        // gets the state "pilot has control" here, from the reason of the
+        // new mode
+        if (!choice_event && mode_changed && armed &&
+            pilot_or_gcs_reason(mode_reason) != AuthorityReason::NONE) {
+            choice_event = true;
+            choice_mode = mode;
+            choice_reason = mode_reason;
+            if (!auth.pilot_control) {
+                auth.pilot_control = true;
+                auth.change_count++;
+            }
+        }
     }
 
     // Vortex F-19 (S-81, EC-07): a failsafe action. note_mode_request() set
     // the latch already. A vehicle with no call of note_mode_request() gets
     // the latch here, from the reason of the new mode.
-    if (mode_changed && is_failsafe_reason(mode_reason) && hal.util->get_soft_armed()) {
+    if (mode_changed && is_failsafe_reason(mode_reason) && armed) {
         failsafe_event = true;
     }
     if (failsafe_event) {
-        if (hal.util->get_soft_armed()) {
+        if (armed) {
             set_latch(LatchReason::FAILSAFE);
         } else {
             report_latch();
@@ -762,33 +1013,36 @@ bool AP_ExternalControl::check_mode_change()
         return true;
     }
 
-    if (!held) {
-        return true;
+    if (held) {
+        if (pilot_request) {
+            // Vortex F-19 (EC-12): a mode request of the pilot or of the
+            // ground station takes authority away, also when the request
+            // failed and when the mode is the guided mode. It sets no
+            // latch (C-5)
+            release_authority(pilot_request_reason);
+        } else if (mode_changed) {
+            const AuthorityReason authority_reason = pilot_or_gcs_reason(mode_reason);
+            if (authority_reason != AuthorityReason::NONE) {
+                release_authority(authority_reason);
+            } else if (mode_reason != ModeReason::DDS_COMMAND && !in_external_control_mode()) {
+                // the autopilot changed the mode by itself (the end of a
+                // mission, a script): no latch. A change by the companion
+                // itself, or into a mode that the companion flies, keeps
+                // the authority
+                release_authority(AuthorityReason::FAILSAFE_MODE_CHANGE);
+            }
+        }
     }
 
-    // Vortex F-19 (EC-12): a mode request of the pilot or of the ground
-    // station takes authority away, also when the request failed and when
-    // the mode is the guided mode. It sets no latch (C-5).
-    if (pilot_request) {
-        release_authority(pilot_request_reason);
-        return true;
+    // Vortex F-19 (owner ruling S-112): the station or the mode switch of the
+    // pilot selected the guided mode, and the vehicle is in it now. That is
+    // the confirmation of the pilot: a waiting request is granted at once
+    if (choice_event && is_handover_reason(choice_reason)) {
+        uint8_t guided_mode;
+        if (companion_mode(guided_mode) && choice_mode == guided_mode && mode == guided_mode) {
+            handover();
+        }
     }
-    if (!mode_changed) {
-        return true;
-    }
-    const AuthorityReason authority_reason = pilot_or_gcs_reason(mode_reason);
-    if (authority_reason != AuthorityReason::NONE) {
-        release_authority(authority_reason);
-        return true;
-    }
-    if (mode_reason == ModeReason::DDS_COMMAND || in_external_control_mode()) {
-        // the companion changed the mode itself, or the vehicle changed
-        // to a mode that the companion flies
-        return true;
-    }
-    // the autopilot changed the mode by itself (the end of a mission, a
-    // script): no latch
-    release_authority(AuthorityReason::FAILSAFE_MODE_CHANGE);
     return true;
 }
 
@@ -808,6 +1062,10 @@ void AP_ExternalControl::stop_following_companion(bool commanded, bool hold_posi
 bool AP_ExternalControl::request_authority(AuthorityReason &deny_reason, uint32_t &session)
 {
     session = 0;
+    // a mode request of the pilot or the station that the watchdog has not
+    // looked at yet acts before this request (S-112)
+    UNUSED_RESULT(check_mode_change());
+
     if (sample_cutoff()) {
         deny_reason = AuthorityReason::RC_CUTOFF;
         note_rejected(Result::NO_AUTHORITY);
@@ -826,12 +1084,33 @@ bool AP_ExternalControl::request_authority(AuthorityReason &deny_reason, uint32_
         return false;
     }
 
+    // Vortex F-19 (owner ruling S-112): the pilot or the station selected a
+    // mode while the vehicle is armed. The request is refused. It waits
+    // for the station or the pilot to select the guided mode
+    bool pilot_control;
+    {
+        WITH_SEMAPHORE(sem);
+        pilot_control = auth.pilot_control;
+    }
+    // Vortex F-19 (owner ruling S-112 with S-106): a mission that the
+    // pilot or the station selected permits its companion segments. In a
+    // segment the request is granted, only for that segment
+    const bool segment = pilot_control && in_companion_segment();
+    if (pilot_control && !segment) {
+        deny_reason = AuthorityReason::PILOT_HAS_CONTROL;
+        session = make_waiting_request();
+        note_rejected(Result::NO_AUTHORITY);
+        report_control_request();
+        return false;
+    }
+
     if (!has_authority()) {
-        grant();
+        grant(AuthorityReason::GRANTED, segment);
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ExtCtrl: companion authority granted");
     } else {
         // each accepted request makes a new session. The state and the
-        // change count stay.
+        // change count stay. Vortex F-19 (watchdog fault): the time of
+        // the heartbeat watchdog stays also
         WITH_SEMAPHORE(sem);
         new_session_locked();
     }
@@ -843,6 +1122,11 @@ bool AP_ExternalControl::request_authority(AuthorityReason &deny_reason, uint32_
 
 void AP_ExternalControl::release_authority(AuthorityReason reason)
 {
+    if (reason == AuthorityReason::RELEASED_BY_COMPANION) {
+        // Vortex F-19 (S-112): the companion cancels its waiting request
+        WITH_SEMAPHORE(sem);
+        end_waiting_locked(reason);
+    }
     release(reason, true);
 }
 
@@ -855,6 +1139,11 @@ void AP_ExternalControl::release(AuthorityReason reason, bool hold_position)
             return;
         }
         commanded = auth.following;
+        // Vortex F-19 (failsafe fault): a failsafe that update() has not
+        // handled yet has the vehicle. No hold over its target
+        if (auth.latch_reason == LatchReason::FAILSAFE || auth.failsafe_event) {
+            hold_position = false;
+        }
         set_state(AuthorityState::RELEASED, reason);
         auth.streaming = false;
         auth.following = false;
@@ -913,6 +1202,7 @@ AP_ExternalControl::Result AP_ExternalControl::authority_check(bool deliberate, 
         return Result::NO_AUTHORITY;
     }
 
+    bool pilot_control;
     {
         WITH_SEMAPHORE(sem);
         // Vortex F-19 (S-81): a trust latch refuses each command, also
@@ -934,6 +1224,23 @@ AP_ExternalControl::Result AP_ExternalControl::authority_check(bool deliberate, 
         if (taken_away && !deliberate) {
             return Result::NO_AUTHORITY;
         }
+        pilot_control = auth.pilot_control;
+    }
+
+    // Vortex F-19 (owner ruling S-112): an implicit grant is refused while
+    // the pilot has control. A deliberate command is a request for the
+    // control: it waits for the handover, as a request of the service does
+    if (pilot_control) {
+        // S-112 with S-106: the companion segment of the mission of the pilot
+        if (in_companion_segment()) {
+            grant(AuthorityReason::GRANTED, true);
+            return Result::ACCEPTED;
+        }
+        if (deliberate) {
+            UNUSED_RESULT(make_waiting_request());
+            report_control_request();
+        }
+        return Result::NO_AUTHORITY;
     }
 
     // legacy behaviour: a command takes authority
@@ -961,11 +1268,14 @@ void AP_ExternalControl::note_setpoint(SetpointType type, bool streaming)
 
 /*
   record a refused command or setpoint.
-  Vortex F-19 (S-81, decision Q-12): the results INVALID, UNSUPPORTED and
-  DENIED are bad data. BAD_DATA_COUNT of them in BAD_DATA_WINDOW_MS, while
-  the vehicle is armed, set the latch. NO_AUTHORITY does not count: a
-  stream that continues after the pilot took the vehicle must not set a
-  latch. NOT_READY does not count: it is a state race.
+  Vortex F-19 (S-81, owner ruling S-113): only the result INVALID is bad
+  data: a message that is malformed or out of range. BAD_DATA_COUNT of
+  them in BAD_DATA_WINDOW_MS, while the vehicle is armed, set the latch.
+  A refusal that comes from the state of the vehicle does not count:
+  DENIED (for example a target outside the fence, or a mode that is not
+  the guided mode), NOT_READY and NO_AUTHORITY (a stream that continues
+  after the pilot took the vehicle). UNSUPPORTED does not count: it is a
+  limit of the vehicle type, not a value of the message.
   This function only sets the latch and a flag. update() does the release
   and the loss action in the main thread.
  */
@@ -976,15 +1286,7 @@ void AP_ExternalControl::note_rejected(Result why)
     WITH_SEMAPHORE(sem);
     auth.last_result = why;
     auth.rejected_count++;
-    if (!armed) {
-        return;
-    }
-    switch (why) {
-    case Result::INVALID:
-    case Result::UNSUPPORTED:
-    case Result::DENIED:
-        break;
-    default:
+    if (!armed || why != Result::INVALID) {
         return;
     }
     const uint32_t time_ms = now_ms();
@@ -1116,7 +1418,22 @@ void AP_ExternalControl::update()
     // so that companion_locked_out() is correct for the other link
     const bool cutoff = sample_cutoff();
 
+    // Vortex F-19 (S-112): the time limit and the heartbeat of a waiting request
+    check_waiting(cutoff);
+
     if (!has_authority()) {
+        // Vortex F-19 (S-112 with S-106): a companion segment of the mission
+        // of the pilot starts. A valid waiting request is granted at once,
+        // only for the segment
+        bool segment_grant;
+        {
+            WITH_SEMAPHORE(sem);
+            segment_grant = auth.waiting && auth.pilot_control && auth.latch_reason == LatchReason::NONE;
+        }
+        if (segment_grant && !cutoff && in_companion_segment()) {
+            grant(AuthorityReason::GRANTED, true);
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ExtCtrl: companion authority for the segment");
+        }
         return;
     }
 
@@ -1131,6 +1448,14 @@ void AP_ExternalControl::update()
     }
     if (link_lost) {
         companion_lost(AuthorityReason::HEARTBEAT_TIMEOUT, LatchReason::LINK_LOST, "ExtCtrl: companion link lost");
+        return;
+    }
+
+    // Vortex F-19 (S-112 with S-106): the companion segment of the mission
+    // of the pilot ended (its time limit, the end command, the next item).
+    // The pilot has control again. The mission continues: no hold
+    if (segment_authority() && !in_companion_segment()) {
+        release(AuthorityReason::PILOT_HAS_CONTROL, false);
         return;
     }
 
@@ -1205,18 +1530,34 @@ void AP_ExternalControl::get_status(Status &status) const
     status.change_count = auth.change_count;
     status.latch_reason = auth.latch_reason;
     status.session = auth.session;
+    status.pilot_has_control = auth.pilot_control;
+    status.request_waiting = auth.waiting;
 }
 
 /*
   Vortex F-19 (S-90, S-105): companion control with no RC cut-off channel
   must not arm. An airframe with no RC receiver by design declares that
   with an option.
+  Vortex F-19 (pre-arm fault): the receiver must also give the channel. A
+  channel that the receiver does not have, or a value below the lowest
+  value, is no input.
  */
 bool AP_ExternalControl::prearm_check(char *failure_msg, uint8_t failure_msg_len) const
 {
-    WITH_SEMAPHORE(sem);
-    if (config.companion_enabled && config.rc_cutoff_channel == 0 && !config.no_rc_by_design) {
-        hal.util->snprintf(failure_msg, failure_msg_len, "Companion cut-off not set (DDS_RC_CUT_CH)");
+    uint8_t channel;
+    {
+        WITH_SEMAPHORE(sem);
+        if (!config.companion_enabled || config.no_rc_by_design) {
+            return true;
+        }
+        if (config.rc_cutoff_channel == 0) {
+            hal.util->snprintf(failure_msg, failure_msg_len, "Companion cut-off not set (DDS_RC_CUT_CH)");
+            return false;
+        }
+        channel = config.rc_cutoff_channel;
+    }
+    if (rc_input_pwm(channel) < RC_CUTOFF_PWM_MIN) {
+        hal.util->snprintf(failure_msg, failure_msg_len, "Companion cut-off channel has no input");
         return false;
     }
     return true;
@@ -1426,7 +1767,9 @@ AP_ExternalControl::Result AP_ExternalControl::companion_global_position(const L
         return authority;
     }
     const SetpointType type = SetpointType::GLOBAL_POSITION;
-    if (!loc.check_latlng()) {
+    // Vortex F-19 (target fault): latitude, longitude and altitude all
+    // zero is a location that is not initialised. It is malformed
+    if (!loc.check_latlng() || !loc.initialised()) {
         return finish(Result::INVALID, type, false);
     }
     const Result target = check_position_target(loc, vehicle_limits());
@@ -1584,6 +1927,11 @@ AP_ExternalControl::Result AP_ExternalControl::companion_attitude(const Attitude
 AP_ExternalControl::Result AP_ExternalControl::companion_set_mode(uint8_t mode)
 {
     Result result = check_authority();
+    if (result == Result::ACCEPTED && segment_authority()) {
+        // Vortex F-19 (S-112 with S-106): the companion does not leave the
+        // mission of the pilot. A refusal from the state: not bad data
+        result = Result::DENIED;
+    }
     if (result == Result::ACCEPTED) {
         uint8_t guided_mode;
         if (!companion_mode(guided_mode)) {
@@ -1642,6 +1990,12 @@ AP_ExternalControl::Result AP_ExternalControl::companion_command(Command command
     Result result = check_authority();
     if (result == Result::ACCEPTED && !isfinite(param)) {
         result = Result::INVALID;
+    }
+    // Vortex F-19 (S-112 with S-106): with the authority for a segment of
+    // the mission of the pilot, the companion does not change the mode
+    if (result == Result::ACCEPTED && segment_authority() &&
+        (command == Command::LAND || command == Command::RTL || command == Command::GUIDED)) {
+        result = Result::DENIED;
     }
     if (result == Result::ACCEPTED) {
         switch (command) {

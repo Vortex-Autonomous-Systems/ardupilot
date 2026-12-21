@@ -255,7 +255,7 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
 #if AP_EXTERNAL_CONTROL_ENABLED
     // Vortex F-19 (S-81, EC-07): the companion authority sees each request
     // for a mode, also a request that fails and a request for the same mode
-    external_control.note_mode_request(reason);
+    external_control.note_mode_request(uint8_t(new_mode.mode_number()), reason);
 #endif
 
     if (control_mode == &new_mode) {

@@ -104,14 +104,32 @@ def parameters_cannot_be_changed_unless_enabled(flight):
 
 
 def pilot_still_outranks_the_client(flight):
-    """The pilot's mode switch still takes the vehicle, and the next command takes authority again."""
+    """The pilot's mode switch still takes the vehicle.
+
+    Vortex F-19 (owner ruling S-112): inverted by design (S-112). Before
+    S-112 the next command of the client took the authority again. Now the
+    implicit grant is refused while the pilot has control. The command waits
+    as a request, the stations get the text, and the station selects GUIDED
+    to give the vehicle back to the client (HANDOVER_GRANTED)."""
     companion = flight.companion
     flight.pilot.set(MODE_CHANNEL, PWM_LOITER)
     companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_PILOT_MODE_CHANGE)
     stays_true(lambda: flight.gcs.mode() == LOITER, 2, "vehicle stays in the pilot's mode")
 
-    check(companion.set_mode(GUIDED), "client could not take the vehicle back")
-    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2, ControlStatus.REASON_GRANTED)
+    since = time.monotonic()
+    check(not companion.set_mode(GUIDED), "the client took the vehicle back from the pilot")
+    wait_until(lambda: status(flight).request_waiting, 2, "the command of the client as a waiting request")
+    check(
+        status(flight).reason == ControlStatus.REASON_PILOT_HAS_CONTROL,
+        f"the control status gives the reason {status(flight).reason}, expected PILOT_HAS_CONTROL",
+    )
+    flight.gcs.wait_text("Companion requests control", since, "the stations got no text for the request")
+    stays_true(lambda: flight.gcs.mode() == LOITER, 1, "vehicle stays in the pilot's mode")
+
+    # the handover: the station selects GUIDED
+    flight.gcs.set_mode(GUIDED)
+    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 3, ControlStatus.REASON_HANDOVER_GRANTED)
+    check(flight.gcs.mode() == GUIDED, f"the mode is {flight.gcs.mode()} after the handover")
 
 
 def heartbeat_is_enforced_once_seen(flight):

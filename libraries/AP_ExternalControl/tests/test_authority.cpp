@@ -70,6 +70,9 @@ public:
     bool takeoff_works = true;
     bool segment_active = false;
     bool abandon_inside_arm = false;    // model a thread that gives up while the main thread arms
+    uint32_t arm_delay_ms = 0;          // model an arm that waits for the logger
+    uint32_t beat_session_inside_arm = 0;   // model a heartbeat from a different thread at the end of the arm
+    uint16_t request_texts = 0;         // the texts "Companion requests control" (S-112)
     uint32_t crash_count = 0;
     float yaw_rad = 0.0f;
     uint16_t velocity_calls = 0;
@@ -96,6 +99,10 @@ public:
         arm_calls++;
         last_arm_method = method;
         last_arm_checks = do_arming_checks;
+        time_us += uint64_t(arm_delay_ms) * 1000ULL;
+        if (beat_session_inside_arm != 0) {
+            heartbeat(beat_session_inside_arm, 1000000U);
+        }
         if (abandon_inside_arm) {
             abandon_inside_arm = false;
             abandon_arm_request();
@@ -160,15 +167,16 @@ public:
         }
         return rtl_works;
     }
+    // GUIDED, and a companion segment of a mission in AUTO
     bool in_external_control_mode() const override
     {
-        return mode == MODE_GUIDED;
+        return mode == MODE_GUIDED || in_companion_segment();
     }
 
     // as a real vehicle does, tell the authority about each request for a mode
     void set_mode(uint8_t new_mode, ModeReason reason)
     {
-        note_mode_request(reason);
+        note_mode_request(new_mode, reason);
         mode = new_mode;
         mode_reason = reason;
     }
@@ -269,6 +277,14 @@ protected:
     bool inside_fence(const Location &loc) const override
     {
         return fence_ok;
+    }
+    void send_control_request_text() override
+    {
+        request_texts++;
+    }
+    bool in_companion_segment() const override
+    {
+        return mode == MODE_AUTO && segment_active;
     }
     uint16_t rc_input_pwm(uint8_t channel) const override
     {
@@ -392,6 +408,37 @@ protected:
     {
         hal.util->set_soft_armed(true);
         advance_ms(100);
+    }
+
+    // Vortex F-19 (S-112): a request that must be refused because the pilot
+    // or the station has control. Returns the session number of the
+    // waiting request
+    uint32_t expect_pilot_has_control()
+    {
+        Reason deny = Reason::NONE;
+        uint32_t waiting_session = 0;
+        EXPECT_FALSE(vehicle.request_authority(deny, waiting_session));
+        EXPECT_EQ(deny, Reason::PILOT_HAS_CONTROL);
+        EXPECT_NE(waiting_session, 0U);
+        EXPECT_EQ(vehicle.state(), State::RELEASED);
+        EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+        EXPECT_TRUE(vehicle.status().pilot_has_control);
+        EXPECT_TRUE(vehicle.status().request_waiting);
+        EXPECT_EQ(vehicle.status().session, waiting_session);
+        EXPECT_EQ(vehicle.latch(), Latch::NONE);
+        return waiting_session;
+    }
+
+    // the pilot or the station selects a mode while the vehicle is
+    // disarmed, then a person arms: that is not "pilot has control" (S-112)
+    void start_in(uint8_t mode, ModeReason reason)
+    {
+        hal.util->set_soft_armed(false);
+        advance_ms(50);
+        vehicle.set_mode(mode, reason);
+        advance_ms(50);
+        hal.util->set_soft_armed(true);
+        advance_ms(50);
     }
 
     // refused setpoints or commands at an interval
@@ -953,8 +1000,8 @@ TEST_F(Authority, FailsafeModeChangeRevokes)
         ModeReason::FAILSAFE, ModeReason::CRASH_FAILSAFE, ModeReason::DEADRECKON_FAILSAFE,
     };
     for (const ModeReason failsafe : failsafes) {
-        vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
-        advance_ms(50);
+        // Vortex F-19 (S-112): the station selects the guided mode before the arm
+        start_in(MODE_GUIDED, ModeReason::GCS_COMMAND);
         grant();
         vehicle.set_mode(MODE_RTL, failsafe);
         advance_with_heartbeat_ms(50);
@@ -994,27 +1041,43 @@ TEST_F(Authority, PilotTakesOverFromCompanionStartedMission)
 
 // Vortex F-19 (EC-12, decision C-5): inverted by design. Before F-19 a
 // change into the guided mode by the station kept the authority.
+// Vortex F-19 (owner ruling S-112): the last part is inverted by design.
+// Before S-112 the companion got the authority again at once.
 TEST_F(Authority, StationChangeIntoGuidedRevokes)
 {
-    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
-    vehicle.update();
+    start_in(MODE_LOITER, ModeReason::RC_COMMAND);
     grant();
     // the ground station selects the guided mode: the station has the vehicle
     vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
     advance_with_heartbeat_ms(200);
     EXPECT_EQ(vehicle.state(), State::RELEASED);
     EXPECT_EQ(vehicle.reason(), Reason::GCS_MODE_CHANGE);
-    // no latch: the companion can ask again
+    // no latch
     EXPECT_EQ(vehicle.latch(), Latch::NONE);
-    grant();
+    // inverted by design (S-112): the request waits for the handover. The
+    // selection of the guided mode came before the request: it does not
+    // grant the request
+    session = expect_pilot_has_control();
+    advance_with_heartbeat_ms(500);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    // the station selects the guided mode again: the handover
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.reason(), Reason::HANDOVER_GRANTED);
 }
 
+// Vortex F-19 (S-112): mode changes while the vehicle is disarmed. While it
+// is armed a mode change of the pilot gives "pilot has control"
 TEST_F(Authority, ModeChangeBeforeGrantDoesNotCount)
 {
+    hal.util->set_soft_armed(false);
     vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
     advance_ms(200);
     vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
     advance_ms(200);
+    hal.util->set_soft_armed(true);
+    advance_ms(50);
     grant();
     advance_with_heartbeat_ms(500);
     EXPECT_EQ(vehicle.state(), State::ACTIVE);
@@ -1047,8 +1110,7 @@ TEST_F(Authority, GroundStationUndoingTheCompanionsModeChangeIsNoticed)
     // The companion changes mode and the ground station changes it straight
     // back, both before the watchdog runs again.  The mode the watchdog sees
     // is the one it saw last time, but control was still taken away.
-    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
-    vehicle.update();
+    start_in(MODE_LOITER, ModeReason::RC_COMMAND);
     grant();
 
     vehicle.set_mode(MODE_GUIDED, ModeReason::DDS_COMMAND);
@@ -1063,8 +1125,7 @@ TEST_F(Authority, GroundStationUndoingTheCompanionsModeChangeIsNoticed)
 TEST_F(Authority, SameModeForADifferentReasonIsNoticed)
 {
     // as above, but without the companion's mode change being reported
-    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
-    vehicle.update();
+    start_in(MODE_LOITER, ModeReason::RC_COMMAND);
     grant();
 
     vehicle.set_mode(MODE_GUIDED, ModeReason::DDS_COMMAND);
@@ -1115,10 +1176,23 @@ TEST_F(Authority, AuthorityRequestedRightAfterTheLossActionIsRefused)
     EXPECT_EQ(vehicle.mode, MODE_RTL);
 }
 
-TEST_F(Authority, AuthorityRequestedRightAfterAnyModeChangeIsKept)
+// Vortex F-19 (owner ruling S-112): inverted by design. Before S-112 a request
+// right after a mode change of the pilot gave the authority.
+TEST_F(Authority, AuthorityRequestedRightAfterAPilotModeChangeIsRefused)
 {
     // the pilot changes mode, and the companion asks for authority before
     // the watchdog has run
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    session = expect_pilot_has_control();
+    advance_with_heartbeat_ms(500);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+}
+
+TEST_F(Authority, AuthorityRequestedAfterAModeChangeOnTheGroundIsKept)
+{
+    // the same while the vehicle is disarmed: the pilot has no control to keep
+    hal.util->set_soft_armed(false);
     vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
     grant();
     advance_with_heartbeat_ms(500);
@@ -1458,6 +1532,15 @@ TEST_F(Authority, ImplicitAuthorityIsNotTakenBackByAStreamAfterThePilotOrTheWatc
     EXPECT_EQ(vehicle.check_authority(false), Result::NO_AUTHORITY);
     vehicle.set_mode(MODE_GUIDED, ModeReason::RC_COMMAND);
     EXPECT_EQ(vehicle.check_authority(false), Result::NO_AUTHORITY);
+    // Vortex F-19 (owner ruling S-112): inverted by design. Before S-112 a
+    // deliberate command took the authority back here. Now it waits for
+    // the handover: the pilot selects the guided mode after it
+    EXPECT_EQ(vehicle.check_authority(true), Result::NO_AUTHORITY);
+    EXPECT_TRUE(vehicle.status().request_waiting);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::RC_COMMAND);
+    advance_ms(50);
+    ASSERT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.reason(), Reason::HANDOVER_GRANTED);
 
     // the cut-off switch goes on and off again
     ASSERT_EQ(vehicle.check_authority(true), Result::ACCEPTED);
@@ -1777,7 +1860,7 @@ TEST_F(Authority, FailedFailsafeModeRequestLatches)
 {
     grant();
     // the vehicle asks for a failsafe mode and the mode change fails
-    vehicle.note_mode_request(ModeReason::RADIO_FAILSAFE);
+    vehicle.note_mode_request(MODE_RTL, ModeReason::RADIO_FAILSAFE);
     EXPECT_TRUE(vehicle.companion_locked_out());
     advance_with_heartbeat_ms(50);
     EXPECT_EQ(vehicle.mode, MODE_GUIDED);
@@ -1810,7 +1893,11 @@ TEST_F(Authority, PilotModeChangeDoesNotLatch)
         advance_with_heartbeat_ms(50);
     }
     EXPECT_EQ(vehicle.latch(), Latch::NONE);
-    grant();
+    // Vortex F-19 (owner ruling S-112): inverted by design. Before S-112 the
+    // companion got the authority again here. Now its request waits
+    session = expect_pilot_has_control();
+    // the stream is not a request: no text for it
+    EXPECT_EQ(vehicle.request_texts, 1);
 }
 
 TEST_F(Authority, GcsModeChangeDoesNotLatch)
@@ -1820,7 +1907,8 @@ TEST_F(Authority, GcsModeChangeDoesNotLatch)
     advance_with_heartbeat_ms(50);
     ASSERT_EQ(vehicle.reason(), Reason::GCS_MODE_CHANGE);
     EXPECT_EQ(vehicle.latch(), Latch::NONE);
-    grant();
+    // inverted by design (S-112), as above
+    session = expect_pilot_has_control();
 }
 
 TEST_F(Authority, SetpointTimeoutDoesNotLatch)
@@ -1837,7 +1925,7 @@ TEST_F(Authority, PilotModeRequestThatFailsReleases)
 {
     // EC-12: the pilot's switch asks for a mode that the vehicle cannot enter
     grant();
-    vehicle.note_mode_request(ModeReason::RC_COMMAND);
+    vehicle.note_mode_request(MODE_LOITER, ModeReason::RC_COMMAND);
     advance_with_heartbeat_ms(50);
     EXPECT_EQ(vehicle.mode, MODE_GUIDED);
     EXPECT_EQ(vehicle.state(), State::RELEASED);
@@ -1845,10 +1933,14 @@ TEST_F(Authority, PilotModeRequestThatFailsReleases)
     EXPECT_EQ(vehicle.latch(), Latch::NONE);
 }
 
+// Vortex F-19 (S-112): the request of the pilot is on the ground. While the
+// vehicle is armed it gives "pilot has control" (see the S-112 tests)
 TEST_F(Authority, ModeRequestOfThePilotBeforeTheGrantDoesNotCount)
 {
-    vehicle.note_mode_request(ModeReason::RC_COMMAND);
+    hal.util->set_soft_armed(false);
+    vehicle.note_mode_request(MODE_LOITER, ModeReason::RC_COMMAND);
     grant();
+    hal.util->set_soft_armed(true);
     advance_with_heartbeat_ms(200);
     EXPECT_EQ(vehicle.state(), State::ACTIVE);
 }
@@ -1939,15 +2031,19 @@ TEST_F(Authority, TenBadInFiveSecondsLatch)
     EXPECT_EQ(vehicle.latch(), Latch::NONE);
 }
 
-TEST_F(Authority, EachBadDataResultCounts)
+// Vortex F-19 (owner ruling S-113): inverted by design for UNSUPPORTED and
+// DENIED. Before S-113 they were bad data (decision Q-12). Only INVALID is
+// bad data now: a refusal from the state of the vehicle is not
+TEST_F(Authority, OnlyInvalidIsBadData)
 {
-    for (const Result why : { Result::INVALID, Result::UNSUPPORTED, Result::DENIED }) {
-        grant();
-        reject(10, 100, why);
-        EXPECT_EQ(vehicle.latch(), Latch::BAD_DATA) << "result " << unsigned(why);
-        disarm();
-        arm();
+    grant();
+    for (const Result why : { Result::UNSUPPORTED, Result::DENIED, Result::NOT_READY, Result::NO_AUTHORITY }) {
+        reject(30, 50, why);
+        EXPECT_EQ(vehicle.latch(), Latch::NONE) << "result " << unsigned(why);
+        EXPECT_EQ(vehicle.state(), State::ACTIVE) << "result " << unsigned(why);
     }
+    reject(10, 100, Result::INVALID);
+    EXPECT_EQ(vehicle.latch(), Latch::BAD_DATA);
 }
 
 TEST_F(Authority, NineBadInFiveSecondsDoNotLatch)
@@ -2301,6 +2397,41 @@ TEST_F(Authority, PrearmNeedsTheCutoffChannel)
     EXPECT_STREQ(text, "Companion cut-off not set (DDS_RC_CUT_CH)");
 
     config.rc_cutoff_channel = 7;
+    reconfigure();
+    vehicle.rc_pwm[6] = 1100;
+    EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
+}
+
+// Vortex F-19 (pre-arm fault): the receiver must give the cut-off channel
+TEST_F(Authority, PrearmNeedsInputOnTheCutoffChannel)
+{
+    char text[50] {};
+    config.rc_cutoff_channel = 7;
+    reconfigure();
+
+    // the receiver gives no value on the channel
+    vehicle.rc_pwm[6] = 0;
+    EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text)));
+    EXPECT_STREQ(text, "Companion cut-off channel has no input");
+    EXPECT_LT(strlen(text), 50U - strlen("PreArm: "));
+    vehicle.rc_pwm[6] = 799;
+    EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text)));
+
+    // the lowest value of a receiver input, and a normal value
+    vehicle.rc_pwm[6] = 800;
+    EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
+    vehicle.rc_pwm[6] = 1100;
+    EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
+
+    // a channel that the receiver does not have
+    config.rc_cutoff_channel = 17;
+    reconfigure();
+    text[0] = 0;
+    EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text)));
+    EXPECT_STREQ(text, "Companion cut-off channel has no input");
+
+    // an airframe with no RC receiver by design has no cut-off input to check
+    config.no_rc_by_design = true;
     reconfigure();
     EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
 }
@@ -2702,8 +2833,8 @@ TEST_F(FrontDoor, OnlyTheCompanionModeIsAccepted)
             continue;
         }
         ASSERT_EQ(vehicle.companion_set_mode(uint8_t(mode)), Result::DENIED) << "mode " << mode;
-        // not so many in a short time that the bad-data latch is set
-        advance_with_heartbeat_ms(600);
+        // Vortex F-19 (S-113): DENIED is not bad data. The refusals need no pace
+        advance_with_heartbeat_ms(10);
     }
     EXPECT_EQ(vehicle.set_mode_calls, 0);
     EXPECT_EQ(vehicle.mode, MODE_GUIDED);
@@ -2716,12 +2847,16 @@ TEST_F(FrontDoor, OnlyTheCompanionModeIsAccepted)
     EXPECT_EQ(vehicle.state(), State::ACTIVE);
 }
 
-TEST_F(FrontDoor, RefusedModesInAShortTimeAreBadData)
+// Vortex F-19 (owner ruling S-113): inverted by design. Before S-113 ten refused
+// modes in a short time set the bad-data latch
+TEST_F(FrontDoor, RefusedModesInAShortTimeAreNotBadData)
 {
-    for (uint8_t i = 0; i < 10; i++) {
-        UNUSED_RESULT(vehicle.companion_set_mode(MODE_LOITER));
+    for (uint8_t i = 0; i < 30; i++) {
+        EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::DENIED);
     }
-    EXPECT_EQ(vehicle.latch(), Latch::BAD_DATA);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
 }
 
 TEST_F(FrontDoor, TakeoffNeedsArmedLandedGuided)
@@ -2794,10 +2929,10 @@ TEST_F(FrontDoor, LandReturnAndHoldCommands)
 
 TEST_F(FrontDoor, HoldDoesNotTakeTheVehicleFromAMissionOfThePilot)
 {
-    // the vehicle is in a mode that the companion did not select
+    // the vehicle is in a mode that the companion did not select. The
+    // station selects it before the arm (S-112)
     vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
-    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
-    advance_ms(50);
+    start_in(MODE_AUTO, ModeReason::GCS_COMMAND);
     grant();
     EXPECT_EQ(vehicle.companion_command(Command::HOLD), Result::NOT_READY);
     EXPECT_EQ(vehicle.mode, MODE_AUTO);
@@ -2818,10 +2953,10 @@ TEST_F(FrontDoor, EndSegmentNeedsAnActiveSegment)
     EXPECT_EQ(vehicle.status().last_result, Result::NOT_READY);
 
     // the companion has authority in the mission mode of the station while
-    // its segment is active
+    // its segment is active. The station selects the mission mode before
+    // the arm (S-112)
     vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
-    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
-    advance_ms(50);
+    start_in(MODE_AUTO, ModeReason::GCS_COMMAND);
     grant();
     vehicle.segment_active = true;
     const uint32_t accepted = vehicle.status().accepted_count;
@@ -2841,6 +2976,689 @@ TEST_F(FrontDoor, EndSegmentNeedsAuthority)
     vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
     EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::NO_AUTHORITY);
     EXPECT_EQ(vehicle.end_segment_calls, 0);
+}
+
+// Vortex F-19 (target fault): a location with latitude, longitude and
+// altitude all zero is not initialised. It is refused before each check
+// that reads its altitude
+TEST_F(FrontDoor, GlobalPositionThatIsAllZeroIsInvalid)
+{
+    EXPECT_EQ(vehicle.companion_global_position(Location()), Result::INVALID);
+    EXPECT_EQ(vehicle.companion_global_position(Location(0, 0, 0, Location::AltFrame::ABOVE_HOME)), Result::INVALID);
+    EXPECT_EQ(vehicle.companion_global_position(Location(0, 0, 0, Location::AltFrame::ABOVE_TERRAIN)), Result::INVALID);
+    EXPECT_EQ(vehicle.position_calls, 0);
+    EXPECT_EQ(vehicle.status().last_result, Result::INVALID);
+    // a location with one value that is not zero is a target
+    EXPECT_EQ(vehicle.companion_global_position(Location(0, 0, 1000, Location::AltFrame::ABOVE_HOME)), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.position_calls, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Vortex F-19: the heartbeat watchdog, the slow arm and the release
+// ---------------------------------------------------------------------------
+
+// watchdog fault: a request does not move the time of the heartbeat watchdog
+TEST_F(Authority, RepeatedRequestsDoNotFeedTheHeartbeatWatchdog)
+{
+    grant();
+    // a companion that sends no heartbeat, and a request each 3 s
+    advance_ms(3000);
+    grant();
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    advance_ms(1900);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    grant();
+    // 5 s after the grant the watchdog acts, 2 s after the last request
+    advance_ms(200);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::HEARTBEAT_TIMEOUT);
+    EXPECT_EQ(vehicle.latch(), Latch::HEARTBEAT_TIMEOUT);
+    expect_latched();
+}
+
+TEST_F(Authority, RepeatedRequestsWithHeartbeatsOfTheNewSessionKeepAuthority)
+{
+    grant();
+    for (uint8_t i = 0; i < 10; i++) {
+        advance_with_heartbeat_ms(3000);
+        // the companion puts the number of each new session in its heartbeats
+        grant();
+    }
+    advance_with_heartbeat_ms(3000);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+}
+
+// watchdog fault: an arm that waits for the logger for longer than the
+// heartbeat timeout
+TEST_F(Authority, SlowArmDoesNotTripTheHeartbeatWatchdog)
+{
+    grant();
+    advance_with_heartbeat_ms(1000);
+    vehicle.arm_delay_ms = 6000;
+    ASSERT_TRUE(vehicle.queue_arm_request(true));
+    now_us += 50 * 1000ULL;
+    vehicle.time_us = now_us;
+    vehicle.update();
+    // the clock of the test continues from the end of the arm
+    now_us = vehicle.time_us;
+    EXPECT_EQ(vehicle.arm_calls, 1);
+    bool result = false;
+    ASSERT_TRUE(vehicle.take_arm_result(result));
+    EXPECT_TRUE(result);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+
+    // the companion continues: it keeps the authority
+    vehicle.arm_delay_ms = 0;
+    advance_with_heartbeat_ms(2000);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    // the watchdog still acts after the arm
+    advance_ms(5100);
+    EXPECT_EQ(vehicle.reason(), Reason::HEARTBEAT_TIMEOUT);
+}
+
+TEST_F(Authority, SlowArmKeepsAHeartbeatThatCameInTheArm)
+{
+    grant();
+    advance_with_heartbeat_ms(1000);
+    vehicle.arm_delay_ms = 3000;
+    // a different thread gives a heartbeat at the end of the arm
+    vehicle.beat_session_inside_arm = session;
+    ASSERT_TRUE(vehicle.queue_arm_request(true));
+    now_us += 50 * 1000ULL;
+    vehicle.time_us = now_us;
+    vehicle.update();
+    now_us = vehicle.time_us;
+    // that heartbeat is not moved into the future: the watchdog counts from it
+    vehicle.arm_delay_ms = 0;
+    vehicle.beat_session_inside_arm = 0;
+    advance_ms(4900);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    advance_ms(200);
+    EXPECT_EQ(vehicle.reason(), Reason::HEARTBEAT_TIMEOUT);
+}
+
+// failsafe fault: the companion gives up control in the time before the
+// watchdog sees a failsafe that selected the guided mode (a Plane fence
+// action). The target of the failsafe stays
+TEST_F(Authority, ReleaseByTheCompanionDoesNotHoldOverAFailsafe)
+{
+    grant();
+    vehicle.note_setpoint(Setpoint::LOCAL_POSITION, false);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::FENCE_BREACHED);
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.latch(), Latch::FAILSAFE);
+}
+
+TEST_F(Authority, ReleaseByTheCompanionStillHoldsWithNoFailsafe)
+{
+    grant();
+    vehicle.note_setpoint(Setpoint::LOCAL_POSITION, false);
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Vortex F-19 (owner ruling S-112): "pilot has control" and the handover
+// ---------------------------------------------------------------------------
+
+TEST_F(Authority, PilotModeChangeGivesPilotHasControl)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    const uint32_t old_session = session;
+    const uint32_t rejected = vehicle.status().rejected_count;
+    session = expect_pilot_has_control();
+    // the waiting request has its own session number
+    EXPECT_NE(session, old_session);
+    EXPECT_GT(vehicle.status().rejected_count, rejected);
+    EXPECT_EQ(vehicle.request_texts, 1);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+}
+
+TEST_F(Authority, EachPersonReasonGivesPilotHasControl)
+{
+    const ModeReason reasons[] {
+        ModeReason::RC_COMMAND, ModeReason::AUX_FUNCTION, ModeReason::GCS_COMMAND,
+        ModeReason::THROTTLE_LAND_ESCAPE, ModeReason::TOY_MODE, ModeReason::FRSKY_COMMAND,
+    };
+    for (const ModeReason reason : reasons) {
+        start_in(MODE_GUIDED, ModeReason::DDS_COMMAND);
+        grant();
+        vehicle.set_mode(MODE_LOITER, reason);
+        advance_with_heartbeat_ms(50);
+        EXPECT_EQ(vehicle.state(), State::RELEASED) << "reason " << unsigned(reason);
+        EXPECT_TRUE(vehicle.status().pilot_has_control) << "reason " << unsigned(reason);
+        Reason deny;
+        uint32_t s;
+        EXPECT_FALSE(vehicle.request_authority(deny, s)) << "reason " << unsigned(reason);
+        EXPECT_EQ(deny, Reason::PILOT_HAS_CONTROL) << "reason " << unsigned(reason);
+        disarm();
+        EXPECT_FALSE(vehicle.status().pilot_has_control) << "reason " << unsigned(reason);
+        arm();
+    }
+}
+
+TEST_F(Authority, OtherModeReasonsAreNotPilotHasControl)
+{
+    // the companion itself, the autopilot and a failsafe
+    const ModeReason reasons[] {
+        ModeReason::DDS_COMMAND, ModeReason::MISSION_END, ModeReason::SCRIPTING, ModeReason::BATTERY_FAILSAFE,
+    };
+    for (const ModeReason reason : reasons) {
+        start_in(MODE_GUIDED, ModeReason::DDS_COMMAND);
+        vehicle.set_mode(MODE_LAND, reason);
+        advance_with_heartbeat_ms(50);
+        EXPECT_FALSE(vehicle.status().pilot_has_control) << "reason " << unsigned(reason);
+        disarm();
+        arm();
+    }
+}
+
+TEST_F(Authority, FailsafeKeepsItsLatchAndIsNotPilotHasControl)
+{
+    grant();
+    vehicle.set_mode(MODE_RTL, ModeReason::RADIO_FAILSAFE);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.reason(), Reason::FAILSAFE_MODE_CHANGE);
+    EXPECT_FALSE(vehicle.status().pilot_has_control);
+    // the latch refuses the request first, and it makes no waiting request
+    expect_latched();
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.request_texts, 0);
+}
+
+TEST_F(Authority, PilotHasControlOnlyWhileArmed)
+{
+    // the mode switch on the ground, then a person arms
+    start_in(MODE_LOITER, ModeReason::RC_COMMAND);
+    EXPECT_FALSE(vehicle.status().pilot_has_control);
+    grant();
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
+
+TEST_F(Authority, PilotModeSelectionRightAfterTheArmGivesPilotHasControl)
+{
+    disarm();
+    // the pilot arms and selects a mode before the watchdog sees the arm
+    hal.util->set_soft_armed(true);
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_ms(50);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    session = expect_pilot_has_control();
+}
+
+TEST_F(Authority, PilotHasControlEndsAtTheDisarm)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    vehicle.last_disarm = AP_Arming::Method::RUDDER;
+    disarm();
+    EXPECT_FALSE(vehicle.status().pilot_has_control);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_DISARM);
+    // on the ground the companion gets the authority
+    grant();
+    EXPECT_EQ(vehicle.reason(), Reason::GRANTED);
+    arm();
+    advance_with_heartbeat_ms(500);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
+
+TEST_F(Authority, EachMovingCommandIsRefusedWhilePilotHasControl)
+{
+    vehicle.limits_set = true;
+    vehicle.is_landed = false;
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+
+    AP_ExternalControl::TrajectorySetpoint sp {};
+    sp.use_velocity = true;
+    sp.velocity_ned_ms = Vector3f(1, 0, 0);
+    AP_ExternalControl::AttitudeSetpoint att {};
+    att.attitude = Quaternion(1, 0, 0, 0);
+    att.use_thrust = true;
+    att.thrust = 0.5f;
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::NO_AUTHORITY);
+    for (const Command command : { Command::HOLD, Command::LAND, Command::RTL, Command::GUIDED, Command::TAKEOFF, Command::END_SEGMENT }) {
+        EXPECT_EQ(vehicle.companion_command(command, 10), Result::NO_AUTHORITY) << "command " << unsigned(command);
+    }
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_body_velocity(Vector3f(1, 0, 0), NAN), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_trajectory(sp), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_attitude(att), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_global_position(Location(0, 0, 1000, Location::AltFrame::ABOVE_HOME)), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_airspeed(20), Result::NO_AUTHORITY);
+    EXPECT_EQ(vehicle.companion_arm(false), Result::NO_AUTHORITY);
+
+    // nothing reached the vehicle, and the refusals are not bad data
+    EXPECT_EQ(vehicle.set_mode_calls, 0);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.takeoff_calls, 0);
+    EXPECT_EQ(vehicle.end_segment_calls, 0);
+    EXPECT_EQ(vehicle.velocity_calls, 0);
+    EXPECT_EQ(vehicle.trajectory_calls, 0);
+    EXPECT_EQ(vehicle.attitude_calls, 0);
+    EXPECT_EQ(vehicle.position_calls, 0);
+    EXPECT_EQ(vehicle.airspeed_calls, 0);
+    EXPECT_EQ(vehicle.disarm_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    // the commands do not end the waiting request
+    EXPECT_TRUE(vehicle.status().request_waiting);
+}
+
+TEST_F(Authority, StationGuidedGrantsTheWaitingRequestAtOnce)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    const uint32_t waiting_session = session;
+    advance_with_heartbeat_ms(2000);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+
+    // the pilot confirms on the station, and the station selects the guided mode
+    const uint16_t changes = vehicle.status().change_count;
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    // one run of the watchdog
+    vehicle.update();
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.reason(), Reason::HANDOVER_GRANTED);
+    EXPECT_GT(vehicle.status().change_count, changes);
+    EXPECT_FALSE(vehicle.status().pilot_has_control);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    // the session of the waiting request continues: its heartbeats count
+    EXPECT_EQ(vehicle.status().session, waiting_session);
+    EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+    EXPECT_EQ(vehicle.set_mode_calls, 0);
+    advance_with_heartbeat_ms(10000);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    // the companion flies
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+}
+
+TEST_F(Authority, CommandAfterTheStationSelectionIsGrantedBeforeTheWatchdogRuns)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    // a setpoint comes before the watchdog runs: the handover acts first
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.reason(), Reason::HANDOVER_GRANTED);
+}
+
+TEST_F(Authority, PilotSwitchGuidedGrantsTheWaitingRequest)
+{
+    for (const ModeReason reason : { ModeReason::RC_COMMAND, ModeReason::AUX_FUNCTION }) {
+        start_in(MODE_GUIDED, ModeReason::DDS_COMMAND);
+        grant();
+        vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+        advance_with_heartbeat_ms(50);
+        session = expect_pilot_has_control();
+        vehicle.set_mode(MODE_GUIDED, reason);
+        advance_with_heartbeat_ms(50);
+        EXPECT_EQ(vehicle.state(), State::ACTIVE) << "reason " << unsigned(reason);
+        EXPECT_EQ(vehicle.reason(), Reason::HANDOVER_GRANTED) << "reason " << unsigned(reason);
+        disarm();
+        arm();
+    }
+}
+
+TEST_F(Authority, GuidedSelectedAgainInTheSameModeGrantsTheWaitingRequest)
+{
+    // the pilot selects the guided mode: the pilot has control
+    grant();
+    vehicle.set_mode(MODE_GUIDED, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    // Plane: a request for the mode that the vehicle is in does not change
+    // the reason of the mode. Only the hook sees the request
+    vehicle.note_mode_request(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.reason(), Reason::HANDOVER_GRANTED);
+}
+
+TEST_F(Authority, OnlyAGuidedSelectionAfterTheRequestGrants)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    // the station selects the guided mode before the companion asks
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    session = expect_pilot_has_control();
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+
+    // a different mode, a reason that is not a handover, a guided request
+    // that fails: no grant
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::THROTTLE_LAND_ESCAPE);
+    advance_with_heartbeat_ms(50);
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    vehicle.note_mode_request(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_TRUE(vehicle.status().request_waiting);
+
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.reason(), Reason::HANDOVER_GRANTED);
+}
+
+TEST_F(Authority, RepeatedRequestKeepsTheWaitingRequest)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    const uint32_t first = expect_pilot_has_control();
+    const uint16_t changes = vehicle.status().change_count;
+    // a companion that starts again asks again: the same waiting request
+    advance_ms(1000);
+    EXPECT_EQ(expect_pilot_has_control(), first);
+    EXPECT_EQ(vehicle.status().change_count, changes);
+    // a request with no heartbeat does not keep it valid
+    advance_ms(3000);
+    EXPECT_EQ(expect_pilot_has_control(), first);
+    advance_ms(1100);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.reason(), Reason::HEARTBEAT_TIMEOUT);
+    // no latch: the companion did not fly the vehicle
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+}
+
+TEST_F(Authority, HeartbeatKeepsTheWaitingRequestAndGrantsNothing)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    advance_with_heartbeat_ms(60000, 500);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_TRUE(vehicle.status().request_waiting);
+    EXPECT_TRUE(vehicle.status().heartbeat_seen);
+}
+
+TEST_F(Authority, WaitingRequestExpiresAfter120Seconds)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    advance_with_heartbeat_ms(119900, 500);
+    EXPECT_TRUE(vehicle.status().request_waiting);
+    // a repeated request does not move the time limit
+    EXPECT_EQ(expect_pilot_has_control(), session);
+    advance_with_heartbeat_ms(200);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+    // the station selects the guided mode: no request waits, no grant
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    // the companion asks again: a new waiting request
+    const uint32_t old_session = session;
+    session = expect_pilot_has_control();
+    EXPECT_NE(session, old_session);
+}
+
+TEST_F(Authority, ReleaseCancelsTheWaitingRequest)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.reason(), Reason::RELEASED_BY_COMPANION);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+}
+
+TEST_F(Authority, LatchEndsTheWaitingRequest)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    vehicle.set_mode(MODE_RTL, ModeReason::BATTERY_FAILSAFE);
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.latch(), Latch::FAILSAFE);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+}
+
+TEST_F(Authority, CutoffEndsTheWaitingRequest)
+{
+    config.rc_cutoff_channel = 7;
+    reconfigure();
+    vehicle.rc_pwm[6] = 1100;
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    vehicle.rc_pwm[6] = 1900;
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.reason(), Reason::RC_CUTOFF);
+    vehicle.rc_pwm[6] = 1100;
+    advance_with_heartbeat_ms(50);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+}
+
+TEST_F(Authority, ImplicitGrantIsRefusedWhilePilotHasControl)
+{
+    config.implicit_authority = true;
+    reconfigure();
+    ASSERT_EQ(vehicle.check_authority(false), Result::ACCEPTED);
+    // the companion gives up the authority itself, then the pilot selects a mode
+    vehicle.release_authority(Reason::RELEASED_BY_COMPANION);
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_ms(50);
+    ASSERT_EQ(vehicle.reason(), Reason::RELEASED_BY_COMPANION);
+    // before S-112 a stream took the authority here. Now it does not
+    EXPECT_EQ(vehicle.check_authority(false), Result::NO_AUTHORITY);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.request_texts, 0);
+    // a deliberate command is a request: it waits
+    EXPECT_EQ(vehicle.check_authority(true), Result::NO_AUTHORITY);
+    EXPECT_TRUE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.request_texts, 1);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.reason(), Reason::HANDOVER_GRANTED);
+}
+
+// ---------------------------------------------------------------------------
+// Vortex F-19 (owner ruling S-112 with S-106): the mission of the pilot
+// permits its companion segments
+// ---------------------------------------------------------------------------
+
+class PilotMission : public Authority
+{
+protected:
+    // the companion flies, then the station selects AUTO in flight. The
+    // mission has not reached its companion segment yet
+    void SetUp() override
+    {
+        Authority::SetUp();
+        grant();
+        vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+        advance_with_heartbeat_ms(50);
+        ASSERT_EQ(vehicle.state(), State::RELEASED);
+        ASSERT_TRUE(vehicle.status().pilot_has_control);
+    }
+
+    // the mission reaches its companion segment
+    void segment_starts()
+    {
+        vehicle.segment_active = true;
+    }
+};
+
+TEST_F(PilotMission, OtherItemsOfTheMissionStayPilotHasControl)
+{
+    session = expect_pilot_has_control();
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NO_AUTHORITY);
+}
+
+TEST_F(PilotMission, SegmentStartGrantsTheWaitingRequest)
+{
+    session = expect_pilot_has_control();
+    const uint32_t waiting_session = session;
+    segment_starts();
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_EQ(vehicle.reason(), Reason::GRANTED);
+    // the state stays: the authority is only for the segment
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    EXPECT_FALSE(vehicle.status().request_waiting);
+    EXPECT_EQ(vehicle.status().session, waiting_session);
+    EXPECT_EQ(vehicle.mode, MODE_AUTO);
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_with_heartbeat_ms(3000);
+    EXPECT_NE(vehicle.state(), State::RELEASED);
+}
+
+TEST_F(PilotMission, RequestInTheSegmentIsGranted)
+{
+    segment_starts();
+    advance_with_heartbeat_ms(50);
+    // no request waited: no grant at the start of the segment
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    grant();
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    EXPECT_EQ(vehicle.request_texts, 0);
+}
+
+TEST_F(PilotMission, SegmentEndRemovesTheAuthority)
+{
+    segment_starts();
+    advance_with_heartbeat_ms(50);
+    grant();
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    // the time limit, the end command or the next item ends the segment
+    vehicle.segment_active = false;
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_HAS_CONTROL);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    // the mission continues: no hold, no latch
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+    EXPECT_EQ(vehicle.mode, MODE_AUTO);
+    session = expect_pilot_has_control();
+}
+
+TEST_F(PilotMission, ModeChangeInTheSegmentRemovesTheAuthority)
+{
+    segment_starts();
+    advance_with_heartbeat_ms(50);
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+    EXPECT_EQ(vehicle.reason(), Reason::PILOT_MODE_CHANGE);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    session = expect_pilot_has_control();
+}
+
+TEST_F(PilotMission, CompanionDoesNotLeaveTheMissionOfThePilot)
+{
+    segment_starts();
+    advance_with_heartbeat_ms(50);
+    grant();
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::GUIDED), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::RTL), Result::DENIED);
+    EXPECT_EQ(vehicle.set_mode_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_AUTO);
+    // the companion can end its segment early (S-106)
+    EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.latch(), Latch::NONE);
+}
+
+TEST_F(PilotMission, ImplicitAuthorityInTheSegment)
+{
+    config.implicit_authority = true;
+    reconfigure();
+    segment_starts();
+    // a stream after the takeover of the station takes no authority
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NO_AUTHORITY);
+    // a deliberate command takes it in the segment
+    EXPECT_EQ(vehicle.check_authority(true), Result::ACCEPTED);
+    EXPECT_TRUE(vehicle.status().pilot_has_control);
+    vehicle.segment_active = false;
+    advance_ms(50);
+    EXPECT_EQ(vehicle.state(), State::RELEASED);
+}
+
+TEST_F(Authority, SegmentOfAMissionSelectedBeforeTheArmIsAsBefore)
+{
+    // the station selects AUTO on the ground: no "pilot has control"
+    start_in(MODE_AUTO, ModeReason::GCS_COMMAND);
+    vehicle.segment_active = true;
+    grant();
+    EXPECT_FALSE(vehicle.status().pilot_has_control);
+    vehicle.segment_active = false;
+    advance_with_heartbeat_ms(200);
+    // the authority stays, as before S-112
+    EXPECT_EQ(vehicle.state(), State::ACTIVE);
+}
+
+TEST_F(Authority, RequestTextAtMostEachTenSeconds)
+{
+    grant();
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    session = expect_pilot_has_control();
+    EXPECT_EQ(vehicle.request_texts, 1);
+    for (uint8_t i = 0; i < 9; i++) {
+        advance_with_heartbeat_ms(1000);
+        EXPECT_EQ(expect_pilot_has_control(), session);
+    }
+    EXPECT_EQ(vehicle.request_texts, 1);
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(expect_pilot_has_control(), session);
+    EXPECT_EQ(vehicle.request_texts, 2);
 }
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

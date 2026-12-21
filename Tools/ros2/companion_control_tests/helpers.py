@@ -7,13 +7,21 @@ import time
 from ardupilot_msgs.msg import ControlStatus
 from harness import LATCH, CheckFailed, check, stays_true, wait_until
 
-# Vortex F-19 (owner ruling S-81, risk B-2): 10 results INVALID, UNSUPPORTED
-# or DENIED in 5 s, while the vehicle is armed, set the bad-data latch. A
-# scenario that sends things that the vehicle must refuse sends at most one
-# of them in each BAD_DATA_PACE seconds. Ten results then take
-# 9 * 0.7 s = 6.3 s. That is 1.3 s more than the 5 s of the rule, for the
-# timing error of the test computer.
-BAD_DATA_PACE = 0.7
+# Vortex F-19 (owner rulings S-81 and S-113, risk B-2): 10 results INVALID in
+# 5 s, while the vehicle is armed, set the bad-data latch. Since S-113 the
+# results DENIED, NOT_READY and UNSUPPORTED do not count. A scenario that
+# sends things that the vehicle must refuse as INVALID sends at most one of
+# them in each BAD_DATA_PACE seconds of VEHICLE time, because the rule of
+# the vehicle uses its own clock. A slow simulation thus gets no latch.
+#
+# The vehicle time is the stamp of the ControlStatus header. The vehicle
+# sends the status at least each 0.2 s, so a stamp can be 0.2 s old at the
+# moment of a send. With a pace of 0.8 s the time between two refusals is
+# 0.6 s or more, and ten refusals take 9 * 0.6 s = 5.4 s or more: more
+# than the 5 s of the rule. With no stamp the pace is BAD_DATA_PACE_WALL
+# seconds of wall time.
+BAD_DATA_PACE = 0.8
+BAD_DATA_PACE_WALL = 1.0
 # the time of the bad-data rule, and a margin
 BAD_DATA_WINDOW = 5.0
 
@@ -34,9 +42,34 @@ def bad_data_gap():
     time.sleep(BAD_DATA_WINDOW + 0.5)
 
 
-def keep_pace(sent):
-    """Wait until BAD_DATA_PACE seconds after the moment `sent`."""
-    remaining = BAD_DATA_PACE - (time.monotonic() - sent)
+def vehicle_time(flight):
+    """The vehicle time in s from the stamp of the latest control status, None if there is no status."""
+    message = flight.companion.fresh_status()
+    if message is None:
+        return None
+    return message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
+
+
+def pace_mark(flight):
+    """The moment of a send, for keep_pace(): the wall time and the vehicle time."""
+    return (time.monotonic(), vehicle_time(flight))
+
+
+def keep_pace(flight, mark):
+    """Wait until BAD_DATA_PACE seconds of vehicle time after the send at `mark`.
+
+    Vortex F-19 (test defect): before this change the pace was 0.7 s of wall
+    time, and the rule of the vehicle uses the vehicle time."""
+    sent_wall, sent_vehicle = mark
+    if sent_vehicle is not None:
+        deadline = time.monotonic() + 10 * BAD_DATA_PACE
+        while time.monotonic() < deadline:
+            now = vehicle_time(flight)
+            if now is not None and now - sent_vehicle >= BAD_DATA_PACE:
+                return
+            time.sleep(0.05)
+    # no stamp, or a stamp that did not move: wall time
+    remaining = BAD_DATA_PACE_WALL - (time.monotonic() - sent_wall)
     if remaining > 0:
         time.sleep(remaining)
 
@@ -45,12 +78,12 @@ def expect_refused(flight, publish, expected_result, description):
     """Publish something the vehicle must refuse and check how it was refused.
 
     Vortex F-19: one message, not three, and at most one each BAD_DATA_PACE
-    seconds. If the status shows no refusal in 1.5 s the message was lost,
-    and it is sent again (two more times at most)."""
+    seconds of vehicle time. If the status shows no refusal in 1.5 s the
+    message was lost, and it is sent again (two more times at most)."""
     before = rejected(flight)
-    sent = time.monotonic()
+    sent = pace_mark(flight)
     for attempt in range(3):
-        sent = time.monotonic()
+        sent = pace_mark(flight)
         publish()
         try:
             wait_until(lambda: rejected(flight) > before, 1.5, f"{description} to be refused")
@@ -63,15 +96,53 @@ def expect_refused(flight, publish, expected_result, description):
         message.last_result == expected_result,
         f"{description}: expected result {expected_result}, got {message.last_result}; {flight.companion.describe()}",
     )
-    keep_pace(sent)
+    keep_pace(flight, sent)
+
+
+def handover(flight, guided_mode, response):
+    """Vortex F-19 (owner ruling S-112): the request of the companion was refused for "pilot has control".
+
+    The station shows the request to the pilot, the pilot confirms, and the
+    station selects GUIDED. The vehicle grants the waiting request at once,
+    with the session number of the request. Returns the time from the
+    selection to the grant in the control status."""
+    companion = flight.companion
+    check(
+        response.reason == ControlStatus.REASON_PILOT_HAS_CONTROL,
+        f"the request was refused with reason {response.reason}; {companion.describe()}",
+    )
+    check(response.session != 0, "a refusal for pilot has control gave no session number")
+    check(companion.session == response.session, "the heartbeats do not carry the session of the waiting request")
+    wait_until(lambda: getattr(companion.fresh_status(), "request_waiting", False), 2, "the waiting request")
+    selected = time.monotonic()
+    flight.gcs.set_mode(guided_mode)
+    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 3, ControlStatus.REASON_HANDOVER_GRANTED)
+    took = time.monotonic() - selected
+    message = status(flight)
+    check(
+        message.session == response.session,
+        f"the handover gave the session {message.session}, not {response.session}",
+    )
+    check(
+        not message.pilot_has_control and not message.request_waiting,
+        f"the handover did not end the state; {companion.describe()}",
+    )
+    return took
 
 
 def ensure_control(flight, guided_mode):
-    """Get the companion back in control in guided mode, as a scenario precondition."""
+    """Get the companion back in control in guided mode, as a scenario precondition.
+
+    Vortex F-19 (owner ruling S-112): after a mode selection of the pilot or
+    the station in flight, the request waits. Then the station selects GUIDED
+    (the handover), as the operator does when the companion asks."""
     companion = flight.companion
     companion.heartbeat_enabled = True
     response = companion.request_authority()
-    check(response.granted, f"authority not granted: reason {response.reason}; {companion.describe()}")
+    if not response.granted and response.reason == ControlStatus.REASON_PILOT_HAS_CONTROL:
+        handover(flight, guided_mode, response)
+    else:
+        check(response.granted, f"authority not granted: reason {response.reason}; {companion.describe()}")
     # The grant is in the service reply; the control status saying so arrives
     # a moment later, and a scenario reading it straight away must not see
     # the RELEASED status from before the grant. Held authority is ACTIVE, or
@@ -209,15 +280,20 @@ def check_arming_needs_the_cutoff(flight, guided_mode, cutoff_channel, options, 
 
 
 def check_mode_service_accepts_only(flight, guided_mode, last_mode=28):
-    """Vortex F-19 (S-88, EC-01): the mode service refuses each mode that is not the guided mode."""
+    """Vortex F-19 (S-88, EC-01): the mode service refuses each mode that is not the guided mode.
+
+    Owner ruling S-113: the refusals are DENIED, a refusal from the state of
+    the vehicle, and they are not bad data. They are sent with no pace: more
+    than 10 in 5 s. Before S-113 this scenario had a pace, and it set no
+    latch only because of the pace. Now it proves that DENIED sets no latch."""
     companion = flight.companion
     check(flight.gcs.mode() == guided_mode, f"scenario expects the guided mode, the mode is {flight.gcs.mode()}")
     refused = 0
+    since = time.monotonic()
     for mode in range(0, last_mode + 1):
         if mode == guided_mode:
             continue
         before = rejected(flight)
-        sent = time.monotonic()
         check(not companion.set_mode(mode), f"the mode service accepted mode {mode}")
         try:
             wait_until(lambda: rejected(flight) > before, 2, f"the refusal of mode {mode} in the control status")
@@ -230,7 +306,7 @@ def check_mode_service_accepts_only(flight, guided_mode, last_mode=28):
         )
         check(flight.gcs.mode() == guided_mode, f"the mode changed to {flight.gcs.mode()} after a request for {mode}")
         refused += 1
-        keep_pace(sent)
+    took = time.monotonic() - since
     # the mode in the heartbeat of the vehicle can be 1 s old
     stays_true(lambda: flight.gcs.mode() == guided_mode, 2, "vehicle stays in the guided mode")
     check(companion.set_mode(guided_mode), "the mode service refused the guided mode")
@@ -239,7 +315,7 @@ def check_mode_service_accepts_only(flight, guided_mode, last_mode=28):
     check(
         message.authority != ControlStatus.AUTHORITY_RELEASED, f"the refusals removed authority; {companion.describe()}"
     )
-    return f"{refused} modes refused, guided accepted"
+    return f"{refused} modes refused in {took:.1f}s with no latch (S-113), guided accepted"
 
 
 def check_fence_refuses_a_far_target(flight, far_target, radius_m=1000):

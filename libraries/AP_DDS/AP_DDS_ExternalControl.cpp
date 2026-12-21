@@ -371,9 +371,16 @@ void AP_DDS_External_Control::handle_control_authority(const ardupilot_msgs_srv_
         AP_ExternalControl::AuthorityReason deny_reason;
         if (!external_control->request_authority(deny_reason, session)) {
             response.reason = uint8_t(deny_reason);
+            // Vortex F-19 (owner ruling S-112): a refusal for "pilot has
+            // control" gives the session number of the waiting request.
+            // Each other refusal gives 0
+            if (deny_reason == AP_ExternalControl::AuthorityReason::PILOT_HAS_CONTROL) {
+                response.session = session;
+            }
             return;
         }
     } else {
+        // always accepted. It also cancels a waiting request (S-112)
         external_control->release_authority(AP_ExternalControl::AuthorityReason::RELEASED_BY_COMPANION);
     }
 

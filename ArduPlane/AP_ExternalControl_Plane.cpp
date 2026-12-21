@@ -138,6 +138,15 @@ bool AP_ExternalControl_Plane::end_segment()
     return plane.nav_guided_end_segment();
 }
 
+/*
+  Vortex F-19 (owner ruling S-112 with S-106): a NAV_GUIDED_ENABLE segment
+  of the mission runs in AUTO
+ */
+bool AP_ExternalControl_Plane::in_companion_segment() const
+{
+    return plane.nav_guided_active();
+}
+
 // the only mode that the companion can select (S-88)
 bool AP_ExternalControl_Plane::companion_mode(uint8_t &mode) const
 {

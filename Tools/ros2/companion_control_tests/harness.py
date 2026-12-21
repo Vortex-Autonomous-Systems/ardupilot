@@ -64,6 +64,9 @@ REASON = {
     13: "AUTOPILOT_DISARM",
     14: "BAD_DATA",
     15: "LATCHED",
+    # Vortex F-19 (owner ruling S-112)
+    16: "PILOT_HAS_CONTROL",
+    17: "HANDOVER_GRANTED",
 }
 # Vortex F-19: the reasons of the trust latch (ControlStatus latch_reason)
 LATCH = {0: "NONE", 1: "HEARTBEAT_TIMEOUT", 2: "LINK_LOST", 3: "FAILSAFE", 4: "CRASH", 5: "BAD_DATA"}
@@ -976,6 +979,7 @@ class Companion(Node):
         return (
             f"authority={AUTHORITY.get(status.authority)} reason={REASON.get(status.reason)} "
             f"latch={LATCH.get(status.latch_reason, status.latch_reason)} "
+            f"pilot_has_control={status.pilot_has_control} request_waiting={status.request_waiting} "
             f"last_result={RESULT.get(status.last_result)} accepted={status.accepted_count} "
             f"rejected={status.rejected_count} session={status.session} (heartbeats carry {self.session})"
         )
@@ -1016,11 +1020,21 @@ class Companion(Node):
     def request_authority(self):
         """Ask for authority. Vortex F-19: a grant gives a new session number, and the heartbeats carry
         the number of the last grant (risk B-4: the calls come one at a time, so the last response is
-        the last grant)."""
+        the last grant).
+
+        Owner ruling S-112: a refusal for "pilot has control" gives the session number of the waiting
+        request. The heartbeats carry it: they keep the request valid, and the handover keeps it."""
         response = self._call(self.cli_authority, ControlAuthority.Request(acquire=True))
-        if response.granted:
+        if response.granted or (
+            response.reason == ControlStatus.REASON_PILOT_HAS_CONTROL and response.session != 0
+        ):
             self.session = response.session
         return response
+
+    def send_heartbeat(self):
+        """One heartbeat now, with the session number of the last response (and not on the timer)."""
+        self.heartbeat_counter += 1
+        self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter, session=self.session))
 
     def release_authority(self):
         return self._call(self.cli_authority, ControlAuthority.Request(acquire=False))

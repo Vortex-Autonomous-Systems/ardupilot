@@ -110,6 +110,16 @@ bool AP_ExternalControl_Rover::in_external_control_mode() const
 }
 
 /*
+  Vortex F-19 (owner ruling S-112 with S-106): a NAV_GUIDED_ENABLE item of
+  the mission runs in AUTO. A NAV_SCRIPT_TIME item is not a companion segment
+ */
+bool AP_ExternalControl_Rover::in_companion_segment() const
+{
+    return rover.control_mode == &rover.mode_auto && rover.control_mode->in_guided_mode() &&
+           rover.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_GUIDED_ENABLE;
+}
+
+/*
   Vortex F-19 (EC-14): the speed limit of a companion setpoint is the
   speed of the vehicle's own guided navigation. A rover target is on the
   ground: the altitude floor of the companion does not apply.

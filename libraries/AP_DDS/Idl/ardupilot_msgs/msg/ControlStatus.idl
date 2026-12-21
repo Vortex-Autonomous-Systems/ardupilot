@@ -26,6 +26,8 @@ module ardupilot_msgs {
       const uint8 REASON_AUTOPILOT_DISARM = 13;
       const uint8 REASON_BAD_DATA = 14;
       const uint8 REASON_LATCHED = 15;
+      const uint8 REASON_PILOT_HAS_CONTROL = 16;
+      const uint8 REASON_HANDOVER_GRANTED = 17;
       const uint8 SETPOINT_NONE = 0;
       const uint8 SETPOINT_VELOCITY = 1;
       const uint8 SETPOINT_GLOBAL_POSITION = 2;
@@ -67,6 +69,8 @@ module ardupilot_msgs {
       uint8 loss_action;
       uint8 latch_reason;
       uint32 session;
+      boolean pilot_has_control;
+      boolean request_waiting;
     };
   };
 };

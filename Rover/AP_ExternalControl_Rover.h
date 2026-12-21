@@ -47,6 +47,8 @@ protected:
     // Vortex F-19: the vehicle interface of the front door
     bool get_limits(Limits &limits) const override WARN_IF_UNUSED;
     bool companion_mode(uint8_t &mode) const override WARN_IF_UNUSED;
+    // Vortex F-19 (S-112 with S-106): a companion segment of a mission runs
+    bool in_companion_segment() const override WARN_IF_UNUSED;
 
 private:
     /*

@@ -23,6 +23,8 @@ uint8 REASON_GCS_DISARM = 12
 uint8 REASON_AUTOPILOT_DISARM = 13 # a disarm that is not from the pilot, the station or the companion
 uint8 REASON_BAD_DATA = 14 # too many refused setpoints or commands
 uint8 REASON_LATCHED = 15 # in a service response only: the request was refused because a latch is set
+uint8 REASON_PILOT_HAS_CONTROL = 16 # owner ruling S-112: the pilot or the station has control. A request waits for the handover
+uint8 REASON_HANDOVER_GRANTED = 17 # owner ruling S-112: the station or the pilot selected GUIDED for the waiting request
 uint8 reason # why the authority state last changed
 
 uint8 SETPOINT_NONE = 0
@@ -70,7 +72,19 @@ uint8 LATCH_CRASH = 4 # a crash-check disarm or a parachute release
 uint8 LATCH_BAD_DATA = 5 # 10 refused setpoints or commands in 5 s while the vehicle was armed
 uint8 latch_reason
 
-# The session number of the last grant, 0 if there was none. It is here for
-# diagnosis. The companion must use the number from the ControlAuthority
-# response, not this one.
+# The session number of the last grant or of the waiting request, 0 if
+# there was none. It is here for diagnosis. The companion must use the
+# number from the ControlAuthority response, not this one.
 uint32 session
+
+# Owner ruling S-112. While the vehicle is armed, a mode selection of the
+# pilot or of the station gives the state "pilot has control". In this
+# state each request and each command of the companion that changes the
+# mode or moves the vehicle is refused. A refused request waits: the
+# station or the pilot selects GUIDED to grant it (REASON_HANDOVER_GRANTED).
+# The state ends at the disarm, at a reboot or at the handover.
+bool pilot_has_control
+# A request of the companion waits for the handover. It ends when the
+# companion releases, when its heartbeat stops, at a latch, at the RC
+# cut-off, at the disarm, or 120 s after the request.
+bool request_waiting

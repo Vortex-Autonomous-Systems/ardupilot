@@ -2081,6 +2081,9 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_ControlStatus& msg)
     msg.loss_action = uint8_t(loss_action.get());
     msg.latch_reason = uint8_t(status.latch_reason);
     msg.session = status.session;
+    // Vortex F-19 (owner ruling S-112)
+    msg.pilot_has_control = status.pilot_has_control;
+    msg.request_waiting = status.request_waiting;
 
     // publish straight away when the authority state or the latch changes
     const auto cur_time_ms = AP_HAL::millis64();
