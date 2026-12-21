@@ -2592,8 +2592,8 @@ TEST_F(FrontDoor, ValuesThatAreNotCommandedReachTheVehicleAsZero)
     sp.yaw_rate_rads = NAN;
     EXPECT_EQ(vehicle.companion_trajectory(sp), Result::ACCEPTED);
     EXPECT_TRUE(vehicle.last_trajectory.position_ned_m.is_zero());
-    EXPECT_EQ(vehicle.last_trajectory.yaw_rad, 0.0f);
-    EXPECT_EQ(vehicle.last_trajectory.yaw_rate_rads, 0.0f);
+    EXPECT_FLOAT_EQ(vehicle.last_trajectory.yaw_rad, 0.0f);
+    EXPECT_FLOAT_EQ(vehicle.last_trajectory.yaw_rate_rads, 0.0f);
 }
 
 TEST_F(FrontDoor, YawIsWrapped)
@@ -2621,14 +2621,14 @@ TEST(HeadingFrame, HeadingFrameToNedUsesYawOnly)
     Vector3f ned = AP_ExternalControl::heading_frame_to_ned(Vector3f(6, 0, 0), radians(90.0f));
     EXPECT_NEAR(ned.x, 0.0f, 1.0e-5f);
     EXPECT_NEAR(ned.y, 6.0f, 1.0e-5f);
-    EXPECT_EQ(ned.z, 0.0f);
+    EXPECT_FLOAT_EQ(ned.z, 0.0f);
     // right at a heading of east is a velocity to the south
     ned = AP_ExternalControl::heading_frame_to_ned(Vector3f(0, 2, 0), radians(90.0f));
     EXPECT_NEAR(ned.x, -2.0f, 1.0e-5f);
     EXPECT_NEAR(ned.y, 0.0f, 1.0e-5f);
     // down stays down, for each heading
     ned = AP_ExternalControl::heading_frame_to_ned(Vector3f(3, 0, 1), radians(-135.0f));
-    EXPECT_EQ(ned.z, 1.0f);
+    EXPECT_FLOAT_EQ(ned.z, 1.0f);
     EXPECT_NEAR(ned.xy().length(), 3.0f, 1.0e-5f);
 }
 
@@ -2640,7 +2640,7 @@ TEST_F(FrontDoor, BodyVelocityIsTurnedByTheYawOfTheVehicle)
     EXPECT_EQ(vehicle.companion_body_velocity(Vector3f(6, 0, 0), NAN), Result::ACCEPTED);
     EXPECT_NEAR(vehicle.last_velocity.x, 0.0f, 1.0e-5f);
     EXPECT_NEAR(vehicle.last_velocity.y, 6.0f, 1.0e-5f);
-    EXPECT_EQ(vehicle.last_velocity.z, 0.0f);
+    EXPECT_FLOAT_EQ(vehicle.last_velocity.z, 0.0f);
     EXPECT_EQ(vehicle.companion_body_velocity(Vector3f(15, 0, 0), NAN), Result::INVALID);
     EXPECT_EQ(vehicle.companion_body_velocity(Vector3f(NAN, 0, 0), NAN), Result::INVALID);
 }

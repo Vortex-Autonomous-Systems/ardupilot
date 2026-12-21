@@ -41,10 +41,12 @@ static constexpr float LIMIT_TOLERANCE = 1.02f;
 // singleton instance
 AP_ExternalControl *AP_ExternalControl::singleton;
 
-// return true if a value is finite and no larger than limit
+// return true if a value is finite and no larger than limit. The
+// compare does not use fabs(): a board with no double maths has no fabs()
+// for a double.
 static bool within(const double value, const double limit)
 {
-    return isfinite(value) && fabs(value) <= limit;
+    return isfinite(value) && value <= limit && value >= -limit;
 }
 
 // return true if all three components are finite and no larger than limit

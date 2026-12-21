@@ -13036,8 +13036,19 @@ switch value'''
         return sorted(logs.keys())[-1]
 
     def current_onboard_log_filepath(self):
-        '''return filepath to currently open dataflash log.  We assume that's
-        the latest log...'''
+        '''return filepath to currently open dataflash log.
+
+        Vortex: the vehicle writes the number of its newest log to
+        logs/LASTLOG.TXT. Use that number: after log 500 the numbers start
+        again at 1, so the highest number is then not the newest log. A
+        long test batch with many reboots gets to log 500'''
+        try:
+            with open("logs/LASTLOG.TXT") as f:
+                path = "logs/%08u.BIN" % int(f.read().strip())
+            if os.path.exists(path):
+                return path
+        except (OSError, ValueError):
+            pass
         logs = self.log_list()
         latest = logs[-1]
         return latest
@@ -15691,9 +15702,22 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    def vortex_drain(self, conn):
+        """read and drop all the data that conn has now. While nothing reads
+        a link, the vehicle's send buffer for that link becomes full, and
+        the vehicle drops each message that it cannot put in the buffer, an
+        answer also"""
+        if conn is self.mav:
+            self.drain_mav()
+            return
+        while conn.recv_msg() is not None:
+            pass
+
     def vortex_command_result(self, conn, command, *params, timeout=5):
         """send COMMAND_LONG on conn and return the result of its COMMAND_ACK
-        (None if none came)"""
+        (None if none came). The old data of conn is read first, so that the
+        vehicle has space for the answer"""
+        self.vortex_drain(conn)
         p = list(params) + [0] * (7 - len(params))
         conn.mav.command_long_send(self.sysid_thismav(), 1, command, 0, *p)
         tstart = time.time()
@@ -15746,11 +15770,11 @@ switch value'''
         time, and not before 0.3 s of wall time: the vehicle time can go
         faster than the answer comes through the TCP port. The autotest's own
         link is read meanwhile, so that the vehicle time is current"""
-        tstart = self.get_sim_time()
-        wall_start = time.time()
         if conn is self.mav:
             # each reader of this link drops the messages that it does not
-            # want, so a message hook gets them
+            # want, so a message hook gets them. The hook goes in before
+            # the first read: get_sim_time() reads the link, and the answer
+            # can be in the link already
             names = [types] if isinstance(types, str) else list(types)
             got = []
 
@@ -15759,12 +15783,16 @@ switch value'''
                     got.append(m)
             self.install_message_hook(hook)
             try:
+                tstart = self.get_sim_time()
+                wall_start = time.time()
                 while not got:
                     if self.get_sim_time() - tstart > seconds and time.time() - wall_start > 0.3:
                         break
             finally:
                 self.remove_message_hook(hook)
             return got[0] if got else None
+        tstart = self.get_sim_time()
+        wall_start = time.time()
         while True:
             expired = self.get_sim_time() - tstart > seconds and time.time() - wall_start > 0.3
             while True:
@@ -16321,23 +16349,32 @@ switch value'''
                     target, 1, mav.MAV_CMD_DO_SET_SERVO, 0, 9, 1700, 0, 0, 0, 0, 0)),
             )
             sent = 0
-            for what, send in sends:
-                self.progress("refused: %s" % what)
-                send()
-                sent += 1
-                # each frame that the vehicle did not answer is processed
-                # when this answer arrives
-                self.vortex_assert_answers(conn, what)
+            # each read of conn drops the messages that the reader does not
+            # want (the positive control also). A hook on conn records each
+            # answer to a refused message, whichever reader gets it
             answered = []
-            while True:
-                m = conn.recv_match(type=["DEVICE_OP_WRITE_REPLY", "LOG_ENTRY", "TIMESYNC", "FILE_TRANSFER_PROTOCOL"],
-                                    blocking=False)
-                if m is None:
-                    break
+
+            def record_answer(link, m):
+                if m.get_type() not in ("DEVICE_OP_WRITE_REPLY", "LOG_ENTRY", "TIMESYNC", "FILE_TRANSFER_PROTOCOL"):
+                    return
                 if m.get_type() == "TIMESYNC" and m.tc1 == 0:
                     # the periodic request of the vehicle, not an answer
-                    continue
+                    return
                 answered.append(m.get_type())
+            conn.message_hooks.append(record_answer)
+            try:
+                for what, send in sends:
+                    self.progress("refused: %s" % what)
+                    send()
+                    sent += 1
+                    # each frame that the vehicle did not answer is processed
+                    # when this answer arrives
+                    self.vortex_assert_answers(conn, what)
+                # a log list answer can come later than the positive control
+                self.delay_sim_time(1)
+                self.vortex_drain(conn)
+            finally:
+                conn.message_hooks.remove(record_answer)
             if answered:
                 raise NotAchievedException("the vehicle answered a refused message: %s" % sorted(set(answered)))
             if not self.vortex_link_answers(5762, signed=False):
@@ -16540,6 +16577,9 @@ switch value'''
                 "LOG_DISARMED": 0,
             })
             self.reboot_sitl()
+            # the link opens after the wait: while nothing reads the link,
+            # the vehicle's send buffer for it becomes full
+            self.wait_ready_to_arm()
             conn = self.vortex_link(5763, sysid=250, compid=190)
             conn.wait_heartbeat(timeout=10)
 
@@ -16573,7 +16613,6 @@ switch value'''
                 if self.mav.flightmode != mode_before:
                     raise NotAchievedException("%s: the mode changed to %s" % (where, self.mav.flightmode))
 
-            self.wait_ready_to_arm()
             assert_restricted("bit 0 set at boot")
 
             self.progress("the bit is cleared with no reboot: the link stays restricted")
@@ -16653,15 +16692,30 @@ switch value'''
                     raise NotAchievedException("the frame of the receiver was forwarded: %s" % m)
 
             self.progress("PARAM_SET and a command from the port have no effect and no answer")
-            receiver.mav.param_set_send(target, 1, b"LOG_DISARMED", 1, mav.MAV_PARAM_TYPE_REAL32)
-            for what, command, params in (("arm", mav.MAV_CMD_COMPONENT_ARM_DISARM, (1,)),
-                                          ("request message", mav.MAV_CMD_REQUEST_MESSAGE,
-                                           (mav.MAVLINK_MSG_ID_AUTOPILOT_VERSION,))):
-                result = self.vortex_command_result(receiver, command, *params, timeout=2)
-                if result is not None:
-                    raise NotAchievedException("%s from the ADS-B port was answered (%s)" % (what, result))
-            if receiver.recv_match(type="PARAM_VALUE", blocking=False) is not None:
-                raise NotAchievedException("PARAM_SET from the ADS-B port was answered")
+            # each read of the link drops the messages that the reader does
+            # not want. A hook on the link records each PARAM_VALUE of the
+            # parameter. The old data of the link is read first: it can have
+            # a PARAM_VALUE of an earlier write on a different link
+            param_answers = []
+
+            def record_param_value(link, m):
+                if m.get_type() == "PARAM_VALUE" and m.param_id == "LOG_DISARMED":
+                    param_answers.append(m)
+            self.vortex_drain(receiver)
+            receiver.message_hooks.append(record_param_value)
+            try:
+                receiver.mav.param_set_send(target, 1, b"LOG_DISARMED", 1, mav.MAV_PARAM_TYPE_REAL32)
+                for what, command, params in (("arm", mav.MAV_CMD_COMPONENT_ARM_DISARM, (1,)),
+                                              ("request message", mav.MAV_CMD_REQUEST_MESSAGE,
+                                               (mav.MAVLINK_MSG_ID_AUTOPILOT_VERSION,))):
+                    result = self.vortex_command_result(receiver, command, *params, timeout=2)
+                    if result is not None:
+                        raise NotAchievedException("%s from the ADS-B port was answered (%s)" % (what, result))
+                self.vortex_drain(receiver)
+            finally:
+                receiver.message_hooks.remove(record_param_value)
+            if param_answers:
+                raise NotAchievedException("PARAM_SET from the ADS-B port was answered: %s" % param_answers[0])
             # the frames of one link are processed in their order: the
             # traffic that comes after the refused frames shows that the
             # vehicle processed them
