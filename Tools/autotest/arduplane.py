@@ -8328,6 +8328,7 @@ class AutoTestPlane(vehicle_test_suite.TestSuite):
             self.VortexCloudArmAuthPilotScope,
             self.VortexCloudArmAuthPilotOnly,
             self.VortexPlaneNavGuided,
+            self.VortexCompanionProtectedParameters,
             self.AUTOTUNE,
             self.AutotuneFiltering,
             self.MegaSquirt,

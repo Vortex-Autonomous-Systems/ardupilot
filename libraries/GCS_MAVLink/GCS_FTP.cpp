@@ -58,7 +58,7 @@ bool GCS_FTP::init(void)
 /*
   handle a FILE_TRANSFER_PROTOCOL message
  */
-void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool read_only)
+void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool companion)
 {
 #if !defined(HAL_BUILD_AP_PERIPH)
     // check if ftp is disabled for memory savings
@@ -90,7 +90,7 @@ void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlin
         request.offset = le32toh_ptr(&packet.payload[8]);
         request.sysid = msg.sysid;
         request.compid = msg.compid;
-        request.read_only = read_only;
+        request.companion = companion;
         memcpy(request.data, &packet.payload[12], sizeof(packet.payload) - 12);
 
         // if the push fails we drop the message
@@ -757,9 +757,12 @@ void GCS_FTP::worker(void)
             }
         }
 
-        if (request.read_only && !GCS_MAVLINK::ftp_read_only_opcode(static_cast<uint8_t>(request.opcode))) {
-            // Vortex F-18 (S-111): this request changes a file, and its
-            // link is read only. The NAK is the answer; no session acts
+        if (request.companion &&
+            GCS_MAVLINK::companion_protected_ftp(static_cast<uint8_t>(request.opcode), request.data,
+                                                 MIN(request.size, uint8_t(sizeof(request.data))))) {
+            // Vortex F-18 (S-121, S-128): a companion source writes a
+            // parameter file or the fence file. The NAK is the answer; no
+            // session acts
             setup_reply(request, reply);
             error(reply, FTP_ERROR::FileProtected);
             send_reply(reply);

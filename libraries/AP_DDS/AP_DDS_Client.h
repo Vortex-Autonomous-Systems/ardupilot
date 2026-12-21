@@ -232,7 +232,7 @@ private:
     uint64_t last_control_status_time_ms;
     // The last ms timestamp AP_DDS looked at the control status for a change
     uint64_t last_control_status_check_time_ms;
-    // authority change counter at the time of the last published control status
+    // change counter at the time of the last published control status
     uint16_t last_control_status_change_count;
     bool control_status_published;
     //! @brief Serialize the control status and publish to the IO stream(s)
@@ -409,10 +409,10 @@ public:
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     //! @brief Option bits
     enum class Option : uint32_t {
-        IMPLICIT_AUTHORITY = (1U << 0),
-        // Vortex F-19 (S-89): bit 1 was "Allow parameter changes". The
-        // companion writes no parameter, so the bit has no effect. Do not
-        // give the bit a new meaning.
+        // Vortex F-19 (S-122): bit 0 was "Implicit authority". The mode is
+        // the authority now, so the bit has no effect. Bit 1 was "Allow
+        // parameter changes" and has no effect: the operator-only list
+        // applies (S-121). Do not give these bits a new meaning.
         // Vortex F-19 (S-90): the airframe has no RC receiver by design.
         // The pre-arm check of the RC cut-off channel then passes
         NO_RC_BY_DESIGN = (1U << 2),
@@ -442,6 +442,12 @@ public:
 
     //! @brief Floor of a companion position target in m above home, negative disables
     AP_Float alt_min_m;
+
+    //! @brief Companion interface version (S-120), read-only
+    AP_Int16 interface_version;
+
+    //! @brief Lease of an update install in s, 0 is off (S-150)
+    AP_Int16 update_lock_s;
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
     //! @brief Enum used to mark a topic as a data reader or writer

@@ -16,9 +16,10 @@
 
 class GCS_FTP {
 public:
-    // Vortex F-18 (S-111): with read_only true, a request that changes a
-    // file gets a NAK with "file protected" (GCS_MAVLINK::ftp_read_only_opcode)
-    static void handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool read_only = false);
+    // Vortex F-18 (S-121, S-128): with companion true, a request that
+    // writes a parameter file or the fence file gets a NAK with "file
+    // protected" (GCS_MAVLINK::companion_protected_ftp)
+    static void handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool companion = false);
     static uint32_t get_last_send_ms(mavlink_channel_t chan);
 
 private:
@@ -68,7 +69,7 @@ private:
         uint8_t session;
         uint8_t sysid;
         uint8_t compid;
-        bool read_only;  // Vortex F-18 (S-111)
+        bool companion;  // Vortex F-18 (S-121): from a companion source
         uint8_t data[239];
     };
 

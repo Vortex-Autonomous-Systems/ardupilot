@@ -170,7 +170,7 @@ bool AP_ExternalControl_Plane::in_script_control() const
            plane.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
 }
 
-// the only mode that the companion can select (S-88)
+// the guided mode, where the companion takes off
 bool AP_ExternalControl_Plane::companion_mode(uint8_t &mode) const
 {
     mode = uint8_t(Mode::Number::GUIDED);
@@ -181,6 +181,25 @@ bool AP_ExternalControl_Plane::companion_mode(uint8_t &mode) const
 bool AP_ExternalControl_Plane::landed() const
 {
     return !plane.is_flying();
+}
+
+// Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can
+// select in flight
+bool AP_ExternalControl_Plane::companion_safety_mode(uint8_t mode) const
+{
+    switch (Mode::Number(mode)) {
+    case Mode::Number::RTL:
+    case Mode::Number::LOITER:
+#if HAL_QUADPLANE_ENABLED
+    case Mode::Number::QLAND:
+    case Mode::Number::QRTL:
+    case Mode::Number::QLOITER:
+#endif
+        return true;
+    default:
+        break;
+    }
+    return false;
 }
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

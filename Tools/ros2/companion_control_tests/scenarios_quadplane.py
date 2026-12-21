@@ -5,6 +5,11 @@
 Plane's guided mode takes position targets only, so a QuadPlane is
 commanded with take-off, position targets, hold, return and land.
 Velocity and attitude setpoints are refused and reported.
+
+Vortex F-19 (owner rulings S-121 to S-129): the flight mode is the
+authority. The station arms, and GUIDED or a companion segment of a
+mission gives the control to the companion. In flight the companion
+selects only a safety mode (RTL, LOITER, QLAND, QRTL, QLOITER).
 """
 
 import math
@@ -14,13 +19,12 @@ from harness import check, critical, stays_true, wait_until
 from helpers import (
     check_arming_needs_the_cutoff,
     check_fence_refuses_a_far_target,
-    check_mode_service_accepts_only,
+    check_mode_rule_in_flight,
     ensure_control,
-    expect_locked_out,
     expect_refused,
-    handover,
     rejected,
     relaunch,
+    station_gives_control,
     status,
 )
 from pymavlink import mavutil
@@ -29,9 +33,11 @@ from ardupilot_msgs.msg import AttitudeSetpoint, ControlStatus, TrajectorySetpoi
 from ardupilot_msgs.srv import VehicleCommand
 
 # Plane mode numbers
-FBWA, AUTO, RTL, GUIDED, QLOITER, QLAND, QRTL = 5, 10, 11, 15, 19, 20, 21
+FBWA, AUTO, RTL, LOITER, GUIDED, QLOITER, QLAND, QRTL = 5, 10, 11, 12, 15, 19, 20, 21
 # the last mode number of Plane (AUTOLAND)
 LAST_MODE = 26
+# Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can select in flight
+SAFETY_MODES = (RTL, LOITER, QLOITER, QLAND, QRTL)
 
 # RC channel used for the pilot's flight mode switch and its positions
 MODE_CHANNEL = 5
@@ -61,8 +67,9 @@ def setup_pilot(flight):
 
 
 def relaunch_vtol(flight, land_timeout=150):
-    """Vortex F-19 (S-81): end a latch. The station lands the aircraft (QLAND), then the companion takes
-    off again as a VTOL. The aircraft hovers in the wind of the simulation, so there is no wait for a stop."""
+    """A new flight (S-125): the station lands the aircraft (QLAND) if it flies, then the station arms and the
+    companion takes off as a VTOL. The aircraft hovers in the wind of the simulation, so there is no wait
+    for a stop."""
     relaunch(
         flight,
         GUIDED,
@@ -81,48 +88,47 @@ def _height(flight):
 
 
 @critical
-def no_authority_is_refused(flight):
-    """Before the handshake the vehicle refuses everything the companion sends."""
+def not_in_control_on_the_ground(flight):
+    """Owner rulings S-122, S-125: on the ground and disarmed the companion is not in control. Its arm request
+    is refused (DENIED): only the pilot or the station arms. The take-off and a setpoint get NOT_READY."""
     companion = flight.companion
-    check(status(flight).authority == ControlStatus.AUTHORITY_RELEASED, "vehicle did not start with authority released")
-    check(not companion.arm(True), "arming was accepted without authority")
-    check(not companion.set_mode(GUIDED), "mode change was accepted without authority")
-    check(not companion.takeoff(10), "take-off was accepted without authority")
+    companion.heartbeat_enabled = True
+    check(not status(flight).in_control, f"the companion is in control on the ground; {companion.describe()}")
+    before = rejected(flight)
+    check(not companion.arm(True), "the companion armed the vehicle")
+    wait_until(lambda: rejected(flight) > before, 2, "the refusal of the arm in the control status")
+    check(status(flight).last_result == ControlStatus.RESULT_DENIED, "the arm of the companion was not DENIED")
+    check(not companion.takeoff(10), "take-off was accepted on the ground with no control")
     target = companion.trajectory(NED, position=(50, 0, -20))
     expect_refused(
-        flight, lambda: companion.pub_traj.publish(target), ControlStatus.RESULT_NO_AUTHORITY, "trajectory setpoint"
+        flight, lambda: companion.pub_traj.publish(target), ControlStatus.RESULT_NOT_READY, "trajectory setpoint"
     )
-    check(not flight.gcs.armed(), "vehicle armed without authority")
+    check(not flight.gcs.armed(), "vehicle armed")
 
 
 def arming_needs_the_cutoff_switch(flight):
-    """Vortex F-19 (S-90, S-105): with no RC cut-off channel the vehicle does not arm, by any method."""
-    companion = flight.companion
-    companion.heartbeat_enabled = True
-    response = companion.request_authority()
-    check(response.granted, f"authority was not granted, reason {response.reason}")
+    """Vortex F-19 (S-90, S-105): with no RC cut-off channel the vehicle does not arm.
+
+    Owner ruling S-125: the station arms. The companion never arms, also
+    when the vehicle is ready; it disarms on the ground."""
     check_arming_needs_the_cutoff(flight, GUIDED, CUTOFF_CHANNEL, PARAMS.get("DDS_OPTIONS", 0), 180)
 
 
 @critical
 def vtol_takeoff(flight):
-    """Take authority, enter guided, arm and take off vertically, all over DDS."""
+    """The companion selects guided on the ground (S-124), the station arms (S-125), and the companion takes
+    off vertically."""
     companion = flight.companion
     companion.heartbeat_enabled = True
-    response = companion.request_authority()
-    check(response.granted, f"authority was not granted, reason {response.reason}")
-    check(companion.set_mode(GUIDED), "could not switch to guided")
+    check(companion.set_mode(GUIDED), "the companion could not select guided on the ground (S-124)")
     wait_until(lambda: flight.gcs.mode() == GUIDED, 5, "guided mode")
-    wait_until(lambda: companion.arm(True), 180, "vehicle to arm", period=2.0)
-    wait_until(flight.gcs.armed, 5, "armed state on the ground station")
-    check(companion.takeoff(TAKEOFF_ALT), "take-off was refused")
+    flight.gcs.arm(180)
+    companion.wait_control(True, 3)
+    check(companion.takeoff(TAKEOFF_ALT), f"take-off was refused; {companion.describe()}")
     wait_until(lambda: _height(flight) > TAKEOFF_ALT - 2, 90, "take-off altitude")
     # the pilot centres the throttle stick once airborne
     flight.pilot.set(3, 1500)
-    check(
-        status(flight).authority == ControlStatus.AUTHORITY_ACTIVE,
-        f"authority changed during take-off: {companion.describe()}",
-    )
+    check(status(flight).in_control, f"the control ended during the take-off: {companion.describe()}")
     return f"reached {_height(flight):.1f} m"
 
 
@@ -141,10 +147,7 @@ def position_target_is_flown(flight):
         return local is not None and math.hypot(local.x - target_north, local.y - target_east) < 6.0
 
     took = wait_until(arrived, 120, "arrival at the position target")
-    check(
-        status(flight).authority == ControlStatus.AUTHORITY_ACTIVE,
-        f"watchdog tripped on a position target: {companion.describe()}",
-    )
+    check(status(flight).in_control, f"the control ended on a position target: {companion.describe()}")
     check(flight.gcs.mode() == GUIDED, "mode changed")
     return f"arrived in {took:.1f}s"
 
@@ -180,10 +183,11 @@ def position_target_outside_the_fence_is_refused(flight):
     check(flight.gcs.mode() == GUIDED and flight.gcs.armed(), "mode or arming changed")
 
 
-def mode_service_accepts_only_guided(flight):
-    """Vortex F-19 (S-88, EC-01): the mode service refuses each mode that is not GUIDED."""
+def mode_service_in_flight_accepts_only_safety_modes(flight):
+    """Owner ruling S-124: in flight the mode service refuses each mode that is not a safety mode, GUIDED and
+    AUTO included. Inverted by design for GUIDED: before S-124 the companion could select it (S-88)."""
     ensure_control(flight, GUIDED)
-    return check_mode_service_accepts_only(flight, GUIDED, last_mode=LAST_MODE)
+    return check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES, last_mode=LAST_MODE)
 
 
 def unsupported_setpoints_are_refused(flight):
@@ -222,21 +226,24 @@ def pilot_mode_switch_takes_control(flight):
     companion = flight.companion
     ensure_control(flight, GUIDED)
     flight.pilot.set(MODE_CHANNEL, PWM_QLOITER)
-    took = companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_PILOT_MODE_CHANGE)
+    took = companion.wait_control(False, 2, ControlStatus.REASON_PILOT_MODE_CHANGE)
     wait_until(lambda: flight.gcs.mode() == QLOITER, 3, "QLOITER mode on the ground station")
     target = companion.trajectory(NED, position=(0, 0, -30))
-    before = rejected(flight)
-    for _ in range(5):
-        companion.pub_traj.publish(target)
-        time.sleep(0.05)
-    wait_until(lambda: rejected(flight) > before, 3, "position target to be refused after the pilot took over")
-    check(not companion.set_mode(GUIDED), "companion could change mode after the pilot took over")
+    expect_refused(
+        flight, lambda: companion.pub_traj.publish(target), ControlStatus.RESULT_NOT_READY, "a position target"
+    )
+    check(not companion.set_mode(GUIDED), "companion could select GUIDED after the pilot took over")
     stays_true(lambda: flight.gcs.mode() == QLOITER, 2, "vehicle stays in the pilot's mode")
-    return f"authority released {took:.2f}s after the switch"
+    return f"control ended {took:.2f}s after the switch"
 
 
 def heartbeat_loss_returns_as_vtol(flight):
-    """With the loss action set to RTL a QuadPlane in VTOL flight returns as a VTOL."""
+    """With the loss action set to RTL a QuadPlane in VTOL flight returns as a VTOL. The companion that comes
+    back cannot take the aircraft from the return (S-124). The station can: its choice of GUIDED gives the
+    control back (S-123), in the same flight.
+
+    Inverted by design: before S-122 the companion was locked out until the
+    disarm (S-81), and the station landed the aircraft for a new take-off."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 1)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
@@ -249,23 +256,27 @@ def heartbeat_loss_returns_as_vtol(flight):
 
     died = time.monotonic()
     companion.heartbeat_enabled = False
-    wait_until(lambda: flight.gcs.mode() in (QRTL, RTL), 4, "return to launch")
-    took = time.monotonic() - died
-    check(flight.gcs.mode() == QRTL, f"returned in mode {flight.gcs.mode()}, expected QRTL")
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_HEARTBEAT_TIMEOUT)
-
-    # Vortex F-19 (S-81): the companion comes back, and it is locked out
-    # until the disarm. The station lands the aircraft
-    companion.heartbeat_enabled = True
-    expect_locked_out(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT,))
-    check(not companion.set_mode(GUIDED), "the mode service accepted a companion that is locked out")
-    stays_true(lambda: flight.gcs.mode() == QRTL, 3, "the loss action keeps the vehicle")
-    relaunch_vtol(flight)
-    return f"returning {took:.2f}s after the companion died; control again after a disarm"
+    try:
+        wait_until(lambda: flight.gcs.mode() in (QRTL, RTL), 4, "return to launch")
+        took = time.monotonic() - died
+        check(flight.gcs.mode() == QRTL, f"returned in mode {flight.gcs.mode()}, expected QRTL")
+        companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
+        # the companion comes back. The heartbeat ends the state "companion lost", but the aircraft is in QRTL
+        companion.heartbeat_enabled = True
+        check(not companion.set_mode(GUIDED), "the companion took the aircraft from the return with GUIDED")
+        stays_true(
+            lambda: flight.gcs.mode() == QRTL and not status(flight).in_control, 2, "the loss action keeps the vehicle"
+        )
+    finally:
+        companion.heartbeat_enabled = True
+        flight.gcs.param_set("DDS_LOSS_ACT", 0)
+    given = station_gives_control(flight, GUIDED)
+    return f"returning {took:.2f}s after the companion died; control again {given:.2f}s after GUIDED"
 
 
 def heartbeat_loss_lands(flight):
-    """With the loss action set to Land a QuadPlane lands vertically when the companion dies."""
+    """With the loss action set to Land a QuadPlane lands vertically when the companion dies. The companion
+    that comes back cannot stop the landing with GUIDED (S-124)."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 2)
     ensure_control(flight, GUIDED)
@@ -273,14 +284,16 @@ def heartbeat_loss_lands(flight):
 
     died = time.monotonic()
     companion.heartbeat_enabled = False
-    wait_until(lambda: flight.gcs.mode() == QLAND, 4, "QLAND mode")
-    took = time.monotonic() - died
-    # Vortex F-19 (S-81): the companion comes back, and it cannot stop the landing
-    companion.heartbeat_enabled = True
-    expect_locked_out(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT,))
+    try:
+        wait_until(lambda: flight.gcs.mode() == QLAND, 4, "QLAND mode")
+        took = time.monotonic() - died
+        companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
+        companion.heartbeat_enabled = True
+        check(not companion.set_mode(GUIDED), "the companion stopped the landing with GUIDED")
+    finally:
+        companion.heartbeat_enabled = True
     wait_until(lambda: not flight.gcs.armed(), 150, "vehicle to land and disarm")
-    # the disarm ends the latch
-    companion.wait_latch(ControlStatus.LATCH_NONE, 3)
+    check(not status(flight).in_control, f"the companion is in control after the disarm; {companion.describe()}")
     return f"landing {took:.2f}s after the companion died"
 
 
@@ -312,32 +325,27 @@ LOITER_ITEM = 6
 
 
 def companion_ends_a_mission_segment(flight):
-    """Vortex F-19, F-22 (S-106): CMD_END_SEGMENT ends the active companion segment of a mission. The
-    mission continues with its next item, in AUTO. With no active segment the command gives NOT_READY.
+    """Vortex F-19, F-22 (S-106, S-116, S-122): CMD_END_SEGMENT ends the active companion segment of a mission.
+    The mission continues with its next item, in AUTO. With no active segment the command gives NOT_READY.
 
     The aircraft is on the ground and disarmed at the start. The station
     uploads the mission, selects AUTO and arms: a mission is the work of
-    the operator. The companion only ends its segment.
+    the operator. In a segment the companion is in control with no request.
+    It cannot leave the mission with GUIDED (S-124).
 
-    Owner ruling S-112 with S-106: the station selects AUTO again in flight,
-    before the segment. That gives "pilot has control", and the mission of
-    the station permits its companion segment, and only it. The authority in
-    the segment ends with the segment. Outside the segment the end command
-    gives NO_AUTHORITY now (it gave NOT_READY), and the companion gets
-    GUIDED only with the handover of the station.
-
-    Vortex F-19 (segment fault): the mission has two segments one after the
-    other. The end of the first segment ends its authority with the reason
-    PILOT_HAS_CONTROL, also though the next item is a segment again. A new
-    request in the second segment gets a new grant with a new session
-    number."""
+    The mission has two segments one after the other. The second segment is
+    a new start of the control. The end of the last segment ends the control
+    with the reason SEGMENT_END. Then the station selects GUIDED and the
+    companion is in control: the end command gives NOT_READY (no segment).
+    Before S-122 each segment needed a request and a grant with its own
+    session number, and GUIDED needed the handover of the station."""
     companion = flight.companion
     request = VehicleCommand.Request
     not_ready = ControlStatus.RESULT_NOT_READY
     check(not flight.gcs.armed(), "scenario expects a disarmed vehicle")
+    companion.heartbeat_enabled = True
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
-    companion.wait_latch(ControlStatus.LATCH_NONE, 3)
 
     result = flight.gcs.mission_upload(_mission_with_two_segments(flight, 20.0, 120))
     check(result == mavutil.mavlink.MAV_MISSION_ACCEPTED, f"the mission upload gave the result {result}")
@@ -345,71 +353,46 @@ def companion_ends_a_mission_segment(flight):
     flight.gcs.set_mode(AUTO)
     wait_until(lambda: flight.gcs.mode() == AUTO, 5, "AUTO mode from the station")
     since = time.monotonic()
+    flight.gcs.arm(180)
 
-    def station_arms():
-        if not flight.gcs.armed():
-            flight.gcs.arm_disarm(True)
-        return flight.gcs.armed()
-
-    wait_until(station_arms, 180, "the arm from the station", period=2.0)
-    # S-112 with S-106: AUTO from the station in flight, before the segment
+    # the take-off item: no segment, no control
     wait_until(lambda: _height(flight) > 5.0, 90, "the take-off above 5 m")
     current = flight.gcs.mission_current()
     check(current == 1, f"the mission is at item {current}, expected the take-off item before the segment")
-    flight.gcs.set_mode(AUTO)
-    wait_until(lambda: status(flight).pilot_has_control, 3, "pilot has control after AUTO from the station in flight")
-    # the take-off to 20 m, then the segment starts with no companion
+    response = companion.command(request.CMD_END_SEGMENT)
+    check(
+        not response.accepted and response.result == not_ready,
+        f"end segment in the take-off item gave result {response.result}, expected NOT_READY",
+    )
+
+    # the take-off to 20 m, then the segment starts: the companion is in control
     flight.gcs.wait_text("Guided segment started (VTOL)", since, "the segment did not start", timeout=180)
     flight.pilot.set(3, 1500)
     wait_until(lambda: flight.gcs.mission_current() == SEGMENT_ITEM, 5, "the segment item as the current item")
+    companion.wait_control(True, 3)
+    check(status(flight).segment, f"the control status gives no segment; {companion.describe()}")
     check(flight.gcs.mode() == AUTO, f"the mode is {flight.gcs.mode()} in the segment, expected AUTO")
-
-    # the command needs authority
-    response = companion.command(request.CMD_END_SEGMENT)
-    check(
-        not response.accepted and response.result == ControlStatus.RESULT_NO_AUTHORITY,
-        f"end segment with no authority gave result {response.result}",
-    )
-    stays_true(lambda: flight.gcs.mission_current() == SEGMENT_ITEM, 2, "the segment continues")
-
-    # authority is given in AUTO while the segment is active (S-112 with
-    # S-106: the mission of the station permits it)
-    companion.heartbeat_enabled = True
-    response = companion.request_authority()
-    check(response.granted, f"authority was not granted in the segment, reason {response.reason}")
-    check(status(flight).pilot_has_control, "the grant in the segment ended the state pilot has control")
+    # the companion does not leave the mission of the station
+    check(not companion.set_mode(GUIDED), "the mode service took the aircraft out of the mission of the station")
     stays_true(
         lambda: flight.gcs.mode() == AUTO and flight.gcs.mission_current() == SEGMENT_ITEM,
         2,
-        "the grant changes no mode and no mission item",
+        "the refusal changes no mode and no mission item",
     )
-    # the companion does not leave the mission of the station
-    check(not companion.set_mode(GUIDED), "the mode service took the aircraft out of the mission of the station")
-    first_session = response.session
 
-    # the end of the first segment. The next item is a segment again, and
-    # the authority of the first segment ends at the item change
+    # the end of the first segment. The next item is a segment again: a new start of the control
     ended = time.monotonic()
     response = companion.command(request.CMD_END_SEGMENT)
     check(response.accepted, f"end of the first segment gave result {response.result}")
     wait_until(lambda: flight.gcs.mission_current() == SECOND_SEGMENT_ITEM, 2, "the second segment item")
     flight.gcs.wait_text("Guided segment started (VTOL)", ended, "the second segment did not start")
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_PILOT_HAS_CONTROL)
-    check(status(flight).pilot_has_control, "the end of the first segment ended the state pilot has control")
-    response = companion.command(request.CMD_END_SEGMENT)
-    check(
-        not response.accepted and response.result == ControlStatus.RESULT_NO_AUTHORITY,
-        f"end segment with the grant of the first segment gave result {response.result}, expected NO_AUTHORITY",
+    wait_until(
+        lambda: status(flight).in_control
+        and status(flight).segment
+        and status(flight).setpoint_type == ControlStatus.SETPOINT_NONE,
+        3,
+        "a new start of the control in the second segment",
     )
-    stays_true(lambda: flight.gcs.mission_current() == SECOND_SEGMENT_ITEM, 1, "the second segment continues")
-
-    # a new request in the second segment: a new grant and a new session
-    response = companion.request_authority()
-    check(response.granted, f"authority was not granted in the second segment, reason {response.reason}")
-    check(response.session != first_session, f"the second grant has the session {response.session} of the first")
-    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2)
-    session = status(flight).session
-    check(session == response.session, f"the status has the session {session}, not {response.session}")
 
     ended = time.monotonic()
     response = companion.command(request.CMD_END_SEGMENT)
@@ -418,13 +401,13 @@ def companion_ends_a_mission_segment(flight):
     flight.gcs.wait_text("Guided segment: ended by companion", ended, "the station got no text for the early end")
     check(flight.gcs.mode() == AUTO, f"the mode changed to {flight.gcs.mode()} at the end of the segment")
 
-    # the end of the segment ends the authority: the station has control again
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_PILOT_HAS_CONTROL)
-    # outside a segment: NO_AUTHORITY, and the mission item does not change
+    # the end of the last segment ends the control
+    companion.wait_control(False, 2, ControlStatus.REASON_SEGMENT_END)
+    # outside a segment: NOT_READY, and the mission item does not change
     response = companion.command(request.CMD_END_SEGMENT)
     check(
-        not response.accepted and response.result == ControlStatus.RESULT_NO_AUTHORITY,
-        f"end segment outside a segment gave result {response.result}, expected NO_AUTHORITY",
+        not response.accepted and response.result == not_ready,
+        f"end segment outside a segment gave result {response.result}, expected NOT_READY",
     )
     stays_true(
         lambda: flight.gcs.mode() == AUTO and flight.gcs.mission_current() == LOITER_ITEM,
@@ -434,11 +417,8 @@ def companion_ends_a_mission_segment(flight):
     texts = flight.gcs.count_text("Guided segment: ended by companion", ended)
     check(texts == 1, f"the station got the text of the early end {texts} times")
 
-    # in GUIDED: NOT_READY. The companion gets GUIDED with the handover of the station (S-112)
-    response = companion.request_authority()
-    check(not response.granted, "authority was granted outside the segment of the mission of the station")
-    handover(flight, GUIDED, response)
-    wait_until(lambda: flight.gcs.mode() == GUIDED, 5, "guided mode")
+    # in GUIDED, in control: NOT_READY, because no segment is active
+    station_gives_control(flight, GUIDED)
     response = companion.command(request.CMD_END_SEGMENT)
     check(
         not response.accepted and response.result == not_ready,
@@ -449,25 +429,25 @@ def companion_ends_a_mission_segment(flight):
         2,
         "the command changes no mode and no mission item",
     )
-    latch = status(flight).latch_reason
-    check(latch == ControlStatus.LATCH_NONE, f"NOT_READY results set the latch {latch}")
+    check(status(flight).in_control, f"the refusal ended the control; {companion.describe()}")
 
     response = companion.command(request.CMD_LAND)
     check(response.accepted, f"land refused with result {response.result}")
     wait_until(lambda: flight.gcs.mode() == QLAND, 3, "QLAND mode")
+    companion.wait_control(False, 2, ControlStatus.REASON_COMPANION_MODE_CHANGE)
     wait_until(lambda: not flight.gcs.armed(), 150, "vehicle to land and disarm")
     return f"the loiter item was current {took:.2f}s after the command"
 
 
 SCENARIOS = [
-    no_authority_is_refused,
+    not_in_control_on_the_ground,
     arming_needs_the_cutoff_switch,
     vtol_takeoff,
     position_target_is_flown,
     position_target_below_the_floor_is_refused,
     position_target_outside_the_fence_is_refused,
     unsupported_setpoints_are_refused,
-    mode_service_accepts_only_guided,
+    mode_service_in_flight_accepts_only_safety_modes,
     hold_command_stops_the_transit,
     pilot_mode_switch_takes_control,
     heartbeat_loss_returns_as_vtol,

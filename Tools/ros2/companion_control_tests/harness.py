@@ -14,6 +14,13 @@ vehicle is wired:
 The companion commands the vehicle over DDS only.  The ground station is
 used to watch what the vehicle really does, so the checks do not depend on
 the interface being tested.
+
+Vortex F-19 (owner rulings S-121 to S-129): the flight mode is the
+authority. The companion is in control while the vehicle is armed, in
+GUIDED (or in a companion segment of a mission), the RC cut-off is off and
+the companion was not lost. The ground station arms the vehicle and
+selects GUIDED: that gives the control to the companion. A mode change of
+the pilot or the station takes the control back.
 """
 
 import csv
@@ -45,32 +52,25 @@ from sensor_msgs.msg import Joy
 
 NAN = float("nan")
 
-# ControlStatus constants, by name, for readable failures
-AUTHORITY = {0: "RELEASED", 1: "ACTIVE", 2: "HOLD"}
+# ControlStatus constants, by name, for readable failures (owner ruling S-122)
 REASON = {
     0: "NONE",
-    1: "GRANTED",
-    2: "RELEASED_BY_COMPANION",
-    3: "PILOT_MODE_CHANGE",
-    4: "GCS_MODE_CHANGE",
-    5: "FAILSAFE_MODE_CHANGE",
-    6: "RC_CUTOFF",
-    7: "GCS_OVERRIDE",
-    8: "SETPOINT_TIMEOUT",
-    9: "SETPOINT_RESUMED",
-    10: "HEARTBEAT_TIMEOUT",
-    11: "PILOT_DISARM",
-    12: "GCS_DISARM",
-    13: "AUTOPILOT_DISARM",
-    14: "BAD_DATA",
-    15: "LATCHED",
-    # Vortex F-19 (owner ruling S-112)
-    16: "PILOT_HAS_CONTROL",
-    17: "HANDOVER_GRANTED",
+    1: "PILOT_MODE_CHANGE",
+    2: "CUT_OFF",
+    3: "LINK_LOST",
+    4: "HEARTBEAT_LOST",
+    5: "SETPOINT_TIMEOUT",
+    6: "DISARMED",
+    7: "FAILSAFE",
+    8: "COMPANION_MODE_CHANGE",
+    9: "SEGMENT_END",
+    10: "OTHER_MODE_CHANGE",
 }
-# Vortex F-19: the reasons of the trust latch (ControlStatus latch_reason)
-LATCH = {0: "NONE", 1: "HEARTBEAT_TIMEOUT", 2: "LINK_LOST", 3: "FAILSAFE", 4: "CRASH", 5: "BAD_DATA"}
-RESULT = {0: "ACCEPTED", 1: "NO_AUTHORITY", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
+RESULT = {0: "ACCEPTED", 1: "CUT_OFF", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
+# the results of the control request (ControlAuthority.srv, owner ruling S-126)
+REQUEST = {0: "ACCEPTED", 1: "TEMPORARILY_REJECTED"}
+# the text that a control request sends to the stations, at most one time in 10 s (S-126)
+REQUEST_TEXT = "Companion requests control"
 
 
 # Vortex F-23: the name of the result that each flight gets from its stall
@@ -735,6 +735,34 @@ class GroundStation(threading.Thread):
             0,
         )
 
+    def arm(self, timeout, description="the arm from the station"):
+        """Vortex F-19 (owner ruling S-125): only the pilot or the station arms. The station sends the arm
+        command each 2 s until the vehicle is armed (the first arm waits for the estimator and the GPS).
+        Returns how long it took."""
+
+        def station_arms():
+            if not self.armed():
+                self.arm_disarm(True)
+            return self.armed()
+
+        return wait_until(station_arms, timeout, description, period=2.0)
+
+    def force_disarm(self):
+        """The operator stops the motors at once (an emergency stop): a forced disarm, also in flight."""
+        self.mav.mav.command_long_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            0,
+            21196,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+
     def send_guided_velocity(self, vn, ve, vd):
         """Operator sends a guided velocity target, as a ground station would."""
         type_mask = 0b0000_1101_1100_0111  # velocity only
@@ -860,13 +888,8 @@ class Companion(Node):
 
         self.heartbeat_enabled = False
         self.heartbeat_counter = 0
-        # Vortex F-19: the session number of the last grant. Each heartbeat
-        # carries it. request_authority() writes it from the service
-        # response, never from the control status.
-        self.session = 0
-        # for a scenario that sends heartbeats with a wrong session number
-        self.heartbeat_session = None
         # for a scenario that sends the same counter again and again
+        # (owner ruling S-122: such a heartbeat does not count)
         self.heartbeat_counter_stuck = False
         self.create_timer(0.1, self._heartbeat_tick)
 
@@ -886,8 +909,7 @@ class Companion(Node):
         if self.heartbeat_enabled:
             if not self.heartbeat_counter_stuck:
                 self.heartbeat_counter += 1
-            session = self.session if self.heartbeat_session is None else self.heartbeat_session
-            self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter, session=session))
+            self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter))
 
     def _stream_tick(self):
         with self.stream_lock:
@@ -966,43 +988,43 @@ class Companion(Node):
             return None
         return self.status
 
-    def authority(self):
+    def in_control(self):
+        """in_control of the latest control status, None if there is no fresh status."""
         status = self.fresh_status()
-        return None if status is None else status.authority
+        return None if status is None else status.in_control
 
     def describe(self):
         status = self.fresh_status(max_age=60)
         if status is None:
             return "no control status received"
-        # Vortex F-19 (risk B-1): the latch is in each failure text, because a
-        # latch that a scenario did not end makes each later scenario fail
         return (
-            f"authority={AUTHORITY.get(status.authority)} reason={REASON.get(status.reason)} "
-            f"latch={LATCH.get(status.latch_reason, status.latch_reason)} "
-            f"pilot_has_control={status.pilot_has_control} request_waiting={status.request_waiting} "
-            f"last_result={RESULT.get(status.last_result)} accepted={status.accepted_count} "
-            f"rejected={status.rejected_count} session={status.session} (heartbeats carry {self.session})"
+            f"in_control={status.in_control} rc_cutoff={status.rc_cutoff} mode={status.mode} "
+            f"segment={status.segment} reason={REASON.get(status.reason, status.reason)} "
+            f"last_result={RESULT.get(status.last_result, status.last_result)} accepted={status.accepted_count} "
+            f"rejected={status.rejected_count} heartbeat_seen={status.heartbeat_seen} "
+            f"heartbeat_age_ms={status.heartbeat_age_ms} setpoint_age_ms={status.setpoint_age_ms}"
         )
 
-    def latch(self):
-        """The latch reason in the latest control status, None if there is no fresh status."""
-        status = self.fresh_status()
-        return None if status is None else status.latch_reason
+    def wait_control(self, in_control, timeout, reason=None):
+        """Wait for the control state in the control status, and for a reason if one is given.
 
-    def wait_latch(self, latch, timeout):
-        """Wait for a latch reason in the control status; returns how long it took."""
-        try:
-            return wait_until(lambda: self.latch() == latch, timeout, f"latch {LATCH[latch]}")
-        except CheckFailed as error:
-            raise CheckFailed(f"{error}; {self.describe()}") from None
+        Owner ruling S-122: the reason is why the companion last lost the
+        control. It does not change at the start of the control. Returns how
+        long it took."""
 
-    def wait_authority(self, authority, timeout, reason=None):
         def matches():
             status = self.fresh_status()
-            return status is not None and status.authority == authority and (reason is None or status.reason == reason)
+            return (
+                status is not None
+                and status.in_control == in_control
+                and (reason is None or status.reason == reason)
+            )
 
+        what = "in control" if in_control else "not in control"
+        if reason is not None:
+            what += f" with the reason {REASON.get(reason, reason)}"
         try:
-            return wait_until(matches, timeout, f"authority {AUTHORITY[authority]}")
+            return wait_until(matches, timeout, f"the companion {what}")
         except CheckFailed as error:
             raise CheckFailed(f"{error}; {self.describe()}") from None
 
@@ -1017,27 +1039,20 @@ class Companion(Node):
             time.sleep(0.01)
         return future.result()
 
-    def request_authority(self):
-        """Ask for authority. Vortex F-19: a grant gives a new session number, and the heartbeats carry
-        the number of the last grant (risk B-4: the calls come one at a time, so the last response is
-        the last grant).
+    def request_control(self, acquire=True):
+        """Ask the station for control (owner ruling S-126). The call changes no state.
 
-        Owner ruling S-112: a refusal for "pilot has control" gives the session number of the waiting
-        request. The heartbeats carry it: they keep the request valid, and the handover keeps it."""
-        response = self._call(self.cli_authority, ControlAuthority.Request(acquire=True))
-        if response.granted or (
-            response.reason == ControlStatus.REASON_PILOT_HAS_CONTROL and response.session != 0
-        ):
-            self.session = response.session
-        return response
+        With acquire true the vehicle sends the text REQUEST_TEXT to the
+        stations, at most one time in 10 s: result ACCEPTED (0) when it sent
+        the text, TEMPORARILY_REJECTED (1) inside the 10 s. With acquire false
+        the call has no effect (result ACCEPTED). The response also gives
+        in_control. The station gives the control with a choice of GUIDED."""
+        return self._call(self.cli_authority, ControlAuthority.Request(acquire=acquire))
 
     def send_heartbeat(self):
-        """One heartbeat now, with the session number of the last response (and not on the timer)."""
+        """One heartbeat now (and not on the timer)."""
         self.heartbeat_counter += 1
-        self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter, session=self.session))
-
-    def release_authority(self):
-        return self._call(self.cli_authority, ControlAuthority.Request(acquire=False))
+        self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter))
 
     def command(self, command, param1=0.0, param2=0.0, latitude=0.0, longitude=0.0, altitude=0.0):
         request = VehicleCommand.Request(
@@ -1246,7 +1261,7 @@ class Flight:
         wait_until(lambda: self.companion.fresh_status() is not None, 90, "control status from the vehicle over DDS")
         # Let the vehicle read the pilot's switches for the first time.  The
         # first read of the mode switch is a pilot mode change like any other,
-        # and would rightly take authority away from a companion that got in first.
+        # and would rightly end the control of a companion that got in first.
         wait_until(lambda: getattr(self.gcs.get("RC_CHANNELS"), "chancount", 0) >= 8, 60, "RC input on the vehicle")
         time.sleep(3)
 

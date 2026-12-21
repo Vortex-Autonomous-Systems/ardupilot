@@ -1476,8 +1476,8 @@ void Plane::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
     nav_guided.end_requested = false;
     nav_guided.told_limit_ms = 0;
     nav_guided.no_position_ms = 0;
-    // Vortex F-19 (segment fault): a new segment. The authority of the
-    // companion for a segment belongs to one start
+    // Vortex F-19 (segment fault): a new segment. A new segment is a new
+    // start of the companion's control (the watchdogs start again)
     nav_guided.starts++;
     nav_guided.started = true;
     gcs().send_text(MAV_SEVERITY_INFO, "Guided segment started (%s)", nav_guided.vtol ? "VTOL" : "fixed wing");

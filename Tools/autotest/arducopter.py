@@ -18031,6 +18031,8 @@ return update, 1000
             self.VortexLandDetectorNoFalseGroundContact,
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
+            self.VortexCompanionProtectedParameters,
+            self.VortexUpdateLock,
             self.VortexCompanionPortWithoutBit14,
             self.VortexRestrictedMessages,
             self.VortexRestrictedFlightRefused,
@@ -18040,9 +18042,6 @@ return update, 1000
             self.VortexRouteTableLimit,
             self.VortexCompanionForward,
             self.VortexCompanionGripper,
-            # the test writes a parameter in a window of 60 s of vehicle
-            # time. A speedup of 10 gives it 6 s of wall time
-            Test(self.VortexMaintenanceWindow, speedup=10),
             self.VortexPayloadPort,
             self.VortexPayloadPortSigning,
             self.VortexPayloadGripper,
@@ -18247,6 +18246,10 @@ return update, 1000
             "SMART_RTL_EnterLeave": "Causes a panic",
             "SMART_RTL_Repeat": "Currently fails due to issue with loop detection",
             "RTLStoppingDistanceSpeed": "Currently fails due to vehicle going off-course",
+            # Vortex S-150: DDS_UPD_LOCK is a DDS parameter, and the SITL
+            # builds of this suite have no DDS. The workflow "test dds"
+            # (config sitltest) runs the test by its name on a DDS build
+            "VortexUpdateLock": "runs in test dds (needs --enable-DDS)",
         }
 
 

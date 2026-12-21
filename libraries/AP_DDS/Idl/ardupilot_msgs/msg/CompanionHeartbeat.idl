@@ -6,7 +6,6 @@ module ardupilot_msgs {
   module msg {
     struct CompanionHeartbeat {
       uint32 counter;
-      uint32 session;
     };
   };
 };

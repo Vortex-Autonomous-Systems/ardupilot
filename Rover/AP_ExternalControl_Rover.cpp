@@ -164,11 +164,26 @@ bool AP_ExternalControl_Rover::get_limits(Limits &limits) const
     return true;
 }
 
-// the only mode that the companion can select (S-88)
+// the guided mode, where the companion takes off
 bool AP_ExternalControl_Rover::companion_mode(uint8_t &mode) const
 {
     mode = uint8_t(Mode::Number::GUIDED);
     return true;
+}
+
+// Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can
+// select while the vehicle is armed
+bool AP_ExternalControl_Rover::companion_safety_mode(uint8_t mode) const
+{
+    switch (Mode::Number(mode)) {
+    case Mode::Number::HOLD:
+    case Mode::Number::RTL:
+    case Mode::Number::SMART_RTL:
+        return true;
+    default:
+        break;
+    }
+    return false;
 }
 
 bool AP_ExternalControl_Rover::ready_for_external_control()

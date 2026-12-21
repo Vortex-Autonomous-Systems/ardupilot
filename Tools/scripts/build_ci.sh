@@ -120,6 +120,10 @@ function run_autotest() {
     if [ "$NAME" == "Plane" ]; then
         w="$w --num-aux-imus=2"
     fi
+    if [ "$NAME" == "CopterDDS" ]; then
+        # Vortex S-150, U-19: the Vortex autotests that need DDS
+        w="$w --enable-DDS"
+    fi
     if [ "$NAME" == "Examples" ]; then
         w="$w --speedup=5 --timeout=14400 --debug --no-clean"
     fi
@@ -440,6 +444,14 @@ for t in $CI_BUILD_TARGET; do
         image=build/CubeOrangePlus/bin/arducopter.bin
         Tools/scripts/vortex_check_cube_image.sh "$image"
         (cd /tmp/vortex_cube && sha256sum arducopter.* | tee SHA256SUMS)
+        continue
+    fi
+
+    if [ "$t" == "dds-sitltest" ]; then
+        # Vortex S-150, U-19: DDS_UPD_LOCK and the DDS controls exist only
+        # in a build with DDS. The copter suites skip these tests for that
+        # build reason; they run here, in the image with microxrceddsgen
+        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters"
         continue
     fi
 

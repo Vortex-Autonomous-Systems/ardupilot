@@ -12,6 +12,7 @@
 #include <AP_Common/Location.h>
 #include <AP_HAL/Semaphores.h>
 #include <AP_Math/AP_Math.h>
+#include <AP_Param/AP_Param.h>
 #include <AP_Vehicle/ModeReason.h>
 
 class AP_ExternalControl
@@ -96,17 +97,13 @@ public:
     /*
       Arm or disarm on behalf of a thread other than the main thread.
 
-      Arming can wait for the logger and runs the estimator while it does,
-      so it must not be done from another thread, and must not be done with
-      the scheduler semaphore held: the main loop would stop for as long as
-      it takes.  The request is carried out by the main thread in update()
-      while the calling thread waits here for the outcome.  It is refused
-      if the companion has lost authority by the time the main thread gets
-      to it.  The caller must not hold the scheduler semaphore.
+      The request is carried out by the main thread in update() while the
+      calling thread waits here for the outcome. The caller must not hold
+      the scheduler semaphore.
 
-      Vortex F-19: the main thread does the request with companion_arm().
-      The arm has all the arming checks and the method DDS. It is never a
-      forced arm.
+      Vortex F-19 (owner ruling S-125): the main thread does the request
+      with companion_arm(). The companion never arms: an arm request gives
+      false. A disarm has the disarm checks and is never forced.
      */
     bool arm_from_thread(bool arm) WARN_IF_UNUSED;
 
@@ -119,7 +116,7 @@ public:
 
     /*
       Stop and hold position without leaving the current external control
-      mode.  Used as the first stage of the setpoint watchdog.
+      mode.  Used by the setpoint watchdog and the hold command.
      */
     virtual bool hold() WARN_IF_UNUSED {
         return false;
@@ -147,8 +144,7 @@ public:
       setpoints (GUIDED, or guided within AUTO).
       Vortex F-19 (script item fault): in AUTO this is true only in a
       companion segment (in_companion_segment()), never in a
-      NAV_SCRIPT_TIME item. The loss action and the hold of the watchdog
-      use this function.
+      NAV_SCRIPT_TIME item.
      */
     virtual bool in_external_control_mode() const WARN_IF_UNUSED
     {
@@ -168,70 +164,38 @@ public:
     }
 
     // ------------------------------------------------------------------
-    // Companion authority, watchdog and failsafe
+    // Vortex F-19 (owner rulings S-122 to S-126): companion control.
     //
-    // A companion computer must hold authority before its commands are
-    // accepted.  Authority is taken away whenever the pilot or the ground
-    // station takes control, and a two stage watchdog protects against the
-    // companion going silent:
-    //   stage 1: a streaming setpoint goes stale -> hold position
-    //   stage 2: the companion heartbeat is lost -> configured loss action
+    // The flight mode is the authority. The companion flies the vehicle
+    // (it is "in control") while the vehicle is armed, in GUIDED or in a
+    // companion segment of a mission (NAV_GUIDED_ENABLE, S-116), and the
+    // pilot's RC cut-off is off. The station or the pilot gives control
+    // with a choice of GUIDED, and takes it back with a choice of a
+    // different mode. There is no request, grant, session or latch.
     //
-    // Vortex F-19 (owner rulings S-81, S-103): a trust latch. After a
-    // failure of the companion, or after a failsafe took the vehicle, the
-    // companion gets no authority until the latch ends. See LatchReason.
+    // A watchdog acts while the companion is in control:
+    //   - a streaming setpoint goes stale -> hold position
+    //   - the companion heartbeat stops or the DDS link stops -> the
+    //     "companion lost" action (DDS_LOSS_ACT)
     // ------------------------------------------------------------------
 
-    enum class AuthorityState : uint8_t {
-        RELEASED = 0,   // companion commands are refused
-        ACTIVE   = 1,   // companion has authority
-        HOLD     = 2,   // companion has authority, a streaming setpoint went stale and the vehicle is holding
-    };
-
-    // why the authority state last changed. The companion reads these
-    // numbers: do not change a value.
-    enum class AuthorityReason : uint8_t {
+    // why the companion last lost control, or the last setpoint timeout.
+    // The companion reads these numbers: do not change a value
+    enum class ControlReason : uint8_t {
         NONE                  = 0,
-        GRANTED               = 1,
-        RELEASED_BY_COMPANION = 2,
-        PILOT_MODE_CHANGE     = 3,
-        GCS_MODE_CHANGE       = 4,
-        FAILSAFE_MODE_CHANGE  = 5,
-        RC_CUTOFF             = 6,
-        GCS_OVERRIDE          = 7,
-        SETPOINT_TIMEOUT      = 8,
-        SETPOINT_RESUMED      = 9,
-        HEARTBEAT_TIMEOUT     = 10,
-        PILOT_DISARM          = 11,
-        GCS_DISARM            = 12,
-        AUTOPILOT_DISARM      = 13,  // a disarm that is not from the pilot, the station or the companion
-        BAD_DATA              = 14,  // too many invalid setpoints or commands (S-113)
-        LATCHED               = 15,  // a request was refused because a trust latch is set
-        // Vortex F-19 (owner ruling S-112): the pilot or the station selected a
-        // mode while the vehicle was armed. A request of the companion is
-        // refused and waits for the handover
-        PILOT_HAS_CONTROL     = 16,
-        HANDOVER_GRANTED      = 17,  // the station or the pilot selected the guided mode for a waiting request
+        PILOT_MODE_CHANGE     = 1,  // the pilot or the station selected a different mode
+        CUT_OFF               = 2,  // the pilot's RC cut-off switch is on
+        LINK_LOST             = 3,  // the DDS link to the companion stopped
+        HEARTBEAT_LOST        = 4,  // the companion heartbeat stopped
+        SETPOINT_TIMEOUT      = 5,  // a streaming setpoint went stale: the vehicle holds
+        DISARMED              = 6,  // the vehicle disarmed
+        FAILSAFE              = 7,  // a failsafe of the vehicle selected a mode
+        COMPANION_MODE_CHANGE = 8,  // the companion selected a different mode (land, return)
+        SEGMENT_END           = 9,  // the companion segment of the mission ended
+        OTHER_MODE_CHANGE     = 10, // the autopilot or a script selected a different mode
     };
 
-    /*
-      Vortex F-19 (S-81, S-103): the trust latch. While the reason is not
-      NONE the companion gets no authority, and each of its commands and
-      setpoints is refused.
-      - CRASH ends when a person arms the next flight, or at a reboot.
-      - Each other reason ends at the next disarm.
-      The companion reads these numbers: do not change a value.
-     */
-    enum class LatchReason : uint8_t {
-        NONE              = 0,
-        HEARTBEAT_TIMEOUT = 1,  // the companion heartbeat stopped while the vehicle was armed
-        LINK_LOST         = 2,  // the link to the companion stopped while it had authority and the vehicle was armed
-        FAILSAFE          = 3,  // a failsafe action of the vehicle asked for a mode while the vehicle was armed
-        CRASH             = 4,  // a crash-check disarm or a parachute release
-        BAD_DATA          = 5,  // too many invalid setpoints or commands while the vehicle was armed (S-113)
-    };
-
-    // action taken when the companion heartbeat is lost while it is flying the vehicle
+    // action taken when the companion is lost while it flies the vehicle
     enum class LossAction : uint8_t {
         HOLD = 0,   // hold position and wait for the pilot
         RTL  = 1,   // return to launch, landing if that is not possible
@@ -253,8 +217,8 @@ public:
     // result of a command or setpoint
     enum class Result : uint8_t {
         ACCEPTED     = 0,
-        NO_AUTHORITY = 1,   // companion does not hold authority
-        NOT_READY    = 2,   // vehicle is not armed or not in an external control mode
+        CUT_OFF      = 1,   // the pilot's RC cut-off switch is on
+        NOT_READY    = 2,   // not in control: not armed, not in GUIDED or its segment, a script item, or the companion was lost
         INVALID      = 3,   // non-finite, out of range or malformed
         UNSUPPORTED  = 4,   // not supported by this vehicle
         DENIED       = 5,   // the vehicle refused the command
@@ -265,7 +229,6 @@ public:
         HOLD    = 1,    // the vehicle's hold in its guided mode
         LAND    = 2,
         RTL     = 3,    // param 1: use the path-retrace return where the vehicle has one
-        GUIDED  = 4,    // select the guided mode, the only mode that the companion can select
         TAKEOFF = 5,    // param: height in m
         END_SEGMENT = 6,    // end the active companion segment of a mission (S-106)
     };
@@ -289,150 +252,108 @@ public:
     };
 
     struct Config {
-        uint16_t setpoint_timeout_ms;   // stage 1, 0 disables
-        uint16_t heartbeat_timeout_ms;  // stage 2, 0 disables
+        uint16_t setpoint_timeout_ms;   // the setpoint watchdog, 0 disables
+        uint16_t heartbeat_timeout_ms;  // the heartbeat watchdog, 0 disables
         LossAction loss_action;
-        bool implicit_authority;        // grant authority on the first command instead of requiring a request
         uint8_t rc_cutoff_channel;      // RC channel which locks the companion out when high, 0 disables
         bool companion_enabled;         // companion control is on (S-90)
         bool companion_running;         // the DDS client runs: a companion can connect (S-101)
-        bool no_rc_by_design;          // the airframe has no RC receiver by design (S-90)
+        bool no_rc_by_design;           // the airframe has no RC receiver by design (S-90)
         float alt_min_m;                // floor of a companion position target, m above home, negative disables (S-102)
     };
 
     struct Status {
-        AuthorityState state;
-        AuthorityReason reason;
+        bool in_control;                // the companion flies the vehicle now
+        bool rc_cutoff;
+        uint8_t mode;                   // the flight mode number of the vehicle
+        bool segment;                   // a companion segment of a mission runs
+        ControlReason reason;
         SetpointType setpoint_type;
         Result last_result;
-        bool rc_cutoff;
         bool heartbeat_seen;
         uint32_t setpoint_age_ms;       // UINT32_MAX if no setpoint has been accepted
         uint32_t heartbeat_age_ms;      // UINT32_MAX if no heartbeat has been received
         uint32_t accepted_count;
         uint32_t rejected_count;
-        uint16_t change_count;          // increments at each change of the authority state, the latch, pilot_has_control or request_waiting
-        LatchReason latch_reason;
-        uint32_t session;               // the session number of the last grant or of the waiting request, 0 if there was none
-        bool pilot_has_control;         // S-112: the pilot or the station selected a mode while armed
-        bool request_waiting;           // S-112: a request of the companion waits for the handover
+        uint16_t change_count;          // increments at each change of in_control, rc_cutoff, mode, segment or reason
     };
 
     // set the watchdog configuration.  May be called from any thread.
     void set_config(const Config &new_config);
 
-    // request authority for the companion.  On refusal deny_reason gives the cause.
-    // Vortex F-19: each accepted request makes a new session number. The
-    // companion must put that number in each heartbeat. A request is
-    // refused while a trust latch is set (deny_reason LATCHED). A request
-    // does not move the time of the heartbeat watchdog: only a grant
-    // starts it.
-    // Vortex F-19 (owner ruling S-112): in the state "pilot has control" a
-    // request is refused (deny_reason PILOT_HAS_CONTROL) and kept as a
-    // waiting request. session then gives the session number of the
-    // waiting request: heartbeats with it keep the request valid.
-    // The caller must hold the scheduler semaphore if it is not the main thread.
-    bool request_authority(AuthorityReason &deny_reason, uint32_t &session) WARN_IF_UNUSED;
+    // proof of life from the companion. It counts only with a counter that
+    // is not the counter of the last heartbeat that counted. It also ends
+    // the state "companion lost". May be called from any thread.
+    void heartbeat(uint32_t counter);
 
-    // give up or take away authority.  If the vehicle was following anything
-    // the companion commanded it is told to hold position.
-    // Vortex F-19 (S-112): the reason RELEASED_BY_COMPANION also cancels a
-    // waiting request. It is always accepted.
-    // The caller must hold the scheduler semaphore if it is not the main thread.
-    void release_authority(AuthorityReason reason);
+    // Vortex F-19 (owner ruling S-126): the companion asks for control.
+    // This changes no state. It sends "Companion requests control" to
+    // each station, at most one time in 10 s. Returns true if it sent the
+    // text, false inside the 10 s. May be called from any thread.
+    bool request_control() WARN_IF_UNUSED;
 
-    // proof of life from the companion. Vortex F-19: it counts only with
-    // the session number of the last grant and with a counter that is not
-    // the counter of the last accepted heartbeat. May be called from any thread.
-    void heartbeat(uint32_t session, uint32_t counter);
-
-    // return true if the companion currently holds authority
-    bool has_authority() const;
-
-    // check that a companion command may be acted upon.  Returns ACCEPTED
-    // or NO_AUTHORITY.  With implicit authority configured a command takes
-    // authority by itself; once authority has been taken away from the
-    // companion only a deliberate command (a service request, not a
-    // streamed setpoint) takes it back.
-    // Vortex F-19: NO_AUTHORITY while the RC cut-off is on or a latch is set.
-    // The caller must hold the scheduler semaphore if it is not the main thread.
-    Result check_authority(bool deliberate = true) WARN_IF_UNUSED;
-
-    // the same check, but a command never takes authority by itself
-    Result check_held_authority() WARN_IF_UNUSED;
+    // true if the companion flies the vehicle now: armed, in GUIDED or in
+    // its segment, the RC cut-off is off, and the companion was not lost.
+    // The value of the last watchdog run. May be called from any thread.
+    bool in_control() const WARN_IF_UNUSED;
 
     // record that the vehicle accepted a setpoint.  streaming must be true
     // for setpoints which have to be refreshed (velocity, acceleration,
     // attitude, rates) and false for "go to" targets.
     void note_setpoint(SetpointType type, bool streaming);
 
-    // record a refused command or setpoint. Vortex F-19 (owner ruling S-113):
-    // only the result INVALID is bad data. Ten of them in five seconds
-    // while the vehicle is armed set the latch BAD_DATA.
-    // May be called from any thread.
+    // record a refused command or setpoint. May be called from any thread.
     void note_rejected(Result why);
-
-    // called by the ground station link when the ground station sends a
-    // guided mode target.  The ground station outranks the companion.
-    void gcs_override();
-
-    // called after the companion has changed the flight mode itself, so
-    // that the change is not mistaken for somebody else taking control.
-    // The caller must hold the scheduler semaphore if it is not the main thread.
-    void companion_changed_mode();
 
     // run the watchdog.  Must be called from the main thread.
     void update();
 
-    // snapshot of the authority and watchdog state.  May be called from any thread.
+    // snapshot of the control and watchdog state.  May be called from any thread.
     void get_status(Status &status) const;
 
-    // Vortex F-18, F-19 (owner rulings S-80, S-81, S-101): true while the
-    // companion must not act on the vehicle through any link, DDS or
-    // MAVLink. That is: the RC cut-off is on, or a trust latch is set.
-    // The MAVLink boundary reads this for the companion's commands that
-    // need no control authority (the gripper).
+    // Vortex F-18, F-19 (owner rulings S-80, S-101): true while the RC
+    // cut-off is on. The companion then does not act on the vehicle
+    // through any link, DDS or MAVLink.
     // Vortex F-19 (lock-out fault, S-101): it is always false while
     // companion control over DDS is off (Config::companion_running false:
-    // DDS is not enabled or the DDS client did not start). Then no latch
-    // is set.
+    // DDS is not enabled or the DDS client did not start).
     // May be called from any thread.
     bool companion_locked_out() const WARN_IF_UNUSED;
 
-    // Vortex F-19: true if the companion can fly the vehicle now. That is:
-    // it has authority, the RC cut-off is off and no latch is set.
-    // May be called from any thread.
-    bool companion_flight_allowed() const WARN_IF_UNUSED;
+    // Vortex F-18, F-19 (owner rulings S-123, S-124): the mode rule of
+    // the companion, for MAVLink and DDS. The RC cut-off refuses each
+    // mode. On the ground (disarmed) each mode is permitted. In flight
+    // (armed) only a safety mode of the vehicle. GUIDED and AUTO are never
+    // safety modes: in flight only the station or the pilot selects them.
+    static bool companion_mode_rule(bool armed, bool cut_off, bool safety_mode) WARN_IF_UNUSED;
+    // the rule now, for a safety mode (safety_mode true) or for another
+    // mode. May be called from any thread
+    bool companion_mode_class_allowed(bool safety_mode) const WARN_IF_UNUSED;
+    // the rule now, for a mode number of the vehicle. May be called from any thread
+    bool companion_mode_allowed(uint8_t mode) const WARN_IF_UNUSED;
 
     // ------------------------------------------------------------------
     // Vortex F-19 (S-80): the front door for the companion.
     //
-    // Each function does these steps in this order: the value checks and
-    // the limits of the vehicle (Vortex F-19, implicit authority fault: a
-    // refusal here never takes authority), the authority check (a mode
-    // change by the pilot or the station, the RC cut-off, the latch, the
-    // state), the checks from the state of the vehicle, the call of the
-    // vehicle, and the record of the result. DDS calls these
-    // functions. A later MAVLink protocol must call the same functions
-    // (S-104), so that the two links have one set of rules.
+    // Each setpoint function does these steps in this order: the value
+    // checks and the limits of the vehicle (INVALID), the control check
+    // (CUT_OFF, NOT_READY), the checks from the state of the vehicle, the
+    // call of the vehicle, and the record of the result.
     //
     // The caller must hold the scheduler semaphore if it is not the main thread.
     // ------------------------------------------------------------------
 
-    // a flight command. param: see Command
+    // a flight command. param: see Command. HOLD, TAKEOFF and END_SEGMENT
+    // need control. LAND and RTL select a safety mode: the mode rule
     Result companion_command(Command command, float param = 0.0f) WARN_IF_UNUSED;
 
-    // Vortex F-19 (script item fault): the authority step of a companion
-    // command that has no front door function of its own: the vehicle
-    // commands of DDS that do not fly the vehicle (home, fence, servo)
-    // and the arm and disarm service. A command can take the implicit
-    // authority, as check_authority(). NOT_READY in a NAV_SCRIPT_TIME
-    // item while the vehicle is armed. It records a refusal. The caller
-    // does the value checks first
-    Result companion_command_authority() WARN_IF_UNUSED;
+    // Vortex F-19: the check of a companion command that does not fly the
+    // vehicle (home, fence, servo): CUT_OFF while the RC cut-off is on,
+    // NOT_READY in a NAV_SCRIPT_TIME item while the vehicle is armed. It
+    // records a refusal. The caller does the value checks first
+    Result companion_command_check() WARN_IF_UNUSED;
 
-    // select a flight mode. Only the guided mode of the vehicle is
-    // accepted (S-88): each other mode number gives DENIED
+    // select a flight mode: the mode rule (S-124)
     Result companion_set_mode(uint8_t mode) WARN_IF_UNUSED;
 
     // a trajectory setpoint in the earth frame. The yaw angle is not wrapped yet
@@ -455,42 +376,54 @@ public:
     // an airspeed target
     Result companion_airspeed(float airspeed_ms) WARN_IF_UNUSED;
 
-    // Vortex F-19 (implicit authority fault): record a setpoint or a
-    // request that the request check refused: a frame or a value that
-    // cannot be converted, a value out of range or above a limit of the
-    // vehicle, a target below the altitude floor (why INVALID),
-    // or a command that is not known (why UNSUPPORTED). The request check
-    // comes before the authority step: this call never takes authority and
-    // never makes a waiting request. Returns NO_AUTHORITY while the RC
-    // cut-off is on or a latch is set, else why. INVALID is bad data only
-    // while the companion holds authority
+    // record a setpoint or a request that the request check refused: a
+    // frame or a value that cannot be converted, a value out of range or
+    // above a limit of the vehicle, a target below the altitude floor
+    // (why INVALID), or a command that is not known (why UNSUPPORTED).
+    // Returns why
     Result companion_malformed(Result why = Result::INVALID);
 
-    // arm or disarm for the companion. The arm has all the arming checks
-    // and the method DDS: it is never a forced arm. The disarm is
-    // accepted only when the vehicle is landed. The companion must have
-    // authority already: this call never takes it. NOT_READY in a
-    // NAV_SCRIPT_TIME item while the vehicle is armed. Main thread only: a
-    // different thread uses arm_from_thread().
+    // Vortex F-19 (owner ruling S-125): arm or disarm for the companion.
+    // An arm is always DENIED: only the pilot or the station arms. A
+    // disarm is accepted only when the vehicle is landed, with the disarm
+    // checks: it is never forced. CUT_OFF while the RC cut-off is on.
+    // Main thread only for a disarm: a different thread uses
+    // arm_from_thread().
     Result companion_arm(bool arm) WARN_IF_UNUSED;
 
-    // Any thread. These functions only set a flag. update() and
-    // check_authority() act on it.
-    // note_mode_request(): the vehicle calls it at the start of each
-    // request for a flight mode, also when the request fails later and
-    // when the mode is the mode of the vehicle already. mode is the number
-    // of the requested mode.
-    void note_mode_request(uint8_t mode, ModeReason reason);
-    // note_link_lost(): the link to the companion stopped
+    // Any thread. It only sets a flag: the link to the companion stopped.
+    // update() acts on it
     void note_link_lost();
 
     // Vortex F-19 (S-90, S-105): companion control with no RC cut-off
     // channel must not arm, unless the airframe has no RC by design. A
     // cut-off channel that gives no input (no channel, or below 800) also
     // stops the arm.
+    // Vortex S-150: an update lease (DDS_UPD_LOCK above 0) also stops the
+    // arm, with each method of arming and with companion control off.
     // Returns false and writes the message if the vehicle must not arm.
     // May be called from any thread.
     bool prearm_check(char *failure_msg, uint8_t failure_msg_len) const WARN_IF_UNUSED;
+
+    // ------------------------------------------------------------------
+    // Vortex S-150: the update lock. The companion installs an update (OTA)
+    // only with a lease: the parameter DDS_UPD_LOCK, in seconds. While the
+    // lease is above 0, no source can arm the vehicle, the RC included.
+    // - update() counts the lease down in RAM, 1 s at a time. It does not
+    //   save each step.
+    // - A write (each value, from each link) starts the count again from
+    //   the value, and saves the value. After a reboot, the saved value
+    //   thus stops the arm from the boot.
+    // - At 0 by time, the vehicle saves 0 and sends "Update lock expired".
+    //   A write of 0 sends "Update lock cleared".
+    // ------------------------------------------------------------------
+
+    // the longest lease, s
+    static constexpr int16_t UPDATE_LOCK_MAX_S = 1800;
+
+    // the parameter of the lease. The DDS client gives it when it loads
+    // its parameters. A build with no DDS has no lease. Main thread only
+    void set_update_lock_param(AP_Int16 *param);
 
     // turn a velocity in the heading frame (x forward, y right, z down)
     // into the earth frame NED with the yaw angle only
@@ -511,26 +444,26 @@ protected:
     // current vehicle mode and the reason it was entered, false if there is no vehicle
     virtual bool get_vehicle_mode(uint8_t &mode, ModeReason &reason) const;
 
-    // system time in milliseconds; every authority and watchdog timestamp
-    // is taken from here
+    // system time in milliseconds; every watchdog timestamp is taken from here
     virtual uint32_t now_ms() const;
-
-    // how the vehicle was last disarmed, false if that is not known
-    virtual bool get_last_disarm_method(AP_Arming::Method &method) const;
 
     // the limits of the vehicle. The caller gives a struct with no limits.
     // Returns false if the vehicle changed nothing
     virtual bool get_limits(Limits &limits) const WARN_IF_UNUSED;
 
-    // the number of the guided mode, the only mode that the companion can
-    // select. Returns false if the vehicle has none
+    // the number of the guided mode, where the companion takes off.
+    // Returns false if the vehicle has none
     virtual bool companion_mode(uint8_t &mode) const WARN_IF_UNUSED;
 
     // true if the vehicle is on the ground
     virtual bool landed() const WARN_IF_UNUSED;
 
-    // the count of crash events (crash check, parachute release) since boot
-    virtual bool crash_event_count(uint32_t &count) const WARN_IF_UNUSED;
+    // Vortex F-18, F-19 (S-124): true for a safety mode of the vehicle,
+    // which the companion can select in flight: a land, a return, a hold
+    virtual bool companion_safety_mode(uint8_t mode) const WARN_IF_UNUSED
+    {
+        return false;
+    }
 
     // select a flight mode for the companion
     virtual bool set_vehicle_mode(uint8_t mode) WARN_IF_UNUSED;
@@ -553,21 +486,21 @@ protected:
     // true if a location is inside each fence that is on
     virtual bool inside_fence(const Location &loc) const WARN_IF_UNUSED;
 
-    // Vortex F-19 (S-112): tell the stations that the companion asks for
-    // control. The caller sends it at most one time in 10 s
+    // Vortex F-19 (S-126): tell the stations that the companion asks for
+    // control. request_control() sends it at most one time in 10 s
     virtual void send_control_request_text();
 
-    // Vortex F-19 (owner ruling S-112 with S-106): true while a companion
+    // Vortex F-19 (owner ruling S-116 with S-106): true while a companion
     // segment of a mission runs: a NAV_GUIDED_ENABLE item in AUTO
     virtual bool in_companion_segment() const WARN_IF_UNUSED
     {
         return false;
     }
 
-    // Vortex F-19 (segment fault, S-112 with S-106): the identity of the
-    // companion segment that runs now. It changes at each start of a
-    // segment item, also when the next item is again a segment. The
-    // authority for a segment belongs to the identity at the grant
+    // Vortex F-19 (segment fault): the identity of the companion segment
+    // that runs now. It changes at each start of a segment item, also when
+    // the next item is again a segment. A new segment is a new start of
+    // control: the watchdog forgets the stream of the old segment
     virtual uint32_t companion_segment_id() const WARN_IF_UNUSED
     {
         return 0;
@@ -581,113 +514,54 @@ protected:
         return false;
     }
 
+    // Vortex S-150: the value of the lease parameter in RAM, s. Returns
+    // false if the vehicle has no lease parameter
+    virtual bool update_lock_get(int16_t &value_s) const WARN_IF_UNUSED;
+
+    // Vortex S-150: set the lease parameter in RAM, and in storage if save
+    // is true
+    virtual void update_lock_set(int16_t value_s, bool save);
+
+    // Vortex S-150: tell the stations that the lease ended: "Update lock
+    // expired" (by time) or "Update lock cleared" (a write of 0)
+    virtual void send_update_lock_text(bool expired);
+
 private:
     static AP_ExternalControl *singleton;
 
-    // read the RC cut-off switch into auth.cutoff. Returns the new state
+    // read the RC cut-off switch into ctrl.cutoff. Returns the new state
     bool sample_cutoff();
 
     // return true if the RC cut-off switch is locking the companion out
     bool rc_cutoff_active() const;
 
-    // change the authority state, must be called with the semaphore held
-    void set_state(AuthorityState new_state, AuthorityReason new_reason);
+    // the start and the end of control. It reads the vehicle now and
+    // returns true if the companion is in control. It calls hold() when
+    // the RC cut-off ends control while the vehicle follows the companion
+    bool refresh_control();
 
-    // carry out the configured heartbeat loss action
+    // the reason of an end of control
+    ControlReason end_reason(bool armed, bool cutoff, bool segment_ended, ModeReason mode_reason) const;
+
+    // set the reason of the status. Must be called with the semaphore held
+    void set_reason_locked(ControlReason reason);
+
+    // carry out the configured loss action
     void do_loss_action(LossAction action);
 
-    // true if no valid heartbeat came in the heartbeat time limit. Must be
-    // called with the semaphore held
+    // true if no valid heartbeat came in the heartbeat time limit since
+    // the start of control. Must be called with the semaphore held
     bool heartbeat_expired_locked(uint32_t time_ms) const WARN_IF_UNUSED;
-
-    // remember the current flight mode as the one authority applies to
-    void sync_mode();
-
-    // act on a disarm and on an arm: the authority and the latch
-    void check_disarm();
-    bool was_armed = false;     // main thread only
-
-    // take authority away if somebody other than the companion has changed
-    // the flight mode since the last look.  Returns false if there is no vehicle.
-    bool check_mode_change() WARN_IF_UNUSED;
 
     // carry out an arming request queued by another thread
     void run_arm_request();
 
-    // Vortex F-19 (S-112): the state "pilot has control" and the waiting request
-    // make the waiting request, or give the one that exists. Returns its session number
-    uint32_t make_waiting_request();
-    // the waiting request ends. reason NONE keeps the reason of the status.
-    // Must be called with the semaphore held
-    void end_waiting_locked(AuthorityReason reason);
-    // the state "pilot has control" and the waiting request end (the disarm)
-    void end_pilot_state(AuthorityReason reason);
-    // end the waiting request at its time limit, at the heartbeat loss, at
-    // a latch or at the RC cut-off
-    void check_waiting(bool cutoff);
-    // a selection of the guided mode by the station or the pilot grants the waiting request
-    void handover();
-    // the text to the stations, at most one time in 10 s
-    void report_control_request();
+    // Vortex S-150: the count of the update lease. Main thread only
+    void update_lock_update();
 
-    // stop the vehicle acting on what the companion last asked for.  hold
-    // is false when the caller moves the vehicle itself.
-    void stop_following_companion(bool commanded, bool hold_position);
-
-    // give the companion authority. It starts the heartbeat watchdog.
-    // reason HANDOVER_GRANTED keeps the session number of the waiting request.
-    // segment true: the authority is only for a companion segment of the
-    // mission of the pilot (S-112 with S-106), the segment that runs now.
-    // The state "pilot has control" stays, and a waiting request keeps its
-    // session number
-    void grant(AuthorityReason reason = AuthorityReason::GRANTED, bool segment = false);
-
-    // true if the authority is only for a companion segment of the mission of the pilot
-    bool segment_authority() const WARN_IF_UNUSED;
-
-    // end the authority for a segment when its segment ended or a
-    // different segment runs. Returns true if this call ended it
-    bool check_segment_end();
-
-    // take the authority away. hold_position false: a failsafe or the
-    // loss action has the vehicle
-    void release(AuthorityReason reason, bool hold_position);
-
-    // set the trust latch. Returns true if this call set it. CRASH
-    // replaces each other reason. No latch while the DDS client does not
-    // run. Must be called with the semaphore held
-    bool set_latch_locked(LatchReason reason);
-
-    // set the trust latch and send the text
-    void set_latch(LatchReason reason);
-
-    // send the text for a latch that a different thread set
-    void report_latch();
-
-    // remove the trust latch and send the text
-    void clear_latch();
-
-    // make a new session number, must be called with the semaphore held
-    // and after ensure_nonce()
-    void new_session_locked();
-
-    // make the random part of the session numbers, one time after the boot
-    void ensure_nonce();
-
-    // the takeoff command of the companion
-    Result takeoff_command(float alt_m);
-
-    // the authority check. implicit_grant false: a command never takes
-    // authority by itself
-    Result authority_check(bool deliberate, bool implicit_grant);
-
-    // record a refused command or setpoint. bad_data_counts false: an
-    // INVALID result does not count for the bad-data latch
-    void record_rejected(Result why, bool bad_data_counts);
-
-    // the companion failed while it had authority: the latch (only when
-    // armed), the release and the loss action
-    void companion_lost(AuthorityReason reason, LatchReason latch, const char *text);
+    // the control check of a setpoint or a flight command: CUT_OFF,
+    // NOT_READY or ACCEPTED. It records a refusal
+    Result control_check() WARN_IF_UNUSED;
 
     // why the vehicle refused a setpoint: NOT_READY or DENIED
     Result refusal_reason() const;
@@ -695,15 +569,13 @@ private:
     // record a result and return it
     Result finish(Result result, SetpointType type, bool streaming);
 
-    // the authority check of a setpoint. NOT_READY in a script item while
-    // the vehicle is armed. It records a refusal
-    Result setpoint_authority() WARN_IF_UNUSED;
-
     // Vortex F-19 (script item fault, S-116): true in a NAV_SCRIPT_TIME
     // item of a mission while the vehicle is armed. The script has the
-    // control there: each companion command but the release of the
-    // authority gets NOT_READY
+    // control there
     bool script_has_control() const WARN_IF_UNUSED;
+
+    // the takeoff command of the companion
+    Result takeoff_command(float alt_m);
 
     // the altitude floor of a position target: INVALID below it, NOT_READY
     // if the height is not known
@@ -730,7 +602,6 @@ private:
         .setpoint_timeout_ms = 500,
         .heartbeat_timeout_ms = 5000,
         .loss_action = LossAction::HOLD,
-        .implicit_authority = false,
         .rc_cutoff_channel = 0,
         .companion_enabled = false,
         .companion_running = false,
@@ -738,7 +609,7 @@ private:
         .alt_min_m = 2.0f,
     };
 
-    // an arming or disarming request from another thread, guarded by sem
+    // an arming request from another thread, guarded by sem
     struct {
         bool pending;       // queued by the other thread
         bool started;       // taken up by the main thread
@@ -748,69 +619,43 @@ private:
         uint8_t id;         // the number of the request: a result goes only to the request that it is for
     } arm_request {};
 
-    // the number of bad-data results in the time window that sets the latch.
-    // It is an enum so that it has no storage (it is the size of an array)
-    enum : uint8_t {
-        BAD_DATA_COUNT = 10,
-    };
-
     struct {
-        AuthorityState state;
-        AuthorityReason reason;
+        bool in_control;            // the companion was in control at the last refresh
+        bool lost;                  // the loss action ran. It ends at the next heartbeat, at a disarm, or when the vehicle enters GUIDED or a segment again
+        bool reported_cutoff;       // the RC cut-off at the last refresh
+        bool was_in_mode;           // in_external_control_mode() at the last refresh
+        bool segment;               // a companion segment ran at the last refresh
+        uint32_t segment_id;        // companion_segment_id() at the last refresh
+        uint8_t mode;               // the flight mode at the last refresh
+        ControlReason reason;
         SetpointType setpoint_type;
         Result last_result;
         bool streaming;             // the last accepted setpoint must be refreshed
-        bool have_setpoint;         // a setpoint has been accepted since authority was granted
+        bool have_setpoint;         // a setpoint has been accepted since boot
         bool following;             // the vehicle is acting on something the companion commanded
         bool heartbeat_seen;
         uint32_t last_setpoint_ms;
         uint32_t last_heartbeat_ms;
+        uint32_t watch_ms;          // the time base of the heartbeat watchdog: the start of control or the last heartbeat
+        uint32_t last_counter;
         uint32_t accepted_count;
         uint32_t rejected_count;
         uint16_t change_count;
-        // the flight mode, and the reason for it, last seen by the watchdog
-        uint8_t last_mode;
-        ModeReason last_mode_reason;
-        bool have_last_mode;
-
-        // the trust latch
-        LatchReason latch_reason;
-        bool latch_report;          // the text for the latch is not sent yet
-        // the times of the last bad-data results, a ring
-        uint32_t bad_ms[BAD_DATA_COUNT];
-        uint8_t bad_index;
-        uint8_t bad_count;
-        // events that a different thread recorded. update() acts on them
-        bool bad_data_event;
-        bool failsafe_event;
-        bool pilot_request;
-        AuthorityReason pilot_request_reason;
-        bool link_lost_event;
-        // Vortex F-19 (S-112): the state "pilot has control", the waiting
-        // request, and the last mode request of the pilot or the station
-        bool pilot_control;
-        bool waiting;
-        uint32_t waiting_ms;        // the time of the waiting request
-        bool choice_event;          // a mode request of the pilot or the station that check_mode_change() did not see yet
-        uint8_t choice_mode;
-        ModeReason choice_reason;
+        bool link_lost_event;       // set by a different thread, update() acts on it
         bool request_text_sent;
         uint32_t request_text_ms;
-        // S-112 with S-106: the authority is only for a companion segment
-        // of the mission of the pilot. It ends with the segment
-        bool segment_only;
-        uint32_t segment_id;        // companion_segment_id() at the grant for a segment
-        // the session
-        uint32_t session;
-        uint16_t grant_count;
-        uint16_t boot_nonce;
-        bool have_nonce;
-        uint32_t last_counter;
-        bool have_counter;
-        // the RC cut-off, with hysteresis
-        bool cutoff;
-        uint32_t last_crash_count;  // main thread only
-    } auth {};
+        bool cutoff;                // the RC cut-off, with hysteresis
+    } ctrl {};
+
+    // Vortex S-150: the lease parameter, from the DDS client
+    AP_Int16 *update_lock_param = nullptr;
+
+    // Vortex S-150: the count of the update lease. Main thread only
+    struct {
+        bool started;               // the first count read the value of the boot
+        int16_t seen;               // the value at the last count, s
+        uint32_t step_ms;           // the time of the last step of 1 s
+    } update_lock {};
 };
 
 

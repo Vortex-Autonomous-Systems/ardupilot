@@ -36,7 +36,7 @@ VEHICLES = {
     # Vortex F-19: the Copter scenarios, then two missions of the station (a Lua script for one of them)
     "copter": dict(module="scenarios_copter_mission", binary="arducopter", model="+", defaults="copter.parm"),
     "copter_implicit": dict(module="scenarios_copter_implicit", binary="arducopter", model="+", defaults="copter.parm"),
-    # Vortex F-19: the trust latch of the companion. The last scenario releases a parachute
+    # Vortex F-19: the failsafe and crash cases of the companion control. The last scenario releases a parachute
     "copter_latch": dict(module="scenarios_copter_latch", binary="arducopter", model="+", defaults="copter.parm"),
     "rover": dict(module="scenarios_rover", binary="ardurover", model="rover", defaults="rover.parm"),
     "quadplane": dict(module="scenarios_quadplane", binary="arduplane", model="quadplane", defaults="quadplane.parm"),

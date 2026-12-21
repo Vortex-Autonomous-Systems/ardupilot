@@ -196,14 +196,14 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     // @Param: _OPTIONS
     // @DisplayName: DDS options
-    // @Description: Options for the DDS companion interface. With Implicit authority set, a command from the companion takes control authority without the control_authority service being called, and the companion heartbeat is only enforced once one has been received with the session number of a grant. Bit 1 is reserved and has no effect: the companion cannot change a parameter. Set No RC by design only on an airframe that has no RC receiver: the vehicle then arms with DDS_RC_CUT_CH at 0, and the pilot has no cut-off switch. With External odometry set, the autopilot uses the odometry that the companion sends on the transform topic.
-    // @Bitmask: 0:Implicit authority,1:Reserved,2:No RC by design,3:External odometry
+    // @Description: Options for the DDS companion interface. Bits 0 and 1 are reserved and have no effect: the flight mode is the authority of the companion (GUIDED or its mission segment), and the companion writes each parameter but the operator-only parameters. Set No RC by design only on an airframe that has no RC receiver: the vehicle then arms with DDS_RC_CUT_CH at 0, and the pilot has no cut-off switch. With External odometry set, the autopilot uses the odometry that the companion sends on the transform topic.
+    // @Bitmask: 0:Reserved,1:Reserved,2:No RC by design,3:External odometry
     // @User: Advanced
     AP_GROUPINFO("_OPTIONS", 10, AP_DDS_Client, options, 0),
 
     // @Param: _SP_TIMEOUT
     // @DisplayName: DDS setpoint timeout
-    // @Description: If the companion is streaming a velocity, acceleration, attitude or rate setpoint and stops for longer than this, the vehicle stops and holds position. The companion keeps control authority and resumes by sending setpoints again. Set to 0 to disable.
+    // @Description: If the companion is streaming a velocity, acceleration, attitude or rate setpoint and stops for longer than this, the vehicle stops and holds position. The companion stays in control and resumes by sending setpoints again. Set to 0 to disable.
     // @Units: ms
     // @Range: 0 10000
     // @Increment: 50
@@ -212,7 +212,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _HB_TIMEOUT
     // @DisplayName: DDS companion heartbeat timeout
-    // @Description: If the companion holds control authority and its heartbeat stops for longer than this, authority is taken away and the action selected by DDS_LOSS_ACT is carried out. Set to 0 to disable.
+    // @Description: If the companion is in control (the vehicle is armed in GUIDED or in a companion segment of a mission) and its heartbeat stops for longer than this, the vehicle does the action selected by DDS_LOSS_ACT. The companion is then not in control until its next heartbeat, a disarm, or a new choice of GUIDED by the pilot or the station. Set to 0 to disable.
     // @Units: ms
     // @Range: 0 30000
     // @Increment: 100
@@ -221,14 +221,14 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _LOSS_ACT
     // @DisplayName: DDS companion loss action
-    // @Description: Action taken when the companion heartbeat is lost while the companion is controlling an armed vehicle in guided mode. Hold stops the vehicle and waits for the pilot. RTL falls back to Land and then Hold if it cannot be started.
+    // @Description: Action taken when the companion heartbeat or the DDS link is lost while the companion is in control (armed, in GUIDED or in its mission segment). Hold stops the vehicle and waits for the pilot. RTL falls back to Land and then Hold if it cannot be started.
     // @Values: 0:Hold,1:RTL,2:Land
     // @User: Standard
     AP_GROUPINFO("_LOSS_ACT", 13, AP_DDS_Client, loss_action, 0),
 
     // @Param: _RC_CUT_CH
     // @DisplayName: DDS companion RC cut-off channel
-    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (1700 or above) control authority is taken away from the companion and all of its commands are refused. The lock-out ends when the channel is at 1500 or below with valid RC input. With DDS_ENABLE at 1 and this parameter at 0 the vehicle does not arm, unless DDS_OPTIONS bit 2 (No RC by design) is set.
+    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (1700 or above) the companion is not in control, and its setpoints, its commands and its mode changes are refused, over DDS and over MAVLink. The lock-out ends when the channel is at 1500 or below with valid RC input. With DDS_ENABLE at 1 and this parameter at 0 the vehicle does not arm, unless DDS_OPTIONS bit 2 (No RC by design) is set.
     // @Range: 0 16
     // @Increment: 1
     // @User: Standard
@@ -273,6 +273,22 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
     // @Increment: 0.5
     // @User: Standard
     AP_GROUPINFO("_ALT_MIN", 19, AP_DDS_Client, alt_min_m, 2.0f),
+
+    // @Param: _IF_VER
+    // @DisplayName: DDS companion interface version
+    // @Description: The version of the companion interface of this firmware (DDS companion control and the MAVLink rules of the companion's link). The firmware sets it at each boot and no link can change it. The companion reads it and does not fly the vehicle with a value that it does not know.
+    // @ReadOnly: True
+    // @User: Advanced
+    AP_GROUPINFO_FLAGS("_IF_VER", 40, AP_DDS_Client, interface_version, AP_DDS_COMPANION_INTERFACE_VERSION, AP_PARAM_FLAG_INTERNAL_USE_ONLY),
+
+    // @Param: _UPD_LOCK
+    // @DisplayName: Update lock
+    // @Description: The lease of an update install (OTA), in seconds. While the value is above 0, the vehicle does not arm, with each method of arming, the RC included. The vehicle counts the value down by 1 each second and does not save each step. Each write starts the count again from the value written and saves it, so the lock also holds after a reboot. At 0 the vehicle saves 0 and sends a text to the station. The companion sets the lease before an install and sets 0 after it. The station can set 0. 0 is off.
+    // @Units: s
+    // @Range: 0 1800
+    // @Increment: 1
+    // @User: Advanced
+    AP_GROUPINFO("_UPD_LOCK", 41, AP_DDS_Client, update_lock_s, 0),
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_DDS_CLOCK_PUB_ENABLED
@@ -828,7 +844,7 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_Status& msg)
     msg.flying = vehicle->get_likely_flying();
 #if AP_EXTERNAL_CONTROL_ENABLED
     const auto *external_control = AP::externalcontrol();
-    msg.external_control = external_control != nullptr && external_control->has_authority();
+    msg.external_control = external_control != nullptr && external_control->in_control();
 #else
     msg.external_control = false;
 #endif // AP_EXTERNAL_CONTROL_ENABLED
@@ -887,6 +903,17 @@ bool AP_DDS_Client::start(void)
 {
     AP_Param::setup_object_defaults(this, var_info);
     AP_Param::load_object_from_eeprom(this, var_info);
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    // Vortex S-120: the value of this build, also when a stored value is
+    // different (not saved)
+    interface_version.set(AP_DDS_COMPANION_INTERFACE_VERSION);
+    // Vortex S-150: the update lock counts and stops the arm also when DDS
+    // is off (DDS_ENABLE 0)
+    AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr) {
+        external_control->set_update_lock_param(&update_lock_s);
+    }
+#endif
 
     if (enabled == 0) {
         return true;
@@ -987,7 +1014,7 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
         if (success == false) {
             break;
         }
-        AP_DDS_External_Control::handle_heartbeat(rx_companion_heartbeat_topic.session, rx_companion_heartbeat_topic.counter);
+        AP_DDS_External_Control::handle_heartbeat(rx_companion_heartbeat_topic.counter);
         break;
     }
     case topics[to_underlying(TopicIndex::TRAJECTORY_SUB)].dr_id.id: {
@@ -1220,8 +1247,8 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             .type = UXR_REPLIER_ID
         };
 
-        // the response has a 32 bit session number after three bytes
-        uint8_t reply_buffer[16] {};
+        // the response has two bytes
+        uint8_t reply_buffer[8] {};
         ucdrBuffer reply_ub;
 
         ucdr_init_buffer(&reply_ub, reply_buffer, sizeof(reply_buffer));
@@ -1231,7 +1258,7 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Control authority %s : %s", msg_prefix, authority_request.acquire ? "request" : "release", authority_response.granted ? "HELD" : "NOT HELD");
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Control request : %s", msg_prefix, authority_response.result == 0 ? "SENT" : "TOO SOON");
         break;
     }
     case services[to_underlying(ServiceIndex::VEHICLE_COMMAND)].rep_id: {
@@ -1276,27 +1303,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 
         WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
-#if AP_DDS_COMPANION_CONTROL_ENABLED
-        // Vortex F-19 (owner ruling S-89): the companion writes no
-        // parameter, through DDS as through MAVLink. Each parameter of
-        // each request is refused. No option changes this.
-        const bool set_allowed = false;
-        const char *refusal = "Parameter is protected";
-#else
-        const bool set_allowed = true;
-        const char *refusal = "";
-#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
         // Set parameters and responses for each one requested
         set_parameter_response.results_size = set_parameter_request.parameters_size;
         for (size_t i = 0; i < set_parameter_request.parameters_size; i++) {
             param = set_parameter_request.parameters[i];
-
-            if (!set_allowed) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, refusal, sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
 
             enum ap_var_type var_type;
 
@@ -1305,6 +1316,17 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             char param_key[AP_MAX_NAME_SIZE + 1];
             strncpy(param_key, (char *)param.name, AP_MAX_NAME_SIZE);
             param_key[AP_MAX_NAME_SIZE] = 0;
+
+#if AP_DDS_COMPANION_CONTROL_ENABLED && HAL_GCS_ENABLED
+            // Vortex F-19 (owner rulings S-121, S-128): the companion
+            // writes each parameter but the operator-only parameters,
+            // through DDS as through MAVLink. One table for the two links
+            if (GCS_MAVLINK::companion_protected_parameter(param_key)) {
+                set_parameter_response.results[i].successful = false;
+                strncpy(set_parameter_response.results[i].reason, "Parameter is operator-only", sizeof(set_parameter_response.results[i].reason));
+                continue;
+            }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED && HAL_GCS_ENABLED
 
             // Currently only integer and double value types can be set.
             // The following parameter value types are not handled:
@@ -1576,7 +1598,7 @@ void AP_DDS_Client::main_loop(void)
                               "%s No ping response, disconnecting", msg_prefix);
                 connected = false;
 #if AP_DDS_COMPANION_CONTROL_ENABLED
-                // Vortex F-19 (S-81): the link to the companion stopped.
+                // Vortex F-19 (S-122): the link to the companion stopped.
                 // This call only sets a flag. The main thread acts on it
                 auto *external_control = AP::externalcontrol();
                 if (external_control != nullptr) {
@@ -2065,7 +2087,9 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_ControlStatus& msg)
     external_control->get_status(status);
 
     update_topic(msg.header.stamp);
-    msg.authority = uint8_t(status.state);
+    msg.in_control = status.in_control;
+    msg.mode = status.mode;
+    msg.segment = status.segment;
     msg.reason = uint8_t(status.reason);
     msg.setpoint_type = uint8_t(status.setpoint_type);
     msg.last_result = uint8_t(status.last_result);
@@ -2079,13 +2103,8 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_ControlStatus& msg)
     msg.setpoint_timeout_ms = uint16_t(MAX(setpoint_timeout_ms.get(), 0));
     msg.heartbeat_timeout_ms = uint16_t(MAX(heartbeat_timeout_ms.get(), 0));
     msg.loss_action = uint8_t(loss_action.get());
-    msg.latch_reason = uint8_t(status.latch_reason);
-    msg.session = status.session;
-    // Vortex F-19 (owner ruling S-112)
-    msg.pilot_has_control = status.pilot_has_control;
-    msg.request_waiting = status.request_waiting;
 
-    // publish straight away when the authority state or the latch changes
+    // publish straight away at each change of the control state
     const auto cur_time_ms = AP_HAL::millis64();
     const bool changed = !control_status_published || status.change_count != last_control_status_change_count;
     if (!changed && cur_time_ms - last_control_status_time_ms < DELAY_CONTROL_STATUS_TOPIC_MS) {
@@ -2140,13 +2159,12 @@ void AP_DDS_Client::update_control_config()
         .setpoint_timeout_ms = uint16_t(constrain_int16(setpoint_timeout_ms.get(), 0, 10000)),
         .heartbeat_timeout_ms = uint16_t(constrain_int16(heartbeat_timeout_ms.get(), 0, 30000)),
         .loss_action = action,
-        .implicit_authority = (uint32_t(options.get()) & uint32_t(Option::IMPLICIT_AUTHORITY)) != 0,
         .rc_cutoff_channel = uint8_t(constrain_int16(rc_cutoff_channel.get(), 0, 16)),
         // Vortex F-19 (S-90): companion control is on when the DDS thread
         // runs, and when DDS_ENABLE is set for the next boot
         .companion_enabled = thread_started || enabled.get() != 0,
-        // Vortex F-19 (lock-out fault, S-101): a latch and the lock-out
-        // apply only while the DDS thread runs
+        // Vortex F-19 (lock-out fault, S-101): the lock-out applies only
+        // while the DDS thread runs
         .companion_running = thread_started,
         .no_rc_by_design = (uint32_t(options.get()) & uint32_t(Option::NO_RC_BY_DESIGN)) != 0,
         .alt_min_m = alt_min_m.get(),

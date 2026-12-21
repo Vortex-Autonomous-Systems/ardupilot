@@ -18,9 +18,11 @@
 """
 Bring up ArduPilot SITL and check that the get/set_parameters services are up and running.
 
-Vortex F-19 (owner ruling S-89): inverted by design. The companion writes no
-parameter. The test checks that the get service gives the value, that the set
-service refuses the write, and that the value does not change.
+Vortex F-19 (owner rulings S-121, S-128): changed by design. The companion
+writes each parameter but the operator-only parameters. The test checks that
+the get service gives the value, that the set service writes a tuning
+parameter, and that it refuses an operator-only parameter (FENCE_ENABLE, and
+DDS_HB_TIMEOUT for U-19) with the value unchanged.
 
 colcon test --packages-select ardupilot_dds_tests \
 --event-handlers=console_cohesion+ --pytest-args -k test_parameter_service
@@ -201,14 +203,42 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
         node.send_get_param_req(parameter_name)
         get_param_received_flag = node.get_param_event_object.wait(timeout=10.0)
         assert get_param_received_flag, f"Did not get '{parameter_name}' param."
-        # Vortex F-19 (S-89): the service gives an answer, and the answer is a
-        # refusal. The reply came before send_set_param_req() returned
+        # Vortex F-19 (S-121): a tuning parameter is written. The reply came
+        # before send_set_param_req() returned
         node.send_set_param_req(parameter_name, param_change_value, param_type)
-        assert node.set_refused, f"The companion could set '{parameter_name}' to '{param_change_value}'"
-        assert not node.set_param_event_object.is_set()
-        assert "protected" in node.set_reason, f"The refusal has the reason '{node.set_reason}'"
-        # the value that the autopilot gives is not the refused value
-        node.check_param_change()
-        assert not node.set_correct_object.is_set(), f"'{parameter_name}' changed to the refused value"
         assert node.param_value != param_change_value, "The test value must be different from the start value"
+        assert not node.set_refused, f"The set of '{parameter_name}' was refused: '{node.set_reason}'"
+        assert node.set_param_event_object.is_set()
+        node.check_param_change()
+        assert node.set_correct_object.is_set(), f"'{parameter_name}' did not change to '{param_change_value}'"
+
+        # Vortex F-19 (S-121, S-128): an operator-only parameter is refused,
+        # with a reason, and the value does not change
+        protected_name = "FENCE_ENABLE"
+        protected_value = 1
+        node.set_param_event_object.clear()
+        node.set_correct_object.clear()
+        node.send_get_param_req(protected_name)
+        node.send_set_param_req(protected_name, protected_value, PARAMETER_INTEGER)
+        assert node.param_value != protected_value, "The test value must be different from the start value"
+        assert node.set_refused, f"The companion could set '{protected_name}' to '{protected_value}'"
+        assert not node.set_param_event_object.is_set()
+        assert "operator-only" in node.set_reason, f"The refusal has the reason '{node.set_reason}'"
+        node.check_param_change()
+        assert not node.set_correct_object.is_set(), f"'{protected_name}' changed to the refused value"
+
+        # Vortex F-19 (U-19): a DDS control is also operator-only. The
+        # default of DDS_HB_TIMEOUT is 5000
+        protected_name = "DDS_HB_TIMEOUT"
+        protected_value = 6000
+        node.set_param_event_object.clear()
+        node.set_correct_object.clear()
+        node.send_get_param_req(protected_name)
+        node.send_set_param_req(protected_name, protected_value, PARAMETER_INTEGER)
+        assert node.param_value != protected_value, "The test value must be different from the start value"
+        assert node.set_refused, f"The companion could set '{protected_name}' to '{protected_value}'"
+        assert not node.set_param_event_object.is_set()
+        assert "operator-only" in node.set_reason, f"The refusal has the reason '{node.set_reason}'"
+        node.check_param_change()
+        assert not node.set_correct_object.is_set(), f"'{protected_name}' changed to the refused value"
     yield

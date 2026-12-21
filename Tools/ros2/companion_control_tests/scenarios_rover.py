@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 # AP_FLAKE8_CLEAN
-"""Rover scenarios for the DDS companion control interface."""
+"""Rover scenarios for the DDS companion control interface.
+
+Vortex F-19 (owner rulings S-121 to S-129): the flight mode is the
+authority. The station arms, and GUIDED gives the control to the
+companion. In GUIDED the companion selects only a safety mode (HOLD, RTL,
+SMART_RTL) while the rover is armed. After a loss of the companion there
+is no latch: the next heartbeat or a choice of GUIDED by the station gives
+the control back.
+"""
 
 import math
 import time
@@ -9,14 +17,15 @@ from harness import check, critical, stays_true, wait_until
 from helpers import (
     check_arming_needs_the_cutoff,
     check_fence_refuses_a_far_target,
-    check_mode_service_accepts_only,
+    check_mode_rule_in_flight,
     east,
     ensure_control,
-    expect_locked_out,
     expect_refused,
     north,
     rejected,
+    station_gives_control,
     status,
+    stop_and_hold,
     wait_stopped,
 )
 
@@ -25,6 +34,8 @@ from ardupilot_msgs.srv import VehicleCommand
 
 # Rover mode numbers
 MANUAL, HOLD, AUTO, RTL, SMART_RTL, GUIDED = 0, 4, 10, 11, 12, 15
+# Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can select while the rover is armed
+SAFETY_MODES = (HOLD, RTL, SMART_RTL)
 
 # RC channel used for the pilot's mode switch and its positions
 MODE_CHANNEL = 8
@@ -56,54 +67,40 @@ def setup_pilot(flight):
 
 
 @critical
-def no_authority_is_refused(flight):
-    """Before the handshake the vehicle refuses everything the companion sends."""
+def not_in_control_on_the_ground(flight):
+    """Owner rulings S-122, S-125: disarmed, the companion is not in control. Its arm request is refused
+    (DENIED): only the pilot or the station arms. A setpoint gets NOT_READY."""
     companion = flight.companion
-    check(status(flight).authority == ControlStatus.AUTHORITY_RELEASED, "vehicle did not start with authority released")
-    check(not companion.arm(True), "arming was accepted without authority")
-    check(not companion.set_mode(GUIDED), "mode change was accepted without authority")
+    companion.heartbeat_enabled = True
+    check(not status(flight).in_control, f"the companion is in control at the start; {companion.describe()}")
+    before = rejected(flight)
+    check(not companion.arm(True), "the companion armed the vehicle")
+    wait_until(lambda: rejected(flight) > before, 2, "the refusal of the arm in the control status")
+    check(status(flight).last_result == ControlStatus.RESULT_DENIED, "the arm of the companion was not DENIED")
     velocity = companion.trajectory(NED, velocity=(1, 0, 0))
     expect_refused(
-        flight, lambda: companion.pub_traj.publish(velocity), ControlStatus.RESULT_NO_AUTHORITY, "trajectory setpoint"
+        flight, lambda: companion.pub_traj.publish(velocity), ControlStatus.RESULT_NOT_READY, "trajectory setpoint"
     )
-    check(not flight.gcs.armed(), "vehicle armed without authority")
+    check(not flight.gcs.armed(), "vehicle armed")
 
 
 @critical
-def handshake_and_arm(flight):
-    """Take authority, enter guided and arm, all over DDS."""
+def station_arms_in_guided(flight):
+    """The companion selects guided while disarmed (S-124), and the station arms (S-125). Armed in GUIDED the
+    companion is in control."""
     companion = flight.companion
     companion.heartbeat_enabled = True
-    response = companion.request_authority()
-    check(response.granted, f"authority was not granted, reason {response.reason}")
-    check(companion.set_mode(GUIDED), "could not switch to guided")
+    check(companion.set_mode(GUIDED), "the companion could not select guided while disarmed (S-124)")
     wait_until(lambda: flight.gcs.mode() == GUIDED, 5, "guided mode")
-    wait_until(lambda: companion.arm(True), 120, "vehicle to arm", period=2.0)
-    wait_until(flight.gcs.armed, 5, "armed state on the ground station")
-
-
-def _rearm_after_a_latch(flight, latches):
-    """Vortex F-19 (S-81): the companion is locked out until the disarm. The station disarms the rover.
-    Then the companion asks for authority and arms again."""
-    companion = flight.companion
-    companion.stop_stream()
-    companion.heartbeat_enabled = True
-    expect_locked_out(flight, latches)
-    check(not companion.arm(False), "the disarm service accepted a companion that is locked out")
-    if flight.gcs.mode() != HOLD:
-        flight.gcs.set_mode(HOLD)
-        wait_until(lambda: flight.gcs.mode() == HOLD, 5, "hold mode from the station")
-    wait_stopped(flight, limit=0.3, horizontal=True, timeout=20)
-    flight.gcs.arm_disarm(False)
-    wait_until(lambda: not flight.gcs.armed(), 10, "the disarm from the station")
-    companion.wait_latch(ControlStatus.LATCH_NONE, 3)
-    ensure_control(flight, GUIDED)
-    wait_until(lambda: companion.arm(True), 60, "vehicle to arm again", period=2.0)
-    wait_until(flight.gcs.armed, 5, "armed state on the ground station")
+    flight.gcs.arm(120)
+    companion.wait_control(True, 3)
 
 
 def arming_needs_the_cutoff_switch(flight):
-    """Vortex F-19 (S-90, S-105): with no RC cut-off channel the vehicle does not arm, by any method."""
+    """Vortex F-19 (S-90, S-105): with no RC cut-off channel the vehicle does not arm.
+
+    Owner ruling S-125: the station arms. The companion never arms, also
+    when the vehicle is ready; it disarms the rover."""
     check_arming_needs_the_cutoff(flight, GUIDED, CUTOFF_CHANNEL, PARAMS.get("DDS_OPTIONS", 0), 120, leave_armed=True)
 
 
@@ -118,10 +115,8 @@ def velocity_setpoint_drives_east(flight):
 
 
 def setpoint_timeout_stops(flight):
-    """When the setpoint stream stops the rover stops, and the companion keeps authority."""
-    companion = flight.companion
-    companion.stop_stream()
-    took = companion.wait_authority(ControlStatus.AUTHORITY_HOLD, 2, ControlStatus.REASON_SETPOINT_TIMEOUT)
+    """When the setpoint stream stops the rover stops, and the companion stays in control (S-122)."""
+    took = stop_and_hold(flight)
     stopped = wait_stopped(flight, limit=0.3, horizontal=True)
     check(flight.gcs.mode() == GUIDED and flight.gcs.armed(), "mode or arming changed")
     return f"hold after {took:.2f}s, stopped {stopped:.1f}s later"
@@ -131,10 +126,9 @@ def velocity_in_ros_axes_drives_north(flight):
     """A velocity along ROS y (north) drives the rover north."""
     companion = flight.companion
     companion.stream(companion.pub_traj, companion.trajectory(ENU, velocity=(0, 2, 0)))
-    companion.wait_authority(ControlStatus.AUTHORITY_ACTIVE, 2, ControlStatus.REASON_SETPOINT_RESUMED)
     wait_until(lambda: north(flight) > 1.4, 25, "2 m/s north")
-    companion.stop_stream()
-    companion.wait_authority(ControlStatus.AUTHORITY_HOLD, 2)
+    check(status(flight).in_control, f"the companion is not in control; {companion.describe()}")
+    stop_and_hold(flight)
     wait_stopped(flight, limit=0.3, horizontal=True)
 
 
@@ -144,8 +138,7 @@ def heading_setpoint(flight):
     # west, in NED axes
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -1.5, 0), yaw=-math.pi / 2))
     wait_until(lambda: east(flight) < -1.0, 25, "1.5 m/s west")
-    companion.stop_stream()
-    companion.wait_authority(ControlStatus.AUTHORITY_HOLD, 2)
+    stop_and_hold(flight)
     wait_stopped(flight, limit=0.3, horizontal=True)
 
 
@@ -157,8 +150,7 @@ def turn_rate_setpoint(flight):
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=forward, yaw_rate=0.4))
     time.sleep(5.0)
     turned = (flight.gcs.yaw() - yaw + math.pi) % (2 * math.pi) - math.pi
-    companion.stop_stream()
-    companion.wait_authority(ControlStatus.AUTHORITY_HOLD, 2)
+    stop_and_hold(flight)
     check(0.6 < turned < 2.8, f"turned {turned:.2f} rad in 5 s at 0.4 rad/s, expected a clockwise turn of about 2")
     wait_stopped(flight, limit=0.3, horizontal=True)
     return f"turned {math.degrees(turned):.0f} deg clockwise"
@@ -195,10 +187,7 @@ def position_target_is_driven_without_a_stream(flight):
         return local is not None and math.hypot(local.x - target_north, local.y - target_east) < 3.0
 
     took = wait_until(arrived, 90, "arrival at the position target")
-    check(
-        status(flight).authority == ControlStatus.AUTHORITY_ACTIVE,
-        f"watchdog tripped on a position target: {companion.describe()}",
-    )
+    check(status(flight).in_control, f"the control ended on a position target: {companion.describe()}")
     return f"arrived in {took:.1f}s"
 
 
@@ -215,10 +204,12 @@ def position_target_outside_the_fence_is_refused(flight):
     check(flight.gcs.mode() == GUIDED and flight.gcs.armed(), "mode or arming changed")
 
 
-def mode_service_accepts_only_guided(flight):
-    """Vortex F-19 (S-88, EC-01): the mode service refuses each mode that is not GUIDED."""
+def mode_service_accepts_only_safety_modes(flight):
+    """Owner ruling S-124: while the rover is armed the mode service refuses each mode that is not a safety
+    mode, GUIDED and AUTO included. Inverted by design for GUIDED: before S-124 the companion could select
+    it (S-88)."""
     ensure_control(flight, GUIDED)
-    return check_mode_service_accepts_only(flight, GUIDED, last_mode=16)
+    return check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES, last_mode=16)
 
 
 def pilot_mode_switch_takes_control(flight):
@@ -229,18 +220,23 @@ def pilot_mode_switch_takes_control(flight):
     wait_until(lambda: (flight.gcs.ground_speed() or 0) > 1.2, 25, "rover under companion control")
 
     flight.pilot.set(MODE_CHANNEL, PWM_HOLD)
-    took = companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_PILOT_MODE_CHANGE)
+    took = companion.wait_control(False, 2, ControlStatus.REASON_PILOT_MODE_CHANGE)
     wait_until(lambda: flight.gcs.mode() == HOLD, 3, "hold mode on the ground station")
     before = rejected(flight)
     wait_until(lambda: rejected(flight) > before + 5, 3, "setpoints to be refused after the pilot took over")
-    check(not companion.set_mode(GUIDED), "companion could change mode after the pilot took over")
+    check(status(flight).last_result == ControlStatus.RESULT_NOT_READY, "the stream was not refused with NOT_READY")
+    check(not companion.set_mode(GUIDED), "companion could select GUIDED after the pilot took over")
     companion.stop_stream()
     wait_stopped(flight, limit=0.3, horizontal=True)
-    return f"authority released {took:.2f}s after the switch"
+    return f"control ended {took:.2f}s after the switch"
 
 
 def heartbeat_loss_holds(flight):
-    """Companion dies while driving the rover: it stops and waits."""
+    """Companion dies while driving the rover: it stops and waits. The next heartbeat gives the control back
+    in GUIDED (S-122).
+
+    Inverted by design: before S-122 the companion was locked out until the
+    station disarmed the rover (S-81)."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
@@ -252,14 +248,16 @@ def heartbeat_loss_holds(flight):
     died = time.monotonic()
     companion.stop_stream()
     companion.heartbeat_enabled = False
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 4, ControlStatus.REASON_HEARTBEAT_TIMEOUT)
-    released = time.monotonic() - died
-    wait_stopped(flight, limit=0.3, horizontal=True)
-    stays_true(lambda: flight.gcs.mode() == GUIDED and flight.gcs.armed(), 3, "rover waits in guided")
-    # Vortex F-19 (S-81): the rover is armed, so the heartbeat loss sets the
-    # latch. The disarm by the station ends it
-    _rearm_after_a_latch(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT,))
-    return f"released {released:.2f}s after the companion died; control again after a disarm"
+    try:
+        companion.wait_control(False, 4, ControlStatus.REASON_HEARTBEAT_LOST)
+        released = time.monotonic() - died
+        wait_stopped(flight, limit=0.3, horizontal=True)
+        stays_true(lambda: flight.gcs.mode() == GUIDED and flight.gcs.armed(), 3, "rover waits in guided")
+        flight.gcs.wait_text("companion lost, holding", died, "operator was not told the companion was lost")
+    finally:
+        companion.heartbeat_enabled = True
+    companion.wait_control(True, 2)
+    return f"companion lost {released:.2f}s after it died; control again with the next heartbeat"
 
 
 def heartbeat_loss_returns_home(flight):
@@ -275,18 +273,26 @@ def heartbeat_loss_returns_home(flight):
     companion.stop_stream()
     companion.heartbeat_enabled = False
     wait_until(lambda: flight.gcs.mode() in (RTL, SMART_RTL), 4, "return to launch")
+    companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
     return f"returning {time.monotonic() - died:.2f}s after the companion died (mode {flight.gcs.mode()})"
 
 
 def stop_and_disarm(flight):
-    """Stop the rover by command and disarm.
+    """The companion that comes back cannot take the rover from the return with GUIDED (S-124), but it can
+    stop it with HOLD, a safety mode. The station gives the control back with GUIDED (S-123). The companion
+    drives, stops the rover by command, and disarms it (S-125: a disarm on the ground is accepted).
 
-    Vortex F-19 (S-81): the first part is inverted by design. Before F-19
-    the companion took the rover back from the return of the loss action.
-    Now it is locked out until the station disarms the rover."""
+    Inverted by design: before S-122 the companion was locked out until the
+    station disarmed the rover (S-81)."""
     companion = flight.companion
+    companion.heartbeat_enabled = True
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
-    _rearm_after_a_latch(flight, (ControlStatus.LATCH_HEARTBEAT_TIMEOUT,))
+    check(not companion.set_mode(GUIDED), "the companion took the rover from the return with GUIDED")
+    check(companion.set_mode(HOLD), "the companion could not select HOLD (S-124)")
+    wait_until(lambda: flight.gcs.mode() == HOLD, 3, "hold mode")
+    wait_stopped(flight, limit=0.3, horizontal=True, timeout=20)
+    check(not status(flight).in_control, f"the companion is in control in HOLD; {companion.describe()}")
+    station_gives_control(flight, GUIDED)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
     wait_until(lambda: (flight.gcs.ground_speed() or 0) > 1.2, 25, "rover under companion control again")
     companion.stop_stream()
@@ -295,11 +301,12 @@ def stop_and_disarm(flight):
     wait_stopped(flight, limit=0.3, horizontal=True, timeout=20)
     wait_until(lambda: companion.arm(False), 15, "rover to disarm", period=1.0)
     wait_until(lambda: not flight.gcs.armed(), 5, "disarmed state on the ground station")
+    companion.wait_control(False, 3, ControlStatus.REASON_DISARMED)
 
 
 SCENARIOS = [
-    no_authority_is_refused,
-    handshake_and_arm,
+    not_in_control_on_the_ground,
+    station_arms_in_guided,
     arming_needs_the_cutoff_switch,
     velocity_setpoint_drives_east,
     setpoint_timeout_stops,
@@ -309,7 +316,7 @@ SCENARIOS = [
     unsupported_setpoints_are_refused,
     position_target_is_driven_without_a_stream,
     position_target_outside_the_fence_is_refused,
-    mode_service_accepts_only_guided,
+    mode_service_accepts_only_safety_modes,
     pilot_mode_switch_takes_control,
     heartbeat_loss_holds,
     heartbeat_loss_returns_home,

@@ -119,7 +119,7 @@ bool AP_ExternalControl_Copter::get_limits(Limits &limits) const
     return true;
 }
 
-// the only mode that the companion can select (S-88)
+// the guided mode, where the companion takes off
 bool AP_ExternalControl_Copter::companion_mode(uint8_t &mode) const
 {
     mode = uint8_t(Mode::Number::GUIDED);
@@ -129,6 +129,23 @@ bool AP_ExternalControl_Copter::companion_mode(uint8_t &mode) const
 bool AP_ExternalControl_Copter::landed() const
 {
     return copter.ap.land_complete;
+}
+
+// Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can
+// select in flight
+bool AP_ExternalControl_Copter::companion_safety_mode(uint8_t mode) const
+{
+    switch (Mode::Number(mode)) {
+    case Mode::Number::LAND:
+    case Mode::Number::RTL:
+    case Mode::Number::SMART_RTL:
+    case Mode::Number::BRAKE:
+    case Mode::Number::LOITER:
+        return true;
+    default:
+        break;
+    }
+    return false;
 }
 
 /*
@@ -188,8 +205,8 @@ bool AP_ExternalControl_Copter::return_to_launch(bool smart, ModeReason reason)
 /*
   the modes the companion flies. AVOID_ADSB, FOLLOW and the scripted guided
   modes are built on Guided and share its targets, but they belong to ADS-B
-  avoidance, the follow library and scripts: entering one takes authority
-  away (check_mode_change) and the companion's setpoints are refused there.
+  avoidance, the follow library and scripts: entering one ends the control
+  of the companion, and the companion's setpoints are refused there.
   Vortex F-19 (script item fault): in AUTO only a companion segment. The
   guided sub-mode of a NAV_SCRIPT_TIME item belongs to the script
  */

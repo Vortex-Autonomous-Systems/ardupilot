@@ -43,3 +43,6 @@ jobs:
         run: python Tools/scripts/vortex_fleet_gate.py --self-test
       - name: Syntax check of the fw-e2e verdict script
         run: python -m py_compile Tools/ros2/companion_control_tests/aws/fw_e2e_verdict.py
+      # OTA decisions 2026-12-21: the release image workflow runs this tool
+      - name: Self test of the FC part descriptor tool
+        run: python Tools/scripts/vortex_fc_part.py --self-test

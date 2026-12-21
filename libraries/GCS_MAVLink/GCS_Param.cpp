@@ -281,19 +281,19 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
         send_param_error(msg, packet, MAV_PARAM_ERROR_DOES_NOT_EXIST);
         return;
     }
-    // Vortex F-18 (S-89): a restricted source reads each parameter and
-    // writes none. The sender gets the permission error and the value,
-    // which did not change (GCS_Companion.cpp)
-    if (source_class(msg) != SourceClass::UNRESTRICTED) {
+    // Vortex F-18 (S-121, S-128): the companion writes each parameter but
+    // the operator-only parameters. A source on an unsigned link writes
+    // none. The sender gets the permission error and the value, which did
+    // not change (GCS_Companion.cpp)
+    const SourceClass source = source_class(msg);
+    if (source == SourceClass::COMPANION && companion_protected_parameter(key)) {
+        // the refusal counts in the refusal text
+        restricted_refusal(msg, false);
         send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
         send_parameter_value(key, var_type, vp->cast_to_float(var_type));
         return;
     }
-    // Vortex F-18 (S-111): the companion's link writes no boundary
-    // parameter, also while the maintenance window is open. The same
-    // answer, and the refusal counts in the refusal text
-    if (link_class() != SourceClass::UNRESTRICTED && maintenance_boundary_parameter(key)) {
-        restricted_refusal(msg, false);
+    if (source != SourceClass::UNRESTRICTED && source != SourceClass::COMPANION) {
         send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
         send_parameter_value(key, var_type, vp->cast_to_float(var_type));
         return;

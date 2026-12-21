@@ -1773,6 +1773,9 @@ bool AP_Arming::port_settings_checks(bool display_failure)
   As the signing check above, this is a mandatory check: it also applies
   to a forced arm and with ARMING_SKIPCHK -1. It applies to each arm
   method.
+
+  Vortex S-150: the same check stops each arm while the update lock
+  (DDS_UPD_LOCK) is above 0, the RC arm included.
  */
 bool AP_Arming::companion_cutoff_checks(bool display_failure)
 {
@@ -2029,11 +2032,6 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
     if ((!do_arming_checks && mandatory_checks(true)) || (pre_arm_checks(true) && arm_checks(method))) {
         armed = true;
         last_arm_time_us = AP_HAL::micros64();
-#if HAL_GCS_ENABLED
-        // Vortex F-18 (S-100): each arm ends the maintenance window
-        gcs().maintenance_window_note_arm();
-#endif
-
         _last_arm_method = method;
 
 #if HAL_LOGGING_ENABLED

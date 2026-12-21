@@ -14,8 +14,8 @@
  */
 
 /*
-  Vortex F-18 (owner rulings S-79, S-88, S-89, S-100, S-101, S-104): the
-  boundary for restricted sources over MAVLink. It is an allow list.
+  Vortex F-18 (owner rulings S-79, S-101, S-104, S-121 to S-129): the
+  rules for the MAVLink sources that are not the station.
 
   A source is restricted if its link is restricted, or if it has an
   onboard-computer component id (191 to 194) on an unrestricted link.
@@ -32,19 +32,17 @@
   S-114: a changed value of these parameters acts at the next boot. Until then
   a pre-arm check fails ("MAVn: port settings changed, reboot").
 
-  Each class has a list of the messages and a list of the commands that
-  the vehicle accepts from it. The vehicle refuses each message and each
-  command that is not on the list. Thus a restricted source writes no
-  parameter, starts no file transfer, uploads no mission and no fence,
-  and sends no flight command and no setpoint. The companion flies
-  through DDS only (S-104).
+  The companion is trusted like a station (S-121), with a short list of
+  refusals: the operator-only parameters and the fence, the link and
+  signing setup, RC input, the flight setpoints and flight commands (the
+  companion flies through DDS only, S-104), the arm and a forced disarm
+  (S-125), and the modes that the mode rule refuses (S-124). Each other
+  message and command is processed as from the station.
+
+  The payload, ADS-B and unsigned classes each have an allow list. The
+  vehicle refuses each message and each command that is not on it.
 
   The forward rules for a restricted source are in MAVLink_routing.cpp.
-
-  The signed station can open a maintenance window (S-100). While the
-  window is open and the vehicle is disarmed, the companion's link is
-  handled as an unrestricted link, but not for a flight command, a
-  setpoint, a motor test or RC input.
 
   Channel 0 (USB) is the recovery path for each component id that is
   not an onboard computer. The port parameters cannot make it a
@@ -75,25 +73,16 @@
 #endif
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
 
-// the same test as in GCS_Common.cpp
-#ifndef GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
-#define GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED (AP_EXTERNAL_CONTROL_ENABLED && !defined(HAL_BUILD_AP_PERIPH))
+// the companion control over DDS: the RC cut-off and the mode rule
+#ifndef GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+#define GCS_COMPANION_EXTERNAL_CONTROL_ENABLED (AP_EXTERNAL_CONTROL_ENABLED && !defined(HAL_BUILD_AP_PERIPH))
 #endif
-#if GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
 #include <AP_ExternalControl/AP_ExternalControl.h>
 #endif
 
 extern const AP_HAL::HAL& hal;
 
-// Vortex F-18 (S-100): the command that opens and closes the maintenance
-// window. No other code of this firmware uses this command id.
-#define VORTEX_MAV_CMD_MAINTENANCE_WINDOW MAV_CMD_USER_5
-// the limits of the time limit of the window, and the default (seconds)
-#define VORTEX_MAINTENANCE_LIMIT_MIN_S 60U
-#define VORTEX_MAINTENANCE_LIMIT_MAX_S 1800U
-#define VORTEX_MAINTENANCE_LIMIT_DEFAULT_S 600U
-// the time between two status texts while the window is open
-#define VORTEX_MAINTENANCE_TEXT_MS 30000U
 // the minimum time between two refusal texts of one link
 #define VORTEX_REFUSAL_TEXT_MS 5000U
 
@@ -237,9 +226,8 @@ bool GCS::port_settings_prearm_check(char *failure_msg, uint8_t failure_msg_len)
 /*
   Vortex F-18: the class of the source of msg. On a payload board's link,
   on the ADS-B receiver's link and on an unsigned link, the link gives
-  the class, for each component id. On the companion's link also, but
-  not while the maintenance window is open (S-100). Only on an
-  unrestricted link, channel 0 included, an onboard-computer component
+  the class, for each component id. On the companion's link also. Only on
+  an unrestricted link, channel 0 included, an onboard-computer component
   id makes the source a companion source.
  */
 GCS_MAVLINK::SourceClass GCS_MAVLINK::source_class(const mavlink_message_t &msg) const
@@ -249,10 +237,9 @@ GCS_MAVLINK::SourceClass GCS_MAVLINK::source_class(const mavlink_message_t &msg)
     case SourceClass::PAYLOAD:
     case SourceClass::ADSB:
     case SourceClass::UNSIGNED:
+    case SourceClass::COMPANION:
         // F-18: the class of the link, for each component id
         return link;
-    case SourceClass::COMPANION:
-        return gcs().maintenance_window_active() ? SourceClass::UNRESTRICTED : SourceClass::COMPANION;
     case SourceClass::UNRESTRICTED:
         break;
     }
@@ -278,9 +265,8 @@ bool GCS_MAVLINK::companion_identity_valid(const mavlink_message_t &msg)
   must never become RC input: that would hide the RC-loss failsafe and
   replace the pilot's sticks. A message is refused as RC input if it comes
   from an onboard-computer component id (191 to 194) on any link, or if
-  it arrives on a restricted link, with any system id. The class of the
-  link is used, not the class of the source: a maintenance window does
-  not make a restricted link RC input.
+  it arrives on a restricted link, with any system id. The companion is
+  trusted for other things (S-121), but it is never RC input.
  */
 bool GCS_MAVLINK::is_companion_rc_input(const mavlink_message_t &msg) const
 {
@@ -297,16 +283,139 @@ static bool mission_or_fence_type(uint8_t mission_type)
 }
 
 /*
-  Vortex F-18 (S-79, S-89): the allow list of messages for each class.
-  Each message id that is not in the list of its class is refused. The
-  commands in COMMAND_LONG and COMMAND_INT have their own list
-  (restricted_command_gate). No class has a setpoint message, a mode
-  message, a mission upload message or a file transfer to the vehicle.
+  Vortex F-18 (S-124): the mode rule of the companion, for the two links.
+  safety_mode is true for a safety mode of the vehicle (land, return,
+  hold). The rule is AP_ExternalControl::companion_mode_class_allowed():
+  the RC cut-off refuses each mode, on the ground each mode is permitted,
+  in flight only a safety mode. A vehicle with no companion control over
+  DDS has no cut-off and no list of safety modes: each mode on the ground,
+  no mode in flight.
+ */
+static bool companion_mode_class_permitted(bool safety_mode)
+{
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr) {
+        return external_control->companion_mode_class_allowed(safety_mode);
+    }
+#endif
+    return !hal.util->get_soft_armed();
+}
+
+// the same rule for a mode number of the vehicle
+static bool companion_mode_permitted(uint32_t mode)
+{
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr) {
+        return mode <= UINT8_MAX && external_control->companion_mode_allowed(uint8_t(mode));
+    }
+#endif
+    return !hal.util->get_soft_armed();
+}
+
+/*
+  Vortex F-18 (S-121, S-124): the messages that a companion source sends.
+  The companion is trusted like a station. These stay refused:
+  - RC input (S-64, S-104)
+  - a flight setpoint and a guided target: the companion flies through
+    DDS only (S-104)
+  - the fence: an upload, a clear and an old fence point (D-97)
+  - the signing key
+  - a mode that the mode rule refuses (S-124)
+ */
+GCS_MAVLINK::GateResult GCS_MAVLINK::companion_message_gate(const mavlink_message_t &msg)
+{
+    switch (msg.msgid) {
+    case MAVLINK_MSG_ID_RC_CHANNELS_OVERRIDE:
+    case MAVLINK_MSG_ID_MANUAL_CONTROL:
+#if AP_RC_CHANNEL_ENABLED && AP_RCPROTOCOL_MAVLINK_RADIO_ENABLED
+    case MAVLINK_MSG_ID_RADIO_RC_CHANNELS:
+#endif
+    case MAVLINK_MSG_ID_SET_POSITION_TARGET_LOCAL_NED:
+    case MAVLINK_MSG_ID_SET_POSITION_TARGET_GLOBAL_INT:
+    case MAVLINK_MSG_ID_SET_ATTITUDE_TARGET:
+    case MAVLINK_MSG_ID_FENCE_POINT:
+    case MAVLINK_MSG_ID_SETUP_SIGNING:
+        return GateResult::REFUSE_SILENT;
+
+    case MAVLINK_MSG_ID_MISSION_ITEM: {
+        // "current" 2 and 3 are guided targets, not mission items
+        mavlink_mission_item_t packet;
+        mavlink_msg_mission_item_decode(&msg, &packet);
+        if (packet.current == 2 || packet.current == 3 || packet.mission_type == MAV_MISSION_TYPE_FENCE) {
+            return GateResult::REFUSE_SILENT;
+        }
+        return GateResult::ALLOW;
+    }
+    case MAVLINK_MSG_ID_MISSION_ITEM_INT: {
+        mavlink_mission_item_int_t packet;
+        mavlink_msg_mission_item_int_decode(&msg, &packet);
+        if (packet.current == 2 || packet.current == 3 || packet.mission_type == MAV_MISSION_TYPE_FENCE) {
+            return GateResult::REFUSE_SILENT;
+        }
+        return GateResult::ALLOW;
+    }
+
+    case MAVLINK_MSG_ID_MISSION_COUNT: {
+        // the mission and the rally points: like a station (S-127)
+        mavlink_mission_count_t packet;
+        mavlink_msg_mission_count_decode(&msg, &packet);
+        return packet.mission_type == MAV_MISSION_TYPE_FENCE ? GateResult::REFUSE_ANSWER : GateResult::ALLOW;
+    }
+    case MAVLINK_MSG_ID_MISSION_CLEAR_ALL: {
+        mavlink_mission_clear_all_t packet;
+        mavlink_msg_mission_clear_all_decode(&msg, &packet);
+        return packet.mission_type == MAV_MISSION_TYPE_FENCE ? GateResult::REFUSE_ANSWER : GateResult::ALLOW;
+    }
+    case MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST: {
+        mavlink_mission_write_partial_list_t packet;
+        mavlink_msg_mission_write_partial_list_decode(&msg, &packet);
+        return packet.mission_type == MAV_MISSION_TYPE_FENCE ? GateResult::REFUSE_ANSWER : GateResult::ALLOW;
+    }
+
+    case MAVLINK_MSG_ID_SET_MODE: {
+        mavlink_set_mode_t packet;
+        mavlink_msg_set_mode_decode(&msg, &packet);
+        // only a mode of the vehicle. The safety switch flag is not a mode
+        if ((packet.base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0 ||
+            !companion_mode_permitted(packet.custom_mode)) {
+            return GateResult::REFUSE_SILENT;
+        }
+        return GateResult::ALLOW;
+    }
+
+    case MAVLINK_MSG_ID_GIMBAL_MANAGER_INFORMATION:
+    case MAVLINK_MSG_ID_GIMBAL_MANAGER_STATUS:
+#ifdef MAVLINK_MSG_ID_TUNNEL
+    case MAVLINK_MSG_ID_TUNNEL:
+#endif
+        // not for the vehicle: the forward rules send them to the station
+        return GateResult::FORWARD_ONLY;
+
+    default:
+        break;
+    }
+    return GateResult::ALLOW;
+}
+
+/*
+  Vortex F-18 (S-79): the allow list of messages of each restricted
+  class but the companion. Each message id that is not in the list of its
+  class is refused. The commands in COMMAND_LONG and COMMAND_INT have
+  their own list (restricted_command_gate).
  */
 GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source, const mavlink_message_t &msg)
 {
-    if (source == SourceClass::UNRESTRICTED) {
+    switch (source) {
+    case SourceClass::UNRESTRICTED:
         return GateResult::ALLOW;
+    case SourceClass::COMPANION:
+        return companion_message_gate(msg);
+    case SourceClass::PAYLOAD:
+    case SourceClass::ADSB:
+    case SourceClass::UNSIGNED:
+        break;
     }
 
     if (source == SourceClass::PAYLOAD) {
@@ -351,12 +460,7 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
         return GateResult::REFUSE_SILENT;
     }
 
-    if (source != SourceClass::COMPANION && source != SourceClass::UNSIGNED) {
-        // a class with no list
-        return GateResult::REFUSE_SILENT;
-    }
-
-    // the part that a companion source and an unsigned link share
+    // an unsigned link
     switch (msg.msgid) {
     case MAVLINK_MSG_ID_HEARTBEAT:
     case MAVLINK_MSG_ID_PARAM_REQUEST_READ:
@@ -364,6 +468,9 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
     case MAVLINK_MSG_ID_MISSION_ACK:
     case MAVLINK_MSG_ID_COMMAND_LONG:
     case MAVLINK_MSG_ID_COMMAND_INT:
+    case MAVLINK_MSG_ID_RADIO:
+    case MAVLINK_MSG_ID_RADIO_STATUS:
+        // RADIO and RADIO_STATUS: the flow control of a telemetry radio
         return GateResult::ALLOW;
 
     case MAVLINK_MSG_ID_MISSION_REQUEST_LIST: {
@@ -388,120 +495,210 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
     default:
         break;
     }
-
-    if (source == SourceClass::UNSIGNED) {
-        switch (msg.msgid) {
-        case MAVLINK_MSG_ID_RADIO:
-        case MAVLINK_MSG_ID_RADIO_STATUS:
-            // the flow control of a telemetry radio
-            return GateResult::ALLOW;
-        default:
-            break;
-        }
-        return GateResult::REFUSE_SILENT;
-    }
-
-    // a companion source only
-    switch (msg.msgid) {
-    case MAVLINK_MSG_ID_COMMAND_ACK:
-    case MAVLINK_MSG_ID_STATUSTEXT:
-    case MAVLINK_MSG_ID_CAMERA_INFORMATION:
-    case MAVLINK_MSG_ID_GIMBAL_DEVICE_INFORMATION:
-    case MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS:
-        return GateResult::ALLOW;
-    case MAVLINK_MSG_ID_GIMBAL_MANAGER_INFORMATION:
-    case MAVLINK_MSG_ID_GIMBAL_MANAGER_STATUS:
-#ifdef MAVLINK_MSG_ID_TUNNEL
-    case MAVLINK_MSG_ID_TUNNEL:
-#endif
-        // not for the vehicle: the forward rules send them to the station
-        return GateResult::FORWARD_ONLY;
-    default:
-        break;
-    }
     return GateResult::REFUSE_SILENT;
 }
 
 /*
-  Vortex F-18: the messages that the vehicle refuses from the companion's
-  link also while the maintenance window is open (S-100, S-104): each
-  setpoint, a mode change, RC input, a guided target in a mission item,
-  and a change of the current mission item. S-111: also the raw access
-  to a serial port and to a sensor bus, the log erase, and the OSD
-  parameter setup (it writes parameters). S-111 with D-97: also each
-  upload or clear of the mission, the fence and the rally points. The
-  station is the only writer of these lists. A download stays permitted.
+  Vortex F-18, F-19 (owner rulings S-121, S-128, U-19): the operator-only
+  parameters. The companion writes each other parameter, over MAVLink
+  and over DDS. Only the station and USB write these. This is the one
+  table of these names. Each entry is the start of a name. The rules
+  that a start of a name cannot give are in companion_protected_parameter():
+  MAVn_, SERIALn_ and BATT*_FS_.
  */
-bool GCS_MAVLINK::maintenance_refused_message(const mavlink_message_t &msg)
+static const char *const companion_protected_prefixes[] = {
+    "FENCE_",           // the fence (D-97)
+    "FS_",              // the failsafes
+    "THR_FS",           // the throttle failsafe value (Plane: THR_FS_VALUE)
+    "THR_FAILSAFE",     // the throttle failsafe (Plane)
+    "ARMING_",          // the arming checks
+    "MAV_CC_PORT",      // the port of the companion's link
+    "MAV_PAY_PORTS",    // the ports of the payload boards
+    "MAV_ADSB_PORT",    // the port of the ADS-B receiver
+    // Vortex F-19 (owner ruling U-19): the controls of the companion
+    // control over DDS. These are full names
+    "DDS_RC_CUT_CH",    // the RC cut-off channel of the pilot
+    "DDS_HB_TIMEOUT",   // the heartbeat watchdog
+    "DDS_SP_TIMEOUT",   // the setpoint watchdog
+    "DDS_LOSS_ACT",     // the action when the companion is lost
+    "DDS_ENABLE",       // DDS and the companion control over DDS
+    // Vortex F-19 (owner ruling S-121, the link setup): the DDS link and
+    // the network (PPP) of the companion. A wrong value cuts the link
+    // that an install and its rollback need
+    "DDS_UDP_PORT",     // the DDS UDP port
+    "DDS_IP",           // the DDS agent address (DDS_IP0 to DDS_IP3)
+    "DDS_DOMAIN_ID",    // the DDS domain
+    "DDS_TIMEOUT_MS",   // the DDS ping time limit
+    "DDS_MAX_RETRY",    // the DDS ping retries
+    "NET_",             // the network: addresses, PPP and the ports
+};
+
+// true if name starts with prefix, then one or more digits, then "_"
+static bool prefix_digits_underscore(const char *name, const char *prefix)
 {
-    switch (msg.msgid) {
-    case MAVLINK_MSG_ID_SERIAL_CONTROL:
-    case MAVLINK_MSG_ID_DEVICE_OP_WRITE:
-    case MAVLINK_MSG_ID_LOG_ERASE:
-    case MAVLINK_MSG_ID_OSD_PARAM_CONFIG:
-    case MAVLINK_MSG_ID_MISSION_SET_CURRENT:
-    case MAVLINK_MSG_ID_MISSION_COUNT:
-    case MAVLINK_MSG_ID_MISSION_CLEAR_ALL:
-    case MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST:
-    case MAVLINK_MSG_ID_MISSION_ITEM:
-    case MAVLINK_MSG_ID_MISSION_ITEM_INT:
-    case MAVLINK_MSG_ID_SET_MODE:
-    case MAVLINK_MSG_ID_SET_POSITION_TARGET_LOCAL_NED:
-    case MAVLINK_MSG_ID_SET_POSITION_TARGET_GLOBAL_INT:
-    case MAVLINK_MSG_ID_SET_ATTITUDE_TARGET:
-    case MAVLINK_MSG_ID_RC_CHANNELS_OVERRIDE:
-    case MAVLINK_MSG_ID_MANUAL_CONTROL:
-#if AP_RC_CHANNEL_ENABLED && AP_RCPROTOCOL_MAVLINK_RADIO_ENABLED
-    case MAVLINK_MSG_ID_RADIO_RC_CHANNELS:
-#endif
-        return true;
-    default:
+    const size_t len = strlen(prefix);
+    if (strncmp(name, prefix, len) != 0 || !isdigit((unsigned char)name[len])) {
         return false;
     }
+    const char *rest = &name[len];
+    while (isdigit((unsigned char)*rest)) {
+        rest++;
+    }
+    return *rest == '_';
+}
+
+bool GCS_MAVLINK::companion_protected_parameter(const char *name_in)
+{
+    // AP_Param::find() ignores the case of the letters. This test also
+    // does: it uses the name in capital letters
+    char name[AP_MAX_NAME_SIZE+1] {};
+    for (uint8_t i = 0; i < AP_MAX_NAME_SIZE && name_in[i] != '\0'; i++) {
+        name[i] = toupper((unsigned char)name_in[i]);
+    }
+    for (const char *prefix : companion_protected_prefixes) {
+        if (strncmp(name, prefix, strlen(prefix)) == 0) {
+            return true;
+        }
+    }
+    // MAVn_: the options, the signing exemption and the stream rates of
+    // each MAVLink link (MAV1_ to MAV9_)
+    if (prefix_digits_underscore(name, "MAV")) {
+        return true;
+    }
+    // SERIALn_: the protocol, the speed and the options of each serial port
+    if (prefix_digits_underscore(name, "SERIAL")) {
+        return true;
+    }
+    // BATT_FS_, and BATT2_FS_ to BATT9_FS_, BATTA_FS_ to BATTG_FS_: the
+    // battery failsafe of each battery monitor
+    if (strncmp(name, "BATT", 4) == 0) {
+        const char *rest = &name[4];
+        if (*rest != '_' && *rest != '\0') {
+            // the instance character
+            rest++;
+        }
+        if (strncmp(rest, "_FS_", 4) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /*
-  Vortex F-18: the commands that the vehicle refuses from the companion's
-  link also while the maintenance window is open (S-100, S-104, S-111): arm
-  and disarm, a mode change, each flight command, a motor or engine
-  start, each switch function (a switch function can arm), the Copter
-  motor compass calibration (it arms the motors), the reset of all
-  parameters and the format of the storage. S-111: also each actuator
-  command (servo, relay, actuator, winch, sprayer), the fence enable, the
-  safety switch, the RC receiver bind, the script control, a message to
-  the scripts and the bootloader flash. The gripper keeps the S-101
-  rule. The window gives the companion no way to change the boundary or
-  an actuator.
+  Vortex F-18 (S-121, S-128): true for an FTP request that writes an
+  operator-only item through a file: the parameters (the "@PARAM" files)
+  or the fence ("@MISSION/fence.dat"). The companion's other file
+  requests are accepted, the scripts included (S-129). data is the data
+  of the request: one path, or two paths for a rename.
  */
-bool GCS_MAVLINK::maintenance_refused_command(const mavlink_command_int_t &packet)
+static bool companion_protected_path(const char *path)
 {
+    if (path[0] == '/') {
+        // the file system ignores one leading slash
+        path++;
+    }
+    if (strncmp(path, "@PARAM", 6) == 0) {
+        return true;
+    }
+    if (strncmp(path, "@MISSION", 8) == 0) {
+        const char *rest = &path[8];
+        if (*rest == '/') {
+            rest++;
+        }
+        return strncmp(rest, "fence", 5) == 0;
+    }
+    return false;
+}
+
+bool GCS_MAVLINK::companion_protected_ftp(uint8_t opcode, const uint8_t *data, uint8_t size)
+{
+    switch (opcode) {
+    case MAV_FTP_OPCODE_OPENFILEWO:
+    case MAV_FTP_OPCODE_CREATEFILE:
+    case MAV_FTP_OPCODE_TRUNCATEFILE:
+    case MAV_FTP_OPCODE_REMOVEFILE:
+    case MAV_FTP_OPCODE_RENAME:
+    case MAV_FTP_OPCODE_CREATEDIRECTORY:
+    case MAV_FTP_OPCODE_REMOVEDIRECTORY:
+        break;
+    default:
+        // a read, a list, a write into an open file (its open was checked)
+        return false;
+    }
+    // the data of an FTP request is at most 239 bytes
+    char names[240] {};
+    memcpy(names, data, MIN(size, sizeof(names) - 1));
+    if (companion_protected_path(names)) {
+        return true;
+    }
+    // the second path of a rename follows the first one and its zero
+    const size_t first_len = strlen(names);
+    if (opcode == MAV_FTP_OPCODE_RENAME && first_len + 1 < sizeof(names)) {
+        return companion_protected_path(&names[first_len + 1]);
+    }
+    return false;
+}
+
+/*
+  Vortex F-18 (S-104, S-121, S-123, S-124, S-125, S-128): the commands
+  that a companion source cannot send. Returns true and sets result for
+  a refused command. Each other command goes to the upstream handler, as
+  from a station.
+ */
+bool GCS_MAVLINK::companion_command_refused(const mavlink_command_int_t &packet, MAV_RESULT &result)
+{
+    result = MAV_RESULT_DENIED;
     switch (packet.command) {
-    case MAV_CMD_PREFLIGHT_CALIBRATION:
-        // param6 (y) 1 is the Copter motor compass calibration
-        // (compassmot.cpp). The other calibrations stay open
-        return packet.y == 1;
-    case MAV_CMD_PREFLIGHT_STORAGE:
-    case MAV_CMD_STORAGE_FORMAT:
-    case MAV_CMD_DO_SET_SERVO:
-    case MAV_CMD_DO_REPEAT_SERVO:
-    case MAV_CMD_DO_SET_RELAY:
-    case MAV_CMD_DO_REPEAT_RELAY:
-    case MAV_CMD_DO_SET_ACTUATOR:
-    case MAV_CMD_DO_WINCH:
-    case MAV_CMD_DO_SPRAYER:
     case MAV_CMD_DO_FENCE_ENABLE:
-    case MAV_CMD_DO_SET_SAFETY_SWITCH_STATE:
-    case MAV_CMD_START_RX_PAIR:
-    case MAV_CMD_SCRIPTING:
-    case MAV_CMD_DO_SEND_SCRIPT_MESSAGE:
-    case MAV_CMD_FLASH_BOOTLOADER:
+        // the fence is operator-only (S-121, D-97)
+        return true;
+
     case MAV_CMD_COMPONENT_ARM_DISARM:
+        // S-125: only the pilot or the station arms. A disarm has the
+        // upstream checks, and it is never a forced disarm
+        if (is_zero(packet.param1)) {
+            return is_equal(packet.param2, magic_force_arm_disarm_value);
+        }
+        return true;
+
     case MAV_CMD_DO_SET_MODE:
-    case MAV_CMD_NAV_TAKEOFF:
-    case MAV_CMD_NAV_VTOL_TAKEOFF:
+        // S-124: the mode rule. The safety switch flag is not a mode
+        if (!isfinite(packet.param1) || !isfinite(packet.param2) ||
+            packet.param1 < 0 || packet.param1 > UINT8_MAX ||
+            packet.param2 < 0 || packet.param2 > UINT8_MAX) {
+            return true;
+        }
+        if ((uint8_t(packet.param1) & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0) {
+            return true;
+        }
+        return !companion_mode_permitted(uint32_t(packet.param2));
+
+    case MAV_CMD_MISSION_START:
+    case MAV_CMD_DO_LAND_START:
+    case MAV_CMD_DO_RETURN_PATH_START:
+        // S-123: these select AUTO, which is not a safety mode
+        return !companion_mode_class_permitted(false);
+
+    case MAV_CMD_NAV_RETURN_TO_LAUNCH:
     case MAV_CMD_NAV_LAND:
     case MAV_CMD_NAV_VTOL_LAND:
-    case MAV_CMD_NAV_RETURN_TO_LAUNCH:
+        // these select a safety mode (S-124)
+        return !companion_mode_class_permitted(true);
+
+    case MAV_CMD_PREFLIGHT_CALIBRATION:
+        // param6 (y) 1 is the Copter motor compass calibration
+        // (compassmot.cpp): it runs the motors (S-125). The other
+        // calibrations stay open
+        return packet.y == 1;
+
+    case MAV_CMD_PREFLIGHT_STORAGE:
+        // S-128: a reset of the parameters writes the operator-only
+        // parameters
+        return true;
+
+    // S-104: flight commands and targets. The companion flies through DDS only
+    case MAV_CMD_NAV_TAKEOFF:
+    case MAV_CMD_NAV_VTOL_TAKEOFF:
     case MAV_CMD_NAV_LOITER_UNLIM:
     case MAV_CMD_NAV_SET_YAW_SPEED:
     case MAV_CMD_DO_REPOSITION:
@@ -515,182 +712,67 @@ bool GCS_MAVLINK::maintenance_refused_command(const mavlink_command_int_t &packe
     case MAV_CMD_DO_SET_REVERSE:
     case MAV_CMD_DO_GO_AROUND:
     case MAV_CMD_DO_VTOL_TRANSITION:
-    case MAV_CMD_DO_LAND_START:
-    case MAV_CMD_DO_RETURN_PATH_START:
-    case MAV_CMD_MISSION_START:
-    case MAV_CMD_DO_SET_MISSION_CURRENT:
-    case MAV_CMD_DO_JUMP_TAG:
     case MAV_CMD_DO_FOLLOW:
-    case MAV_CMD_DO_ENGINE_CONTROL:
-    case MAV_CMD_DO_MOTOR_TEST:
-    case MAV_CMD_DO_AUX_FUNCTION:
-    case MAV_CMD_DO_FLIGHTTERMINATION:
-    case MAV_CMD_DO_PARACHUTE:
     case MAV_CMD_SOLO_BTN_FLY_CLICK:
     case MAV_CMD_SOLO_BTN_FLY_HOLD:
     case MAV_CMD_SOLO_BTN_PAUSE_CLICK:
+    // S-125: a motor start, a switch function (it can arm), the safety
+    // switch, and a forced stop of the motors
+    case MAV_CMD_DO_MOTOR_TEST:
+    case MAV_CMD_DO_ENGINE_CONTROL:
+    case MAV_CMD_DO_AUX_FUNCTION:
+    case MAV_CMD_DO_SET_SAFETY_SWITCH_STATE:
+    case MAV_CMD_DO_FLIGHTTERMINATION:
+    case MAV_CMD_DO_PARACHUTE:
         return true;
+
     default:
-        return false;
-    }
-}
-
-/*
-  Vortex F-18 (owner ruling S-111): the boundary parameters. The
-  companion's link never writes one, also while the maintenance window
-  is open. They set the links, the signing, the scripts, the arming
-  checks, the failsafes, the fence, the companion control, the flight
-  mode switch and the log. Maintenance does not need them: the station
-  and USB write them.
-
-  This is the one table of these names. Each entry is the start of a
-  name. An entry that is a full name (FORMAT_VERSION, for example) gives
-  only that name, because no other name starts with it. Three rules that
-  a start of a name cannot give are in maintenance_boundary_parameter():
-  the battery names, RCn_OPTION and SERVOn_FUNCTION.
- */
-static const char *const maintenance_boundary_prefixes[] = {
-    "MAV",              // the MAVLink links, the ports, the system ids
-    "SERIAL",           // the serial port protocols and options
-    "NET_",             // the network ports
-    "SCR_",             // the scripts
-    "ARMING_",          // the arming checks
-    "BRD_",             // the board, the safety switch
-    "FS_",              // the failsafes
-    "FENCE_",           // the fence
-    "DDS_",             // the companion control over DDS
-    "SYSID_",           // the system ids
-    "LOG_",             // the log of each flight
-    "FLTMODE",          // the flight mode switch (Copter, Plane)
-    "MODE",             // the flight mode switch (Rover: MODE_CH, MODE1 to MODE6)
-    "ESC_CALIBRATION",  // the ESC calibration at the next boot
-    "FORMAT_VERSION",   // a change erases all parameters at the next boot
-    "RC_OPTIONS",       // the RC options
-    "RCMAP_",           // the RC input channels of roll, pitch, throttle and yaw
-    "THR_FAILSAFE",     // the throttle failsafe (Plane)
-    "THR_FS_VALUE",     // the throttle failsafe value (Plane)
-    "Q_TRANS_FAIL",     // the transition failure time and action (QuadPlane)
-    "Q_TKOFF_FAIL",     // the takeoff failure detection (QuadPlane)
-};
-
-bool GCS_MAVLINK::maintenance_boundary_parameter(const char *name)
-{
-    for (const char *prefix : maintenance_boundary_prefixes) {
-        if (strncmp(name, prefix, strlen(prefix)) == 0) {
-            return true;
-        }
-    }
-    // BATT, BATT2 to BATT9, BATTA to BATTG: only the failsafe names
-    // (BATT*_FS_*), the arming names (BATT*_ARM_*) and the failsafe
-    // limits (BATT*_LOW_*, BATT*_CRT_*)
-    if (strncmp(name, "BATT", 4) == 0) {
-        const char *rest = &name[4];
-        if (*rest != '_' && *rest != '\0') {
-            // the instance character
-            rest++;
-        }
-        if (strncmp(rest, "_FS_", 4) == 0 || strncmp(rest, "_ARM_", 5) == 0 ||
-            strncmp(rest, "_LOW_", 5) == 0 || strncmp(rest, "_CRT_", 5) == 0) {
-            return true;
-        }
-    }
-    // SERVOn_FUNCTION: a function can make an output a motor
-    if (strncmp(name, "SERVO", 5) == 0 && isdigit((unsigned char)name[5])) {
-        const char *rest = &name[5];
-        while (isdigit((unsigned char)*rest)) {
-            rest++;
-        }
-        if (strcmp(rest, "_FUNCTION") == 0) {
-            return true;
-        }
-    }
-    // RCn_OPTION: an auxiliary function can arm the vehicle
-    if (name[0] == 'R' && name[1] == 'C' && isdigit((unsigned char)name[2])) {
-        const char *rest = &name[2];
-        while (isdigit((unsigned char)*rest)) {
-            rest++;
-        }
-        if (strcmp(rest, "_OPTION") == 0) {
-            return true;
-        }
+        break;
     }
     return false;
 }
 
 /*
-  Vortex F-18 (owner ruling S-111): true if an FTP request with opcode
-  changes no file. On the companion's link, while the maintenance window
-  is open, the vehicle accepts only these: list, open for read, read,
-  burst read, terminate a session and reset the sessions. Each other
-  opcode (write, create, remove, rename, truncate, make a directory, CRC)
-  gets a NAK with "file protected".
- */
-bool GCS_MAVLINK::ftp_read_only_opcode(uint8_t opcode)
-{
-    switch (opcode) {
-    case MAV_FTP_OPCODE_TERMINATESESSION:
-    case MAV_FTP_OPCODE_RESETSESSION:
-    case MAV_FTP_OPCODE_LISTDIRECTORY:
-    case MAV_FTP_OPCODE_OPENFILERO:
-    case MAV_FTP_OPCODE_READFILE:
-    case MAV_FTP_OPCODE_BURSTREADFILE:
-        return true;
-    default:
-        return false;
-    }
-}
+  Vortex F-18 (S-88, S-101, S-121): the command gate, for COMMAND_LONG
+  and COMMAND_INT. Returns true if the gate gave the result (the command
+  is refused). Returns false if the upstream handler must run.
 
-/*
-  Vortex F-18 (S-88, S-101, S-104): the allow list of commands, for
-  COMMAND_LONG and COMMAND_INT. Returns true if the gate gave the result:
-  the command is refused, or it is the maintenance window command.
-  Returns false if the upstream handler must run.
-
-  A companion source can set a message interval, request a message and
-  command the gripper. A source on an unsigned link can set a message
-  interval and request a message. No flight command is on a list.
+  A companion source has the short refusal list of
+  companion_command_refused(). A source on an unsigned link can set a
+  message interval and request a message.
  */
 bool GCS_MAVLINK::restricted_command_gate(const mavlink_command_int_t &packet, const mavlink_message_t &msg, MAV_RESULT &result)
 {
-    if (packet.command == VORTEX_MAV_CMD_MAINTENANCE_WINDOW) {
-        result = handle_command_maintenance_window(packet, msg);
-        return true;
-    }
-
     const SourceClass source = source_class(msg);
-    // true for the companion's link, also while the maintenance window
-    // is open
-    const bool companion_link = link_class() == SourceClass::COMPANION;
 
-    bool allowed = false;
     switch (source) {
     case SourceClass::UNRESTRICTED:
-        allowed = !(companion_link && maintenance_refused_command(packet));
-        break;
+        return false;
     case SourceClass::COMPANION:
-        allowed = packet.command == MAV_CMD_SET_MESSAGE_INTERVAL ||
-                  packet.command == MAV_CMD_REQUEST_MESSAGE ||
-                  packet.command == MAV_CMD_DO_GRIPPER;
+        if (companion_command_refused(packet, result)) {
+            restricted_refusal(msg, false);
+            return true;
+        }
         break;
     case SourceClass::UNSIGNED:
-        allowed = packet.command == MAV_CMD_SET_MESSAGE_INTERVAL ||
-                  packet.command == MAV_CMD_REQUEST_MESSAGE;
-        break;
+        if (packet.command != MAV_CMD_SET_MESSAGE_INTERVAL && packet.command != MAV_CMD_REQUEST_MESSAGE) {
+            restricted_refusal(msg, false);
+            result = MAV_RESULT_DENIED;
+            return true;
+        }
+        return false;
     case SourceClass::PAYLOAD:
     case SourceClass::ADSB:
-        break;
-    }
-    if (!allowed) {
         restricted_refusal(msg, false);
         result = MAV_RESULT_DENIED;
         return true;
     }
 
-#if GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
-    // S-101: the companion does not command the gripper while it is
-    // locked out (the RC cut-off is on, or a latch is set). The pilot's
-    // RC switch and the station can always release
-    if (packet.command == MAV_CMD_DO_GRIPPER && (companion_link || source == SourceClass::COMPANION)) {
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+    // S-101: the companion does not command the gripper while the RC
+    // cut-off is on. The pilot's RC switch and the station can always
+    // release
+    if (packet.command == MAV_CMD_DO_GRIPPER) {
         const AP_ExternalControl *external_control = AP::externalcontrol();
         if (external_control != nullptr && external_control->companion_locked_out()) {
             restricted_refusal(msg, false);
@@ -701,155 +783,6 @@ bool GCS_MAVLINK::restricted_command_gate(const mavlink_command_int_t &packet, c
 #endif
 
     return false;
-}
-
-/*
-  Vortex F-18 (S-100): the command of the maintenance window.
-  param1: 1 opens the window, 0 closes it.
-  param2: the time limit in seconds, from 60 to 1800. 0 gives 600.
-
-  Only an unrestricted source on an unrestricted link can open or close
-  the window, and only if that link checks signatures or is channel 0
-  (USB). A message that the companion's link sends while the window is
-  open is thus not sufficient: the companion cannot make the window
-  longer.
- */
-MAV_RESULT GCS_MAVLINK::handle_command_maintenance_window(const mavlink_command_int_t &packet, const mavlink_message_t &msg)
-{
-    bool permitted = link_class() == SourceClass::UNRESTRICTED &&
-                     source_class(msg) == SourceClass::UNRESTRICTED;
-    if (permitted && chan != MAVLINK_COMM_0) {
-#if AP_MAVLINK_SIGNING_ENABLED
-        // on a link where signing is on, the parser dropped each
-        // unsigned command before this point
-        permitted = signing_enabled();
-#else
-        permitted = false;
-#endif
-    }
-    if (!permitted) {
-        restricted_refusal(msg, false);
-        return MAV_RESULT_DENIED;
-    }
-    if (isnan(packet.param1) || isnan(packet.param2)) {
-        return MAV_RESULT_DENIED;
-    }
-    if (is_zero(packet.param1)) {
-        gcs().maintenance_window_close(GCS::MaintenanceClose::COMMAND);
-        return MAV_RESULT_ACCEPTED;
-    }
-    if (!is_equal(packet.param1, 1.0f)) {
-        return MAV_RESULT_DENIED;
-    }
-    if (hal.util->get_soft_armed()) {
-        return MAV_RESULT_TEMPORARILY_REJECTED;
-    }
-    uint16_t limit_s = VORTEX_MAINTENANCE_LIMIT_DEFAULT_S;
-    if (!is_zero(packet.param2)) {
-        limit_s = uint16_t(constrain_float(packet.param2, VORTEX_MAINTENANCE_LIMIT_MIN_S, VORTEX_MAINTENANCE_LIMIT_MAX_S));
-    }
-    gcs().maintenance_window_open(limit_s);
-    return MAV_RESULT_ACCEPTED;
-}
-
-bool GCS::maintenance_window_active() const
-{
-    // F-18: an arm since the open command ends the window, also if the
-    // vehicle is disarmed again before maintenance_window_update() runs
-    if (!maintenance_window.open || maintenance_window.armed_seen || hal.util->get_soft_armed()) {
-        return false;
-    }
-    return AP_HAL::millis() - maintenance_window.start_ms < maintenance_window.limit_ms;
-}
-
-void GCS::maintenance_window_open(uint16_t limit_s)
-{
-    const uint32_t now_ms = AP_HAL::millis();
-    maintenance_window.armed_seen = false;
-    maintenance_window.open = true;
-    maintenance_window.start_ms = now_ms;
-    maintenance_window.limit_ms = uint32_t(limit_s) * 1000U;
-    maintenance_window.text_ms = now_ms;
-    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Maintenance window open, %u s", unsigned(limit_s));
-    maintenance_window_log(true, limit_s, 0);
-}
-
-void GCS::maintenance_window_close(MaintenanceClose reason)
-{
-    if (!maintenance_window.open) {
-        return;
-    }
-    maintenance_window.open = false;
-    const char *text = "command";
-    switch (reason) {
-    case MaintenanceClose::COMMAND:
-        break;
-    case MaintenanceClose::TIME_LIMIT:
-        text = "time limit";
-        break;
-    case MaintenanceClose::ARMED:
-        text = "armed";
-        break;
-    }
-    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Maintenance window closed: %s", text);
-    maintenance_window_log(false, 0, uint8_t(reason));
-}
-
-/*
-  close the window at an arm (from each arm method: AP_Arming::arm()
-  sets armed_seen) and at the time limit. Repeat the status text while
-  the window is open.
- */
-void GCS::maintenance_window_update()
-{
-    if (!maintenance_window.open) {
-        return;
-    }
-    if (maintenance_window.armed_seen || hal.util->get_soft_armed()) {
-        maintenance_window_close(MaintenanceClose::ARMED);
-        return;
-    }
-    const uint32_t now_ms = AP_HAL::millis();
-    const uint32_t open_ms = now_ms - maintenance_window.start_ms;
-    if (open_ms >= maintenance_window.limit_ms) {
-        maintenance_window_close(MaintenanceClose::TIME_LIMIT);
-        return;
-    }
-    if (now_ms - maintenance_window.text_ms >= VORTEX_MAINTENANCE_TEXT_MS) {
-        maintenance_window.text_ms = now_ms;
-        const uint32_t left_s = (maintenance_window.limit_ms - open_ms + 999U) / 1000U;
-        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Maintenance window open, %u s left", unsigned(left_s));
-    }
-}
-
-void GCS::maintenance_window_log(bool open, uint16_t limit_s, uint8_t reason) const
-{
-#if HAL_LOGGING_ENABLED
-    if (AP_Logger::get_singleton() == nullptr) {
-        return;
-    }
-// @LoggerMessage: VXMW
-// @Description: Vortex maintenance window of the companion link
-// @Field: TimeUS: Time since system startup
-// @Field: Open: 1 when the window opens, 0 when it closes
-// @Field: Lim: Time limit of the window
-// @Field: Why: Cause of the close: 1 the close command, 2 the time limit, 3 an arm
-    AP::logger().Write(
-        "VXMW",
-        "TimeUS,Open,Lim,Why",
-        "s-s-",
-        "F-0-",
-        "QBHB",
-        AP_HAL::micros64(),
-        uint8_t(open),
-        limit_s,
-        reason
-        );
-#else
-    (void)open;
-    (void)limit_s;
-    (void)reason;
-#endif
 }
 
 /*
@@ -910,7 +843,7 @@ void GCS_MAVLINK::restricted_refusal(const mavlink_message_t &msg, bool answer)
     }
     switch (msg.msgid) {
     case MAVLINK_MSG_ID_PARAM_SET:
-        // handle_param_set() refuses each write of a restricted source
+        // handle_param_set() refuses each write of an unsigned link
         handle_param_set(msg);
         break;
     case MAVLINK_MSG_ID_MISSION_COUNT: {
@@ -963,8 +896,8 @@ void GCS_MAVLINK::restricted_refusal_text()
   message the parser has checked against the key: on a channel where
   signing is on, an unsigned SETUP_SIGNING never reaches its handler. The
   first key may come over any link that is not restricted. A restricted
-  link or source cannot change the key, also while the maintenance
-  window is open: such a link does not check signatures, so a message
+  link or source cannot change the key (S-121: the signing key is
+  operator-only): such a link does not check signatures, so a message
   marked signed proves nothing there.
  */
 bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const

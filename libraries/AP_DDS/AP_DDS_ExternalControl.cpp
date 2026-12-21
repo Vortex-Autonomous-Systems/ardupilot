@@ -25,9 +25,9 @@ using Command = AP_ExternalControl::Command;
 /*
   Vortex F-19 (S-80): this file only converts. It changes a DDS message
   into the frames and the units of AP_ExternalControl, and it calls the
-  front door (the companion_* functions). The front door does the
-  authority check, the value checks, the limits of the vehicle and the
-  record of the result. A message that cannot be converted goes to
+  front door (the companion_* functions). The front door does the value
+  checks, the limits of the vehicle, the control check and the record of
+  the result. A message that cannot be converted goes to
   companion_malformed(), so that it is also counted.
  */
 
@@ -62,17 +62,6 @@ static bool all_nan(const double x, const double y, const double z)
     return isnan(x) && isnan(y) && isnan(z);
 }
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
-
-bool AP_DDS_External_Control::command_allowed()
-{
-    auto *external_control = AP::externalcontrol();
-    if (external_control == nullptr) {
-        return false;
-    }
-    // Vortex F-19 (script item fault): the front door does the authority
-    // step and the script item check, and it records a refusal
-    return external_control->companion_command_authority() == Result::ACCEPTED;
-}
 
 bool AP_DDS_External_Control::handle_global_position_control(ardupilot_msgs_msg_GlobalPosition& cmd_pos)
 {
@@ -172,8 +161,8 @@ bool AP_DDS_External_Control::handle_velocity_control(geometry_msgs_msg_TwistSta
 }
 
 /*
-  Vortex F-19: the arm of the companion has all the arming checks and
-  the method DDS. The caller cannot ask for a forced arm.
+  Vortex F-19 (owner ruling S-125): only the pilot or the station arms.
+  The front door refuses the arm of the companion (DENIED) and records it.
  */
 bool AP_DDS_External_Control::arm()
 {
@@ -182,37 +171,24 @@ bool AP_DDS_External_Control::arm()
         return false;
     }
 
-    {
-        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+    WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
-        if (!command_allowed()) {
-            return false;
-        }
-    }
-    // the main thread does the arming; the scheduler semaphore must not be held while waiting for it
-    return external_control->arm_from_thread(true);
+    return external_control->companion_arm(true) == Result::ACCEPTED;
 }
 
-// the disarm of the companion is accepted only when the vehicle is on the ground
+// Vortex F-19 (S-125): the disarm of the companion is accepted only when the
+// vehicle is on the ground, with the disarm checks. It is never forced
 bool AP_DDS_External_Control::disarm()
 {
     auto *external_control = AP::externalcontrol();
     if (external_control == nullptr) {
         return false;
     }
-
-    {
-        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
-
-        if (!command_allowed()) {
-            return false;
-        }
-    }
-    // as for arming
+    // the main thread does the disarm; the scheduler semaphore must not be held while waiting for it
     return external_control->arm_from_thread(false);
 }
 
-// Vortex F-19 (EC-01, S-88): only the guided mode of the vehicle is accepted
+// Vortex F-19 (owner ruling S-124): the mode rule of the companion
 bool AP_DDS_External_Control::set_mode(uint8_t mode)
 {
     auto *external_control = AP::externalcontrol();
@@ -339,56 +315,42 @@ bool AP_DDS_External_Control::handle_attitude(const ardupilot_msgs_msg_AttitudeS
     return external_control->companion_attitude(sp) == Result::ACCEPTED;
 }
 
-// Vortex F-19 (EC-18): the heartbeat carries the session number and the counter
-void AP_DDS_External_Control::handle_heartbeat(uint32_t session, uint32_t counter)
+// Vortex F-19 (EC-18, S-122): the heartbeat carries a counter
+void AP_DDS_External_Control::handle_heartbeat(uint32_t counter)
 {
     auto *external_control = AP::externalcontrol();
     if (external_control != nullptr) {
-        external_control->heartbeat(session, counter);
+        external_control->heartbeat(counter);
     }
 }
 
+// the results of the control request (ControlAuthority.srv RESULT_*)
+static constexpr uint8_t REQUEST_ACCEPTED = 0;
+static constexpr uint8_t REQUEST_TEMPORARILY_REJECTED = 1;
+
+/*
+  Vortex F-19 (owner ruling S-126): the companion asks for control. The
+  vehicle sends "Companion requests control" to each station, at most one
+  time in 10 s. It changes no state: the station or the pilot gives
+  control with a choice of GUIDED. A request with acquire false has no
+  effect.
+ */
 void AP_DDS_External_Control::handle_control_authority(const ardupilot_msgs_srv_ControlAuthority_Request& request,
         ardupilot_msgs_srv_ControlAuthority_Response& response)
 {
-    response.granted = false;
-    response.authority = ControlStatus::AUTHORITY_RELEASED;
-    response.reason = ControlStatus::REASON_NONE;
-    response.session = 0;
+    response.result = REQUEST_ACCEPTED;
+    response.in_control = false;
 
     auto *external_control = AP::externalcontrol();
     if (external_control == nullptr) {
+        response.result = REQUEST_TEMPORARILY_REJECTED;
         return;
     }
 
-    WITH_SEMAPHORE(AP::scheduler().get_semaphore());
-
-    uint32_t session = 0;
-    if (request.acquire) {
-        AP_ExternalControl::AuthorityReason deny_reason;
-        if (!external_control->request_authority(deny_reason, session)) {
-            response.reason = uint8_t(deny_reason);
-            // Vortex F-19 (owner ruling S-112): a refusal for "pilot has
-            // control" gives the session number of the waiting request.
-            // Each other refusal gives 0
-            if (deny_reason == AP_ExternalControl::AuthorityReason::PILOT_HAS_CONTROL) {
-                response.session = session;
-            }
-            return;
-        }
-    } else {
-        // always accepted. It also cancels a waiting request (S-112)
-        external_control->release_authority(AP_ExternalControl::AuthorityReason::RELEASED_BY_COMPANION);
+    if (request.acquire && !external_control->request_control()) {
+        response.result = REQUEST_TEMPORARILY_REJECTED;
     }
-
-    AP_ExternalControl::Status status;
-    external_control->get_status(status);
-    response.granted = status.state != AP_ExternalControl::AuthorityState::RELEASED;
-    response.authority = uint8_t(status.state);
-    response.reason = uint8_t(status.reason);
-    // Vortex F-19: the session number of this grant. The companion puts
-    // it in each heartbeat
-    response.session = response.granted ? session : 0;
+    response.in_control = external_control->in_control();
 }
 
 /*
@@ -425,9 +387,9 @@ static bool in_range(const double value, const double limit)
 }
 
 /*
-  Vortex F-19 (implicit authority fault): the request check of a vehicle
-  command. It comes before the authority step: the finite values, the
-  ranges and a known command. INVALID or UNSUPPORTED if it refuses.
+  Vortex F-19: the request check of a vehicle command. It comes before the
+  control check: the finite values, the ranges and a known command.
+  INVALID or UNSUPPORTED if it refuses.
  */
 static Result check_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Request& request)
 {
@@ -468,7 +430,7 @@ static Result check_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Requ
 
 /*
   the commands of the companion that are not flight commands. The caller
-  made the request check and the authority check.
+  made the request check and the command check.
  */
 static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& request, AP_Vehicle &vehicle, uint32_t servo_mask)
 {
@@ -529,9 +491,7 @@ void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_Ve
 
     WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
-    // Vortex F-19 (implicit authority fault): the request check comes
-    // first. A request that it refuses never takes authority and never
-    // makes a waiting request
+    // the request check comes first
     Result result = check_vehicle_command(request);
     if (result != Result::ACCEPTED) {
         result = external_control->companion_malformed(result);
@@ -558,9 +518,9 @@ void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_Ve
             break;
 
         default:
-            // Vortex F-19 (script item fault): the authority step of the
-            // front door. It records its own refusal
-            result = external_control->companion_command_authority();
+            // Vortex F-19 (script item fault): the RC cut-off and the
+            // script item check of the front door. It records its own refusal
+            result = external_control->companion_command_check();
             if (result == Result::ACCEPTED) {
                 result = other_command(request, *vehicle, servo_mask);
                 if (result != Result::ACCEPTED) {

@@ -178,8 +178,20 @@
 #define AP_DDS_ARM_CHECK_SERVER_ENABLED 1
 #endif
 
-// Companion control: control authority handshake, companion heartbeat,
+// Companion control: the control request, the companion heartbeat,
 // trajectory and attitude setpoints, control status and vehicle commands
+// Vortex S-120: the companion interface version, read-only parameter
+// DDS_IF_VER. Raise it by one at each change of the contracts
+// autopilot-companion-dds-control or autopilot-mavlink-profile. A companion
+// does not fly the vehicle with a value that it does not know. A MINOR or
+// MAJOR version of either contract raises it; a PATCH keeps it.
+// 1: DDS control 0.1.x and MAVLink profile 0.4.x (vortex-contracts 55a535a,
+// 74270a2). 2: DDS control 0.2.x and MAVLink profile 0.5.x (S-121 to S-129:
+// the mode is the authority, the trusted companion link)
+#ifndef AP_DDS_COMPANION_INTERFACE_VERSION
+#define AP_DDS_COMPANION_INTERFACE_VERSION 2
+#endif
+
 #ifndef AP_DDS_COMPANION_CONTROL_ENABLED
 #define AP_DDS_COMPANION_CONTROL_ENABLED AP_EXTERNAL_CONTROL_ENABLED
 #endif

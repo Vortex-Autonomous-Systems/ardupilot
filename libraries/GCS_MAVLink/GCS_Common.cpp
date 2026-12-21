@@ -58,33 +58,6 @@
 #include <AP_Mission/AP_Mission.h>
 #include <AP_OpenDroneID/AP_OpenDroneID.h>
 #include <AP_OSD/AP_OSD.h>
-#include <AP_ExternalControl/AP_ExternalControl_config.h>
-
-// a guided target from the ground station takes control away from a companion computer
-#ifndef GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
-#define GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED (AP_EXTERNAL_CONTROL_ENABLED && !defined(HAL_BUILD_AP_PERIPH))
-#endif
-#if GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
-#include <AP_ExternalControl/AP_ExternalControl.h>
-
-// return true for the commands a ground station uses to direct a vehicle in guided mode
-static bool command_is_guided_target(const uint16_t command)
-{
-    switch (command) {
-    case MAV_CMD_DO_REPOSITION:
-    case MAV_CMD_NAV_TAKEOFF:
-    case MAV_CMD_NAV_VTOL_TAKEOFF:
-    case MAV_CMD_CONDITION_YAW:
-    case MAV_CMD_DO_PAUSE_CONTINUE:
-    case MAV_CMD_GUIDED_CHANGE_SPEED:
-    case MAV_CMD_GUIDED_CHANGE_ALTITUDE:
-    case MAV_CMD_GUIDED_CHANGE_HEADING:
-        return true;
-    default:
-        return false;
-    }
-}
-#endif
 #include <AP_RCTelemetry/AP_CRSF_Telem.h>
 #include <AP_RPM/AP_RPM.h>
 #include <AP_AIS/AP_AIS.h>
@@ -1066,6 +1039,14 @@ void GCS_MAVLINK::handle_mission_item(const mavlink_message_t &msg)
         return;
     }
 
+    // Vortex F-18 (S-121): the companion uploads missions, but a companion
+    // source cannot put an item into an upload that a different link
+    // started (M-19). It cannot pose as the station
+    if (source_class(msg) == SourceClass::COMPANION && !prot->active_link_is(this)) {
+        restricted_refusal(msg, false);
+        return;
+    }
+
     prot->handle_mission_item(msg, mission_item_int);
 }
 
@@ -1953,19 +1934,9 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
     }
 
     if (source != SourceClass::UNRESTRICTED) {
-        // Vortex F-18: the allow list. Nothing below this point sees a
-        // message of a restricted source that the list does not allow
+        // Vortex F-18: the gate of the class. Nothing below this point
+        // sees a message of a restricted source that the gate refuses
         handle_restricted(source, status, msg);
-        return;
-    }
-    if (link_class() != SourceClass::UNRESTRICTED && maintenance_refused_message(msg)) {
-        // Vortex F-18 (S-100, S-111): the maintenance window is open and
-        // this is the companion's link. No setpoint, mode change, RC input
-        // or list upload. The start or the clear of a list upload gets the
-        // negative answer of the protocol
-        restricted_refusal(msg, msg.msgid == MAVLINK_MSG_ID_MISSION_COUNT ||
-                           msg.msgid == MAVLINK_MSG_ID_MISSION_CLEAR_ALL ||
-                           msg.msgid == MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST);
         return;
     }
     if (msg.msgid == MAVLINK_MSG_ID_GLOBAL_POSITION_INT) {
@@ -1996,48 +1967,6 @@ void GCS_MAVLINK::raw_packetReceived(uint8_t framing_status,
         // e.g. enforce-sysid says we shouldn't look at this packet
         return;
     }
-#if GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
-    // the ground station outranks a companion computer: a guided mode
-    // target from the ground station takes control away from the companion.
-    // Vortex F-18: only on an unrestricted link. On the companion's link
-    // (the maintenance window is open) the station's system id is not
-    // the station
-    if (link_class() == SourceClass::UNRESTRICTED && gcs().sysid_is_gcs(msg.sysid)) {
-        bool guided_target = false;
-        switch (msg.msgid) {
-        case MAVLINK_MSG_ID_SET_POSITION_TARGET_LOCAL_NED:
-        case MAVLINK_MSG_ID_SET_POSITION_TARGET_GLOBAL_INT:
-        case MAVLINK_MSG_ID_SET_ATTITUDE_TARGET:
-            guided_target = true;
-            break;
-        case MAVLINK_MSG_ID_COMMAND_INT:
-            guided_target = command_is_guided_target(mavlink_msg_command_int_get_command(&msg));
-            break;
-        case MAVLINK_MSG_ID_COMMAND_LONG:
-            guided_target = command_is_guided_target(mavlink_msg_command_long_get_command(&msg));
-            break;
-        case MAVLINK_MSG_ID_MISSION_ITEM: {
-            // "fly to" and "change altitude" requests in guided mode
-            const uint8_t current = mavlink_msg_mission_item_get_current(&msg);
-            guided_target = current == 2 || current == 3;
-            break;
-        }
-        case MAVLINK_MSG_ID_MISSION_ITEM_INT: {
-            const uint8_t current = mavlink_msg_mission_item_int_get_current(&msg);
-            guided_target = current == 2 || current == 3;
-            break;
-        }
-        default:
-            break;
-        }
-        if (guided_target) {
-            AP_ExternalControl *external_control = AP::externalcontrol();
-            if (external_control != nullptr) {
-                external_control->gcs_override();
-            }
-        }
-    }
-#endif // GCS_EXTERNAL_CONTROL_OVERRIDE_ENABLED
     handle_message(msg);
 }
 
@@ -2918,10 +2847,6 @@ void GCS::update_send()
 
 void GCS::update_receive(void)
 {
-    // Vortex F-18 (S-100): close the maintenance window at an arm or at
-    // its time limit
-    maintenance_window_update();
-
     for (uint8_t i=0; i<num_gcs(); i++) {
         chan(i)->update_receive();
     }
@@ -4488,8 +4413,8 @@ void GCS_MAVLINK::handle_heartbeat(const mavlink_message_t &msg)
     // if the heartbeat is from our GCS then we don't failsafe for
     // now...
     // Vortex F-18: only on an unrestricted link, as for RC input
-    // (is_companion_rc_input()). A heartbeat on the companion's link,
-    // also while the maintenance window is open, gives no credit
+    // (is_companion_rc_input()). A heartbeat on the companion's link
+    // gives no credit (S-121)
     if (link_class() == SourceClass::UNRESTRICTED && gcs().sysid_is_gcs(msg.sysid)) {
         sysid_mygcs_seen(AP_HAL::millis());
     }
@@ -4552,23 +4477,28 @@ void GCS_MAVLINK::handle_message(const mavlink_message_t &msg)
 
 #if AP_MAVLINK_FTP_ENABLED
     case MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL:
-        // Vortex F-18: no file transfer for a restricted source. The
-        // gate refuses it before this point; this is the second test
-        if (source_class(msg) == SourceClass::UNRESTRICTED) {
-            // F-18 (S-111): on the companion's link (the maintenance
-            // window is open) FTP is read only. GCS_FTP sends the NAK of
-            // a request that changes a file; the refusal counts here
-            const bool read_only = link_class() != SourceClass::UNRESTRICTED;
-            if (read_only) {
+    {
+        // Vortex F-18: no file transfer for a payload board, an ADS-B
+        // receiver or an unsigned link. The gate refuses it before this
+        // point; this is the second test
+        const SourceClass source = source_class(msg);
+        if (source == SourceClass::UNRESTRICTED || source == SourceClass::COMPANION) {
+            // F-18 (S-121, S-129): the companion reads and writes files,
+            // the scripts included. GCS_FTP sends the NAK of a request
+            // that writes a parameter file or the fence file; the
+            // refusal counts here
+            const bool companion = source == SourceClass::COMPANION;
+            if (companion) {
                 mavlink_file_transfer_protocol_t ftp_packet;
                 mavlink_msg_file_transfer_protocol_decode(&msg, &ftp_packet);
-                if (!ftp_read_only_opcode(ftp_packet.payload[3])) {
+                if (companion_protected_ftp(ftp_packet.payload[3], &ftp_packet.payload[12], ftp_packet.payload[4])) {
                     restricted_refusal(msg, false);
                 }
             }
-            GCS_FTP::handle_file_transfer_protocol(msg, chan, read_only);
+            GCS_FTP::handle_file_transfer_protocol(msg, chan, companion);
         }
         break;
+    }
 #endif
 
 #if AP_CAMERA_ENABLED
@@ -5572,9 +5502,9 @@ void GCS_MAVLINK::handle_command_long(const mavlink_message_t &msg)
     mavlink_command_long_t packet;
     mavlink_msg_command_long_decode(&msg, &packet);
 
-    // Vortex F-18: the allow list of commands for a restricted source,
-    // before the test for a script. Thus a restricted source cannot reach
-    // a command that a script handles (GCS_Companion.cpp)
+    // Vortex F-18: the command gate of a restricted source, before the
+    // test for a script. Thus a refused command cannot reach a script
+    // (GCS_Companion.cpp)
     MAV_RESULT result = MAV_RESULT_FAILED;
     mavlink_command_int_t packet_as_int;
     convert_COMMAND_LONG_to_COMMAND_INT(packet, packet_as_int);
@@ -6078,8 +6008,8 @@ void GCS_MAVLINK::handle_command_int(const mavlink_message_t &msg)
     mavlink_command_int_t packet;
     mavlink_msg_command_int_decode(&msg, &packet);
 
-    // Vortex F-18: the allow list of commands for a restricted source,
-    // before the test for a script (GCS_Companion.cpp)
+    // Vortex F-18: the command gate of a restricted source, before the
+    // test for a script (GCS_Companion.cpp)
     MAV_RESULT result = MAV_RESULT_FAILED;
     const bool gated = restricted_command_gate(packet, msg, result);
 

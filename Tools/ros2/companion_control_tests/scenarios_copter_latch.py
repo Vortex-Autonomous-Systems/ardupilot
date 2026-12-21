@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 # AP_FLAKE8_CLEAN
-"""Scenarios for the trust latch of the companion (Vortex F-19, owner rulings S-81 and S-103), on a Copter.
+"""The failsafe and crash cases of the companion control, on a Copter (owner rulings S-122, S-125).
 
-A latch refuses each request and each command of the companion. The
-latches of this flight:
+The flight keeps its name from the time of the trust latch (S-81, S-103).
+There is no latch now: the flight mode is the authority. This flight
+proves that:
 
-- bad data: 10 refused setpoints in 5 s (the latch ends at the disarm);
-- a failsafe action: the fence action of the operator (ends at the disarm);
-- a parachute release (the disarm does not end it).
+- invalid setpoints do not end the control (there is no bad-data latch);
+- a failsafe action of the vehicle (the fence action of the operator) ends
+  the control with the reason FAILSAFE. The station gives the control back
+  with a choice of GUIDED, in the same flight;
+- an emergency stop of the station (a forced disarm in flight) ends the
+  control with the reason DISARMED. The companion cannot arm: the station
+  arms the next flight, and the companion takes off;
+- a parachute release disarms the vehicle and ends the control. The
+  companion cannot arm, and the station cannot arm before a boot.
 
 The flight has its own parameter set, because it has a parachute. The
 parachute release is the last scenario: the vehicle does not fly after it.
-The scenarios for the heartbeat latch and the link latch are in
-scenarios_copter.py, with the watchdog scenarios.
 """
 
 import math
@@ -20,7 +25,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import bad_data_gap, expect_locked_out
+from helpers import station_gives_control, stop_and_hold
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -49,66 +54,73 @@ _rejected = copter._rejected
 _status = copter._status
 
 
-def latch_after_bad_data(flight):
-    """Vortex F-19 (S-81): 10 refused setpoints in 5 s set the latch, give the loss action and lock the
-    companion out until the disarm. 9 do not."""
+def _fly_to_height(flight, height, timeout=30):
+    """The companion flies to a height above the take-off point with a position target."""
+    companion = flight.companion
+    here = flight.gcs.local()
+    check(here is not None, "no local position from the vehicle")
+    target = companion.trajectory(NED, position=(here.x, here.y, -height))
+    for _ in range(3):
+        companion.pub_traj.publish(target)
+        time.sleep(0.05)
+    wait_until(lambda: abs((_relative_alt(flight) or 0) - height) < 1.0, timeout, f"a height of {height:.0f} m")
+    copter._wait_stopped(flight)
+
+
+def _companion_cannot_arm(flight):
+    """Owner ruling S-125: the arm request of the companion is refused (DENIED), also on the ground."""
+    companion = flight.companion
+    before = _rejected(flight)
+    check(not companion.arm(True), "the companion armed the vehicle")
+    wait_until(lambda: _rejected(flight) > before, 2, "the refusal of the arm in the control status")
+    result = _status(flight).last_result
+    check(result == ControlStatus.RESULT_DENIED, f"the arm of the companion gave the result {result}, expected DENIED")
+    check(not companion.takeoff(5), "the take-off service was accepted on a disarmed vehicle")
+    stays_true(lambda: not flight.gcs.armed(), 2, "the vehicle stays disarmed")
+
+
+def invalid_setpoints_never_end_control(flight):
+    """Owner ruling S-122: there is no bad-data latch. 15 invalid setpoints in 1.5 s are each refused
+    (INVALID), and the companion stays in control. Its next valid setpoint flies the vehicle.
+
+    Inverted by design: before S-122, 10 results INVALID in 5 s set the
+    bad-data latch and gave the loss action (S-81)."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
     _ensure_control(flight)
-    wait_until(lambda: _status(flight).loss_action == 0, 3, "loss action hold")
-    bad_data_gap()
+    since = time.monotonic()
     # a trajectory setpoint that commands nothing: INVALID
     invalid = companion.trajectory(NED)
-
-    # 9 in 3 s: no latch
     before = _rejected(flight)
-    for _ in range(9):
+    for _ in range(15):
         companion.pub_traj.publish(invalid)
-        time.sleep(0.33)
-    time.sleep(1.0)
-    arrived = _rejected(flight) - before
-    check(0 < arrived <= 9, f"9 invalid setpoints gave {arrived} refusals")
+        time.sleep(0.1)
+    wait_until(lambda: _rejected(flight) >= before + 12, 3, "the invalid setpoints to be refused")
     result = _status(flight).last_result
     check(result == ControlStatus.RESULT_INVALID, f"the setpoints were refused with result {result}, expected INVALID")
-    stays_true(lambda: _status(flight).latch_reason == ControlStatus.LATCH_NONE, 1, "no latch after 9 bad results")
-    check(
-        _status(flight).authority != ControlStatus.AUTHORITY_RELEASED,
-        f"9 bad results removed authority; {companion.describe()}",
-    )
-    # the 9 results go out of the 5 s of the rule
-    time.sleep(6.0)
-
-    # 10 in less than 3 s: the latch. 12 are sent at most, so that 2 lost messages do not change the result
-    since = time.monotonic()
-    sent = 0
-    while sent < 12 and companion.latch() != ControlStatus.LATCH_BAD_DATA:
-        companion.pub_traj.publish(invalid)
-        sent += 1
-        time.sleep(0.25)
-    companion.wait_latch(ControlStatus.LATCH_BAD_DATA, 1)
-    took = time.monotonic() - since
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_BAD_DATA)
-    # the loss action of DDS_LOSS_ACT 0: hold. The operator gets the text one time
-    flight.gcs.wait_text("companion lost, holding", since, "operator was not told the companion was lost")
     stays_true(
-        lambda: flight.gcs.mode() == GUIDED and flight.gcs.armed() and (flight.gcs.speed() or 0) < 0.6,
+        lambda: _status(flight).in_control and flight.gcs.mode() == GUIDED and (flight.gcs.speed() or 0) < 0.6,
         3,
-        "vehicle holds in guided",
+        "the companion stays in control and the vehicle holds",
     )
-    texts = flight.gcs.count_text("companion lost, holding", since)
-    check(texts == 1, f"the operator got the text {texts} times")
-    expect_locked_out(flight, (ControlStatus.LATCH_BAD_DATA,))
-    _relaunch(flight)
-    return f"latch {took:.2f}s after the first of {sent} bad setpoints; control again after a disarm"
+    check(not flight.gcs.saw_text("companion lost", since), "the invalid setpoints gave the loss action")
+    refused = _rejected(flight) - before
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(2, 0, 0)))
+    wait_until(lambda: flight.gcs.local().vx > 1.5, 10, "the next valid setpoint flies the vehicle")
+    stop_and_hold(flight)
+    copter._wait_stopped(flight)
+    return f"{refused} invalid setpoints refused; the companion stayed in control"
 
 
-def fence_action_locks_the_companion_out(flight):
-    """Vortex F-19 (S-81, EC-07): the fence action of the operator takes the vehicle from the companion.
-    The stream of the companion continues and does not move the vehicle. The companion is locked out.
+def fence_action_ends_control_with_failsafe(flight):
+    """Owner ruling S-122 (EC-07): the fence action of the operator takes the vehicle from the companion with
+    the reason FAILSAFE. The stream of the companion continues and does not move the vehicle. The station
+    then gives the control back with a choice of GUIDED (S-123), in the same flight.
 
     The operator sets an altitude fence below the vehicle while the companion
     climbs. A companion cannot fly a guided velocity through a fence: the
-    avoidance of the vehicle stops it there. So the fence comes to the vehicle."""
+    avoidance of the vehicle stops it there. So the fence comes to the vehicle.
+    Before S-122 the fence action set the latch until the disarm (S-81)."""
     companion = flight.companion
     _ensure_control(flight)
     old = {name: flight.gcs.param_get(name) for name in ("FENCE_TYPE", "FENCE_ALT_MAX", "FENCE_ACTION")}
@@ -128,8 +140,7 @@ def fence_action_locks_the_companion_out(flight):
         flight.gcs.fence_enable(True)
         wait_until(lambda: flight.gcs.mode() in (RTL, SMART_RTL, LAND), 5, "the fence action")
         took = time.monotonic() - since
-        companion.wait_latch(ControlStatus.LATCH_FAILSAFE, 2)
-        companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_FAILSAFE_MODE_CHANGE)
+        companion.wait_control(False, 2, ControlStatus.REASON_FAILSAFE)
 
         # the companion continues to stream the climb for 5 s (100 setpoints), to no effect
         top = _relative_alt(flight)
@@ -142,34 +153,56 @@ def fence_action_locks_the_companion_out(flight):
         refused = _rejected(flight) - before
         check(refused > 50, f"only {refused} setpoints of the companion were refused in 5 s")
         result = _status(flight).last_result
-        check(result == ControlStatus.RESULT_NO_AUTHORITY, f"the stream was refused with result {result}")
+        check(result == ControlStatus.RESULT_NOT_READY, f"the stream was refused with result {result}")
     finally:
         companion.stop_stream()
         flight.gcs.fence_enable(False)
         for name, value in old.items():
             flight.gcs.param_set(name, value)
     wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
-    expect_locked_out(flight, (ControlStatus.LATCH_FAILSAFE,))
+    # S-124: the companion cannot take the vehicle from the fence action with GUIDED
+    check(not companion.set_mode(GUIDED), "the companion took the vehicle from the fence action with GUIDED")
+    given = station_gives_control(flight, GUIDED)
+    _fly_to_height(flight, copter.TAKEOFF_ALT)
+    return (
+        f"fence action {took:.2f}s after the fence was enabled; {refused} setpoints refused; "
+        f"control again {given:.2f}s after GUIDED"
+    )
+
+
+def emergency_stop_ends_control_and_the_station_arms_again(flight):
+    """Owner rulings S-122, S-125: the station stops the motors in flight (a forced disarm). The control ends
+    with the reason DISARMED. On the ground the companion cannot arm: the station arms the next flight, and
+    the companion takes off.
+
+    The companion first descends to 2.5 m, so that the fall is short."""
+    companion = flight.companion
+    _ensure_control(flight)
+    _fly_to_height(flight, 2.5)
+    since = time.monotonic()
+    flight.gcs.force_disarm()
+    wait_until(lambda: not flight.gcs.armed(), 5, "the emergency stop of the station")
+    took = time.monotonic() - since
+    companion.wait_control(False, 3, ControlStatus.REASON_DISARMED)
+    copter._wait_stopped(flight, timeout=20)
+    _companion_cannot_arm(flight)
+    # the next flight: the companion selects GUIDED on the ground, the station arms, the companion takes off
     _relaunch(flight)
-    return f"fence action {took:.2f}s after the fence was enabled; {refused} setpoints refused after it"
+    return f"disarmed {took:.2f}s after the emergency stop; the station armed the next flight"
 
 
-def parachute_release_locks_the_companion_out(flight):
-    """Vortex F-19 (S-103): a parachute release sets the crash latch. The disarm does not end this latch.
+def parachute_release_ends_control(flight):
+    """A parachute release disarms the vehicle, and the control ends with the reason DISARMED (S-122). The
+    companion cannot arm (S-125). The station cannot arm either: the pre-arm check of the parachute
+    ("Chute is released") stays until a boot.
 
-    This is the last scenario of the flight. The end of the crash latch (the
-    arm by a person, or a boot) is in the unit tests: a vehicle with a
-    released parachute needs a boot before it flies again."""
+    This is the last scenario of the flight. Before S-122 the release set
+    the crash latch (S-103)."""
     companion = flight.companion
     _ensure_control(flight)
     wait_until(lambda: _relative_alt(flight) is not None, 3, "the height above home from the vehicle")
-    # the parachute has a minimum height (CHUTE_ALT_MIN, 10 m). The companion climbs 8 m above the take-off height
-    start = flight.gcs.local()
-    higher = companion.trajectory(NED, position=(start.x, start.y, start.z - 8.0))
-    for _ in range(3):
-        companion.pub_traj.publish(higher)
-        time.sleep(0.05)
-    wait_until(lambda: (_relative_alt(flight) or 0) > 16.0, 30, "a height of 16 m above home")
+    # the parachute has a minimum height (CHUTE_ALT_MIN, 10 m). The companion climbs to 18 m above home
+    _fly_to_height(flight, 18.0)
     check(flight.gcs.armed(), "the vehicle is not armed before the release")
 
     # the operator releases the parachute
@@ -189,29 +222,24 @@ def parachute_release_locks_the_companion_out(flight):
     )
     wait_until(lambda: not flight.gcs.armed(), 10, "the disarm of the parachute release")
     took = time.monotonic() - since
-    companion.wait_latch(ControlStatus.LATCH_CRASH, 3)
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 3, ControlStatus.REASON_AUTOPILOT_DISARM)
-    expect_locked_out(flight, (ControlStatus.LATCH_CRASH,))
-    check(not companion.arm(True), "the companion could arm after a parachute release")
-    check(not companion.set_mode(GUIDED), "the mode service accepted a companion that is locked out")
-    # the vehicle is disarmed: the latch stays
-    stays_true(
-        lambda: _status(flight).latch_reason == ControlStatus.LATCH_CRASH and not flight.gcs.armed(),
-        8,
-        "the crash latch stays after the disarm",
-    )
-    response = companion.request_authority()
-    check(not response.granted, "authority was granted after a parachute release")
-    check(response.reason == ControlStatus.REASON_LATCHED, f"the request was refused with reason {response.reason}")
-    return f"disarmed {took:.2f}s after the release command; the crash latch stayed after the disarm"
+    companion.wait_control(False, 3, ControlStatus.REASON_DISARMED)
+    wait_until(lambda: (_relative_alt(flight) or 99) < 1.0, 90, "the vehicle on the ground under the parachute")
+    _companion_cannot_arm(flight)
+    asked = time.monotonic()
+    for _ in range(3):
+        flight.gcs.arm_disarm(True)
+        time.sleep(0.5)
+    flight.gcs.wait_text("Chute is released", asked, "no pre-arm text for the released parachute", timeout=5)
+    stays_true(lambda: not flight.gcs.armed(), 3, "the vehicle stays disarmed after the release")
+    return f"disarmed {took:.2f}s after the release command; no arm by the companion or the station"
 
 
 SCENARIOS = [
-    copter.handshake,
     copter.takeoff,
-    latch_after_bad_data,
-    fence_action_locks_the_companion_out,
-    parachute_release_locks_the_companion_out,
+    invalid_setpoints_never_end_control,
+    fence_action_ends_control_with_failsafe,
+    emergency_stop_ends_control_and_the_station_arms_again,
+    parachute_release_ends_control,
 ]
 
 __all__ = ["PARAMS", "SCENARIOS", "setup_pilot"]

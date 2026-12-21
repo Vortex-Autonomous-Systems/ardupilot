@@ -23,7 +23,7 @@
 
   Vortex F-19 (S-80): a handler only converts the message. The front door
   of AP_ExternalControl (the companion_* functions) checks that the
-  companion holds control authority, and it validates the input before
+  companion is in control (S-122), and it validates the input before
   anything reaches the flight code.
  */
 class AP_DDS_External_Control
@@ -33,7 +33,7 @@ public:
     // https://ros.org/reps/rep-0147.html#goal-interface
     static bool handle_global_position_control(ardupilot_msgs_msg_GlobalPosition& cmd_pos);
     static bool handle_velocity_control(geometry_msgs_msg_TwistStamped& cmd_vel);
-    // Vortex F-19: the arm has all the arming checks and the method DDS.
+    // Vortex F-19 (S-125): the companion never arms: arm() gives false.
     // The disarm is accepted only when the vehicle is on the ground.
     static bool arm();
     static bool disarm();
@@ -44,18 +44,11 @@ public:
     // start a takeoff on behalf of the companion
     static bool start_takeoff(float alt_m);
 
-    // return true if the companion may command the vehicle.  A refusal is
-    // counted and reported in the control status.
-    // Vortex F-19 (script item fault): it calls
-    // AP_ExternalControl::companion_command_authority(), which also refuses
-    // a command in a NAV_SCRIPT_TIME item while the vehicle is armed.
-    // The caller must hold the scheduler semaphore.
-    static bool command_allowed();
-
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     static bool handle_trajectory(const ardupilot_msgs_msg_TrajectorySetpoint& msg);
     static bool handle_attitude(const ardupilot_msgs_msg_AttitudeSetpoint& msg);
-    static void handle_heartbeat(uint32_t session, uint32_t counter);
+    static void handle_heartbeat(uint32_t counter);
+    // Vortex F-19 (S-126): the request for control. It changes no state
     static void handle_control_authority(const ardupilot_msgs_srv_ControlAuthority_Request& request,
                                          ardupilot_msgs_srv_ControlAuthority_Response& response);
     // servo_mask is a bitmask of the output channels the companion may drive
