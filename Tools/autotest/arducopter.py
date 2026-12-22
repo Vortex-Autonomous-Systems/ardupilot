@@ -15807,7 +15807,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
     def vortex_ground_contact_in_flight(self, min_alt_m):
         """the LDET records in the current onboard log with
         GROUND_CONTACT_MAYBE set while CTUN.Alt was above min_alt_m, as a
-        list of (TimeUS, Alt)"""
+        list of (TimeUS, Alt). The logger can drop an LDET record at a high
+        speedup, and the vehicle does not write it again, so a log with a
+        dropped record is not evidence"""
+        self.assert_log_has_no_dropped_blocks(self.current_onboard_log_filepath())
         dfreader = self.dfreader_for_current_onboard_log()
         alt = None
         found = []
@@ -15929,17 +15932,22 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         log, in which all the VORTEX_LDET_CONTACT_SIGNS were set while
         CTUN.Alt was above min_alt_m. LDET is logged on a change, so its
         last value stays valid until the next LDET. Returns the total time
-        and the longest period with no interruption, for each mode"""
+        and the longest period with no interruption, for each mode. Prints
+        the time without each sign, so that a failure shows its cause"""
         dfreader = self.dfreader_for_current_onboard_log()
         flags = 0
         mode = None
         last_us = None
         seconds = {}
         longest = {}
+        missing = {}
         period_s = 0
         while True:
             m = dfreader.recv_match(type=["CTUN", "LDET", "MODE"])
             if m is None:
+                for (mode, times) in missing.items():
+                    self.progress("mode %s: time (s) without each contact sign (LDET bit): %s" %
+                                  (mode, {bit: round(t, 1) for (bit, t) in times.items()}))
                 return (seconds, longest)
             if m.get_type() == "LDET":
                 flags = m.Flags
@@ -15948,6 +15956,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 period_s = 0
             else:
                 signs = (flags & self.VORTEX_LDET_CONTACT_SIGNS) == self.VORTEX_LDET_CONTACT_SIGNS
+                if last_us is not None and m.Alt > min_alt_m:
+                    times = missing.setdefault(mode, {})
+                    for bit in range(16):
+                        if self.VORTEX_LDET_CONTACT_SIGNS & ~flags & (1 << bit):
+                            times[bit] = times.get(bit, 0) + (m.TimeUS - last_us) * 1.0e-6
                 if last_us is not None and signs and m.Alt > min_alt_m:
                     dt = (m.TimeUS - last_us) * 1.0e-6
                     seconds[mode] = seconds.get(mode, 0) + dt
@@ -16153,8 +16166,6 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.delay_sim_time(3, reason="the descent stops")
                 start = self.mav.location()
                 self.set_parameter("SIM_WIND_SPD", wind_ms)
-                # the throttle must first come down to the lower limit. In two CI runs a hold of 10 s gave the signs
-                # for 2.6 s to 6.5 s, so 10 s is too short for the 3 s that this test needs
                 self.vortex_assert_in_air_for(20, what)
                 drift_m = self.get_distance(start, self.mav.location())
                 self.set_parameter("SIM_WIND_SPD", 0)
@@ -16208,12 +16219,12 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.change_mode("LAND")
             self.wait_disarmed(timeout=180)
 
-            found = self.vortex_ground_contact_in_flight(2.0)
-            if found:
-                raise NotAchievedException("GROUND_CONTACT_MAYBE in flight above 2 m: %s" % found[:5])
             (seconds, longest) = self.vortex_contact_signs_in_flight(2.0)
             self.progress("longest period with the ground-contact signs, for each mode number: %s" % longest)
             self.progress("time with the ground-contact signs in flight, for each mode number: %s" % seconds)
+            found = self.vortex_ground_contact_in_flight(2.0)
+            if found:
+                raise NotAchievedException("GROUND_CONTACT_MAYBE in flight above 2 m: %s" % found[:5])
             # 5 is LOITER, 4 is GUIDED, 9 is LAND
             for mode, want_s in (5, 3), (4, 3), (9, 0.5):
                 if seconds.get(mode, 0) < want_s:
@@ -19305,9 +19316,10 @@ return update, 1000
             self.VortexSimImuSaturation,
             self.VortexSimGpsFixType,
             self.VortexLandDetectorGroundWindup,
-            self.VortexLandDetectorNoFalseGroundContact,
+            # speedup 8: the two tests read LDET records, which the logger drops at a high speedup
+            Test(self.VortexLandDetectorNoFalseGroundContact, speedup=8),
             self.VortexLandDetectorAllPositionModes,
-            self.VortexLandDetectorUpdraftHold,
+            Test(self.VortexLandDetectorUpdraftHold, speedup=8),
             self.VortexGuidedLandHold,
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
