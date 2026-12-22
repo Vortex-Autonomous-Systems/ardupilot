@@ -15589,8 +15589,9 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexMissionTests, ve
             self.VortexFaultFence,
         ])
         ret.extend(self.vortex_fault_tests_copter())
-        ret.extend(self.vortex_access_tests_copter())
         ret.extend(self.vortex_mission_tests_copter())
+        # the last test of this list erases the logs
+        ret.extend(self.vortex_access_tests_copter())
         return ret
 
     def tests1a(self):

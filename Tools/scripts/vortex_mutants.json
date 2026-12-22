@@ -739,7 +739,7 @@
       "id": "mode-state-before-arm",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
       "old": "own_mode && ctrl.was_armed && (ctrl.mode_since_arm || changed);",
-      "new": "own_mode && ctrl.was_armed;",
+      "new": "own_mode && ctrl.was_armed && (ctrl.mode_since_arm || changed || ctrl.was_armed);",
       "reason": "a mode from before the arm is not a mode of the companion in flight"
     },
     {
@@ -3780,6 +3780,27 @@
       "old": "if (_cmd_total == 0 && !hal.util->get_soft_armed()) {",
       "new": "if (false) {",
       "reason": "on the ground an empty mission does nothing"
+    },
+    {
+      "id": "equal-item-index",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "    if (index != b.index) {",
+      "new": "    if (index == UINT16_MAX && index != b.index) {",
+      "reason": "R4: two items with a different index are not equal"
+    },
+    {
+      "id": "equal-item-content",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "    return memcmp(packed, packed_b, sizeof(packed)) == 0;",
+      "new": "    return memcmp(packed, packed_b, 1) == 0;",
+      "reason": "R4: a change of the content of the next items restarts the present item"
+    },
+    {
+      "id": "equal-item-unused-bytes",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "    return memcmp(packed, packed_b, sizeof(packed)) == 0;",
+      "new": "    return memcmp(packed, packed_b, sizeof(packed)) == 0 && memcmp(this, &b, sizeof(b)) == 0;",
+      "reason": "R4: the bytes between the fields must not restart the present item"
     },
     {
       "id": "same-item-index",

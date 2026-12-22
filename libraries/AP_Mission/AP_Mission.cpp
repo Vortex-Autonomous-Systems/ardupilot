@@ -3014,8 +3014,20 @@ bool AP_Mission::is_takeoff_type_cmd(uint16_t id) const
     }
 }
 
-// Vortex (R4): true if the two commands are the same item with the same target.
-// This compares each field: operator== also compares the bytes between the fields
+// Vortex (R4): true if the two commands have the same index and the same storage format
+bool AP_Mission::Mission_Command::operator ==(const Mission_Command &b) const
+{
+    if (index != b.index) {
+        return false;
+    }
+    uint8_t packed[AP_MISSION_EEPROM_COMMAND_SIZE];
+    uint8_t packed_b[AP_MISSION_EEPROM_COMMAND_SIZE];
+    pack_cmd(*this, packed);
+    pack_cmd(b, packed_b);
+    return memcmp(packed, packed_b, sizeof(packed)) == 0;
+}
+
+// Vortex (R4): true if the two commands are the same item with the same target. This is for a command with a location
 bool AP_Mission::Mission_Command::is_same_item(const Mission_Command &b) const
 {
     const Location &loc = content.location;

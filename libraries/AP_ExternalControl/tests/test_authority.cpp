@@ -1282,6 +1282,26 @@ TEST_F(CompanionControl, CompanionModeIsCutOffWhileCutOff)
     EXPECT_EQ(vehicle.set_mode_calls, 0);
     EXPECT_EQ(vehicle.mode, MODE_GUIDED);
     EXPECT_EQ(vehicle.status().last_result, Result::CUT_OFF);
+    // a mode that is not the present mode: only the cut-off refuses it
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LAND));
+    EXPECT_FALSE(vehicle.companion_mode_class_allowed(true));
+}
+
+// the companion changes its own safety mode in flight, but not with the
+// cut-off on. The MAVLink gate uses these two functions
+TEST_F(CompanionControl, OwnSafetyModeIsCutOffWhileCutOff)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1100;
+    advance_with_heartbeat_ms(50);
+    ASSERT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+    advance_with_heartbeat_ms(50);
+    ASSERT_TRUE(vehicle.companion_mode_allowed(MODE_RTL));
+    ASSERT_TRUE(vehicle.companion_mode_class_allowed(true));
+
+    vehicle.rc_pwm[6] = 1900;
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_RTL));
+    EXPECT_FALSE(vehicle.companion_mode_class_allowed(true));
 }
 
 // ---------------------------------------------------------------------------

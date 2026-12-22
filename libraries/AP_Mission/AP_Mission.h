@@ -423,8 +423,9 @@ public:
         // Vortex (R4): true if the two commands are the same item with the same target. For a command with a location
         bool is_same_item(const Mission_Command &b) const;
 
-        // comparison operator (relies on all bytes in the structure even if they may not be used)
-        bool operator ==(const Mission_Command &b) const { return (memcmp(this, &b, sizeof(Mission_Command)) == 0); }
+        // Vortex (R4): comparison of the index and of the storage format. A comparison of all bytes of the structure
+        // also reads the bytes between the fields. They have no defined value, and the same item could look different
+        bool operator ==(const Mission_Command &b) const;
         bool operator !=(const Mission_Command &b) const { return !operator==(b); }
 
         /*

@@ -895,6 +895,43 @@ TEST_F(MissionUpload, SameItemComparesEachField)
     EXPECT_FALSE(a.is_same_item(b));
 }
 
+// the bytes between the fields of a command have no defined value. The
+// comparison must not read them: the vehicle restarts an item that "changed"
+TEST_F(MissionUpload, EqualItemsWithDifferentUnusedBytes)
+{
+    alignas(Command) uint8_t memory[2][sizeof(Command)];
+    memset(memory[0], 0x00, sizeof(memory[0]));
+    memset(memory[1], 0xFF, sizeof(memory[1]));
+    Command *cmds[2];
+    for (uint8_t i = 0; i < 2; i++) {
+        cmds[i] = reinterpret_cast<Command *>(memory[i]);
+        cmds[i]->index = 3;
+        cmds[i]->id = MAV_CMD_NAV_WAYPOINT;
+        cmds[i]->p1 = 7;
+        cmds[i]->type_specific_bits = 0;
+        memset((void *)&cmds[i]->content, 0, sizeof(cmds[i]->content));
+        cmds[i]->content.location.lat = 1111;
+    }
+    ASSERT_NE(memcmp(memory[0], memory[1], sizeof(Command)), 0);
+    EXPECT_TRUE(*cmds[0] == *cmds[1]);
+    EXPECT_FALSE(*cmds[0] != *cmds[1]);
+
+    // each real difference counts
+    cmds[1]->index = 4;
+    EXPECT_FALSE(*cmds[0] == *cmds[1]);
+    cmds[1]->index = 3;
+    cmds[1]->id = MAV_CMD_NAV_SPLINE_WAYPOINT;
+    EXPECT_FALSE(*cmds[0] == *cmds[1]);
+    cmds[1]->id = MAV_CMD_NAV_WAYPOINT;
+    cmds[1]->p1 = 8;
+    EXPECT_FALSE(*cmds[0] == *cmds[1]);
+    cmds[1]->p1 = 7;
+    cmds[1]->content.location.lat = 1112;
+    EXPECT_FALSE(*cmds[0] == *cmds[1]);
+    cmds[1]->content.location.lat = 1111;
+    EXPECT_TRUE(*cmds[0] == *cmds[1]);
+}
+
 #if AP_FILESYSTEM_MISSION_ENABLED
 /*
   @MISSION/mission.dat: a client writes a file, and close() replaces the

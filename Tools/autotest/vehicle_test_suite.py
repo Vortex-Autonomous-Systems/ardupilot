@@ -19641,12 +19641,28 @@ switch value'''
         return {"count": 0, "commands": [], "late": [], "acks": []}
 
     def vortex_collect_timed_texts(self):
-        """a message hook that keeps each STATUSTEXT of the vehicle as (sim time, text), in the order received"""
+        """a message hook that keeps each STATUSTEXT of the vehicle as (sim time, text), in the order received. A text
+        of more than 50 characters comes in parts (id and chunk_seq of STATUSTEXT): the list has the complete text"""
         got = []
+        last = {}   # the last text of each sender: (id, chunk_seq, entry of got)
 
         def hook(mav, m):
-            if m.get_type() == "STATUSTEXT":
-                got.append((self.get_sim_time_cached(), m.text))
+            if m.get_type() != "STATUSTEXT":
+                return
+            source = (m.get_srcSystem(), m.get_srcComponent())
+            entry = (self.get_sim_time_cached(), m.text)
+            if m.id != 0 and m.chunk_seq > 0 and source in last:
+                (text_id, chunk_seq, before) = last[source]
+                if text_id == m.id and chunk_seq == m.chunk_seq - 1:
+                    # the caller can remove entries of the list
+                    at = [i for (i, e) in enumerate(got) if e is before]
+                    if at:
+                        entry = (before[0], before[1] + m.text)
+                        got[at[0]] = entry
+                        last[source] = (m.id, m.chunk_seq, entry)
+                        return
+            got.append(entry)
+            last[source] = (m.id, m.chunk_seq, entry)
         self.install_message_hook_context(hook)
         return got
 

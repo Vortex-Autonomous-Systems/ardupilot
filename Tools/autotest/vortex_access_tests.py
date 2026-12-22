@@ -669,8 +669,9 @@ class VortexAccessTests:
 
     def VortexAccessMessageEffects(self):
         '''F-18 (R1): the messages with raw access have no effect from the companion: the lock of the serial port of the
-        station, a write to a device, a GPS position, a home position, the system time and the erase of the logs.
-        The same message from the station acts (positive control of each)'''
+        station, a write to a device, a GPS position, the system time and the erase of the logs. The same message from
+        the station acts (positive control of each). SET_HOME_POSITION is not here: this firmware has no handler for it
+        for any source. The command DO_SET_HOME is in VortexAccessCommands'''
         mav = mavutil.mavlink
         target = self.sysid_thismav()
         self.context_push()
@@ -710,12 +711,18 @@ class VortexAccessTests:
             self.vortex_assert_answers(station, "the link of the station after the SERIAL_CONTROL of the companion")
             lock(self.mav, True)
             barrier(self.mav, "after the SERIAL_CONTROL of the station")
+            self.vortex_drain(station)
             try:
-                result = self.vortex_command_result(station, mav.MAV_CMD_REQUEST_MESSAGE,
-                                                    mav.MAVLINK_MSG_ID_AUTOPILOT_VERSION, timeout=2)
+                # the wait reads the link of the autotest: SITL stops
+                # while the data of SERIAL0 waits (SITL_State::wait_clock()),
+                # and then no link gives an answer
+                station.mav.command_long_send(target, 1, mav.MAV_CMD_REQUEST_MESSAGE, 0,
+                                              mav.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0)
+                answer = self.vortex_wait_on(station, "COMMAND_ACK", 2)
             finally:
                 lock(self.mav, False)
-            if result is not None:
+                barrier(self.mav, "after the end of the lock")
+            if answer is not None:
                 raise NotAchievedException("test error: the lock of the station did not close the port")
             self.vortex_assert_answers(station, "the link of the station after the end of the lock")
 
@@ -723,11 +730,15 @@ class VortexAccessTests:
             replies = ["DEVICE_OP_READ_REPLY", "DEVICE_OP_WRITE_REPLY"]
             I2C = mav.DEVICE_OP_BUSTYPE_I2C
 
+            # SIM_I2C.cpp has no device at this address of bus 1. The vehicle
+            # sends a reply with an error code, and no sensor changes
+            ADDRESS = 0x20
+
             def device_read(conn):
-                conn.mav.device_op_read_send(target, 1, 7, I2C, 1, 0x76, b"", 0, 1)
+                conn.mav.device_op_read_send(target, 1, 7, I2C, 1, ADDRESS, b"", 0, 1)
 
             def device_write(conn):
-                conn.mav.device_op_write_send(target, 1, 8, I2C, 1, 0x76, b"", 0, 1, [0] * 128)
+                conn.mav.device_op_write_send(target, 1, 8, I2C, 1, ADDRESS, b"", 0, 1, [0] * 128)
             self.vortex_assert_no_answer(companion, replies,
                                          [lambda: device_read(companion), lambda: device_write(companion)],
                                          "a device access of the companion")
@@ -757,23 +768,6 @@ class VortexAccessTests:
                 raise NotAchievedException("the vehicle uses the GPS position of the companion")
             if not gps_input(station, 10):
                 raise NotAchievedException("the vehicle does not use the GPS position of the station")
-
-            self.start_subtest("SET_HOME_POSITION")
-
-            def set_home(conn):
-                conn.mav.set_home_position_send(target, int((here.lat + 0.003) * 1e7), int(here.lng * 1e7),
-                                                int(here.alt * 1000), 0, 0, 0, [1, 0, 0, 0], 0, 0, 0)
-            before = self.poll_home_position()
-            set_home(companion)
-            barrier(companion, "after SET_HOME_POSITION")
-            after = self.poll_home_position()
-            if abs(after.latitude - before.latitude) > 450:
-                raise NotAchievedException("the companion moved home from %s to %s" % (before, after))
-            set_home(station)
-            barrier(station, "after the SET_HOME_POSITION of the station")
-            after = self.poll_home_position()
-            if abs(after.latitude - before.latitude - 30000) > 450:
-                raise NotAchievedException("the station did not move home: %s to %s" % (before, after))
 
             self.start_subtest("SYSTEM_TIME")
 
@@ -1042,8 +1036,11 @@ class VortexAccessTests:
             result = self.vortex_access_upload(companion, new)
             if result != mav.MAV_MISSION_ACCEPTED:
                 raise NotAchievedException("the upload in LOITER gave %s, want ACCEPTED" % result)
-            if len(self.vortex_access_mission()) != len(new):
-                raise NotAchievedException("the vehicle does not have the new mission")
+            # vortex_access_mission() has no home: the first item of new
+            got = [(command, x, y, z) for (_, command, _, _, _, _, x, y, z) in self.vortex_access_mission()]
+            want = [(command, x, y, z) for (_, command, _, _, _, _, x, y, z) in new[1:]]
+            if got != want:
+                raise NotAchievedException("the vehicle does not have the new mission: %s, want %s" % (got, want))
         finally:
             self.set_parameter("SIM_RC_FAIL", 0)
             self.vortex_access_close(companion, mission=True)
@@ -1429,7 +1426,14 @@ return update, 1000
             # messages. The text of the refusal can come before the
             # autotest listens: no check of it
             self.vortex_write_update_lock(companion, 3600)
+            before = self.vortex_access_saved_int8(3)
             self.set_parameter("ESC_CALIBRATION", 3)
+            # a power cycle does not wait for the save of a parameter. With
+            # no saved request the next boot has nothing to refuse
+            tstart = self.get_sim_time()
+            while not self.vortex_access_saved_int8(3) - before:
+                if self.get_sim_time() - tstart > 10:
+                    raise NotAchievedException("the vehicle did not save ESC_CALIBRATION 3")
             self.start_subtest("the station cannot reboot into the ESC calibration")
             result = self.vortex_command_result(self.mav, mav.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, 1)
             if result != mav.MAV_RESULT_FAILED:
@@ -1442,11 +1446,27 @@ return update, 1000
             if largest > idle:
                 raise NotAchievedException("a motor output is %u after the boot (idle %u)" % (largest, idle))
             self.assert_parameter_value("ESC_CALIBRATION", 0)
+            lease = self.get_parameter("DDS_UPD_LOCK")
+            if lease <= 0:
+                raise NotAchievedException("test error: the lease after the power cycle is %s, thus it was not saved" % lease)
         finally:
             self.set_rc(ARM_CHANNEL, 1000)
             self.set_parameter("DDS_UPD_LOCK", 0)
             self.set_parameter("ESC_CALIBRATION", 0)
             self.vortex_access_close(companion)
+
+    def vortex_access_saved_int8(self, value):
+        '''the places in the storage file of SITL that have a parameter with value, of the type INT8 and not in a
+        group. ESC_CALIBRATION is such a parameter'''
+        with open("eeprom.bin", "rb") as fh:
+            data = fh.read()
+        places = set()
+        for i in range(0, len(data) - 4):
+            # AP_Param.h, Param_header: key 8 bits, type 5 bits (INT8 is 1),
+            # key 1 bit, group element 18 bits (0). The value follows
+            if data[i + 4] == value and data[i + 1] & 0xDF == 1 and data[i + 2] == 0 and data[i + 3] == 0:
+                places.add(i)
+        return places
 
     def vortex_access_largest_output(self, channels, seconds):
         '''the largest value of the outputs in the next seconds'''
@@ -1943,8 +1963,15 @@ return update, 1000
             for m in self.context_collection("STATUSTEXT"):
                 if "vx pin marker" in m.text:
                     raise NotAchievedException("the refused script runs: %s" % m.text)
-            self.assert_prearm_failure("Scripting: loaded CRC incorrect want: 0x%x" % pin_b,
-                                       other_prearm_failures_fatal=False)
+            # the text has more than 50 characters with "PreArm: ", so it
+            # comes in two parts. The vehicle writes the number with capitals
+            texts = self.vortex_collect_timed_texts()
+            self.assert_prearm_failure("Scripting: loaded CRC incorrect want: 0x", other_prearm_failures_fatal=False)
+            want = "PreArm: Scripting: loaded CRC incorrect want: 0x%X" % pin_b
+            tstart = self.get_sim_time()
+            while want not in [text for (_, text) in texts]:
+                if self.get_sim_time() - tstart > 5:
+                    raise NotAchievedException("no text '%s', only %s" % (want, [text for (_, text) in texts]))
             self.try_arm(result=False, expect_msg="loaded CRC incorrect")
 
             self.start_subtest("positive control: the station writes the new pin and restarts the scripts")
@@ -2205,7 +2232,6 @@ return update, 1000
             self.VortexAccessCommands,
             self.VortexAccessReboot,
             self.VortexAccessMessageList,
-            self.VortexAccessMessageEffects,
             self.VortexAccessMissionItems,
             Test(self.VortexAccessMissionFlight, speedup=10),
             Test(self.VortexAccessMissionFailsafe, speedup=20),
@@ -2219,4 +2245,6 @@ return update, 1000
             self.VortexAccessLockStopped,
             self.VortexAccessUpdateLockSources,
             Test(self.VortexAccessCutOff, speedup=20),
+            # the last one: it erases the logs of the tests before it
+            self.VortexAccessMessageEffects,
         ]
