@@ -18,11 +18,11 @@
 """
 Bring up ArduPilot SITL and check that the get/set_parameters services are up and running.
 
-Vortex F-19 (owner rulings S-121, S-128): changed by design. The companion
-writes each parameter but the operator-only parameters. The test checks that
-the get service gives the value, that the set service writes a tuning
-parameter, and that it refuses an operator-only parameter (FENCE_ENABLE, and
-DDS_HB_TIMEOUT for U-19) with the value unchanged.
+Vortex F-19 (owner ruling R1 of 2026-12-23): changed by design. The companion
+writes only the parameters of the permitted list. The test checks that the get
+service gives the value, that the set service writes a tuning parameter, and
+that it refuses each other parameter (FENCE_ENABLE, DDS_HB_TIMEOUT and
+LOIT_SPEED_MS) with the value unchanged.
 
 colcon test --packages-select ardupilot_dds_tests \
 --event-handlers=console_cohesion+ --pytest-args -k test_parameter_service
@@ -196,14 +196,15 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
 
     with ros_node(ParameterClient) as node:
         node.start_client()
-        parameter_name = "LOIT_SPEED_MS"
-        # the default of this parameter is 12.5: the test value must be different
-        param_change_value = 11.25
+        parameter_name = "ATC_INPUT_TC"
+        # the default of this parameter is 0.15: the test value must be different.
+        # A float holds 0.25 exactly
+        param_change_value = 0.25
         param_type = PARAMETER_DOUBLE
         node.send_get_param_req(parameter_name)
         get_param_received_flag = node.get_param_event_object.wait(timeout=10.0)
         assert get_param_received_flag, f"Did not get '{parameter_name}' param."
-        # Vortex F-19 (S-121): a tuning parameter is written. The reply came
+        # Vortex F-19 (R1): a tuning parameter is written. The reply came
         # before send_set_param_req() returned
         node.send_set_param_req(parameter_name, param_change_value, param_type)
         assert node.param_value != param_change_value, "The test value must be different from the start value"
@@ -212,7 +213,7 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
         node.check_param_change()
         assert node.set_correct_object.is_set(), f"'{parameter_name}' did not change to '{param_change_value}'"
 
-        # Vortex F-19 (S-121, S-128): an operator-only parameter is refused,
+        # Vortex F-19 (R1): a parameter that is not on the list is refused,
         # with a reason, and the value does not change
         protected_name = "FENCE_ENABLE"
         protected_value = 1
@@ -227,7 +228,7 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
         node.check_param_change()
         assert not node.set_correct_object.is_set(), f"'{protected_name}' changed to the refused value"
 
-        # Vortex F-19 (U-19): a DDS control is also operator-only. The
+        # Vortex F-19 (U-19): a DDS control is not on the list. The
         # default of DDS_HB_TIMEOUT is 5000
         protected_name = "DDS_HB_TIMEOUT"
         protected_value = 6000
@@ -235,6 +236,21 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
         node.set_correct_object.clear()
         node.send_get_param_req(protected_name)
         node.send_set_param_req(protected_name, protected_value, PARAMETER_INTEGER)
+        assert node.param_value != protected_value, "The test value must be different from the start value"
+        assert node.set_refused, f"The companion could set '{protected_name}' to '{protected_value}'"
+        assert not node.set_param_event_object.is_set()
+        assert "operator-only" in node.set_reason, f"The refusal has the reason '{node.set_reason}'"
+        node.check_param_change()
+        assert not node.set_correct_object.is_set(), f"'{protected_name}' changed to the refused value"
+
+        # Vortex F-19 (R1): a speed limit is not on the list. The default of
+        # LOIT_SPEED_MS is 12.5
+        protected_name = "LOIT_SPEED_MS"
+        protected_value = 11.25
+        node.set_param_event_object.clear()
+        node.set_correct_object.clear()
+        node.send_get_param_req(protected_name)
+        node.send_set_param_req(protected_name, protected_value, PARAMETER_DOUBLE)
         assert node.param_value != protected_value, "The test value must be different from the start value"
         assert node.set_refused, f"The companion could set '{protected_name}' to '{protected_value}'"
         assert not node.set_param_event_object.is_set()

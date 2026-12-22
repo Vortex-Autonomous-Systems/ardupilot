@@ -164,6 +164,33 @@ TEST(GripperConfirm, SixCommandsInAShortTime)
     EXPECT_EQ(Outcome::REFUSED, c.answer(false, 1110));
 }
 
+// the list is full: it drops the first command. The answer of that command
+// is used up first, but only for 5 s
+TEST(GripperConfirm, TheDroppedCommandExpiresToo)
+{
+    for (const uint32_t t : starts) {
+        SCOPED_TRACE(t);
+        AP_Gripper_Confirm c;
+        for (uint8_t i = 0; i < 4; i++) {
+            c.sent(Action::GRAB, t + i);
+        }
+        c.sent(Action::RELEASE, t + 4);
+        // the answers of the four grabs
+        for (uint8_t i = 0; i < 4; i++) {
+            EXPECT_EQ(Outcome::NONE, c.answer(true, t + 100 + i)) << unsigned(i);
+        }
+        EXPECT_EQ(Outcome::RELEASED, c.answer(true, t + 110));
+
+        // no answer comes. After 5 s the vehicle does not wait for it
+        AP_Gripper_Confirm d;
+        for (uint8_t i = 0; i < 5; i++) {
+            d.sent(Action::GRAB, t + i);
+        }
+        d.sent(Action::RELEASE, t + 6000);
+        EXPECT_EQ(Outcome::RELEASED, d.answer(true, t + 6020));
+    }
+}
+
 /*
   Random traffic with a fixed seed. A model of the board and of the link:
   each command can be lost, else the board accepts or refuses it. Each

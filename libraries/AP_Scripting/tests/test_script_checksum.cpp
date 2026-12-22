@@ -129,6 +129,11 @@ TEST(ScriptChecksum, ThePin)
     // only -1 switches the check off
     EXPECT_FALSE(AP_Scripting_Checksum::agrees(-2, 0));
 
+    // only the lowest 23 bits count, on each side
+    EXPECT_TRUE(AP_Scripting_Checksum::agrees(0x00800005, 5));
+    EXPECT_FALSE(AP_Scripting_Checksum::agrees(0x00800005, 6));
+    EXPECT_TRUE(AP_Scripting_Checksum::agrees(5, 0xFF800005U));
+    EXPECT_FALSE(AP_Scripting_Checksum::agrees(6, 0xFF800005U));
     // each value of the parameter goes through a float with no change
     for (uint32_t v : {0U, 1U, 837031U, 0x007FFFFEU, 0x007FFFFFU}) {
         EXPECT_EQ(v, uint32_t(float(v)));

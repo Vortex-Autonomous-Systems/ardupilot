@@ -10,11 +10,13 @@ name: vortex mutation check
 # difference to the commit before the push. If there is no such commit, the
 # full list runs. The schedule and workflow_dispatch always run the full list.
 #
-# The time: about 35 to 45 s for each mutant (one compile, one link and one
-# test), and about 8 to 10 min before the first one. A shard has 25 mutants,
-# thus it takes about 25 to 30 min. The summary of each shard has the measured
-# time. If a shard reaches its time limit, the mutants that did not run are
-# errors: decrease PER_SHARD.
+# The time, measured in the runs of 2026-12-22 with no ccache: 7 to 9 min
+# before the first mutant, then 7 to 10 s for a rule of AP_ExternalControl and
+# 13 to 16 s for a rule of GCS_MAVLink (its test examines each message and
+# each command). The full list has about 700 mutants. With 60 for each shard
+# that is 12 shards of 16 to 25 min, in two groups of 6: about 50 min. The
+# summary of each shard has the measured time. If a shard reaches its time
+# limit, the mutants that did not run are errors: decrease PER_SHARD.
 
 on:
   push:
@@ -58,7 +60,7 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
           EVENT: ${{ github.event_name }}
-          PER_SHARD: 25
+          PER_SHARD: 60
         run: |
           args=(--plan --per-shard "$PER_SHARD" "--before=$BEFORE")
           case "$EVENT" in

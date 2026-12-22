@@ -1,0 +1,772 @@
+'''
+Tests of faults of the payload place and of two faults at the same time
+(Vortex F-21, F-24, owner ruling R6 of 2026-12-23).
+
+The vehicle test suites use the class VortexFaultTests as a mixin. The
+tests are for Copter: they use the helpers vortex_fault_* of
+arducopter.py.
+
+AP_FLAKE8_CLEAN
+'''
+
+from __future__ import annotations
+
+from pymavlink import mavutil
+
+from vehicle_test_suite import NotAchievedException
+from vehicle_test_suite import Test
+
+RELEASE = mavutil.mavlink.GRIPPER_ACTION_RELEASE
+GRAB = mavutil.mavlink.GRIPPER_ACTION_GRAB
+ACCEPTED = mavutil.mavlink.MAV_RESULT_ACCEPTED
+DENIED = mavutil.mavlink.MAV_RESULT_DENIED
+SAFETY_ARMED = mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+
+
+# the answers of the payload board to a gripper command (vortex_scripted_board)
+def accept(number, action):
+    return ACCEPTED
+
+
+def refuse(number, action):
+    return DENIED
+
+
+def silent(number, action):
+    return None
+
+
+def late(number, action):
+    return (4.0, ACCEPTED)
+
+
+def accept_first_refuse_second(number, action):
+    return ACCEPTED if number == 1 else DENIED
+
+
+class PlaceFlight:
+    '''A mission with a payload place, a payload board on SERIAL2 and the texts of the vehicle'''
+
+    RC_GRIPPER_CHANNEL = 9
+    START_ALT = 10      # m: the takeoff item, and so the start altitude of the descent
+    PLACE_ITEM = 2      # the payload place item (the item 0 is home)
+    NEXT_ITEM = 3
+    # 10 m of height with 1.5 m for the takeoff accuracy and the barometer noise of SITL
+    ALT_TOLERANCE = 1.5
+
+    def __init__(self, suite, parameters=None):
+        self.suite = suite
+        self.board = None
+        self.beat = None
+        suite.set_rc(self.RC_GRIPPER_CHANNEL, 1500)
+        wanted = {
+            "RC%u_OPTION" % self.RC_GRIPPER_CHANNEL: 19,
+            "AUTO_OPTIONS": 3,
+            "PLDP_SPEED_DN": 1,
+        }
+        if parameters is not None:
+            wanted.update(parameters)
+        suite.set_parameters(wanted)
+        suite.set_analog_rangefinder_parameters()
+        suite.vortex_payload_setup(gripper=True)
+        self.sysid = suite.sysid_thismav()
+        self.auto = suite.get_mode_from_mode_mapping("AUTO")
+        self.texts = suite.vortex_collect_timed_texts()
+        self.new_board_state()
+
+        def heartbeat_hook(conn, m):
+            # the vehicle forwards the HEARTBEAT of the board to this link, with the same system id. So
+            # armed(cached=True) and mode_is(cached=True) can read the HEARTBEAT of the board
+            if m.get_type() == "HEARTBEAT" and m.get_srcSystem() == self.sysid and m.get_srcComponent() == 1:
+                self.beat = m
+        suite.install_message_hook_context(heartbeat_hook)
+
+    def close(self):
+        '''the end of the test, for a finally block'''
+        suite = self.suite
+        if self.board is not None:
+            self.board.close()
+            self.board = None
+        suite.set_rc(self.RC_GRIPPER_CHANNEL, 1500)
+
+    def connect_board(self):
+        self.board = self.suite.vortex_payload_board()
+
+    def disconnect_board(self):
+        self.board.close()
+        self.board = None
+
+    def new_board_state(self):
+        self.st = self.suite.vortex_new_board_state()
+
+    def armed(self):
+        return self.beat is None or (self.beat.base_mode & SAFETY_ARMED) != 0
+
+    def mode(self):
+        return None if self.beat is None else self.beat.custom_mode
+
+    def in_mode(self, name):
+        return self.mode() == self.suite.get_mode_from_mode_mapping(name)
+
+    def rel_alt(self):
+        m = self.suite.mav.messages.get("GLOBAL_POSITION_INT")
+        return None if m is None else m.relative_alt * 0.001
+
+    def current(self):
+        m = self.suite.mav.messages.get("MISSION_CURRENT")
+        return None if m is None else (m.seq, m.mission_state)
+
+    def seen(self, text):
+        return [t for (t, x) in self.texts if text.lower() in x.lower()]
+
+    def run(self, seconds, policy, until=None):
+        '''the vehicle time goes on; the board answers with policy. With no board only the time goes on. Returns True
+        if until() became true'''
+        if self.board is not None:
+            return self.suite.vortex_scripted_board(self.board, seconds, policy, self.st, until=until)
+        tstart = self.suite.get_sim_time()
+        while self.suite.get_sim_time() - tstart < seconds:
+            if until is not None and until():
+                return True
+        return False
+
+    def wait(self, what, timeout, policy, until):
+        if not self.run(timeout, policy, until):
+            raise NotAchievedException("%s (not seen in %u s); the texts are %s" %
+                                       (what, timeout, [x for (_, x) in self.texts]))
+
+    def actions(self):
+        return [action for (_, action, _) in self.st["commands"]]
+
+    def start_mission(self):
+        '''with a board the pilot first closes the gripper. A place that starts with a released gripper ends at once
+        with "Abort: Gripper Open" and does not descend (upstream). Then the mission starts'''
+        suite = self.suite
+        mav = mavutil.mavlink
+        del self.texts[:]
+        self.new_board_state()
+        if self.board is not None:
+            self.run(2, accept)      # the vehicle needs a HEARTBEAT of the board
+            suite.rc_queue.put({self.RC_GRIPPER_CHANNEL: 2000})
+            self.wait("the board did not confirm the grab", 20, accept, lambda: self.seen("Gripper load grabbed"))
+            suite.rc_queue.put({self.RC_GRIPPER_CHANNEL: 1500})
+            self.run(1, accept)
+            if self.actions() != [GRAB]:
+                raise NotAchievedException("want one grab at the board, got %s" % self.st["commands"])
+            self.new_board_state()
+        del self.texts[:]
+        suite.start_flying_simple_relhome_mission([
+            (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, self.START_ALT),
+            (mav.MAV_CMD_NAV_PAYLOAD_PLACE, 0, 0, 0),
+            (mav.MAV_CMD_NAV_WAYPOINT, 20, 0, self.START_ALT),
+            (mav.MAV_CMD_NAV_LAND, 0, 0, 0),
+        ])
+
+    def start_flight(self, policy):
+        self.start_mission()
+        self.wait("the place did not release", 150, policy, lambda: self.seen("Releasing the gripper"))
+
+    def end_flight(self, policy):
+        self.suite.change_mode("LAND")
+        self.wait("the aircraft did not disarm", 150, policy, lambda: not self.armed())
+        self.suite.change_mode("STABILIZE")
+
+    def wait_failure(self, what, policy):
+        '''a release that the board did not confirm: the warning comes 5 s after the release started'''
+        release_t = self.seen("Releasing the gripper")[0]
+        self.wait("%s: no release failed warning" % what, 20, policy, lambda: self.seen("release failed"))
+        took = self.seen("release failed")[0] - release_t
+        self.suite.progress("%s: the warning came %.1f s after the release started" % (what, took))
+        # not before the 5 s, and not later than the 5 s and the time to read the text
+        if took < 4.5 or took > 8:
+            raise NotAchievedException("%s: the warning came %.1f s after the release, want 5 s" % (what, took))
+
+    def check_mission_stopped(self, what):
+        (seq, state) = self.current()
+        if seq != self.PLACE_ITEM or state == self.suite.VORTEX_MISSION_STATE_ACTIVE:
+            raise NotAchievedException("%s: want the place item %u stopped, got item %u and state %u" %
+                                       (what, self.PLACE_ITEM, seq, state))
+
+    def check_stays_on_ground(self, what, policy):
+        '''R6: the release failed after a touchdown. A person can be near the aircraft. It does not take off: the
+        mission stops, the motors go to ground idle, and the normal disarm acts. Call this after the warning'''
+        suite = self.suite
+        highest = [self.rel_alt()]
+        outputs = [0]
+        commands = len(self.st["commands"])
+
+        def watch(conn, m):
+            if m.get_type() == "GLOBAL_POSITION_INT":
+                highest[0] = max(highest[0], m.relative_alt * 0.001)
+            elif m.get_type() == "SERVO_OUTPUT_RAW":
+                outputs[0] = max(m.servo1_raw, m.servo2_raw, m.servo3_raw, m.servo4_raw)
+        start = highest[0]
+        suite.install_message_hook(watch)
+        try:
+            # AP_Gripper_Place.h: at most 3 s for the check of the ground. The land detector needs 1 s
+            self.wait("%s: the aircraft did not stop the mission on the ground" % what, 10, policy,
+                      lambda: self.seen("PayloadPlace: mission stopped, on the ground"))
+            self.check_mission_stopped(what)
+            # the spool time to ground idle is less than 1 s (MOT_SPOOL_TIME)
+            self.run(2, policy)
+            # ground idle is MOT_SPIN_ARM (0.1 is 1100). 20 is 2 % of the range, for the battery compensation
+            idle = 1000 + 1000 * suite.get_parameter("MOT_SPIN_ARM") + 20
+            for _ in range(0, 6):
+                self.run(0.5, policy)
+                if self.armed() and outputs[0] > idle:
+                    raise NotAchievedException("%s: a motor output is %u on the ground, ground idle is at most %u" %
+                                               (what, outputs[0], idle))
+            # DISARM_DELAY is 10 s
+            self.wait("%s: the aircraft did not disarm" % what, 30, policy, lambda: not self.armed())
+        finally:
+            suite.remove_message_hook(watch)
+        suite.progress("%s: the altitude was %.2f m at the failure, and %.2f m at most after it" % (what, start, highest[0]))
+        # the noise of the barometer on the ground is less than 0.5 m. A climb to the start altitude is 10 m
+        if highest[0] > start + 0.5 or highest[0] > 1.5:
+            raise NotAchievedException("%s: the aircraft climbed to %.2f m after a failed release" % (what, highest[0]))
+        if self.seen("mission stopped, holding"):
+            raise NotAchievedException("%s: the aircraft climbed to its hold" % what)
+        if self.seen("Gripper load released"):
+            raise NotAchievedException("%s: the failed release gave a released state" % what)
+        if len(self.st["commands"]) != commands:
+            raise NotAchievedException("%s: the vehicle sent a gripper command after the failure" % what)
+        suite.change_mode("STABILIZE")
+
+    def start_release_in_air(self):
+        '''the pilot releases in the descent, well above the ground, and the board accepts that. The place then sends
+        its own release, and the board refuses it: a failed release in the air (F-21, an old RELEASED state)'''
+        self.start_mission()
+        # the text comes first: on the ground before the takeoff the altitude is also low
+        self.wait("the place item did not start", 100, accept_first_refuse_second,
+                  lambda: self.seen("Mission: %u PayloadPlace" % self.PLACE_ITEM))
+        self.wait("the descent did not start", 30, accept_first_refuse_second,
+                  lambda: self.rel_alt() is not None and self.rel_alt() < self.START_ALT - 2)
+        self.suite.rc_queue.put({self.RC_GRIPPER_CHANNEL: 1000})
+        self.wait("the second release did not reach the board", 20, accept_first_refuse_second,
+                  lambda: len(self.st["commands"]) >= 2)
+        if self.actions() != [RELEASE, RELEASE]:
+            raise NotAchievedException("want two releases at the board, got %s" % self.st["commands"])
+        if not self.seen("Manual release"):
+            raise NotAchievedException("the place did not see the release of the pilot")
+        # the first release is the pilot's: the place did not start its own release before that
+        if not self.seen("Gripper load released") or \
+                self.seen("Gripper load released")[0] > self.seen("Releasing the gripper")[0]:
+            raise NotAchievedException("the place released before the pilot's release was confirmed")
+        self.suite.rc_queue.put({self.RC_GRIPPER_CHANNEL: 1500})
+
+    def check_climbs_and_holds(self, what, policy):
+        '''the release failed in the air: a climb to the start altitude, the mission stopped at the place item, and a
+        hold in AUTO with no more commands to the board'''
+        self.wait("%s: no climb to the start altitude" % what, 60, policy,
+                  lambda: self.rel_alt() is not None and self.rel_alt() >= self.START_ALT - self.ALT_TOLERANCE)
+        self.wait("%s: the mission did not stop" % what, 30, policy, lambda: self.seen("mission stopped, holding"))
+        if self.seen("on the ground"):
+            raise NotAchievedException("%s: the aircraft in the air has the state of the ground" % what)
+        # one 'released' is the pilot's release, which the board accepted
+        if len(self.seen("Gripper load released")) > 1:
+            raise NotAchievedException("%s: the refusal of the board gave a released state" % what)
+        commands = len(self.st["commands"])
+        alt_a = self.rel_alt()
+        self.run(10, policy)
+        alt_b = self.rel_alt()
+        self.suite.progress("%s: hold, altitude %.1f m then %.1f m" % (what, alt_a, alt_b))
+        if self.mode() != self.auto:
+            raise NotAchievedException("%s: the mode is not AUTO in the hold" % what)
+        self.check_mission_stopped(what)
+        for alt in (alt_a, alt_b):
+            if abs(alt - self.START_ALT) > self.ALT_TOLERANCE:
+                raise NotAchievedException("%s: the hold altitude %.1f m is not the start altitude %u m" %
+                                           (what, alt, self.START_ALT))
+        if abs(alt_a - alt_b) > 1:
+            raise NotAchievedException("%s: the altitude changed in the hold, %.1f m to %.1f m" % (what, alt_a, alt_b))
+        if len(self.st["commands"]) != commands:
+            raise NotAchievedException("%s: the vehicle sent a gripper command in the hold" % what)
+
+
+class VortexFaultTests:
+    '''mixin for the Copter test suite'''
+
+    def vortex_fault_place_end(self, place):
+        '''the clean-up of a payload place test'''
+        try:
+            if place is not None:
+                place.close()
+            # a failure in flight leaves the vehicle armed, and the reboot of context_pop would hide the failure
+            self.disarm_vehicle(force=True)
+        finally:
+            self.context_pop()
+            self.reboot_sitl()
+
+    # ---- payload place ----
+
+    def VortexPayloadPlaceRelease(self):
+        """F-21 (S-91, CR-0015 rules 5 and 6), R6: AUTO payload place with the MAVLink gripper (payload board). A confirmed
+        release: the mission goes on. After a touchdown, a release that the board refuses, that it does not answer, or
+        that it answers too late (after the 3 s of the gripper): a warning 5 s after the release starts, then the
+        aircraft stays on the ground, the mission stops and the aircraft disarms. A failed release in the air: the
+        aircraft climbs to the start altitude of the descent and holds in AUTO. A mode change ends the hold, and a return
+        to AUTO starts the mission again"""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        place = None
+        try:
+            place = PlaceFlight(self)
+            place.connect_board()
+
+            self.start_subtest("(1) a confirmed release: the mission goes on to the next item")
+            place.start_flight(accept)
+            place.wait("the mission did not go to the next item", 120, accept,
+                       lambda: place.current() is not None and place.current()[0] == place.NEXT_ITEM)
+            if place.actions() != [RELEASE]:
+                raise NotAchievedException("want one release at the board, got %s" % place.st["commands"])
+            if not place.seen("Gripper load released") or place.seen("release failed"):
+                raise NotAchievedException("the confirmed release gave no 'released' text or gave a failure")
+            place.end_flight(accept)
+
+            for (number, what, policy, text) in (
+                    (2, "refused", refuse, "Gripper: payload board refused (%u)" % DENIED),
+                    (3, "no answer", silent, "Gripper: no answer from payload board %u" % self.VORTEX_PAYLOAD_COMPID),
+                    (4, "late answer", late, "Gripper: no answer from payload board %u" % self.VORTEX_PAYLOAD_COMPID)):
+                self.start_subtest("(%u) %s, after a touchdown: the aircraft stays on the ground" % (number, what))
+                place.start_flight(policy)
+                place.wait_failure(what, policy)
+                place.check_stays_on_ground(what, policy)
+                if not place.seen(text):
+                    raise NotAchievedException("%s: no text '%s' of the gripper" % (what, text))
+
+            self.start_subtest("(5) a failed release in the air: climb and hold")
+            policy = accept_first_refuse_second
+            place.start_release_in_air()
+            place.wait_failure("in the air", policy)
+            place.check_climbs_and_holds("in the air", policy)
+            self.progress("(5) the pilot changes the mode: the hold ends")
+            self.change_mode("LOITER")
+            place.run(2, policy)
+            if place.mode() == place.auto:
+                raise NotAchievedException("the mode did not change from the hold")
+            self.progress("(5) a return to AUTO: the mission runs again")
+            self.change_mode("AUTO")
+            place.wait("the mission did not run again after the return to AUTO", 20, policy,
+                       lambda: place.current() is not None and place.current()[1] == self.VORTEX_MISSION_STATE_ACTIVE)
+            place.end_flight(policy)
+        finally:
+            self.vortex_fault_place_end(place)
+
+    def VortexFaultPlaceLink(self):
+        '''R6: the link to the payload board is not there at the release, or it stops 1 s after the release. The aircraft
+        is on the ground: it stays there, the mission stops and the aircraft disarms'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        place = None
+        try:
+            place = PlaceFlight(self)
+
+            self.start_subtest("no link to the board since the boot")
+            place.start_mission()
+            # no wait for an answer is possible: the failure comes at once
+            place.wait("no failure with no link", 150, silent,
+                       lambda: place.seen("release failed, no link to the payload board"))
+            if place.seen("Releasing the gripper"):
+                raise NotAchievedException("the place started a release with no link")
+            place.check_stays_on_ground("no link", silent)
+
+            self.start_subtest("the link stops 1 s after the release")
+            place.connect_board()
+            place.start_flight(silent)
+            place.wait("the release did not reach the board", 5, silent, lambda: place.actions() == [RELEASE])
+            place.run(1, silent)
+            place.disconnect_board()
+            place.wait_failure("link lost", silent)
+            place.check_stays_on_ground("link lost", silent)
+        finally:
+            self.vortex_fault_place_end(place)
+
+    def VortexFaultPlaceHold(self):
+        '''R6, F-24: in the hold after a failed release in the air, the RC link is lost, or the battery gets low. The
+        failsafe wins: RTL, a landing at home and a disarm. The mission stays stopped, and the vehicle sends no gripper
+        command. A companion with no control does not change this: the vehicle has no segment
+
+        Source: failsafe_radio_on_event() and handle_battery_failsafe() in ArduCopter/events.cpp. FS_OPTIONS 24 has no
+        option to continue in AUTO (bit 0). The hold is not a landing (ModeAuto::is_landing()), so FS_OPTIONS bit 3 does
+        not act'''
+        clear = {"SIM_RC_FAIL": 0, "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V}
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        place = None
+        policy = accept_first_refuse_second
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update(self.vortex_fault_battery_params())
+            parameters["SIM_BATT_VOLTAGE"] = self.VX_FAULT_BATT_FULL_V
+            for (what, fault, text) in (
+                    ("RC loss", {"SIM_RC_FAIL": 1}, "Radio Failsafe"),
+                    ("low battery", {"SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_LOW_V}, "Battery Failsafe")):
+                self.start_subtest("%s in the hold" % what)
+                # a new boot for each flight: a battery failsafe has no other reset
+                place = PlaceFlight(self, parameters)
+                place.connect_board()
+                place.start_release_in_air()
+                place.wait_failure(what, policy)
+                place.check_climbs_and_holds(what, policy)
+                commands = len(place.st["commands"])
+                self.set_parameters(fault)
+                place.wait("%s: no failsafe" % what, 40, policy, lambda: place.seen(text))
+                place.wait("%s: no RTL" % what, 10, policy, lambda: place.in_mode("RTL"))
+                if place.seen("Continuing"):
+                    raise NotAchievedException("%s: the vehicle continued in its mode" % what)
+                place.check_mission_stopped(what)
+                place.wait("%s: the aircraft did not land and disarm" % what, 180, policy, lambda: not place.armed())
+                if len(place.st["commands"]) != commands:
+                    raise NotAchievedException("%s: the vehicle sent a gripper command in the RTL" % what)
+                self.set_parameters(clear)
+                self.change_mode("STABILIZE")
+                place.close()
+                place = None
+        finally:
+            self.set_parameters(clear)
+            self.vortex_fault_place_end(place)
+
+    # ---- two faults at the same time ----
+
+    def VortexFaultGPSLossAndBattery(self):
+        '''F-24: the GPS is lost and the battery gets low, in each sequence.
+
+        First the GPS: the EKF failsafe gives ALT_HOLD (FS_EKF_ACTION 2, failsafe_ekf_event() in ekf_check.cpp). The low
+        battery asks for RTL, but RTL needs a position, so set_mode_RTL_or_land_with_pause() (events.cpp) gives LAND.
+        First the battery: RTL. The loss of the GPS then gives ALT_HOLD, because RTL needs a position. The critical
+        battery ends that with LAND (BATT_FS_CRT_ACT 1).
+
+        LIMIT: after a low battery and a GPS loss the vehicle holds in ALT_HOLD until the critical stage, or until the
+        pilot acts. This is the result of FS_EKF_ACTION 2, and the test shows it'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_GPS1_ENABLE": 1, "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V}
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameters(self.vortex_fault_battery_params())
+            self.set_parameters(clear)
+            self.reboot_sitl()
+
+            self.start_subtest("the GPS, then the low battery: ALT_HOLD, then LAND")
+            self.vortex_fault_fly_away(30, 50)
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_GPS1_ENABLE", 0)
+            self.vortex_fault_wait_text("EKF Failsafe", 60)
+            self.wait_mode("ALT_HOLD", timeout=10)
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery Failsafe", 40)
+            self.wait_mode("LAND", timeout=10)
+            alt = self.vortex_fault_true_alt()
+            self.vortex_fault_hold(5, "LAND")
+            # a failsafe landing waits 4 s, then it descends with 0.5 m/s or more
+            self.vortex_fault_wait_lower(alt, 2, 20)
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the low battery, then the GPS, then the critical battery: RTL, ALT_HOLD, LAND")
+            self.vortex_fault_fly_away(30, 300)
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery Failsafe", 40)
+            self.wait_mode("RTL", timeout=10)
+            self.set_parameter("SIM_GPS1_ENABLE", 0)
+            self.vortex_fault_wait_text("EKF Failsafe", 60)
+            self.wait_mode("ALT_HOLD", timeout=10)
+            self.vortex_fault_hold(3, "ALT_HOLD")
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_CRIT_V)
+            self.vortex_fault_wait_text("Battery 1 is critical", 40)
+            self.wait_mode("LAND", timeout=10)
+            alt = self.vortex_fault_true_alt()
+            self.vortex_fault_wait_lower(alt, 2, 20)
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def vortex_fault_wait_lower(self, start, distance, timeout):
+        '''the true altitude becomes distance m less than start'''
+        tstart = self.get_sim_time()
+        while self.vortex_fault_true_alt() > start - distance:
+            if self.get_sim_time() - tstart > timeout:
+                raise NotAchievedException("the vehicle does not land: %.1f m, then %.1f m" %
+                                           (start, self.vortex_fault_true_alt()))
+
+    def vortex_fault_segment(self, alt=20):
+        '''fly a mission with a companion segment (NAV_GUIDED_ENABLE): takeoff, segment, RTL. Returns when the segment
+        is active. In the segment the companion is in control (S-116)'''
+        mav = mavutil.mavlink
+        items = self.vortex_access_items([
+            (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, alt),
+            (mav.MAV_CMD_NAV_GUIDED_ENABLE, 0, 0, 0),
+            (mav.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0, 0, 0),
+        ])
+        (frame, command, _, p2, p3, p4, x, y, z) = items[2]
+        items[2] = (frame, command, 1, p2, p3, p4, x, y, z)     # param1 1: enable
+        if self.vortex_access_upload(self.mav, items) != mav.MAV_MISSION_ACCEPTED:
+            raise NotAchievedException("the upload of the mission with a segment failed")
+        self.change_mode("AUTO")
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+        self.wait_current_waypoint(2, timeout=120)
+
+    def VortexFaultFenceInSegment(self):
+        '''F-24, F-19: a fence breach in a companion segment of a mission. The fence action wins: RTL. The companion, which
+        was in control, cannot stop it: each mode gets DENIED, and the vehicle returns.
+
+        Source: fence_check() (ArduCopter/fence.cpp) sets RTL with the reason FENCE_BREACHED for FENCE_ACTION 1. The rule
+        R2 (AP_ExternalControl::companion_mode_rule()) gives the companion a safety mode only while it is in control or
+        in its own safety mode.
+
+        LIMIT: the station sends the velocity of the segment. The companion sends its setpoints over DDS, and this test
+        has no DDS. AVOID_ENABLE is 0, as in VortexFaultFence'''
+        mav = mavutil.mavlink
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        clear = {"FENCE_ENABLE": 0}
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update({
+                "AUTO_OPTIONS": 3,
+                "FENCE_ENABLE": 1,
+                "FENCE_ACTION": 1,
+                "FENCE_TYPE": 2,
+                "FENCE_RADIUS": 100,
+                "AVOID_ENABLE": 0,
+            })
+            companion = self.vortex_access_open(parameters)
+            self.wait_ready_to_arm()
+            self.vortex_fault_segment()
+            self.vortex_access_assert_modes_refused(companion, ["GUIDED", "AUTO", "ALT_HOLD"], "in the segment", commands=())
+
+            self.vortex_fault_mark()
+            last_send = [0.0]
+            VELOCITY_ONLY = 0b110111000111      # ignore the position, the acceleration, the yaw and the yaw rate
+
+            def fly_out():
+                # GUID_TIMEOUT is 3 s: send the velocity each second
+                now = self.get_sim_time_cached()
+                if now - last_send[0] < 1:
+                    return
+                last_send[0] = now
+                self.mav.mav.set_position_target_local_ned_send(
+                    0, 1, 1, mav.MAV_FRAME_LOCAL_NED, VELOCITY_ONLY, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0)
+            self.wait_statustext("Circle fence breached", timeout=120, the_function=fly_out, check_context=True)
+            self.wait_mode("RTL", timeout=10)
+            distance = self.distance_to_home()
+            self.vortex_access_assert_modes_refused(companion, self.vortex_access_safety_modes() + ["GUIDED", "AUTO"],
+                                                    "in the RTL of the fence")
+            self.vortex_access_wait_returns(distance)
+        finally:
+            self.set_parameters(clear)
+            self.vortex_access_close(companion, mission=True)
+
+    def VortexFaultFenceRecovery(self):
+        '''F-19 (M-16): a mode change of the companion in a fence breach does not start the manual recovery of the fence.
+
+        The manual recovery stops each fence action for 10 s. It is for a pilot who flies the vehicle back. The case: the
+        fence action gives RTL, and the station then selects GUIDED outside the fence. The breach stays, and the
+        companion is in control: the mode rule R2 permits a safety mode. With a recovery at each of its mode changes, the
+        companion could stop the fence for all time. Positive control: a mode change of the station starts the recovery.
+
+        Source: Copter::set_mode() (ArduCopter/mode.cpp) and AC_Fence::manual_recovery_start(), which gives the text
+        only while the breach is there. FENCE_OPTIONS is 0 (the default of Copter): with bit 0 the station cannot leave
+        the RTL of the fence, and the case does not occur.
+
+        LIMIT: Plane and Rover have the same condition in their set_mode(), and no test. AVOID_ENABLE is 0, as in
+        VortexFaultFence'''
+        mav = mavutil.mavlink
+        RADIUS_M = 100
+        RECOVERY = "Manual recovery started"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        clear = {"FENCE_ENABLE": 0}
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update({
+                "FENCE_ENABLE": 1,
+                "FENCE_ACTION": 1,
+                "FENCE_TYPE": 2,
+                "FENCE_RADIUS": RADIUS_M,
+                "FENCE_OPTIONS": 0,
+                "AVOID_ENABLE": 0,
+            })
+            companion = self.vortex_access_open(parameters)
+            self.wait_ready_to_arm()
+            self.vortex_fault_fly_away(20, RADIUS_M - 20)
+
+            VELOCITY_ONLY = 0b110111000111      # ignore the position, the acceleration, the yaw and the yaw rate
+            last_send = [0.0]
+
+            def send_velocity(north):
+                self.mav.mav.set_position_target_local_ned_send(
+                    0, 1, 1, mav.MAV_FRAME_LOCAL_NED, VELOCITY_ONLY, 0, 0, 0, north, 0, 0, 0, 0, 0, 0, 0)
+
+            def fly_out():
+                # GUID_TIMEOUT is 3 s: send the velocity each second
+                now = self.get_sim_time_cached()
+                if now - last_send[0] < 1:
+                    return
+                last_send[0] = now
+                send_velocity(3)
+
+            self.start_subtest("a breach, and GUIDED of the station outside the fence")
+            self.vortex_fault_mark()
+            self.wait_statustext("Circle fence breached", timeout=60, the_function=fly_out, check_context=True)
+            self.wait_mode("RTL", timeout=10)
+            self.change_mode("GUIDED")
+            # the RTL can be back inside the fence: fly out again. The
+            # recovery of the station stops the fence action for 10 s. The
+            # next fence action comes only 20 m outside the breach
+            tstart = self.get_sim_time()
+            while self.distance_to_home(use_cached_home=True) < RADIUS_M + 6:
+                if self.get_sim_time() - tstart > 60:
+                    raise NotAchievedException("the vehicle does not fly out of the fence")
+                fly_out()
+            send_velocity(0)
+            self.wait_groundspeed(0, 0.5, timeout=20)
+            # the recovery of the station ends
+            self.delay_sim_time(12)
+            self.assert_mode_is("GUIDED")
+            distance = self.distance_to_home()
+            if distance < RADIUS_M + 1:
+                raise NotAchievedException("test error: the vehicle is not outside the fence (%.1f m)" % distance)
+
+            self.start_subtest("the companion changes the mode: no recovery")
+            self.vortex_fault_mark()
+            for mode in ("LOITER", "BRAKE", "LOITER"):
+                self.vortex_access_assert_mode_accepted(companion, mode, "outside the fence")
+            self.delay_sim_time(2)
+            self.vortex_fault_assert_no_text(RECOVERY)
+
+            self.start_subtest("positive control: the station changes the mode, and the recovery starts")
+            self.vortex_fault_mark()
+            self.change_mode("GUIDED")
+            self.vortex_fault_wait_text(RECOVERY, 5)
+        finally:
+            self.set_parameters(clear)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
+    def VortexFaultCutOffInReturn(self):
+        '''F-19, F-24: the pilot switches the RC cut-off on, then off, while a failsafe returns the vehicle (low battery,
+        RTL). The return continues, and the companion changes no mode at any time. The cut-off stops only the companion:
+        AP_ExternalControl::refresh_control() holds the vehicle only in a mode of external control. This test needs a
+        build with DDS: the cut-off belongs to it'''
+        self.vortex_access_need_dds()
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        clear = {"SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V}
+        safety = self.vortex_access_safety_modes()
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update(self.vortex_fault_battery_params())
+            parameters.update(clear)
+            companion = self.vortex_access_open(parameters)
+            self.vortex_fault_fly_away(20, 300)
+            # positive control: before the failsafe the companion has the control
+            self.vortex_access_assert_mode_accepted(companion, "LOITER", "before the failsafe")
+            self.change_mode("GUIDED")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery Failsafe", 40)
+            self.wait_mode("RTL", timeout=10)
+            for (what, pwm) in (("on", 1900), ("off", 1100)):
+                self.progress("the cut-off goes %s in the RTL" % what)
+                distance = self.distance_to_home()
+                self.set_rc(self.VORTEX_CUTOFF_CHANNEL, pwm)
+                self.vortex_access_wait_returns(distance, distance=20)
+                self.vortex_access_assert_modes_refused(companion, safety, "in the RTL, with the cut-off %s" % what)
+            self.wait_disarmed(timeout=180)
+        finally:
+            self.set_rc(self.VORTEX_CUTOFF_CHANNEL, 1500)
+            self.set_parameters(clear)
+            self.vortex_access_close(companion)
+
+    def VortexFaultCompanionAndRCLoss(self):
+        '''F-19, F-24: the companion and the RC link are lost, in each sequence, in a companion segment of a mission. No
+        companion sends a heartbeat over DDS here, so the companion is lost after DDS_HB_TIMEOUT.
+
+        First the companion with the action "hold": the vehicle holds in AUTO. The RC loss then gives RTL. With the action
+        "land": the vehicle lands, and the RC loss does not stop the landing (FS_OPTIONS bit 3). First the RC link: RTL,
+        and no action of the companion watchdog follows, because the segment ended.
+
+        Source: AP_ExternalControl::update() (the watchdog needs the control), do_loss_action(), and
+        failsafe_radio_on_event() in events.cpp. The flight copter_failsafe of Tools/ros2/companion_control_tests has the
+        same faults with a real companion in GUIDED. This test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_RC_FAIL": 0}
+        HB_TIMEOUT_S = 5
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameter("AUTO_OPTIONS", 3)
+            self.vortex_set_dds_cutoff_channel()
+
+            def start(loss_action, timeout_s):
+                self.set_parameters({"DDS_LOSS_ACT": loss_action, "DDS_HB_TIMEOUT": timeout_s * 1000})
+                self.reboot_sitl()
+                self.wait_ready_to_arm()
+                self.vortex_fault_mark()
+                self.vortex_fault_segment()
+
+            self.start_subtest("the companion (hold), then the RC link")
+            start(0, HB_TIMEOUT_S)
+            self.vortex_fault_wait_text("ExtCtrl: companion lost, holding", HB_TIMEOUT_S + 5)
+            self.vortex_fault_hold(5, "AUTO", alt_ref=self.vortex_fault_true_alt(), alt_limit=2, dist_limit=3)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_wait_text("Radio Failsafe", 20)
+            self.wait_mode("RTL", timeout=10)
+            self.vortex_fault_assert_no_text("Continuing")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the companion (land), then the RC link")
+            start(2, HB_TIMEOUT_S)
+            self.vortex_fault_wait_text("ExtCtrl: companion lost, landing", HB_TIMEOUT_S + 5)
+            self.wait_mode("LAND", timeout=5)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_wait_text("Radio Failsafe - Continuing Landing", 20)
+            alt = self.vortex_fault_true_alt()
+            self.vortex_fault_wait_lower(alt, 2, 20)
+            self.assert_mode_is("LAND")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the RC link, then the companion")
+            # a long time limit: the RC loss comes first
+            start(2, 20)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_wait_text("Radio Failsafe", 15)
+            self.wait_mode("RTL", timeout=10)
+            # the 20 s of the watchdog end in this time
+            self.delay_sim_time(25)
+            self.vortex_fault_assert_no_text("companion lost")
+            self.assert_mode_is("RTL")
+        finally:
+            self.set_parameters(clear)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(mission=True)
+
+    # ---- the list for arducopter.py ----
+
+    # the reasons of the skips. A run of a test by its name ignores them
+    VORTEX_FAULT_DISABLED = {
+        "VortexFaultCutOffInReturn": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultCompanionAndRCLoss": "runs in test dds (needs --enable-DDS)",
+    }
+
+    def vortex_fault_tests_copter(self):
+        '''the tests with a time or a distance in flight run slower, see vortex_access_tests_copter()'''
+        return [
+            self.VortexPayloadPlaceRelease,
+            self.VortexFaultPlaceLink,
+            self.VortexFaultPlaceHold,
+            self.VortexFaultGPSLossAndBattery,
+            Test(self.VortexFaultFenceInSegment, speedup=20),
+            Test(self.VortexFaultFenceRecovery, speedup=10),
+            Test(self.VortexFaultCutOffInReturn, speedup=20),
+            Test(self.VortexFaultCompanionAndRCLoss, speedup=20),
+        ]

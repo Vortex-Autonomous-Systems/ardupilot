@@ -14,6 +14,9 @@
 #include <AP_Arming/AP_Arming.h>
 #include <AP_Common/Location.h>
 #include <AP_Math/AP_Math.h>
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+#include <AP_ExternalControl/AP_ExternalControl.h>
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 /*
   Bridge between DDS messages and AP_ExternalControl.
@@ -55,6 +58,17 @@ public:
     static void handle_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Request& request,
                                        ardupilot_msgs_srv_VehicleCommand_Response& response,
                                        uint32_t servo_mask);
+
+    // Vortex F-19: the decisions of a vehicle command. They read no state
+    // of the vehicle: a unit test can prove each one.
+    // The request check: the finite values, the ranges and a known command.
+    // INVALID or UNSUPPORTED if it refuses
+    static AP_ExternalControl::Result check_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Request& request) WARN_IF_UNUSED;
+    // The rule of a command that is not a flight command (home, fence,
+    // servo), after the request check. DENIED if the companion must not do
+    // it now
+    static AP_ExternalControl::Result other_command_rule(const ardupilot_msgs_srv_VehicleCommand_Request& request,
+            bool armed, uint32_t servo_mask) WARN_IF_UNUSED;
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 private:

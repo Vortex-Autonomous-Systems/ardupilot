@@ -25,7 +25,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import station_gives_control, stop_and_hold
+from helpers import safety_modes_are_refused, station_gives_control, stop_and_hold
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -99,7 +99,7 @@ def invalid_setpoints_never_end_control(flight):
     result = _status(flight).last_result
     check(result == ControlStatus.RESULT_INVALID, f"the setpoints were refused with result {result}, expected INVALID")
     stays_true(
-        lambda: _status(flight).in_control and flight.gcs.mode() == GUIDED and (flight.gcs.speed() or 0) < 0.6,
+        lambda: _status(flight).in_control and flight.gcs.mode() == GUIDED and flight.gcs.speed() < 0.6,
         3,
         "the companion stays in control and the vehicle holds",
     )
@@ -160,8 +160,9 @@ def fence_action_ends_control_with_failsafe(flight):
         for name, value in old.items():
             flight.gcs.param_set(name, value)
     wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
-    # S-124: the companion cannot take the vehicle from the fence action with GUIDED
+    # R2: the companion cannot take the vehicle from the fence action, with GUIDED or with a safety mode
     check(not companion.set_mode(GUIDED), "the companion took the vehicle from the fence action with GUIDED")
+    safety_modes_are_refused(flight, copter.SAFETY_MODES, "the fence action")
     given = station_gives_control(flight, GUIDED)
     _fly_to_height(flight, copter.TAKEOFF_ALT)
     return (

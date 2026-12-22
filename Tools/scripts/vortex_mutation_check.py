@@ -27,6 +27,12 @@ The file vortex_mutants.json has two kinds of mutants:
 The tests of a mutant are <directory of the file>/tests/*.cpp, or the
 patterns in the entry.
 
+A header of a library is in many objects, and a change of it compiles them
+all again. If a test uses only the header itself, the entry can have
+"in_test": true. The tool then writes the wrong rule into a copy of the
+header, and only the test includes the copy. A test that gets the header two
+times does not compile: the mutant is then INVALID.
+
     Tools/scripts/vortex_mutation_check.py --self-test   no build
     Tools/scripts/vortex_mutation_check.py --check       no build: is each
                                                          entry correct?
@@ -65,8 +71,9 @@ MARKER = re.compile(r"^[ \t]*//[ \t]*VORTEX-TABLE-(BEGIN|END)[ \t]+(\S+)[ \t]*$"
 TABLE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 CODE_FILE = re.compile(r"\.(?:cpp|h)$")
 
-Mutant = collections.namedtuple("Mutant", "id file old new tests reason")
-# old and new are texts with LF line ends. start is the position of old
+# old and new are the complete texts of the file with LF line ends. If in_test
+# is true, new is the text of the copy of the header that the tests include
+Mutant = collections.namedtuple("Mutant", "id file old new tests reason in_test", defaults=(False,))
 
 
 def read_code(root, path):
@@ -81,10 +88,50 @@ def read_code(root, path):
 
 def write_code(root, path, text, original):
     """Write a text with the line ends of the original file."""
-    if b"\r\n" in original:
+    if original is not None and b"\r\n" in original:
         text = text.replace("\n", "\r\n")
     with open(os.path.join(root, path), "wb") as fh:
         fh.write(text.encode("utf-8", errors="surrogateescape"))
+
+
+def include_line(path):
+    """The line with which a test includes a header of a library."""
+    return f"#include <{path.split('/', 1)[1]}>\n"
+
+
+def copy_path(path):
+    """The copy of a header for a mutant with in_test. It is in the same
+    directory: the header can include its neighbours."""
+    folder, name = os.path.split(path)
+    return f"{folder}/vortex_mutant_{name}"
+
+
+def changes_of(root, mutant):
+    """Return a dict: path -> (the text of the mutant, the original bytes or
+    None for a file that does not exist)."""
+    text, original = read_code(root, mutant.file)
+    if text != mutant.old:
+        raise CheckError(f"{mutant.file} changed while the tool operates")
+    if not mutant.in_test:
+        return {mutant.file: (mutant.new, original)}
+    copy = copy_path(mutant.file)
+    if os.path.exists(os.path.join(root, copy)):
+        raise CheckError(f"{copy} exists. Remove it")
+    changes = {copy: (mutant.new, None)}
+    for test in mutant.tests:
+        text, original = read_code(root, test)
+        changes[test] = (text.replace(include_line(mutant.file), include_line(copy)), original)
+    return changes
+
+
+def restore(root, changes):
+    for path, (_, original) in changes.items():
+        full = os.path.join(root, path)
+        if original is not None:
+            with open(full, "wb") as fh:
+                fh.write(original)
+        elif os.path.exists(full):
+            os.remove(full)
 
 
 def row_text(line):
@@ -182,7 +229,7 @@ def load_mutants(root, data, files):
         if [key for key in absent if key != "new"] or "new" not in entry:
             problems.append(f"entry '{name}': {', '.join(absent)} is absent")
             continue
-        unknown = set(entry) - {"id", "file", "old", "new", "reason", "tests"}
+        unknown = set(entry) - {"id", "file", "old", "new", "reason", "tests", "in_test"}
         if unknown:
             problems.append(f"{name}: unknown keys {sorted(unknown)}")
         if name in seen:
@@ -202,7 +249,14 @@ def load_mutants(root, data, files):
             problems.append(f"{name}: the new text is the old text")
             continue
         tests = tests_of(name, entry["file"], entry.get("tests"))
-        mutants.append(Mutant(name, entry["file"], text, text.replace(old, new), tests, entry["reason"]))
+        in_test = entry.get("in_test", False)
+        if in_test:
+            line = include_line(entry["file"])
+            tests = tuple(test for test in tests if read_code(root, test)[0].count(line) == 1)
+            if not entry["file"].endswith(".h") or not tests:
+                problems.append(f"{name}: in_test needs a header, and a test with one line {line.strip()}")
+                continue
+        mutants.append(Mutant(name, entry["file"], text, text.replace(old, new), tests, entry["reason"], in_test))
 
     try:
         tables = find_tables(root, files)
@@ -357,11 +411,10 @@ def check_mutants(root, mutants, runner, time_limit=None):
             problems.append(f"{mutant.id}: NOT RUN: the time limit of the shard. Use more shards")
             continue
         begin = time.monotonic()
-        text, original = read_code(root, mutant.file)
-        if text != mutant.old:
-            raise CheckError(f"{mutant.file} changed while the tool operates")
+        changes = changes_of(root, mutant)
         try:
-            write_code(root, mutant.file, mutant.new, original)
+            for path, (text, original) in changes.items():
+                write_code(root, path, text, original)
             good, output = runner.build(mutant.tests)
             if not good:
                 kind, detail = "INVALID", "it does not compile, thus it proves nothing"
@@ -374,8 +427,7 @@ def check_mutants(root, mutants, runner, time_limit=None):
                         kind, detail = "killed", f"{os.path.basename(test)}: {result}"
                         break
         finally:
-            with open(os.path.join(root, mutant.file), "wb") as fh:
-                fh.write(original)
+            restore(root, changes)
         seconds = time.monotonic() - begin
         results.append((mutant.id, kind, detail, seconds))
         print(f"{kind:8} {seconds:5.0f} s  {mutant.id}: {detail}", flush=True)
@@ -419,14 +471,19 @@ static constexpr int LIMIT = 10;
 class FakeRunner:
     """A build and a test that only read the source."""
 
-    def __init__(self, root, sees, action=None):
+    def __init__(self, root, sees, action=None, source="libraries/A/a.cpp"):
         self.root = root
+        self.source = source
         self.sees = sees        # the texts that the test needs in the source
         self.action = action    # called in each build after the first one
         self.builds = 0
 
     def text(self):
-        return read_code(self.root, "libraries/A/a.cpp")[0]
+        text = read_code(self.root, self.source)[0]
+        # a test source: also the headers that it includes
+        for name in re.findall(r"^#include <(.*)>$", text, re.M):
+            text += read_code(self.root, "libraries/" + name)[0]
+        return text
 
     def build(self, tests):
         self.builds += 1
@@ -542,6 +599,27 @@ def self_test():
             except error:
                 expect(f"the file is restored after {error.__name__}", raw() == SAMPLE_CPP.encode(), True)
 
+        # a header: only the test includes the copy with the wrong rule
+        header, test = "libraries/A/a.h", "libraries/A/tests/test_a.cpp"
+        texts = {header: "int limit = 5;\n", test: "#include <A/a.h>\n// a file\n"}
+        for path, text in texts.items():
+            with open(os.path.join(root, path), "w", encoding="utf-8", newline="") as fh:
+                fh.write(text)
+        in_test = dict(entry, file=header, old="limit = 5", new="limit = 6", in_test=True)
+        copies = load({"mutants": [in_test, dict(in_test, id="reason", reason="r", new="limit =  5")]}, "// a file\n")
+        expect("the tests of a header mutant", [mutant.tests for mutant in copies], [(test,), (test,)])
+        for action in (None, lambda: expect("the header stays", read_code(root, header)[0], texts[header])):
+            results, _ = check_mutants(root, copies, FakeRunner(root, ["limit = 5"], action, test))
+            expect("a header mutant is seen through the copy", [kind for _, kind, _, _ in results], ["killed", "killed"])
+        results, _ = check_mutants(root, copies, FakeRunner(root, ["limit ="], None, test))
+        expect("a header mutant that no test sees", [kind for _, kind, _, _ in results], ["SURVIVED", "SURVIVED"])
+        expect("the test and the header are restored", {path: read_code(root, path)[0] for path in texts}, texts)
+        expect("the copy is removed", os.path.exists(os.path.join(root, copy_path(header))), False)
+        with open(os.path.join(root, test), "w", encoding="utf-8") as fh:
+            fh.write("// a file\n")
+        expect_error("a header that no test includes", lambda: load({"mutants": [in_test]}), "in_test needs a header")
+        expect_error("in_test for a file that is not a header", bad(in_test=True), "in_test needs a header")
+
         for count in (1, 2, 3, 20):
             parts = [take_shard(mutants, f"{index}/{count}") for index in range(count)]
             expect(f"{count} shards have each mutant one time", [item for part in parts for item in part], mutants)
@@ -567,7 +645,7 @@ def main():
     parser.add_argument("--check", action="store_true", help="examine the entries and the tables, with no build")
     parser.add_argument("--list", action="store_true", help="print the selected mutants")
     parser.add_argument("--plan", action="store_true", help="print the shards for the workflow, with no build")
-    parser.add_argument("--per-shard", type=int, default=25, help="for --plan: the mutants of one shard")
+    parser.add_argument("--per-shard", type=int, default=60, help="for --plan: the mutants of one shard")
     parser.add_argument("--before", default="", help="for --plan: the commit before the push")
     parser.add_argument("--full", action="store_true", help="for --plan: the full list")
     parser.add_argument("--changed-since", default="", help="only the mutants of the files that changed since this commit")
@@ -612,7 +690,8 @@ def main():
             print("no mutant is selected")
             return 0
 
-        dirty = git("status", "--porcelain", "--untracked-files=no", "--", *sorted(set(item.file for item in mutants)))
+        changed = set(path for item in mutants for path in (item.file,) + (item.tests if item.in_test else ()))
+        dirty = git("status", "--porcelain", "--untracked-files=no", "--", *sorted(changed))
         if dirty:
             raise CheckError("these files have a change that is not committed:\n" + dirty)
         for number in (signal.SIGTERM, signal.SIGINT):

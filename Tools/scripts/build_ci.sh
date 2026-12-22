@@ -124,6 +124,10 @@ function run_autotest() {
         # Vortex S-150, U-19: the Vortex autotests that need DDS
         w="$w --enable-DDS"
     fi
+    if [ "$NAME" == "CopterLock" ]; then
+        # Vortex R5: the cloud arming lock in ROMFS, as on the CubeOrangePlus
+        w="$w --embed-vortex_cloud_arm_auth"
+    fi
     if [ "$NAME" == "Examples" ]; then
         w="$w --speedup=5 --timeout=14400 --debug --no-clean"
     fi
@@ -455,7 +459,10 @@ for t in $CI_BUILD_TARGET; do
         # Vortex S-150, U-19: DDS_UPD_LOCK and the DDS controls exist only
         # in a build with DDS. The copter suites skip these tests for that
         # build reason; they run here, in the image with microxrceddsgen
-        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList"
+        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessCutOff,VortexFaultCutOffInReturn,VortexFaultCompanionAndRCLoss"
+        # R5: with a wrong script pin the lock in ROMFS runs. This needs a
+        # build with the lock in ROMFS
+        run_autotest "CopterLock" "build.Copter" "test.Copter.VortexAccessScriptPinLock"
         continue
     fi
 
@@ -465,9 +472,11 @@ for t in $CI_BUILD_TARGET; do
         $waf clean
         $waf copter
         $waf plane
+        # Vortex: run the GTests with DDS. Before, they were only built.
+        # The tests of AP_DDS need a build with DDS. Some tests expect that
+        # an internal error stops the program: only a debug build does this
+        $waf configure --board sitl --enable-DDS --debug
         $waf tests
-        # Vortex: run the GTests of this build. Before, they were only built.
-        # The tests of AP_DDS need a build with DDS
         python3 Tools/scripts/vortex_run_gtests.py --build-dir build/sitl --dds
         continue
     fi

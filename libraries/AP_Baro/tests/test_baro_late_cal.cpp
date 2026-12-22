@@ -113,6 +113,18 @@ TEST(BaroLateCal, OnlyBadSamplesNeverCalibrate)
     }
 }
 
+TEST(BaroLateCal, AConstantBadPressureNeverCalibrates)
+{
+    // no spread stops these: only the test of the pressure itself
+    for (const float bad : { 0.0f, -1.0f, INFINITY, -INFINITY, NAN }) {
+        AP_Baro_LateCal cal;
+        float mean = 0;
+        for (uint32_t t = 0; t < 10000; t += 100) {
+            ASSERT_FALSE(cal.sample(true, 1000 + t, bad, mean)) << bad;
+        }
+    }
+}
+
 TEST(BaroLateCal, Spread)
 {
     // 49.9 Pa is noise, 50.1 Pa is a movement

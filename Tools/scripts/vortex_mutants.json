@@ -6,7 +6,8 @@
     "required_tables: the names of the tables that the code must have. Add each new table here, so that the loss of its comments is an error.",
     "table_tests: the test patterns of a table, if the default is not correct.",
     "skip_rows: a row that no GTest can see, with the reason. The form is {\"table\": ..., \"row\": ..., \"reason\": ...}. A row that is not in the code is an error.",
-    "Use a .cpp file for a mutant, if possible: a header compiles many files again."
+    "Use a .cpp file for a mutant, if possible: a header compiles many files again.",
+    "in_test: true for a header that a test includes itself. The wrong rule goes into a copy of the header, and only the test compiles again. Use it for a class that has all its code in one header."
   ],
   "mutants": [
     {
@@ -409,7 +410,7 @@
       "id": "prearm-cutoff-input",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
       "old": "if (rc_input_pwm(channel) < RC_CUTOFF_PWM_MIN) {",
-      "new": "if (false) {",
+      "new": "if (rc_input_pwm(channel) == UINT16_MAX) {",
       "reason": "the vehicle does not arm with no input on the cut-off channel (S-90)"
     },
     {
@@ -539,6 +540,4364 @@
       "old": "return msg.msgid == MAVLINK_MSG_ID_HEARTBEAT && out_class != SourceClass::PAYLOAD;",
       "new": "return msg.msgid == MAVLINK_MSG_ID_HEARTBEAT;",
       "reason": "nothing from an unsigned link goes to a payload board (F-18)"
+    },
+    {
+      "id": "mode-rule-cutoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (rule.cut_off || rule.same_mode) {",
+      "new": "if (rule.same_mode) {",
+      "reason": "with the cut-off on the companion selects no mode"
+    },
+    {
+      "id": "mode-rule-same-mode",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (rule.cut_off || rule.same_mode) {",
+      "new": "if (rule.cut_off) {",
+      "reason": "a repeat of the present mode does not make the companion its owner"
+    },
+    {
+      "id": "mode-rule-armed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (!rule.armed) {",
+        "        return rule.safety_mode || rule.guided;"
+      ],
+      "new": [
+        "if (true) {",
+        "        return rule.safety_mode || rule.guided;"
+      ],
+      "reason": "in flight the rule of the ground does not apply"
+    },
+    {
+      "id": "mode-rule-ground-safety",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return rule.safety_mode || rule.guided;",
+      "new": "return rule.guided;",
+      "reason": "on the ground the companion selects a safety mode"
+    },
+    {
+      "id": "mode-rule-ground-guided",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return rule.safety_mode || rule.guided;",
+      "new": "return rule.safety_mode;",
+      "reason": "on the ground the companion selects GUIDED"
+    },
+    {
+      "id": "mode-rule-ground-other",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return rule.safety_mode || rule.guided;",
+      "new": "return true;",
+      "reason": "on the ground the companion selects no other mode"
+    },
+    {
+      "id": "mode-rule-flight-safety",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return rule.safety_mode && (rule.in_control || rule.own_safety_mode);",
+      "new": "return rule.in_control || rule.own_safety_mode;",
+      "reason": "in flight the companion selects only a safety mode"
+    },
+    {
+      "id": "mode-rule-flight-control",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return rule.safety_mode && (rule.in_control || rule.own_safety_mode);",
+      "new": "return rule.safety_mode && rule.own_safety_mode;",
+      "reason": "a companion in control selects a safety mode"
+    },
+    {
+      "id": "mode-rule-flight-own",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return rule.safety_mode && (rule.in_control || rule.own_safety_mode);",
+      "new": "return rule.safety_mode && rule.in_control;",
+      "reason": "the companion replaces its own safety mode"
+    },
+    {
+      "id": "mode-rule-flight-other",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return rule.safety_mode && (rule.in_control || rule.own_safety_mode);",
+      "new": "return rule.safety_mode;",
+      "reason": "the companion does not replace a mode of the pilot, the station or a failsafe"
+    },
+    {
+      "id": "mode-state-armed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "rule.armed = hal.util->get_soft_armed();",
+        "    rule.cut_off = companion_locked_out();"
+      ],
+      "new": [
+        "rule.armed = false;",
+        "    rule.cut_off = companion_locked_out();"
+      ],
+      "reason": "the mode rule knows that the vehicle is armed"
+    },
+    {
+      "id": "mode-state-cutoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "rule.armed = hal.util->get_soft_armed();",
+        "    rule.cut_off = companion_locked_out();"
+      ],
+      "new": [
+        "rule.armed = hal.util->get_soft_armed();",
+        "    rule.cut_off = false;"
+      ],
+      "reason": "the mode rule reads the cut-off switch"
+    },
+    {
+      "id": "mode-state-own-reason",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "mode_reason_is_companion(reason) && companion_safety_mode(mode) && !failsafe_active();",
+      "new": "companion_safety_mode(mode) && !failsafe_active();",
+      "reason": "only a mode with the reason of the companion is its own mode"
+    },
+    {
+      "id": "mode-state-own-safety",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "mode_reason_is_companion(reason) && companion_safety_mode(mode) && !failsafe_active();",
+      "new": "mode_reason_is_companion(reason) && !failsafe_active();",
+      "reason": "only a safety mode is the own mode of the companion"
+    },
+    {
+      "id": "mode-state-own-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "mode_reason_is_companion(reason) && companion_safety_mode(mode) && !failsafe_active();",
+      "new": "mode_reason_is_companion(reason) && companion_safety_mode(mode);",
+      "reason": "with an active failsafe the mode of the companion belongs to the failsafe"
+    },
+    {
+      "id": "mode-state-control-mode",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "in_external_control_mode() && !is_safety_reason(reason) &&",
+        "                                companion_mission_rule(mission_rule_state(reason));"
+      ],
+      "new": [
+        "!is_safety_reason(reason) &&",
+        "                                companion_mission_rule(mission_rule_state(reason));"
+      ],
+      "reason": "control needs GUIDED or a companion segment"
+    },
+    {
+      "id": "mode-state-control-reason",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "in_external_control_mode() && !is_safety_reason(reason) &&",
+        "                                companion_mission_rule(mission_rule_state(reason));"
+      ],
+      "new": [
+        "in_external_control_mode() &&",
+        "                                companion_mission_rule(mission_rule_state(reason));"
+      ],
+      "reason": "GUIDED of a failsafe gives the companion no mode"
+    },
+    {
+      "id": "mode-state-control-mission",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "in_external_control_mode() && !is_safety_reason(reason) &&",
+        "                                companion_mission_rule(mission_rule_state(reason));"
+      ],
+      "new": "in_external_control_mode() && !is_safety_reason(reason);",
+      "reason": "a segment of a mission that a failsafe flies gives the companion no mode"
+    },
+    {
+      "id": "mode-state-lost",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "rule.in_control = guided_control && !ctrl.lost;",
+      "new": "rule.in_control = guided_control;",
+      "reason": "a lost companion selects no mode"
+    },
+    {
+      "id": "mode-state-changed-mode",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "const bool changed = mode != ctrl.mode || reason != ctrl.mode_reason;",
+      "new": "const bool changed = reason != ctrl.mode_reason;",
+      "reason": "a new mode after the last run of the watchdog is a mode from after the arm"
+    },
+    {
+      "id": "mode-state-changed-reason",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "const bool changed = mode != ctrl.mode || reason != ctrl.mode_reason;",
+      "new": "const bool changed = mode != ctrl.mode;",
+      "reason": "a new reason after the last run of the watchdog is a new selection"
+    },
+    {
+      "id": "mode-state-was-armed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "own_mode && ctrl.was_armed && (ctrl.mode_since_arm || changed);",
+      "new": "own_mode && (ctrl.mode_since_arm || changed);",
+      "reason": "a selection just before the arm is not a mode of the companion in flight"
+    },
+    {
+      "id": "mode-state-since-arm",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "own_mode && ctrl.was_armed && (ctrl.mode_since_arm || changed);",
+      "new": "own_mode && ctrl.was_armed && changed;",
+      "reason": "a mode that the companion selected after the arm stays its own mode"
+    },
+    {
+      "id": "mode-state-before-arm",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "own_mode && ctrl.was_armed && (ctrl.mode_since_arm || changed);",
+      "new": "own_mode && ctrl.was_armed;",
+      "reason": "a mode from before the arm is not a mode of the companion in flight"
+    },
+    {
+      "id": "mode-class-no-vehicle",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "companion_mode_class_allowed(bool safety_mode) const",
+        "{",
+        "    uint8_t present_mode;",
+        "    ModeReason reason;",
+        "    if (!get_vehicle_mode(present_mode, reason)) {",
+        "        return false;"
+      ],
+      "new": [
+        "companion_mode_class_allowed(bool safety_mode) const",
+        "{",
+        "    uint8_t present_mode;",
+        "    ModeReason reason;",
+        "    if (!get_vehicle_mode(present_mode, reason)) {",
+        "        return true;"
+      ],
+      "reason": "with no vehicle the companion selects no mode"
+    },
+    {
+      "id": "mode-class-safety",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "rule.safety_mode = safety_mode;",
+      "new": "rule.safety_mode = true;",
+      "reason": "a command that is not a safety mode has its own answer"
+    },
+    {
+      "id": "mode-number-no-vehicle",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "companion_mode_allowed(uint8_t mode) const",
+        "{",
+        "    uint8_t present_mode;",
+        "    ModeReason reason;",
+        "    if (!get_vehicle_mode(present_mode, reason)) {",
+        "        return false;"
+      ],
+      "new": [
+        "companion_mode_allowed(uint8_t mode) const",
+        "{",
+        "    uint8_t present_mode;",
+        "    ModeReason reason;",
+        "    if (!get_vehicle_mode(present_mode, reason)) {",
+        "        return true;"
+      ],
+      "reason": "with no vehicle the companion selects no mode"
+    },
+    {
+      "id": "mode-number-same",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "rule.same_mode = mode == present_mode;",
+      "new": "rule.same_mode = false;",
+      "reason": "the rule compares the mode with the present mode"
+    },
+    {
+      "id": "mode-number-safety",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "rule.safety_mode = companion_safety_mode(mode);",
+      "new": "rule.safety_mode = true;",
+      "reason": "the vehicle gives the list of the safety modes"
+    },
+    {
+      "id": "mode-number-guided",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "companion_mode(guided_mode) && mode == guided_mode;",
+        "    return companion_mode_rule(rule);"
+      ],
+      "new": [
+        "companion_mode(guided_mode);",
+        "    return companion_mode_rule(rule);"
+      ],
+      "reason": "only the number of GUIDED is GUIDED"
+    },
+    {
+      "id": "mission-rule-cutoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (rule.cut_off) {",
+        "        return false;"
+      ],
+      "new": [
+        "if (false) {",
+        "        return false;"
+      ],
+      "reason": "with the cut-off on the companion changes no mission (R3)"
+    },
+    {
+      "id": "mission-rule-armed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (!rule.armed || !rule.flies_mission) {",
+      "new": "if (!rule.flies_mission) {",
+      "reason": "on the ground the companion changes the mission"
+    },
+    {
+      "id": "mission-rule-flies",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (!rule.armed || !rule.flies_mission) {",
+      "new": "if (!rule.armed) {",
+      "reason": "a mission that the vehicle does not fly can change"
+    },
+    {
+      "id": "mission-rule-safety-reason",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (rule.safety_reason) {",
+      "new": "if (false) {",
+      "reason": "the companion does not change the mission of a failsafe (R2)"
+    },
+    {
+      "id": "mission-rule-landing",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (rule.landing_sequence) {",
+      "new": "if (false) {",
+      "reason": "in a landing sequence one sign of a failsafe is sufficient"
+    },
+    {
+      "id": "mission-rule-landing-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return !rule.failsafe && !rule.restored;",
+      "new": "return !rule.restored;",
+      "reason": "an active failsafe owns the landing sequence"
+    },
+    {
+      "id": "mission-rule-landing-restored",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return !rule.failsafe && !rule.restored;",
+      "new": "return !rule.failsafe;",
+      "reason": "a landing sequence that the autopilot selected again is not changed"
+    },
+    {
+      "id": "mission-rule-two-signs",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return !(rule.failsafe && rule.restored);",
+      "new": "return true;",
+      "reason": "a restored mission with an active failsafe is not changed"
+    },
+    {
+      "id": "mission-rule-one-sign-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return !(rule.failsafe && rule.restored);",
+      "new": "return !rule.failsafe;",
+      "reason": "a failsafe that lets the mission of the pilot continue does not close the mission"
+    },
+    {
+      "id": "mission-rule-one-sign-restored",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return !(rule.failsafe && rule.restored);",
+      "new": "return !rule.restored;",
+      "reason": "a restored mission with no failsafe can change"
+    },
+    {
+      "id": "mission-state-cutoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "rule.cut_off = companion_locked_out();",
+        "    rule.armed = hal.util->get_soft_armed();"
+      ],
+      "new": [
+        "rule.cut_off = false;",
+        "    rule.armed = hal.util->get_soft_armed();"
+      ],
+      "reason": "the mission rule reads the cut-off switch"
+    },
+    {
+      "id": "mission-state-armed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "rule.cut_off = companion_locked_out();",
+        "    rule.armed = hal.util->get_soft_armed();"
+      ],
+      "new": [
+        "rule.cut_off = companion_locked_out();",
+        "    rule.armed = true;"
+      ],
+      "reason": "the mission rule knows that the vehicle is disarmed"
+    },
+    {
+      "id": "mission-state-flies",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "rule.flies_mission = flies_mission(rule.landing_sequence);",
+      "new": "rule.flies_mission = true;",
+      "reason": "the vehicle tells if it flies the mission"
+    },
+    {
+      "id": "mission-state-reason",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "rule.safety_reason = is_safety_reason(reason);",
+      "new": "rule.safety_reason = false;",
+      "reason": "the mission rule reads the reason of the mode"
+    },
+    {
+      "id": "mission-state-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "rule.failsafe = failsafe_active();",
+      "new": "rule.failsafe = false;",
+      "reason": "the mission rule reads the failsafes of the vehicle"
+    },
+    {
+      "id": "mission-no-vehicle",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "companion_mission_change_allowed() const",
+        "{",
+        "    uint8_t mode;",
+        "    ModeReason reason;",
+        "    if (!get_vehicle_mode(mode, reason)) {",
+        "        return false;"
+      ],
+      "new": [
+        "companion_mission_change_allowed() const",
+        "{",
+        "    uint8_t mode;",
+        "    ModeReason reason;",
+        "    if (!get_vehicle_mode(mode, reason)) {",
+        "        return true;"
+      ],
+      "reason": "with no vehicle the companion changes no mission"
+    },
+    {
+      "id": "failsafe-reason-radio-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::RADIO_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason RADIO_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-battery-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::BATTERY_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason BATTERY_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-gcs-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::GCS_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason GCS_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-ekf-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::EKF_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason EKF_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-gps-glitch",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::GPS_GLITCH:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason GPS_GLITCH"
+    },
+    {
+      "id": "failsafe-reason-fence-breached",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::FENCE_BREACHED:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason FENCE_BREACHED"
+    },
+    {
+      "id": "failsafe-reason-terrain-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::TERRAIN_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason TERRAIN_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-avoidance",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::AVOIDANCE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason AVOIDANCE"
+    },
+    {
+      "id": "failsafe-reason-terminate",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::TERMINATE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason TERMINATE"
+    },
+    {
+      "id": "failsafe-reason-crash-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::CRASH_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason CRASH_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-vtol-failed-transition",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::VTOL_FAILED_TRANSITION:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason VTOL_FAILED_TRANSITION"
+    },
+    {
+      "id": "failsafe-reason-vtol-failed-takeoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::VTOL_FAILED_TAKEOFF:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason VTOL_FAILED_TAKEOFF"
+    },
+    {
+      "id": "failsafe-reason-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-deadreckon-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::DEADRECKON_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason DEADRECKON_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-mode-takeoff-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::MODE_TAKEOFF_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason MODE_TAKEOFF_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-leak-failsafe",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::LEAK_FAILSAFE:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason LEAK_FAILSAFE"
+    },
+    {
+      "id": "failsafe-reason-bad-depth",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case ModeReason::BAD_DEPTH:",
+        ""
+      ],
+      "new": "",
+      "reason": "the companion does not replace a mode with the reason BAD_DEPTH"
+    },
+    {
+      "id": "safety-reason-autoland",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "reason == ModeReason::RTL_COMPLETE_SWITCHING_TO_FIXEDWING_AUTOLAND ||",
+      "new": "",
+      "reason": "a return that continues with the landing is an action of the autopilot"
+    },
+    {
+      "id": "safety-reason-fence-reenable",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "reason == ModeReason::RTL_COMPLETE_SWITCHING_TO_FIXEDWING_AUTOLAND ||",
+        "           // the mode of a fence action after the fence was set to off",
+        "           reason == ModeReason::FENCE_REENABLE;"
+      ],
+      "new": "reason == ModeReason::RTL_COMPLETE_SWITCHING_TO_FIXEDWING_AUTOLAND;",
+      "reason": "the mode of a fence action stays a mode of the fence"
+    },
+    {
+      "id": "restored-reason-avoidance",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "return reason == ModeReason::AVOIDANCE_RECOVERY ||",
+        "           reason == ModeReason::RADIO_FAILSAFE_RECOVERY ||",
+        "           reason == ModeReason::FENCE_RETURN_PREVIOUS_MODE;"
+      ],
+      "new": [
+        "return reason == ModeReason::RADIO_FAILSAFE_RECOVERY ||",
+        "           reason == ModeReason::FENCE_RETURN_PREVIOUS_MODE;"
+      ],
+      "reason": "AVOIDANCE_RECOVERY hides who selected the mode"
+    },
+    {
+      "id": "restored-reason-radio",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "return reason == ModeReason::AVOIDANCE_RECOVERY ||",
+        "           reason == ModeReason::RADIO_FAILSAFE_RECOVERY ||",
+        "           reason == ModeReason::FENCE_RETURN_PREVIOUS_MODE;"
+      ],
+      "new": [
+        "return reason == ModeReason::AVOIDANCE_RECOVERY ||",
+        "           reason == ModeReason::FENCE_RETURN_PREVIOUS_MODE;"
+      ],
+      "reason": "RADIO_FAILSAFE_RECOVERY hides who selected the mode"
+    },
+    {
+      "id": "restored-reason-fence",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "return reason == ModeReason::AVOIDANCE_RECOVERY ||",
+        "           reason == ModeReason::RADIO_FAILSAFE_RECOVERY ||",
+        "           reason == ModeReason::FENCE_RETURN_PREVIOUS_MODE;"
+      ],
+      "new": [
+        "return reason == ModeReason::AVOIDANCE_RECOVERY ||",
+        "           reason == ModeReason::RADIO_FAILSAFE_RECOVERY;"
+      ],
+      "reason": "FENCE_RETURN_PREVIOUS_MODE hides who selected the mode"
+    },
+    {
+      "id": "arm-method-station",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (!companion_guided) {",
+      "new": "if (false) {",
+      "reason": "each method arms when the companion did not select GUIDED"
+    },
+    {
+      "id": "arm-method-rudder",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case AP_Arming::Method::RUDDER:         // the sticks",
+        ""
+      ],
+      "new": "",
+      "reason": "the sticks do not arm in a GUIDED that the companion selected"
+    },
+    {
+      "id": "arm-method-auxswitch",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case AP_Arming::Method::AUXSWITCH:      // an RC switch, a button and each other aux function",
+        ""
+      ],
+      "new": "",
+      "reason": "an RC switch does not arm in a GUIDED that the companion selected"
+    },
+    {
+      "id": "arm-method-toymode",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case AP_Arming::Method::TOYMODE:        // a button of the pilot (toy mode)",
+        ""
+      ],
+      "new": "",
+      "reason": "a button of the pilot does not arm in a GUIDED that the companion selected"
+    },
+    {
+      "id": "arm-method-auto-arm-once",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    case AP_Arming::Method::AUTO_ARM_ONCE:  // the automatic arm of a Rover after the boot",
+        ""
+      ],
+      "new": "",
+      "reason": "the automatic arm does not arm in a GUIDED that the companion selected"
+    },
+    {
+      "id": "arm-method-other",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "return true;",
+        "}",
+        "",
+        "bool AP_ExternalControl::arm_method_allowed"
+      ],
+      "new": [
+        "return false;",
+        "}",
+        "",
+        "bool AP_ExternalControl::arm_method_allowed"
+      ],
+      "reason": "the station arms in a GUIDED that the companion selected"
+    },
+    {
+      "id": "arm-guided-mode",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "mode == guided_mode && mode_reason_is_companion(reason);",
+      "new": "mode_reason_is_companion(reason);",
+      "reason": "a safety mode of the companion does not stop the arm of the pilot"
+    },
+    {
+      "id": "arm-guided-reason",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "mode == guided_mode && mode_reason_is_companion(reason);",
+      "new": "mode == guided_mode;",
+      "reason": "GUIDED of the station or the pilot does not stop the arm of the pilot"
+    },
+    {
+      "id": "cutoff-clear-time",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "RC_CUTOFF_CLEAR_MS = 500;",
+      "new": "RC_CUTOFF_CLEAR_MS = 400;",
+      "reason": "the cut-off goes off after 0.5 s of low values"
+    },
+    {
+      "id": "cutoff-filter-reset",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (input != CutoffInput::LOW) {",
+        "        filter.low = false;"
+      ],
+      "new": "if (input != CutoffInput::LOW) {",
+      "reason": "a different value starts the time of the low values again"
+    },
+    {
+      "id": "cutoff-filter-high",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (input == CutoffInput::HIGH) {",
+      "new": "if (false) {",
+      "reason": "one high value sets the cut-off to on"
+    },
+    {
+      "id": "cutoff-filter-none",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (input == CutoffInput::HIGH) {",
+      "new": "if (true) {",
+      "reason": "an absent value does not set the cut-off to on"
+    },
+    {
+      "id": "cutoff-filter-start",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (!filter.low) {",
+      "new": "if (true) {",
+      "reason": "the time starts at the first low value"
+    },
+    {
+      "id": "cutoff-filter-limit",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "time_ms - filter.low_start_ms >= clear_ms",
+      "new": "time_ms - filter.low_start_ms > clear_ms",
+      "reason": "the cut-off goes off at the exact time"
+    },
+    {
+      "id": "cutoff-filter-wrap",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "time_ms - filter.low_start_ms >= clear_ms",
+      "new": "time_ms >= filter.low_start_ms + clear_ms",
+      "reason": "the filter operates when the millisecond counter starts again"
+    },
+    {
+      "id": "cutoff-no-channel",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (channel == 0) {",
+        "        // with no channel there is no cut-off"
+      ],
+      "new": [
+        "if (false) {",
+        "        // with no channel there is no cut-off"
+      ],
+      "reason": "a change of the channel to 0 ends the cut-off"
+    },
+    {
+      "id": "cutoff-state-filter",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "cutoff = ctrl.cutoff.on;",
+      "new": "cutoff = false;",
+      "reason": "the lock-out uses the state of the filter"
+    },
+    {
+      "id": "cutoff-state-now",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return cutoff || rc_input_pwm(channel) >= RC_CUTOFF_PWM_HIGH;",
+      "new": "return cutoff;",
+      "reason": "the lock-out sees a high value before the next sample"
+    },
+    {
+      "id": "lock-active-sign",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return update_lock_get(value_s) && value_s > 0;",
+      "new": "return update_lock_get(value_s) && value_s != 0;",
+      "reason": "a value below 0 is no lease"
+    },
+    {
+      "id": "lock-active-value",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return update_lock_get(value_s) && value_s > 0;",
+      "new": "return update_lock_get(value_s);",
+      "reason": "a value of 0 is no lease"
+    },
+    {
+      "id": "segment-default-time",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "DEFAULT_TIMEOUT_MS = 60000",
+      "new": "DEFAULT_TIMEOUT_MS = 120000",
+      "reason": "a segment with no time limit ends after 60 s (S-106)",
+      "in_test": true
+    },
+    {
+      "id": "segment-no-position-time",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "NO_POSITION_MS = 2000",
+      "new": "NO_POSITION_MS = 3000",
+      "reason": "a limit with no position data trips after 2 s",
+      "in_test": true
+    },
+    {
+      "id": "segment-given-time",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "return timeout_ms > 0 ? timeout_ms : uint32_t(DEFAULT_TIMEOUT_MS);",
+      "new": "return uint32_t(DEFAULT_TIMEOUT_MS);",
+      "reason": "the time limit of the mission applies",
+      "in_test": true
+    },
+    {
+      "id": "segment-start",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": [
+        "void start()",
+        "    {",
+        "        no_position = false;"
+      ],
+      "new": [
+        "void start()",
+        "    {"
+      ],
+      "reason": "a new segment starts with position data",
+      "in_test": true
+    },
+    {
+      "id": "segment-time",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "now_ms - start_ms >= time_limit_ms(limits.timeout_ms)",
+      "new": "now_ms - start_ms > time_limit_ms(limits.timeout_ms)",
+      "reason": "the time limit trips at the exact time",
+      "in_test": true
+    },
+    {
+      "id": "segment-only-highest",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "if (!is_zero(limits.alt_min_m) || !is_zero(limits.alt_max_m)) {",
+      "new": "if (!is_zero(limits.alt_min_m)) {",
+      "reason": "a segment with only the highest height has that limit",
+      "in_test": true
+    },
+    {
+      "id": "segment-only-lowest",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "if (!is_zero(limits.alt_min_m) || !is_zero(limits.alt_max_m)) {",
+      "new": "if (!is_zero(limits.alt_max_m)) {",
+      "reason": "a segment with only the lowest height has that limit",
+      "in_test": true
+    },
+    {
+      "id": "segment-lowest-zero",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "!is_zero(limits.alt_min_m) && position.height_m",
+      "new": "position.height_m",
+      "reason": "a lowest height of zero is no limit",
+      "in_test": true
+    },
+    {
+      "id": "segment-highest-zero",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "!is_zero(limits.alt_max_m) && position.height_m",
+      "new": "position.height_m",
+      "reason": "a highest height of zero is no limit",
+      "in_test": true
+    },
+    {
+      "id": "segment-lowest",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "position.height_m < limits.alt_min_m",
+      "new": "position.height_m < limits.alt_min_m - 5.0f",
+      "reason": "the lowest height trips",
+      "in_test": true
+    },
+    {
+      "id": "segment-highest",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "position.height_m > limits.alt_max_m",
+      "new": "position.height_m > limits.alt_max_m + 5.0f",
+      "reason": "the highest height trips",
+      "in_test": true
+    },
+    {
+      "id": "segment-height-lost",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": [
+        "if (!position.height_valid) {",
+        "                missing = true;"
+      ],
+      "new": [
+        "if (!position.height_valid) {",
+        "                missing = false;"
+      ],
+      "reason": "a height limit with no height trips",
+      "in_test": true
+    },
+    {
+      "id": "segment-distance-lost",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": [
+        "if (!position.distance_valid) {",
+        "                missing = true;"
+      ],
+      "new": [
+        "if (!position.distance_valid) {",
+        "                missing = false;"
+      ],
+      "reason": "a distance limit with no distance trips",
+      "in_test": true
+    },
+    {
+      "id": "segment-distance-zero",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "if (limits.horiz_max_m > 0) {",
+      "new": "if (true) {",
+      "reason": "a distance of zero is no limit",
+      "in_test": true
+    },
+    {
+      "id": "segment-distance",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "position.distance_m > limits.horiz_max_m",
+      "new": "position.distance_m > limits.horiz_max_m + 5.0f",
+      "reason": "the distance trips",
+      "in_test": true
+    },
+    {
+      "id": "segment-data-back",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": [
+        "if (!missing) {",
+        "            no_position = false;"
+      ],
+      "new": "if (!missing) {",
+      "reason": "position data that comes back starts the time again",
+      "in_test": true
+    },
+    {
+      "id": "segment-lost-limit",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "now_ms - no_position_ms >= NO_POSITION_MS",
+      "new": "now_ms - no_position_ms > NO_POSITION_MS",
+      "reason": "the limit trips at the exact time",
+      "in_test": true
+    },
+    {
+      "id": "onboard-computer-first",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return compid >= MAV_COMP_ID_ONBOARD_COMPUTER && compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;",
+      "new": "return compid > MAV_COMP_ID_ONBOARD_COMPUTER && compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;",
+      "reason": "the component 191 is a companion"
+    },
+    {
+      "id": "onboard-computer-last",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return compid >= MAV_COMP_ID_ONBOARD_COMPUTER && compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;",
+      "new": "return compid >= MAV_COMP_ID_ONBOARD_COMPUTER && compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 2;",
+      "reason": "the component 194 is a companion"
+    },
+    {
+      "id": "class-usb-mark",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return (inputs & VORTEX_LINK_MARK) != 0 ? SourceClass::COMPANION : SourceClass::UNRESTRICTED;",
+      "new": "return SourceClass::UNRESTRICTED;",
+      "reason": "the mark of the operator makes channel 0 the link of the companion"
+    },
+    {
+      "id": "class-usb-recovery",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (channel_0) {",
+        "        // channel 0 (USB"
+      ],
+      "new": [
+        "if (false) {",
+        "        // channel 0 (USB"
+      ],
+      "reason": "channel 0 stays the recovery path"
+    },
+    {
+      "id": "class-order-payload",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if ((inputs & VORTEX_LINK_PAYLOAD) != 0) {",
+      "new": "if ((inputs & (VORTEX_LINK_PAYLOAD | VORTEX_LINK_ADSB)) == VORTEX_LINK_PAYLOAD) {",
+      "reason": "the class of a payload board comes before the class of the ADS-B receiver"
+    },
+    {
+      "id": "class-order-adsb",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if ((inputs & VORTEX_LINK_ADSB) != 0) {",
+      "new": "if ((inputs & (VORTEX_LINK_ADSB | VORTEX_LINK_MARK)) == VORTEX_LINK_ADSB) {",
+      "reason": "the class of the ADS-B receiver comes before the class of the companion"
+    },
+    {
+      "id": "class-order-companion",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if ((inputs & (VORTEX_LINK_MARK | VORTEX_LINK_CC)) != 0) {",
+      "new": "if (!no_signature && (inputs & (VORTEX_LINK_MARK | VORTEX_LINK_CC)) != 0) {",
+      "reason": "the class of the companion comes before the class of an unsigned link"
+    },
+    {
+      "id": "class-mark",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if ((inputs & (VORTEX_LINK_MARK | VORTEX_LINK_CC)) != 0) {",
+      "new": "if ((inputs & VORTEX_LINK_CC) != 0) {",
+      "reason": "bit 14 makes a link the link of the companion"
+    },
+    {
+      "id": "class-port",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if ((inputs & (VORTEX_LINK_MARK | VORTEX_LINK_CC)) != 0) {",
+      "new": "if ((inputs & VORTEX_LINK_MARK) != 0) {",
+      "reason": "the port MAV_CC_PORT is the link of the companion"
+    },
+    {
+      "id": "class-no-signature",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (no_signature || (inputs & VORTEX_LINK_UNSIGNED) != 0) {",
+      "new": "if ((inputs & VORTEX_LINK_UNSIGNED) != 0) {",
+      "reason": "a link that checks no signature is an unsigned link"
+    },
+    {
+      "id": "class-unsigned-option",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (no_signature || (inputs & VORTEX_LINK_UNSIGNED) != 0) {",
+      "new": "if (no_signature) {",
+      "reason": "a link that accepts unsigned messages is an unsigned link"
+    },
+    {
+      "id": "class-input-usb",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (channel_0) {",
+        "        return ret;"
+      ],
+      "new": [
+        "if (false) {",
+        "        return ret;"
+      ],
+      "reason": "only the mark has an effect on channel 0"
+    },
+    {
+      "id": "class-input-cc-absent",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (cc_port >= 0 && port == cc_port) {",
+      "new": "if (port == cc_port) {",
+      "reason": "a link with no port is not the port -1 of the companion"
+    },
+    {
+      "id": "class-input-adsb-absent",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (adsb_port >= 0 && port == adsb_port) {",
+      "new": "if (port == adsb_port) {",
+      "reason": "a link with no port is not the port -1 of the ADS-B receiver"
+    },
+    {
+      "id": "class-input-payload-usb",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (port > 0 && port <= 31",
+      "new": "if (port >= 0 && port <= 31",
+      "reason": "port 0 is never the port of a payload board"
+    },
+    {
+      "id": "no-signature-option",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return option_unsigned || (key_stored && !key_loaded);",
+      "new": "return key_stored && !key_loaded;",
+      "reason": "the option for unsigned messages stops the signature check"
+    },
+    {
+      "id": "no-signature-key",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return option_unsigned || (key_stored && !key_loaded);",
+      "new": "return option_unsigned;",
+      "reason": "a link that did not load the key checks no signature"
+    },
+    {
+      "id": "no-signature-stored",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return option_unsigned || (key_stored && !key_loaded);",
+      "new": "return option_unsigned || !key_loaded;",
+      "reason": "a vehicle with no key has no unsigned link"
+    },
+    {
+      "id": "source-link",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (link == SourceClass::UNRESTRICTED && onboard_computer_component(compid)) {",
+      "new": "if (onboard_computer_component(compid)) {",
+      "reason": "the class of a restricted link applies to each component"
+    },
+    {
+      "id": "source-component",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (link == SourceClass::UNRESTRICTED && onboard_computer_component(compid)) {",
+      "new": "if (false) {",
+      "reason": "a companion on the link of the station is a companion"
+    },
+    {
+      "id": "identity-system",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (msg.sysid != mavlink_system.sysid) {",
+      "new": "if (false) {",
+      "reason": "the companion has the system id of the vehicle"
+    },
+    {
+      "id": "identity-computer",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return onboard_computer_component(msg.compid) ||",
+        "           msg.compid == MAV_COMP_ID_CAMERA ||",
+        "           msg.compid == MAV_COMP_ID_GIMBAL;"
+      ],
+      "new": [
+        "return msg.compid == MAV_COMP_ID_CAMERA ||",
+        "           msg.compid == MAV_COMP_ID_GIMBAL;"
+      ],
+      "reason": "an onboard computer is an identity of the companion"
+    },
+    {
+      "id": "identity-camera",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return onboard_computer_component(msg.compid) ||",
+        "           msg.compid == MAV_COMP_ID_CAMERA ||",
+        "           msg.compid == MAV_COMP_ID_GIMBAL;"
+      ],
+      "new": [
+        "return onboard_computer_component(msg.compid) ||",
+        "           msg.compid == MAV_COMP_ID_GIMBAL;"
+      ],
+      "reason": "the camera of the companion is an identity of the companion"
+    },
+    {
+      "id": "identity-gimbal",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return onboard_computer_component(msg.compid) ||",
+        "           msg.compid == MAV_COMP_ID_CAMERA ||",
+        "           msg.compid == MAV_COMP_ID_GIMBAL;"
+      ],
+      "new": [
+        "return onboard_computer_component(msg.compid) ||",
+        "           msg.compid == MAV_COMP_ID_CAMERA;"
+      ],
+      "reason": "the gimbal of the companion is an identity of the companion"
+    },
+    {
+      "id": "state-armed",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "state.armed = hal.util->get_soft_armed();",
+      "new": "state.armed = false;",
+      "reason": "the gates know that the vehicle is armed"
+    },
+    {
+      "id": "state-bootloader",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "state.bootloader_permitted = false;",
+      "new": "state.bootloader_permitted = true;",
+      "reason": "with no lease the companion does not start the bootloader (S-150)"
+    },
+    {
+      "id": "mission-item-table",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return false;",
+        "}",
+        "",
+        "// the mission type of a message of the mission protocol"
+      ],
+      "new": [
+        "return true;",
+        "}",
+        "",
+        "// the mission type of a message of the mission protocol"
+      ],
+      "reason": "an item that is not in the table is refused"
+    },
+    {
+      "id": "mission-type-count",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mavlink_msg_mission_count_get_mission_type(&msg);",
+      "new": "return MAV_MISSION_TYPE_MISSION;",
+      "reason": "the gate reads the mission type of the start of an upload: the fence is operator-only (D-97)"
+    },
+    {
+      "id": "mission-type-clear-all",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mavlink_msg_mission_clear_all_get_mission_type(&msg);",
+      "new": "return MAV_MISSION_TYPE_MISSION;",
+      "reason": "the gate reads the mission type of a clear: the fence is operator-only (D-97)"
+    },
+    {
+      "id": "mission-type-write-partial-list",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mavlink_msg_mission_write_partial_list_get_mission_type(&msg);",
+      "new": "return MAV_MISSION_TYPE_MISSION;",
+      "reason": "the gate reads the mission type of a partial upload: the fence is operator-only (D-97)"
+    },
+    {
+      "id": "mission-type-request-list",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mavlink_msg_mission_request_list_get_mission_type(&msg);",
+      "new": "return MAV_MISSION_TYPE_MISSION;",
+      "reason": "the gate reads the mission type of a request for the list: the fence is operator-only (D-97)"
+    },
+    {
+      "id": "mission-type-request-int",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mavlink_msg_mission_request_int_get_mission_type(&msg);",
+      "new": "return MAV_MISSION_TYPE_MISSION;",
+      "reason": "the gate reads the mission type of a request for an item: the fence is operator-only (D-97)"
+    },
+    {
+      "id": "mission-type-item",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mavlink_msg_mission_item_get_mission_type(&msg);",
+      "new": "return MAV_MISSION_TYPE_MISSION;",
+      "reason": "the gate reads the mission type of an item: the fence is operator-only (D-97)"
+    },
+    {
+      "id": "mission-type-item-int",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mavlink_msg_mission_item_int_get_mission_type(&msg);",
+      "new": "return MAV_MISSION_TYPE_MISSION;",
+      "reason": "the gate reads the mission type of an integer item: the fence is operator-only (D-97)"
+    },
+    {
+      "id": "message-table",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (row == nullptr) {",
+        "        return GateResult::REFUSE_SILENT;"
+      ],
+      "new": [
+        "if (row == nullptr) {",
+        "        return GateResult::ALLOW;"
+      ],
+      "reason": "a message with no row is refused"
+    },
+    {
+      "id": "mission-write-rally",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "mission_type == MAV_MISSION_TYPE_MISSION || mission_type == MAV_MISSION_TYPE_RALLY;",
+      "new": "mission_type == MAV_MISSION_TYPE_MISSION;",
+      "reason": "the companion writes the rally points"
+    },
+    {
+      "id": "mission-write-mission",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "mission_type == MAV_MISSION_TYPE_MISSION || mission_type == MAV_MISSION_TYPE_RALLY;",
+      "new": "mission_type == MAV_MISSION_TYPE_RALLY;",
+      "reason": "the companion writes the mission"
+    },
+    {
+      "id": "mission-write-cutoff",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "!state.cut_off && (mission_type == MAV_MISSION_TYPE_RALLY || state.mission_permitted);",
+      "new": "mission_type == MAV_MISSION_TYPE_RALLY || state.mission_permitted;",
+      "reason": "the cut-off stops each write of the companion (R3)"
+    },
+    {
+      "id": "mission-write-rally-failsafe",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "!state.cut_off && (mission_type == MAV_MISSION_TYPE_RALLY || state.mission_permitted);",
+      "new": "!state.cut_off && state.mission_permitted;",
+      "reason": "the rally points are not the mission of a failsafe"
+    },
+    {
+      "id": "mission-write-failsafe",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "!state.cut_off && (mission_type == MAV_MISSION_TYPE_RALLY || state.mission_permitted);",
+      "new": "!state.cut_off;",
+      "reason": "the mission rule applies to an upload (R2)"
+    },
+    {
+      "id": "set-mode-flag",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if ((packet.base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0 ||",
+        "            state.mode_permitted == nullptr ||",
+        "            !state.mode_permitted(packet.custom_mode)) {"
+      ],
+      "new": [
+        "if (state.mode_permitted == nullptr ||",
+        "            !state.mode_permitted(packet.custom_mode)) {"
+      ],
+      "reason": "SET_MODE changes only the mode, not the safety switch"
+    },
+    {
+      "id": "set-mode-no-rule",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if ((packet.base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0 ||",
+        "            state.mode_permitted == nullptr ||",
+        "            !state.mode_permitted(packet.custom_mode)) {"
+      ],
+      "new": [
+        "if ((packet.base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0 ||",
+        "            !state.mode_permitted(packet.custom_mode)) {"
+      ],
+      "reason": "with no mode rule the companion selects no mode"
+    },
+    {
+      "id": "set-mode-rule",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if ((packet.base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0 ||",
+        "            state.mode_permitted == nullptr ||",
+        "            !state.mode_permitted(packet.custom_mode)) {"
+      ],
+      "new": [
+        "if ((packet.base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0 ||",
+        "            state.mode_permitted == nullptr) {"
+      ],
+      "reason": "the mode rule applies to SET_MODE"
+    },
+    {
+      "id": "mission-upload-type",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mission_or_rally && write_permitted ? GateResult::ALLOW",
+      "new": "return write_permitted ? GateResult::ALLOW",
+      "reason": "an upload of the fence is refused"
+    },
+    {
+      "id": "mission-upload-permitted",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mission_or_rally && write_permitted ? GateResult::ALLOW",
+      "new": "return mission_or_rally ? GateResult::ALLOW",
+      "reason": "an upload needs the permission of the state"
+    },
+    {
+      "id": "mission-item-guided",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (current == 2 || current == 3 || !mission_or_rally) {",
+      "new": "if (current == 3 || !mission_or_rally) {",
+      "reason": "an item is not a guided target (S-104)"
+    },
+    {
+      "id": "mission-item-altitude",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (current == 2 || current == 3 || !mission_or_rally) {",
+      "new": "if (current == 2 || !mission_or_rally) {",
+      "reason": "an item is not a guided altitude (S-104)"
+    },
+    {
+      "id": "mission-item-type",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (current == 2 || current == 3 || !mission_or_rally) {",
+      "new": "if (current == 2 || current == 3) {",
+      "reason": "an item of the fence is refused"
+    },
+    {
+      "id": "mission-item-permitted",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (!write_permitted ||",
+        "            (mission_type == MAV_MISSION_TYPE_MISSION && !companion_mission_item_permitted(command))) {"
+      ],
+      "new": "if ((mission_type == MAV_MISSION_TYPE_MISSION && !companion_mission_item_permitted(command))) {",
+      "reason": "an item needs the permission of the state"
+    },
+    {
+      "id": "mission-item-rally",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (!write_permitted ||",
+        "            (mission_type == MAV_MISSION_TYPE_MISSION && !companion_mission_item_permitted(command))) {"
+      ],
+      "new": [
+        "if (!write_permitted ||",
+        "            (!companion_mission_item_permitted(command))) {"
+      ],
+      "reason": "the table of the items is only for the mission"
+    },
+    {
+      "id": "mission-select-cutoff",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.cut_off || !state.mission_permitted ? GateResult::REFUSE_SILENT",
+      "new": "return !state.mission_permitted ? GateResult::REFUSE_SILENT",
+      "reason": "the cut-off stops the selection of an item (R3)"
+    },
+    {
+      "id": "mission-select-failsafe",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.cut_off || !state.mission_permitted ? GateResult::REFUSE_SILENT",
+      "new": "return state.cut_off ? GateResult::REFUSE_SILENT",
+      "reason": "the companion selects no item of a mission that a failsafe flies (R2)"
+    },
+    {
+      "id": "mission-read-fence",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mission_type == MAV_MISSION_TYPE_MISSION || mission_type == MAV_MISSION_TYPE_FENCE ?",
+      "new": "return mission_type == MAV_MISSION_TYPE_MISSION ?",
+      "reason": "an unsigned link reads the fence"
+    },
+    {
+      "id": "mission-read-mission",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return mission_type == MAV_MISSION_TYPE_MISSION || mission_type == MAV_MISSION_TYPE_FENCE ?",
+      "new": "return mission_type == MAV_MISSION_TYPE_FENCE ?",
+      "reason": "an unsigned link reads the mission"
+    },
+    {
+      "id": "payload-interval",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "mavlink_msg_command_long_get_command(&msg) == MAV_CMD_SET_MESSAGE_INTERVAL",
+      "new": "mavlink_msg_command_long_get_command(&msg) != 0",
+      "reason": "a payload board sends only the request for its streams"
+    },
+    {
+      "id": "parameter-case",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "name[i] = toupper((unsigned char)name_in[i]);",
+      "new": "name[i] = name_in[i];",
+      "reason": "the letters of a name have no case"
+    },
+    {
+      "id": "parameter-length",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "i < AP_MAX_NAME_SIZE && name_in[i]",
+      "new": "i < AP_MAX_NAME_SIZE - 1 && name_in[i]",
+      "reason": "a name can have 16 characters"
+    },
+    {
+      "id": "parameter-start",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "strncmp(name, row.name, len) != 0",
+      "new": "strncmp(name, row.name, len - 1) != 0",
+      "reason": "each letter of the row counts"
+    },
+    {
+      "id": "parameter-exact",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if ((name[len] == '\\0') != (row.match == ParameterMatch::NAME)) {",
+      "new": "if (name[len] == '\\0' && row.match == ParameterMatch::PREFIX) {",
+      "reason": "a row with a name permits only that name"
+    },
+    {
+      "id": "parameter-prefix",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if ((name[len] == '\\0') != (row.match == ParameterMatch::NAME)) {",
+      "new": "if (name[len] != '\\0' && row.match == ParameterMatch::NAME) {",
+      "reason": "the prefix alone is not a name"
+    },
+    {
+      "id": "parameter-armed",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return !armed || row.time == ParameterTime::ANY_TIME;",
+      "new": "return true;",
+      "reason": "in flight the companion writes no tuning parameter"
+    },
+    {
+      "id": "parameter-disarmed",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return !armed || row.time == ParameterTime::ANY_TIME;",
+      "new": "return row.time == ParameterTime::ANY_TIME;",
+      "reason": "on the ground the companion writes a tuning parameter"
+    },
+    {
+      "id": "parameter-table",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return false;",
+        "}",
+        "",
+        "/*",
+        "  Check the form of a path"
+      ],
+      "new": [
+        "return true;",
+        "}",
+        "",
+        "/*",
+        "  Check the form of a path"
+      ],
+      "reason": "a parameter with no row is refused"
+    },
+    {
+      "id": "path-first-slash",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (path[0] == '/') {",
+        "        path++;"
+      ],
+      "new": [
+        "if (false) {",
+        "        path++;"
+      ],
+      "reason": "a path can start with a slash"
+    },
+    {
+      "id": "path-root",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "// the root folder",
+        "        return true;"
+      ],
+      "new": [
+        "// the root folder",
+        "        return false;"
+      ],
+      "reason": "the companion lists the root folder"
+    },
+    {
+      "id": "path-last-slash",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (len > 1 && path[len-1] == '/') {",
+      "new": "if (false) {",
+      "reason": "a folder can have a slash at its end"
+    },
+    {
+      "id": "path-empty-part",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (part_len == 0 || path[i-1] == '.' || path[i-1] == ' ') {",
+      "new": "if (path[i-1] == '.' || path[i-1] == ' ') {",
+      "reason": "a path has no empty part"
+    },
+    {
+      "id": "path-dot",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (part_len == 0 || path[i-1] == '.' || path[i-1] == ' ') {",
+      "new": "if (part_len == 0 || path[i-1] == ' ') {",
+      "reason": "no part of a path ends with a dot: also no \"..\""
+    },
+    {
+      "id": "path-space",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (part_len == 0 || path[i-1] == '.' || path[i-1] == ' ') {",
+      "new": "if (part_len == 0 || path[i-1] == '.') {",
+      "reason": "no part of a path ends with a space"
+    },
+    {
+      "id": "path-control",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (c < ' ' || c >= '~' || c == '\\\\' || c == ':') {",
+      "new": "if (c >= '~' || c == '\\\\' || c == ':') {",
+      "reason": "a path has no control character"
+    },
+    {
+      "id": "path-tilde",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (c < ' ' || c >= '~' || c == '\\\\' || c == ':') {",
+      "new": "if (c < ' ' || c > '~' || c == '\\\\' || c == ':') {",
+      "reason": "a path has no short name of FAT"
+    },
+    {
+      "id": "path-ascii",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (c < ' ' || c >= '~' || c == '\\\\' || c == ':') {",
+      "new": "if (c < ' ' || c == '~' || c == '\\\\' || c == ':') {",
+      "reason": "a path has only ASCII characters"
+    },
+    {
+      "id": "path-backslash",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (c < ' ' || c >= '~' || c == '\\\\' || c == ':') {",
+      "new": "if (c < ' ' || c >= '~' || c == ':') {",
+      "reason": "a backslash is not a slash"
+    },
+    {
+      "id": "path-colon",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (c < ' ' || c >= '~' || c == '\\\\' || c == ':') {",
+      "new": "if (c < ' ' || c >= '~' || c == '\\\\') {",
+      "reason": "a path has no drive"
+    },
+    {
+      "id": "path-write",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (write && row.rule != PathRule::FOLDER_READ_WRITE) {",
+      "new": "if (false) {",
+      "reason": "the companion writes only in the folder of the scripts"
+    },
+    {
+      "id": "path-row-dot",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if (root[0] == '.' && root[1] == '/') {",
+      "new": "if (false) {",
+      "reason": "a folder of the table can start with \"./\""
+    },
+    {
+      "id": "path-case",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "strncasecmp(start, root, root_len)",
+      "new": "strncmp(start, root, root_len)",
+      "reason": "FAT ignores the case of the letters"
+    },
+    {
+      "id": "path-file",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "row.rule == PathRule::FILE_READ ? len == root_len : (len > root_len + 1 && start[root_len] == '/')",
+      "new": "row.rule == PathRule::FILE_READ ? len >= root_len : (len > root_len + 1 && start[root_len] == '/')",
+      "reason": "a row with a file permits only that file"
+    },
+    {
+      "id": "path-folder",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "row.rule == PathRule::FILE_READ ? len == root_len : (len > root_len + 1 && start[root_len] == '/')",
+      "new": "row.rule == PathRule::FILE_READ ? len == root_len : (start[root_len] == '/')",
+      "reason": "the folder itself is not a file in the folder"
+    },
+    {
+      "id": "path-folder-name",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "row.rule == PathRule::FILE_READ ? len == root_len : (len > root_len + 1 && start[root_len] == '/')",
+      "new": "row.rule == PathRule::FILE_READ ? len == root_len : (len > root_len + 1)",
+      "reason": "a folder with a longer name is a different folder"
+    },
+    {
+      "id": "file-last-byte",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "    paths[FTP_DATA_LEN - 1] = '\\0';",
+        ""
+      ],
+      "new": "",
+      "reason": "the check sees the same path as GCS_FTP"
+    },
+    {
+      "id": "file-session-armed",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "case FileRule::SESSION_WRITE:",
+        "            return !armed;"
+      ],
+      "new": [
+        "case FileRule::SESSION_WRITE:",
+        "            return true;"
+      ],
+      "reason": "in flight the companion writes no data to a file"
+    },
+    {
+      "id": "file-write-armed",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return !armed && companion_path_permitted(paths, true);",
+      "new": "return companion_path_permitted(paths, true);",
+      "reason": "in flight the companion changes no file"
+    },
+    {
+      "id": "file-write-path",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return !armed && companion_path_permitted(paths, true);",
+      "new": "return !armed && companion_path_permitted(paths, false);",
+      "reason": "a write needs a folder for writes"
+    },
+    {
+      "id": "file-rename-armed",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return !armed && paths[first_len] == '\\0' &&",
+        "                   companion_path_permitted(paths, true) &&",
+        "                   companion_path_permitted(&paths[first_len + 1], true);"
+      ],
+      "new": [
+        "return paths[first_len] == '\\0' &&",
+        "                   companion_path_permitted(paths, true) &&",
+        "                   companion_path_permitted(&paths[first_len + 1], true);"
+      ],
+      "reason": "in flight the companion renames no file"
+    },
+    {
+      "id": "file-rename-from",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return !armed && paths[first_len] == '\\0' &&",
+        "                   companion_path_permitted(paths, true) &&",
+        "                   companion_path_permitted(&paths[first_len + 1], true);"
+      ],
+      "new": [
+        "return !armed && paths[first_len] == '\\0' &&",
+        "                   companion_path_permitted(&paths[first_len + 1], true);"
+      ],
+      "reason": "a rename needs a permitted first path"
+    },
+    {
+      "id": "file-rename-to",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return !armed && paths[first_len] == '\\0' &&",
+        "                   companion_path_permitted(paths, true) &&",
+        "                   companion_path_permitted(&paths[first_len + 1], true);"
+      ],
+      "new": [
+        "return !armed && paths[first_len] == '\\0' &&",
+        "                   companion_path_permitted(paths, true);"
+      ],
+      "reason": "a rename needs a permitted second path"
+    },
+    {
+      "id": "file-table",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return false;",
+        "    }",
+        "    return false;",
+        "}",
+        "",
+        "/*",
+        "  Vortex F-18 (R1): returns true, with the result"
+      ],
+      "new": [
+        "return false;",
+        "    }",
+        "    return true;",
+        "}",
+        "",
+        "/*",
+        "  Vortex F-18 (R1): returns true, with the result"
+      ],
+      "reason": "a file request with no row is refused"
+    },
+    {
+      "id": "command-payload",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "// no command",
+        "        return true;"
+      ],
+      "new": [
+        "// no command",
+        "        return false;"
+      ],
+      "reason": "a payload board and the ADS-B receiver send no command"
+    },
+    {
+      "id": "command-table",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (row == nullptr) {",
+        "        return true;"
+      ],
+      "new": [
+        "if (row == nullptr) {",
+        "        return false;"
+      ],
+      "reason": "a command with no row is refused"
+    },
+    {
+      "id": "command-cutoff",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "case CommandRule::NOT_CUT_OFF:",
+        "        return state.cut_off;"
+      ],
+      "new": [
+        "case CommandRule::NOT_CUT_OFF:",
+        "        return false;"
+      ],
+      "reason": "the cut-off stops a command that turns the vehicle"
+    },
+    {
+      "id": "command-mission-cutoff",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.cut_off || !state.mission_permitted;",
+      "new": "return !state.mission_permitted;",
+      "reason": "the cut-off stops the selection of an item with a command (R3)"
+    },
+    {
+      "id": "command-mission-failsafe",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.cut_off || !state.mission_permitted;",
+      "new": "return state.cut_off;",
+      "reason": "the companion selects no item of a mission that a failsafe flies (R2)"
+    },
+    {
+      "id": "gripper-result",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.cut_off) {",
+        "            result = MAV_RESULT_TEMPORARILY_REJECTED;"
+      ],
+      "new": [
+        "if (false) {",
+        "            result = MAV_RESULT_TEMPORARILY_REJECTED;"
+      ],
+      "reason": "the companion can ask again for the gripper"
+    },
+    {
+      "id": "gripper-cutoff",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "return state.cut_off;",
+        "",
+        "    case CommandRule::DISARM:"
+      ],
+      "new": [
+        "return false;",
+        "",
+        "    case CommandRule::DISARM:"
+      ],
+      "reason": "the cut-off stops the gripper of the companion (S-101)"
+    },
+    {
+      "id": "command-disarm-cutoff",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.cut_off || !is_zero(packet.param1) || !is_zero(packet.param2);",
+      "new": "return !is_zero(packet.param1) || !is_zero(packet.param2);",
+      "reason": "the cut-off stops the disarm of the companion"
+    },
+    {
+      "id": "command-disarm-arm",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.cut_off || !is_zero(packet.param1) || !is_zero(packet.param2);",
+      "new": "return state.cut_off || !is_zero(packet.param2);",
+      "reason": "the companion never arms (S-125)"
+    },
+    {
+      "id": "command-disarm-force",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.cut_off || !is_zero(packet.param1) || !is_zero(packet.param2);",
+      "new": "return state.cut_off || !is_zero(packet.param1);",
+      "reason": "the disarm of the companion is never forced"
+    },
+    {
+      "id": "command-mode-finite",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 < 0 || packet.param1 > UINT8_MAX ||",
+        "            packet.param2 < 0 || packet.param2 > UINT8_MAX) {"
+      ],
+      "new": [
+        "if (!isfinite(packet.param1) ||",
+        "            packet.param1 < 0 || packet.param1 > UINT8_MAX ||",
+        "            packet.param2 < 0 || packet.param2 > UINT8_MAX) {"
+      ],
+      "reason": "a mode number that is not a number is refused"
+    },
+    {
+      "id": "command-mode-flag-low",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 < 0 || packet.param1 > UINT8_MAX ||",
+        "            packet.param2 < 0 || packet.param2 > UINT8_MAX) {"
+      ],
+      "new": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 > UINT8_MAX ||",
+        "            packet.param2 < 0 || packet.param2 > UINT8_MAX) {"
+      ],
+      "reason": "a negative base mode is refused"
+    },
+    {
+      "id": "command-mode-flag-high",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 < 0 || packet.param1 > UINT8_MAX ||",
+        "            packet.param2 < 0 || packet.param2 > UINT8_MAX) {"
+      ],
+      "new": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 < 0 || packet.param2 < 0 || packet.param2 > UINT8_MAX) {"
+      ],
+      "reason": "a base mode has 8 bits"
+    },
+    {
+      "id": "command-mode-low",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 < 0 || packet.param1 > UINT8_MAX ||",
+        "            packet.param2 < 0 || packet.param2 > UINT8_MAX) {"
+      ],
+      "new": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 < 0 || packet.param1 > UINT8_MAX ||",
+        "            packet.param2 > UINT8_MAX) {"
+      ],
+      "reason": "a negative mode number is refused"
+    },
+    {
+      "id": "command-mode-high",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 < 0 || packet.param1 > UINT8_MAX ||",
+        "            packet.param2 < 0 || packet.param2 > UINT8_MAX) {"
+      ],
+      "new": [
+        "if (!isfinite(packet.param1) || !isfinite(packet.param2) ||",
+        "            packet.param1 < 0 || packet.param1 > UINT8_MAX ||",
+        "            packet.param2 < 0) {"
+      ],
+      "reason": "a mode number above 255 is refused"
+    },
+    {
+      "id": "command-mode-flag",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "if ((uint8_t(packet.param1) & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0) {",
+      "new": "if (false) {",
+      "reason": "DO_SET_MODE changes only the mode, not the safety switch"
+    },
+    {
+      "id": "command-mode-no-rule",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.mode_permitted == nullptr || !state.mode_permitted(uint32_t(packet.param2));",
+      "new": "return !state.mode_permitted(uint32_t(packet.param2));",
+      "reason": "with no mode rule the companion selects no mode"
+    },
+    {
+      "id": "command-mode-rule",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return state.mode_permitted == nullptr || !state.mode_permitted(uint32_t(packet.param2));",
+      "new": "return state.mode_permitted == nullptr;",
+      "reason": "the mode rule applies to DO_SET_MODE"
+    },
+    {
+      "id": "command-safety-mode",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return !state.safety_mode_permitted;",
+      "new": "return false;",
+      "reason": "the mode rule applies to the land, return and hold commands"
+    },
+    {
+      "id": "reboot-armed",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (!(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "reason": "no reboot in flight"
+    },
+    {
+      "id": "reboot-action",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (state.armed ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "reason": "the companion only reboots the autopilot: no shutdown and no test fault"
+    },
+    {
+      "id": "reboot-normal",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (state.armed ||",
+        "            !(to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "reason": "the companion reboots the autopilot on the ground"
+    },
+    {
+      "id": "reboot-param2",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "reason": "the field param2 of a reboot is zero"
+    },
+    {
+      "id": "reboot-param3",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "reason": "the field param3 of a reboot is zero"
+    },
+    {
+      "id": "reboot-param4",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || ",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "reason": "the field param4 of a reboot is zero"
+    },
+    {
+      "id": "reboot-x",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "reason": "the field param5 of a reboot is zero"
+    },
+    {
+      "id": "reboot-y",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || !is_zero(packet.z)) {"
+      ],
+      "reason": "the field param6 of a reboot is zero: it forces a reboot in flight"
+    },
+    {
+      "id": "reboot-z",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {"
+      ],
+      "new": [
+        "if (state.armed ||",
+        "            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||",
+        "            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||",
+        "            packet.x != 0 || packet.y != 0) {"
+      ],
+      "reason": "the field param7 of a reboot is zero"
+    },
+    {
+      "id": "reboot-bootloader",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return to_bootloader && !state.bootloader_permitted;",
+      "new": "return false;",
+      "reason": "the bootloader needs the update lease (S-150)"
+    },
+    {
+      "id": "reboot-lease",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return to_bootloader && !state.bootloader_permitted;",
+      "new": "return !state.bootloader_permitted;",
+      "reason": "a normal reboot needs no lease"
+    },
+    {
+      "id": "forward-signing-key",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": [
+        "if (msg.msgid == MAVLINK_MSG_ID_SETUP_SIGNING) {",
+        "        return false;"
+      ],
+      "new": [
+        "if (false) {",
+        "        return false;"
+      ],
+      "reason": "the signing key is never forwarded"
+    },
+    {
+      "id": "route-companion-identity",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": [
+        "case SourceClass::COMPANION:",
+        "        return companion_identity_valid(msg);"
+      ],
+      "new": [
+        "case SourceClass::COMPANION:",
+        "        return true;"
+      ],
+      "reason": "the link of the companion gets a route only for the companion"
+    },
+    {
+      "id": "route-payload-limit",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "return num_routes < 4;",
+      "new": "return num_routes < 5;",
+      "reason": "the link of a payload board has 4 routes"
+    },
+    {
+      "id": "route-adsb-limit",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "return num_routes < 1;",
+      "new": "return num_routes < 2;",
+      "reason": "the link of the ADS-B receiver has 1 route"
+    },
+    {
+      "id": "route-unsigned-limit",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "return num_routes < 2;",
+      "new": "return num_routes < 3;",
+      "reason": "an unsigned link has 2 routes"
+    },
+    {
+      "id": "upload-timeout-limit",
+      "file": "libraries/GCS_MAVLink/MissionItemProtocol.h",
+      "old": "return now_ms - last_receive_ms > upload_timeout_ms;",
+      "new": "return now_ms - last_receive_ms >= upload_timeout_ms;",
+      "reason": "an upload stops after the exact time",
+      "tests": [
+        "libraries/AP_Mission/tests/*.cpp"
+      ],
+      "in_test": true
+    },
+    {
+      "id": "upload-timeout-wrap",
+      "file": "libraries/GCS_MAVLink/MissionItemProtocol.h",
+      "old": "return now_ms - last_receive_ms > upload_timeout_ms;",
+      "new": "return now_ms > last_receive_ms + upload_timeout_ms;",
+      "reason": "the timeout operates when the millisecond counter starts again",
+      "tests": [
+        "libraries/AP_Mission/tests/*.cpp"
+      ],
+      "in_test": true
+    },
+    {
+      "id": "key-area-type",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": "if (areas[i].type == StorageKeys) {",
+      "new": "if (areas[i].type == StorageParam) {",
+      "reason": "the area of the keys is the secret area"
+    },
+    {
+      "id": "key-overlap-area-end",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": "const uint64_t area_end = uint64_t(area_offset) + area_length;",
+      "new": "const uint64_t area_end = uint64_t(area_offset) + area_length - 1;",
+      "reason": "the last byte of the key is a part of the key"
+    },
+    {
+      "id": "key-overlap-area-wrap",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": "const uint64_t area_end = uint64_t(area_offset) + area_length;",
+      "new": "const uint64_t area_end = uint16_t(area_offset + area_length);",
+      "reason": "an area at the end of the 16 bit range does not overflow"
+    },
+    {
+      "id": "key-overlap-first",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": "const uint64_t first = MAX(uint64_t(area_offset), uint64_t(offset));",
+      "new": "const uint64_t first = uint64_t(offset);",
+      "reason": "the bytes before the key stay"
+    },
+    {
+      "id": "key-overlap-first-byte",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": "const uint64_t first = MAX(uint64_t(area_offset), uint64_t(offset));",
+      "new": "const uint64_t first = MAX(uint64_t(area_offset) + 1, uint64_t(offset));",
+      "reason": "the first byte of the key is a part of the key"
+    },
+    {
+      "id": "key-overlap-end-area",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": "const uint64_t end = MIN(area_end, copy_end);",
+      "new": [
+        "const uint64_t end = copy_end;",
+        "    (void)area_end;"
+      ],
+      "reason": "the bytes after the key stay"
+    },
+    {
+      "id": "key-overlap-end-copy",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": "const uint64_t end = MIN(area_end, copy_end);",
+      "new": [
+        "const uint64_t end = area_end;",
+        "    (void)copy_end;"
+      ],
+      "reason": "no write after the end of the copy"
+    },
+    {
+      "id": "key-overlap-offset",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": "memset(&buf[first - offset], 0,",
+      "new": "memset(&buf[0], 0,",
+      "reason": "the zeros are at the place of the key"
+    },
+    {
+      "id": "key-area-call",
+      "file": "libraries/StorageManager/StorageManager.cpp",
+      "old": [
+        "        zero_overlap(area_offset, area_length, offset, buf, len);",
+        ""
+      ],
+      "new": "",
+      "reason": "the copy of the storage has no key"
+    },
+    {
+      "id": "storage-file-mark",
+      "file": "libraries/AP_Filesystem/AP_Filesystem_Sys.cpp",
+      "old": "r.is_storage = true;",
+      "new": "r.is_storage = false;",
+      "reason": "@SYS/storage.bin has no signing key"
+    },
+    {
+      "id": "storage-file-offset",
+      "file": "libraries/AP_Filesystem/AP_Filesystem_Sys.cpp",
+      "old": "StorageManager::zero_key_area(r.file_ofs, (uint8_t *)buf, count);",
+      "new": "StorageManager::zero_key_area(0, (uint8_t *)buf, count);",
+      "reason": "each read of the file removes the key at its place"
+    },
+    {
+      "id": "checksum-mask",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "PARAM_MASK = 0x007FFFFF;",
+      "new": "PARAM_MASK = 0x00FFFFFF;",
+      "reason": "the parameter holds 23 bits",
+      "in_test": true
+    },
+    {
+      "id": "checksum-count",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "void add(uint32_t crc) { sum += crc + 1U; }",
+      "new": "void add(uint32_t crc) { sum += crc; }",
+      "reason": "an empty file changes the checksum",
+      "in_test": true
+    },
+    {
+      "id": "checksum-sum",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "void add(uint32_t crc) { sum += crc + 1U; }",
+      "new": "void add(uint32_t crc) { sum ^= crc + 1U; }",
+      "reason": "two equal files do not cancel each other",
+      "in_test": true
+    },
+    {
+      "id": "checksum-remove",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "{ sum -= crc + 1U; }",
+      "new": "{ sum -= crc; }",
+      "reason": "the end of a script is the inverse of its start",
+      "in_test": true
+    },
+    {
+      "id": "checksum-clear",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "void clear() { sum = 0; }",
+      "new": "void clear() { }",
+      "reason": "a second start of the engine gives the same value",
+      "in_test": true
+    },
+    {
+      "id": "checksum-value",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "return sum & PARAM_MASK;",
+      "new": "return sum;",
+      "reason": "the value of the parameter has 23 bits",
+      "in_test": true
+    },
+    {
+      "id": "checksum-no-pin",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "return pin == NO_PIN || (uint32_t(pin) & PARAM_MASK) == (value & PARAM_MASK);",
+      "new": "return (uint32_t(pin) & PARAM_MASK) == (value & PARAM_MASK);",
+      "reason": "-1 switches the check off",
+      "in_test": true
+    },
+    {
+      "id": "checksum-off",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "return pin == NO_PIN || (uint32_t(pin) & PARAM_MASK) == (value & PARAM_MASK);",
+      "new": "return pin < 0 || (uint32_t(pin) & PARAM_MASK) == (value & PARAM_MASK);",
+      "reason": "only -1 switches the check off",
+      "in_test": true
+    },
+    {
+      "id": "checksum-pin-mask",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "return pin == NO_PIN || (uint32_t(pin) & PARAM_MASK) == (value & PARAM_MASK);",
+      "new": "return pin == NO_PIN || uint32_t(pin) == (value & PARAM_MASK);",
+      "reason": "the lowest 23 bits of the pin count",
+      "in_test": true
+    },
+    {
+      "id": "checksum-value-mask",
+      "file": "libraries/AP_Scripting/AP_Scripting_checksum.h",
+      "old": "return pin == NO_PIN || (uint32_t(pin) & PARAM_MASK) == (value & PARAM_MASK);",
+      "new": "return pin == NO_PIN || (uint32_t(pin) & PARAM_MASK) == value;",
+      "reason": "the lowest 23 bits of the value count",
+      "in_test": true
+    },
+    {
+      "id": "auth-timeout-off",
+      "file": "libraries/AP_Arming/AP_Arming.h",
+      "old": "return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;",
+      "new": "return now_ms - pass_ms > timeout_ms;",
+      "reason": "a limit of 0 is no limit",
+      "in_test": true
+    },
+    {
+      "id": "auth-timeout-limit",
+      "file": "libraries/AP_Arming/AP_Arming.h",
+      "old": "return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;",
+      "new": "return timeout_ms != 0 && now_ms - pass_ms >= timeout_ms;",
+      "reason": "the permission is correct up to the exact limit",
+      "in_test": true
+    },
+    {
+      "id": "auth-timeout-wrap",
+      "file": "libraries/AP_Arming/AP_Arming.h",
+      "old": "return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;",
+      "new": "return timeout_ms != 0 && now_ms > pass_ms + timeout_ms;",
+      "reason": "the limit operates when the millisecond counter starts again",
+      "in_test": true
+    },
+    {
+      "id": "auth-timeout-value",
+      "file": "libraries/AP_Arming/AP_Arming.h",
+      "old": "return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;",
+      "new": "return timeout_ms != 0 && now_ms - pass_ms > 2U * timeout_ms;",
+      "reason": "the permission of a script that stopped ends after the limit",
+      "in_test": true
+    },
+    {
+      "id": "gripper-timeout",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "ANSWER_TIMEOUT_MS = 3000",
+      "new": "ANSWER_TIMEOUT_MS = 4000",
+      "reason": "the board has 3 s for its answer",
+      "in_test": true
+    },
+    {
+      "id": "gripper-stale",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "STALE_MS = 5000",
+      "new": "STALE_MS = 4000",
+      "reason": "a sent command stays in the list for 5 s",
+      "in_test": true
+    },
+    {
+      "id": "gripper-timeout-once",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "if (!waiting_for_answer || now_ms - pending_ms <= ANSWER_TIMEOUT_MS) {",
+      "new": "if (now_ms - pending_ms <= ANSWER_TIMEOUT_MS) {",
+      "reason": "a timeout comes only while the vehicle waits",
+      "in_test": true
+    },
+    {
+      "id": "gripper-timeout-limit",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "if (!waiting_for_answer || now_ms - pending_ms <= ANSWER_TIMEOUT_MS) {",
+      "new": "if (!waiting_for_answer || now_ms - pending_ms < ANSWER_TIMEOUT_MS) {",
+      "reason": "the timeout comes after the exact time",
+      "in_test": true
+    },
+    {
+      "id": "gripper-timeout-end",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": [
+        "waiting_for_answer = false;",
+        "        return true;"
+      ],
+      "new": "return true;",
+      "reason": "after the timeout the vehicle does not wait",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-expire",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": [
+        "expire(now_ms);",
+        "        if (skipped_answers > 0) {"
+      ],
+      "new": "if (skipped_answers > 0) {",
+      "reason": "an answer does not pair with an old command",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-skipped",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": [
+        "if (skipped_answers > 0) {",
+        "            // the answer to a command"
+      ],
+      "new": [
+        "if (false) {",
+        "            // the answer to a command"
+      ],
+      "reason": "the answer of a dropped command is used up first",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-late",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": [
+        "if (!waiting_for_answer) {",
+        "            // the answer to a replaced"
+      ],
+      "new": [
+        "if (false) {",
+        "            // the answer to a replaced"
+      ],
+      "reason": "a late answer changes nothing",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-sequence",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "if (entry.seq != current_seq) {",
+      "new": "if (false) {",
+      "reason": "the answer of a replaced command does not confirm the new command",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-action",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "if (entry.action != pending_action || !all_are(pending_action)) {",
+      "new": "if (!all_are(pending_action)) {",
+      "reason": "the answer of a grab does not confirm a release",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-between",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "if (entry.action != pending_action || !all_are(pending_action)) {",
+      "new": "if (entry.action != pending_action) {",
+      "reason": "a different action between two commands makes the answer unclear",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-end",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": [
+        "waiting_for_answer = false;",
+        "        if (!accepted) {"
+      ],
+      "new": "if (!accepted) {",
+      "reason": "one command has one answer",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-refused",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": [
+        "waiting_for_answer = false;",
+        "        if (!accepted) {"
+      ],
+      "new": [
+        "waiting_for_answer = false;",
+        "        if (false) {"
+      ],
+      "reason": "a refused command is not done",
+      "in_test": true
+    },
+    {
+      "id": "gripper-answer-grab",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "return pending_action == Action::RELEASE ? Outcome::RELEASED : Outcome::GRABBED;",
+      "new": "return Outcome::RELEASED;",
+      "reason": "an accepted grab is not a release",
+      "in_test": true
+    },
+    {
+      "id": "gripper-expire-limit",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "now_ms - sent_commands[n].sent_ms > STALE_MS",
+      "new": "now_ms - sent_commands[n].sent_ms >= STALE_MS",
+      "reason": "a command is old after the exact time",
+      "in_test": true
+    },
+    {
+      "id": "gripper-expire-skipped",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": "if (skipped_answers > 0 && now_ms - skipped_ms > STALE_MS) {",
+      "new": "if (false) {",
+      "reason": "the vehicle does not wait for ever for the answer of a dropped command",
+      "in_test": true
+    },
+    {
+      "id": "gripper-skipped-time",
+      "file": "libraries/AP_Gripper/AP_Gripper_Confirm.h",
+      "old": [
+        "            skipped_ms = sent_commands[0].sent_ms;",
+        ""
+      ],
+      "new": "",
+      "reason": "the time of a dropped command starts when it was sent",
+      "in_test": true
+    },
+    {
+      "id": "place-confirm-time",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "CONFIRM_TIMEOUT_MS = 5000",
+      "new": "CONFIRM_TIMEOUT_MS = 6000",
+      "reason": "the board has 5 s to confirm the release",
+      "in_test": true
+    },
+    {
+      "id": "place-check-time",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "GROUND_CHECK_MS = 3000",
+      "new": "GROUND_CHECK_MS = 2500",
+      "reason": "the check for the ground continues for 3 s",
+      "in_test": true
+    },
+    {
+      "id": "place-check-speed",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "GROUND_CHECK_SPEED_MAX_MS = 0.5f",
+      "new": "GROUND_CHECK_SPEED_MAX_MS = 0.6f",
+      "reason": "in the air the vehicle descends at most 1.5 m",
+      "in_test": true
+    },
+    {
+      "id": "place-released",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "if (released) {",
+      "new": "if (false) {",
+      "reason": "a confirmed release ends the wait",
+      "in_test": true
+    },
+    {
+      "id": "place-confirm-limit",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "now_ms - start_ms >= CONFIRM_TIMEOUT_MS",
+      "new": "now_ms - start_ms > CONFIRM_TIMEOUT_MS",
+      "reason": "the wait ends at the exact time",
+      "in_test": true
+    },
+    {
+      "id": "place-landed",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "if (landed) {",
+      "new": "if (false) {",
+      "reason": "a vehicle that landed does not take off again (R7)",
+      "in_test": true
+    },
+    {
+      "id": "place-maybe-landed",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "if (maybe_landed || (touchdown && now_ms - failed_ms < GROUND_CHECK_MS)) {",
+      "new": "if ((touchdown && now_ms - failed_ms < GROUND_CHECK_MS)) {",
+      "reason": "a vehicle that possibly landed does not climb",
+      "in_test": true
+    },
+    {
+      "id": "place-touchdown",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "if (maybe_landed || (touchdown && now_ms - failed_ms < GROUND_CHECK_MS)) {",
+      "new": "if (maybe_landed || now_ms - failed_ms < GROUND_CHECK_MS) {",
+      "reason": "in the air the vehicle climbs at once",
+      "in_test": true
+    },
+    {
+      "id": "place-check",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "if (maybe_landed || (touchdown && now_ms - failed_ms < GROUND_CHECK_MS)) {",
+      "new": "if (maybe_landed) {",
+      "reason": "after a touchdown the vehicle examines the ground before it climbs",
+      "in_test": true
+    },
+    {
+      "id": "place-check-limit",
+      "file": "libraries/AP_Gripper/AP_Gripper_Place.h",
+      "old": "if (maybe_landed || (touchdown && now_ms - failed_ms < GROUND_CHECK_MS)) {",
+      "new": "if (maybe_landed || (touchdown && now_ms - failed_ms <= GROUND_CHECK_MS)) {",
+      "reason": "the check ends at the exact time",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-time",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "MIN_MS = 2000",
+      "new": "MIN_MS = 1500",
+      "reason": "the window has 2 s",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-samples",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "MIN_SAMPLES = 8",
+      "new": "MIN_SAMPLES = 7",
+      "reason": "the window has 8 samples",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-spread",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "MAX_SPREAD_PA = 50.0f",
+      "new": "MAX_SPREAD_PA = 60.0f",
+      "reason": "a vehicle that moves is not calibrated",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-restart",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "void restart() { count = 0; }",
+      "new": "void restart() { }",
+      "reason": "a restart removes the window",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-good",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "if (!good) {",
+      "new": "if (false) {",
+      "reason": "a sensor that is not healthy starts the window again",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-same-sample",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "if (count != 0 && stamp_ms == last_ms) {",
+      "new": "if (false) {",
+      "reason": "one sample counts one time",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-first-stamp",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "if (count != 0 && stamp_ms == last_ms) {",
+      "new": "if (stamp_ms == last_ms) {",
+      "reason": "the first sample counts also at the time 0",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-infinite",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "if (isnan(pressure) || isinf(pressure) || !is_positive(pressure)) {",
+      "new": "if (isnan(pressure) || !is_positive(pressure)) {",
+      "reason": "an infinite pressure is a bad sample",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-positive",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "if (isnan(pressure) || isinf(pressure) || !is_positive(pressure)) {",
+      "new": "if (isnan(pressure) || isinf(pressure)) {",
+      "reason": "a pressure of zero or below is a bad sample",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-moves",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "if (highest - lowest > MAX_SPREAD_PA) {",
+      "new": "if (false) {",
+      "reason": "a spread that is too large starts the window again",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-two-sides",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "if (highest - lowest > MAX_SPREAD_PA) {",
+      "new": "if (MAX(highest, -lowest) > MAX_SPREAD_PA) {",
+      "reason": "the spread is the highest minus the lowest pressure",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-mean",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": "mean_pressure = first + sum / count;",
+      "new": "mean_pressure = first;",
+      "reason": "the result is the mean of the window",
+      "in_test": true
+    },
+    {
+      "id": "late-cal-end",
+      "file": "libraries/AP_Baro/AP_Baro_LateCal.h",
+      "old": [
+        "restart();",
+        "        return true;"
+      ],
+      "new": "return true;",
+      "reason": "the window starts again after the result",
+      "in_test": true
+    },
+    {
+      "id": "relax-time",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "TC = 0.5f",
+      "new": "TC = 0.6f",
+      "reason": "the time constant is 0.5 s",
+      "in_test": true
+    },
+    {
+      "id": "relax-damping-limit",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "DAMP_MAX_MSS = 1.7f",
+      "new": "DAMP_MAX_MSS = 2.0f",
+      "reason": "the damping leans less than the land detector permits",
+      "in_test": true
+    },
+    {
+      "id": "relax-time-step",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "return is_positive(dt_s) ? dt_s / (dt_s + TC) : 0.0f;",
+      "new": "return dt_s / (dt_s + TC);",
+      "reason": "a time step that is not positive changes nothing",
+      "in_test": true
+    },
+    {
+      "id": "relax-reset",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "void reset() { scale = 1.0f; }",
+      "new": "void reset() { }",
+      "reason": "a start of the controller ends the relax",
+      "in_test": true
+    },
+    {
+      "id": "relax-contact",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "scale -= scale * alpha(dt_s);",
+      "new": "scale = 0.0f;",
+      "reason": "the relax starts with no step",
+      "in_test": true
+    },
+    {
+      "id": "relax-end",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "if (scale > 0.99f) {",
+      "new": "if (scale > 0.9f) {",
+      "reason": "the relax ends with no step",
+      "in_test": true
+    },
+    {
+      "id": "relax-direction",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "vel_ms * (-vel_p)",
+      "new": "vel_ms * vel_p",
+      "reason": "the damping is against the velocity",
+      "in_test": true
+    },
+    {
+      "id": "relax-limit-use",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": [
+        "        damping_mss.limit_length(DAMP_MAX_MSS);",
+        ""
+      ],
+      "new": "",
+      "reason": "the damping has a limit",
+      "in_test": true
+    },
+    {
+      "id": "relax-demand",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "return accel_mss * scale + damping_mss * (1.0f - scale);",
+      "new": "return accel_mss + damping_mss * (1.0f - scale);",
+      "reason": "the relax removes the demand of the controller",
+      "in_test": true
+    },
+    {
+      "id": "relax-damping",
+      "file": "libraries/AC_AttitudeControl/AC_GroundContactRelax.h",
+      "old": "return accel_mss * scale + damping_mss * (1.0f - scale);",
+      "new": "return accel_mss * scale + damping_mss;",
+      "reason": "the damping replaces only the part that the relax removes",
+      "in_test": true
+    },
+    {
+      "id": "list-no-memory",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": "if (_data == nullptr) {",
+      "new": "if (false) {",
+      "reason": "an upload with no memory is refused"
+    },
+    {
+      "id": "list-clear",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": [
+        "    _begun = false;",
+        ""
+      ],
+      "new": "",
+      "reason": "a list that is empty again does not erase the mission"
+    },
+    {
+      "id": "list-full",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": "if (_filled >= _count || cmd.index != _first + _filled) {",
+      "new": "if (cmd.index != _first + _filled) {",
+      "reason": "the list takes no more items than announced"
+    },
+    {
+      "id": "list-sequence",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": "if (_filled >= _count || cmd.index != _first + _filled) {",
+      "new": "if (_filled >= _count) {",
+      "reason": "the items come in their order"
+    },
+    {
+      "id": "list-jump-home",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": "(cmd.content.jump.target == 0 || cmd.content.jump.target >= _total)",
+      "new": "(cmd.content.jump.target >= _total)",
+      "reason": "a jump does not go to home"
+    },
+    {
+      "id": "list-jump-end",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": "(cmd.content.jump.target == 0 || cmd.content.jump.target >= _total)",
+      "new": "(cmd.content.jump.target == 0 || cmd.content.jump.target > _total)",
+      "reason": "a jump does not go after the last item"
+    },
+    {
+      "id": "list-jump-partial",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": "(cmd.content.jump.target == 0 || cmd.content.jump.target >= _total)",
+      "new": "(cmd.content.jump.target == 0 || cmd.content.jump.target >= _count)",
+      "reason": "a jump of a partial list can go to each item of the mission"
+    },
+    {
+      "id": "list-item-before",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": "if (index < _first || index >= end()) {",
+      "new": "if (index >= end()) {",
+      "reason": "the list has no item before its first item"
+    },
+    {
+      "id": "list-item-after",
+      "file": "libraries/AP_Mission/AP_Mission_ItemList.cpp",
+      "old": "if (index < _first || index >= end()) {",
+      "new": "if (index < _first) {",
+      "reason": "the list has no item after its last item"
+    },
+    {
+      "id": "replace-complete",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (!list.complete() ||",
+        "        new_total > num_commands_max() ||",
+        "        list.end() > new_total ||",
+        "        list.first() > old_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "new": [
+        "if (new_total > num_commands_max() ||",
+        "        list.end() > new_total ||",
+        "        list.first() > old_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "reason": "an upload that stopped changes nothing (R4)"
+    },
+    {
+      "id": "replace-size",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (!list.complete() ||",
+        "        new_total > num_commands_max() ||",
+        "        list.end() > new_total ||",
+        "        list.first() > old_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "new": [
+        "if (!list.complete() ||",
+        "        list.end() > new_total ||",
+        "        list.first() > old_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "reason": "a mission that does not fit is refused"
+    },
+    {
+      "id": "replace-end",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (!list.complete() ||",
+        "        new_total > num_commands_max() ||",
+        "        list.end() > new_total ||",
+        "        list.first() > old_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "new": [
+        "if (!list.complete() ||",
+        "        new_total > num_commands_max() ||",
+        "        list.first() > old_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "reason": "the list ends in the new mission"
+    },
+    {
+      "id": "replace-gap-before",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (!list.complete() ||",
+        "        new_total > num_commands_max() ||",
+        "        list.end() > new_total ||",
+        "        list.first() > old_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "new": [
+        "if (!list.complete() ||",
+        "        new_total > num_commands_max() ||",
+        "        list.end() > new_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "reason": "a partial list leaves no gap before its first item"
+    },
+    {
+      "id": "replace-gap-after",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (!list.complete() ||",
+        "        new_total > num_commands_max() ||",
+        "        list.end() > new_total ||",
+        "        list.first() > old_total ||",
+        "        (list.end() < new_total && new_total > old_total)) {"
+      ],
+      "new": [
+        "if (!list.complete() ||",
+        "        new_total > num_commands_max() ||",
+        "        list.end() > new_total ||",
+        "        list.first() > old_total) {"
+      ],
+      "reason": "a partial list leaves no gap after its last item"
+    },
+    {
+      "id": "replace-state",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    drop_state_of_changed_items(list);",
+        "",
+        "    // write some"
+      ],
+      "new": "    // write some",
+      "reason": "the state of an item that changed is dropped"
+    },
+    {
+      "id": "replace-home",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (old_total == 0 && new_total > 0) {",
+      "new": "if (false) {",
+      "reason": "the first upload writes home"
+    },
+    {
+      "id": "replace-landing-flag",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (_flags.in_landing_sequence && !is_in_sequence(MAV_CMD_DO_LAND_START)) {",
+      "new": "if (false) {",
+      "reason": "a landing state that is not correct does not stop a failsafe"
+    },
+    {
+      "id": "replace-landing-keep",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (_flags.in_landing_sequence && !is_in_sequence(MAV_CMD_DO_LAND_START)) {",
+      "new": "if (_flags.in_landing_sequence) {",
+      "reason": "a landing sequence that continues keeps its state"
+    },
+    {
+      "id": "replace-return-flag",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (_flags.in_return_path && !is_in_sequence(MAV_CMD_DO_RETURN_PATH_START)) {",
+      "new": "if (false) {",
+      "reason": "a return path that is not in the new mission ends"
+    },
+    {
+      "id": "replace-return-keep",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (_flags.in_return_path && !is_in_sequence(MAV_CMD_DO_RETURN_PATH_START)) {",
+      "new": "if (_flags.in_return_path) {",
+      "reason": "a return path that continues keeps its state"
+    },
+    {
+      "id": "replace-time",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "_last_change_time_ms = (now_ms == _last_change_time_ms) ? now_ms + 1 : now_ms;",
+      "new": "_last_change_time_ms = now_ms;",
+      "reason": "two uploads in one millisecond have different times"
+    },
+    {
+      "id": "item-changes-removed",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (index >= num_commands() || index >= list.total()) {",
+      "new": "if (index >= num_commands()) {",
+      "reason": "an item that is not in the new mission changed"
+    },
+    {
+      "id": "item-changes-content",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "return memcmp(stored, item, sizeof(stored)) != 0;",
+      "new": "return false;",
+      "reason": "different bytes are a change"
+    },
+    {
+      "id": "item-changes-same",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "return memcmp(stored, item, sizeof(stored)) != 0;",
+      "new": "return true;",
+      "reason": "the same bytes are no change"
+    },
+    {
+      "id": "do-chain-end",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (_nav_cmd.index >= list.total()) {",
+        "        return true;"
+      ],
+      "new": [
+        "if (_nav_cmd.index >= list.total()) {",
+        "        return false;"
+      ],
+      "reason": "a command that waits does not start after the end of the mission"
+    },
+    {
+      "id": "do-chain-item",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (item_changes(list, i)) {",
+        "            return true;"
+      ],
+      "new": [
+        "if (item_changes(list, i)) {",
+        "            return false;"
+      ],
+      "reason": "a command that changed does not start"
+    },
+    {
+      "id": "do-chain-navigation",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "return !is_nav_cmd(cmd);",
+      "new": "return is_nav_cmd(cmd) && false;",
+      "reason": "the search for commands stops at the present item"
+    },
+    {
+      "id": "drop-jump",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (jump.index != AP_MISSION_CMD_INDEX_NONE && !item_changes(list, jump.index)) {",
+      "new": "if (jump.index != AP_MISSION_CMD_INDEX_NONE) {",
+      "reason": "a jump that changed starts to count again"
+    },
+    {
+      "id": "drop-jump-keep",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (jump.index != AP_MISSION_CMD_INDEX_NONE && !item_changes(list, jump.index)) {",
+      "new": "if (false) {",
+      "reason": "a jump that did not change keeps its counter"
+    },
+    {
+      "id": "drop-previous",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (_prev_nav_cmd_index != AP_MISSION_CMD_INDEX_NONE && item_changes(list, _prev_nav_cmd_index)) {",
+      "new": "if (false) {",
+      "reason": "the previous item is an item of the new mission"
+    },
+    {
+      "id": "drop-previous-wp",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (_prev_nav_cmd_wp_index != AP_MISSION_CMD_INDEX_NONE && item_changes(list, _prev_nav_cmd_wp_index)) {",
+      "new": "if (false) {",
+      "reason": "the previous waypoint is an item of the new mission"
+    },
+    {
+      "id": "sequence-landing",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (is_landing_type_cmd(_nav_cmd.id)) {",
+      "new": "if (false) {",
+      "reason": "a landing continues with each new mission"
+    },
+    {
+      "id": "sequence-takeoff-before",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (is_takeoff_type_cmd(id)) {",
+        "            return false;",
+        "        }",
+        "        started"
+      ],
+      "new": [
+        "if (false) {",
+        "            return false;",
+        "        }",
+        "        started"
+      ],
+      "reason": "a take-off ends the landing sequence before it"
+    },
+    {
+      "id": "sequence-start",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (!started) {",
+        "        return false;"
+      ],
+      "new": [
+        "if (!started) {",
+        "        return true;"
+      ],
+      "reason": "a sequence has a start"
+    },
+    {
+      "id": "sequence-return",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (is_landing_type_cmd(id) || id == MAV_CMD_NAV_RETURN_TO_LAUNCH) {",
+      "new": "if (is_landing_type_cmd(id)) {",
+      "reason": "a return is the end of a landing sequence"
+    },
+    {
+      "id": "sequence-land",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (is_landing_type_cmd(id) || id == MAV_CMD_NAV_RETURN_TO_LAUNCH) {",
+      "new": "if (id == MAV_CMD_NAV_RETURN_TO_LAUNCH) {",
+      "reason": "a landing is the end of a landing sequence"
+    },
+    {
+      "id": "sequence-takeoff-after",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (is_takeoff_type_cmd(id)) {",
+        "            return false;",
+        "        }",
+        "    }",
+        "    return false;"
+      ],
+      "new": [
+        "if (false) {",
+        "            return false;",
+        "        }",
+        "    }",
+        "    return false;"
+      ],
+      "reason": "a landing after the next take-off is a different sequence"
+    },
+    {
+      "id": "sequence-end",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "if (is_takeoff_type_cmd(id)) {",
+        "            return false;",
+        "        }",
+        "    }",
+        "    return false;"
+      ],
+      "new": [
+        "if (is_takeoff_type_cmd(id)) {",
+        "            return false;",
+        "        }",
+        "    }",
+        "    return true;"
+      ],
+      "reason": "a sequence has a landing"
+    },
+    {
+      "id": "restart-do-command",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "_do_cmd = do_cmd;",
+      "new": "(void)do_cmd;",
+      "reason": "a restart of the present item keeps the command that waits"
+    },
+    {
+      "id": "restart-do-loaded",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "_flags.do_cmd_loaded = flags.do_cmd_loaded;",
+      "new": "_flags.do_cmd_loaded = false;",
+      "reason": "a restart keeps the state of the command that waits"
+    },
+    {
+      "id": "restart-landing",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "_flags.in_landing_sequence |= flags.in_landing_sequence;",
+      "new": "",
+      "reason": "a restart is not a jump out of the landing sequence"
+    },
+    {
+      "id": "restart-return",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "_flags.in_return_path |= flags.in_return_path;",
+      "new": "",
+      "reason": "a restart is not a jump out of the return path"
+    },
+    {
+      "id": "empty-mission-flight",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (_cmd_total == 0 && !hal.util->get_soft_armed()) {",
+      "new": "if (_cmd_total == 0) {",
+      "reason": "a mission that becomes empty in flight completes"
+    },
+    {
+      "id": "empty-mission-ground",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": "if (_cmd_total == 0 && !hal.util->get_soft_armed()) {",
+      "new": "if (false) {",
+      "reason": "on the ground an empty mission does nothing"
+    },
+    {
+      "id": "same-item-index",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "reason": "two items with a different index are not the same item"
+    },
+    {
+      "id": "same-item-command",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return index == b.index &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "reason": "two items with a different command are not the same item"
+    },
+    {
+      "id": "same-item-parameter",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "reason": "two items with a different parameter are not the same item"
+    },
+    {
+      "id": "same-item-bits",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "reason": "two items with a different bits are not the same item"
+    },
+    {
+      "id": "same-item-latitude",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "reason": "two items with a different latitude are not the same item"
+    },
+    {
+      "id": "same-item-longitude",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "reason": "two items with a different longitude are not the same item"
+    },
+    {
+      "id": "same-item-altitude",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "reason": "two items with a different altitude are not the same item"
+    },
+    {
+      "id": "same-item-frame",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "reason": "two items with a different frame are not the same item"
+    },
+    {
+      "id": "same-item-direction",
+      "file": "libraries/AP_Mission/AP_Mission.cpp",
+      "old": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame() &&",
+        "           loc.loiter_ccw == loc_b.loiter_ccw;"
+      ],
+      "new": [
+        "    return index == b.index &&",
+        "           id == b.id &&",
+        "           p1 == b.p1 &&",
+        "           type_specific_bits == b.type_specific_bits &&",
+        "           loc.lat == loc_b.lat &&",
+        "           loc.lng == loc_b.lng &&",
+        "           loc.alt == loc_b.alt &&",
+        "           loc.get_alt_frame() == loc_b.get_alt_frame();"
+      ],
+      "reason": "two items with a different direction are not the same item"
+    },
+    {
+      "id": "mission-file-end",
+      "file": "libraries/AP_Filesystem/AP_Filesystem_Mission.cpp",
+      "old": "if (r.written_end < sizeof(hdr) + nitems * item_size) {",
+      "new": "if (false) {",
+      "reason": "a file that is not complete changes nothing (R4)",
+      "tests": [
+        "libraries/AP_Mission/tests/*.cpp"
+      ]
+    },
+    {
+      "id": "mission-file-partial-total",
+      "file": "libraries/AP_Filesystem/AP_Filesystem_Mission.cpp",
+      "old": "partial ? MAX(mission->num_commands(), uint16_t(end)) : hdr.num_items;",
+      "new": "hdr.num_items;",
+      "reason": "a part of a mission keeps the other items",
+      "tests": [
+        "libraries/AP_Mission/tests/*.cpp"
+      ]
+    },
+    {
+      "id": "mission-file-item",
+      "file": "libraries/AP_Filesystem/AP_Filesystem_Mission.cpp",
+      "old": [
+        "if (res != MAV_MISSION_ACCEPTED) {",
+        "            return false;",
+        "        }",
+        "        // the place"
+      ],
+      "new": [
+        "if (res == MAV_MISSION_ERROR) {",
+        "            return false;",
+        "        }",
+        "        // the place"
+      ],
+      "reason": "a file with a wrong item changes nothing",
+      "tests": [
+        "libraries/AP_Mission/tests/*.cpp"
+      ]
+    },
+    {
+      "id": "mission-file-index",
+      "file": "libraries/AP_Filesystem/AP_Filesystem_Mission.cpp",
+      "old": "cmd.index = hdr.start + i;",
+      "new": "cmd.index = i;",
+      "reason": "the place in the file and the start give the index",
+      "tests": [
+        "libraries/AP_Mission/tests/*.cpp"
+      ]
+    },
+    {
+      "id": "mission-file-changed",
+      "file": "libraries/AP_Filesystem/AP_Filesystem_Mission.cpp",
+      "old": "if (partial && mission->last_change_time_ms() != r.mission_change_ms) {",
+      "new": "if (false) {",
+      "reason": "a part does not go into a mission that changed",
+      "tests": [
+        "libraries/AP_Mission/tests/*.cpp"
+      ]
+    },
+    {
+      "id": "mission-file-reset",
+      "file": "libraries/AP_Filesystem/AP_Filesystem_Mission.cpp",
+      "old": "if (!partial && mission->state() != AP_Mission::MISSION_RUNNING) {",
+      "new": "if (false) {",
+      "reason": "a new mission that does not run starts at its first item",
+      "tests": [
+        "libraries/AP_Mission/tests/*.cpp"
+      ]
+    },
+    {
+      "id": "dds-parameter-finite",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "if (!isfinite(value) || value > double(FLT_MAX) || value < -double(FLT_MAX)) {",
+      "new": "if (value > double(FLT_MAX) || value < -double(FLT_MAX)) {",
+      "reason": "a value that is not a number changes nothing",
+      "in_test": true
+    },
+    {
+      "id": "dds-parameter-high",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "if (!isfinite(value) || value > double(FLT_MAX) || value < -double(FLT_MAX)) {",
+      "new": "if (!isfinite(value) || value < -double(FLT_MAX)) {",
+      "reason": "a value above the range of a float changes nothing",
+      "in_test": true
+    },
+    {
+      "id": "dds-parameter-low",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "if (!isfinite(value) || value > double(FLT_MAX) || value < -double(FLT_MAX)) {",
+      "new": "if (!isfinite(value) || value > double(FLT_MAX)) {",
+      "reason": "a value below the range of a float changes nothing",
+      "in_test": true
+    },
+    {
+      "id": "dds-parameter-type-int8",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "return type == AP_PARAM_INT8 || type == AP_PARAM_INT16 || type == AP_PARAM_INT32 || type == AP_PARAM_FLOAT;",
+      "new": "return type == AP_PARAM_INT16 || type == AP_PARAM_INT32 || type == AP_PARAM_FLOAT;",
+      "reason": "an 8 bit parameter can be written",
+      "in_test": true
+    },
+    {
+      "id": "dds-parameter-type-int16",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "return type == AP_PARAM_INT8 || type == AP_PARAM_INT16 || type == AP_PARAM_INT32 || type == AP_PARAM_FLOAT;",
+      "new": "return type == AP_PARAM_INT8 || type == AP_PARAM_INT32 || type == AP_PARAM_FLOAT;",
+      "reason": "a 16 bit parameter can be written",
+      "in_test": true
+    },
+    {
+      "id": "dds-parameter-type-int32",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "return type == AP_PARAM_INT8 || type == AP_PARAM_INT16 || type == AP_PARAM_INT32 || type == AP_PARAM_FLOAT;",
+      "new": "return type == AP_PARAM_INT8 || type == AP_PARAM_INT16 || type == AP_PARAM_FLOAT;",
+      "reason": "a 32 bit parameter can be written",
+      "in_test": true
+    },
+    {
+      "id": "dds-parameter-type-float",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "return type == AP_PARAM_INT8 || type == AP_PARAM_INT16 || type == AP_PARAM_INT32 || type == AP_PARAM_FLOAT;",
+      "new": "return type == AP_PARAM_INT8 || type == AP_PARAM_INT16 || type == AP_PARAM_INT32;",
+      "reason": "a float parameter can be written",
+      "in_test": true
+    },
+    {
+      "id": "dds-parameter-type-other",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "return type == AP_PARAM_INT8 || type == AP_PARAM_INT16 || type == AP_PARAM_INT32 || type == AP_PARAM_FLOAT;",
+      "new": "return type != AP_PARAM_NONE;",
+      "reason": "a group or a vector is not a number",
+      "in_test": true
+    },
+    {
+      "id": "dds-parameter-int32",
+      "file": "libraries/AP_DDS/AP_DDS_Param_Value.h",
+      "old": "if (type == AP_PARAM_INT32) {",
+      "new": "if (false) {",
+      "reason": "a value above the range of an int32 does not become negative",
+      "in_test": true
+    },
+    {
+      "id": "dds-text-first",
+      "file": "libraries/AP_DDS/AP_DDS_Text_Limit.h",
+      "old": "if (sent && time_ms - last_ms < interval_ms) {",
+      "new": "if (time_ms - last_ms < interval_ms) {",
+      "reason": "the first text goes out at the time 0",
+      "in_test": true
+    },
+    {
+      "id": "dds-text-interval",
+      "file": "libraries/AP_DDS/AP_DDS_Text_Limit.h",
+      "old": "if (sent && time_ms - last_ms < interval_ms) {",
+      "new": "if (sent && time_ms - last_ms <= interval_ms) {",
+      "reason": "one text goes out at the exact interval",
+      "in_test": true
+    },
+    {
+      "id": "dds-text-count",
+      "file": "libraries/AP_DDS/AP_DDS_Text_Limit.h",
+      "old": "if (count < UINT16_MAX) {",
+      "new": "if (true) {",
+      "reason": "the number of the texts does not overflow",
+      "in_test": true
+    },
+    {
+      "id": "dds-text-clear",
+      "file": "libraries/AP_DDS/AP_DDS_Text_Limit.h",
+      "old": [
+        "        count = 0;",
+        ""
+      ],
+      "new": "",
+      "reason": "the number starts again after a text",
+      "in_test": true
+    },
+    {
+      "id": "dds-text-time",
+      "file": "libraries/AP_DDS/AP_DDS_Text_Limit.h",
+      "old": [
+        "        last_ms = time_ms;",
+        ""
+      ],
+      "new": "",
+      "reason": "the interval starts at the last text",
+      "in_test": true
+    },
+    {
+      "id": "dds-frame-earth",
+      "file": "libraries/AP_DDS/AP_DDS_Frames.h",
+      "old": "enu_to_ned { 0, M_SQRT1_2, M_SQRT1_2, 0 }",
+      "new": "enu_to_ned { 0, 1, 0, 0 }",
+      "reason": "the earth frame of ROS is east, north, up",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_frames.cpp"
+      ]
+    },
+    {
+      "id": "dds-frame-body",
+      "file": "libraries/AP_DDS/AP_DDS_Frames.h",
+      "old": "frd_to_flu { 0, 1, 0, 0 }",
+      "new": "frd_to_flu { 1, 0, 0, 0 }",
+      "reason": "the body frame of ROS is forward, left, up",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_frames.cpp"
+      ]
+    },
+    {
+      "id": "dds-frame-yaw",
+      "file": "libraries/AP_DDS/AP_DDS_Frames.h",
+      "old": "wrap_PI(M_PI_2 - yaw_enu_rad)",
+      "new": "wrap_PI(yaw_enu_rad - M_PI_2)",
+      "reason": "the yaw angle of ROS is positive to the left",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_frames.cpp"
+      ]
+    },
+    {
+      "id": "dds-frame-published",
+      "file": "libraries/AP_DDS/AP_DDS_Frames.h",
+      "old": "attitude_ned_frd[1], -attitude_ned_frd[3])",
+      "new": "attitude_ned_frd[1], attitude_ned_frd[3])",
+      "reason": "the published attitude and the setpoint have the same axes",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_frames.cpp"
+      ]
+    },
+    {
+      "id": "dds-partial-group",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "return isnan(x) && isnan(y) && isnan(z);",
+      "new": "return isnan(x) || isnan(y) || isnan(z);",
+      "reason": "a group with some NaN values is refused, not dropped (EC-17)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-position-frame",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (strcmp(cmd_pos.header.frame_id, MAP_FRAME) != 0) {",
+      "new": "if (false) {",
+      "reason": "a position is only in the frame of the map",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-position-ignore-latitude",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "GlobalPosition::IGNORE_LATITUDE |",
+        "        GlobalPosition::IGNORE_LONGITUDE |",
+        "        GlobalPosition::IGNORE_ALTITUDE;"
+      ],
+      "new": [
+        "GlobalPosition::IGNORE_LONGITUDE |",
+        "        GlobalPosition::IGNORE_ALTITUDE;"
+      ],
+      "reason": "a message with no latitude has no target (EC-17)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-position-ignore-longitude",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "GlobalPosition::IGNORE_LATITUDE |",
+        "        GlobalPosition::IGNORE_LONGITUDE |",
+        "        GlobalPosition::IGNORE_ALTITUDE;"
+      ],
+      "new": [
+        "GlobalPosition::IGNORE_LATITUDE |",
+        "        GlobalPosition::IGNORE_ALTITUDE;"
+      ],
+      "reason": "a message with no longitude has no target (EC-17)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-position-ignore-altitude",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "GlobalPosition::IGNORE_LATITUDE |",
+        "        GlobalPosition::IGNORE_LONGITUDE |",
+        "        GlobalPosition::IGNORE_ALTITUDE;"
+      ],
+      "new": [
+        "GlobalPosition::IGNORE_LATITUDE |",
+        "        GlobalPosition::IGNORE_LONGITUDE;"
+      ],
+      "reason": "a message with no altitude has no target (EC-17)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-position-finite",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "!all_finite(cmd_pos.latitude, cmd_pos.longitude, cmd_pos.altitude) ||",
+        "        "
+      ],
+      "new": "",
+      "reason": "a position that is not finite is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-position-altitude",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "fabs(cmd_pos.altitude) > CONVERT_MAX_ALTITUDE_M",
+      "new": "false",
+      "reason": "an altitude that does not fit in centimetres is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-altitude-frame-absolute",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "frame_out = Location::AltFrame::ABSOLUTE;",
+      "new": "frame_out = Location::AltFrame::ABOVE_HOME;",
+      "reason": "the altitude keeps its frame",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-altitude-frame-home",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "frame_out = Location::AltFrame::ABOVE_HOME;",
+      "new": "frame_out = Location::AltFrame::ABSOLUTE;",
+      "reason": "the altitude keeps its frame",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-altitude-frame-terrain",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "frame_out = Location::AltFrame::ABOVE_TERRAIN;",
+      "new": "frame_out = Location::AltFrame::ABOVE_HOME;",
+      "reason": "the altitude keeps its frame",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-altitude-frame-other",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "default:",
+        "        return false;",
+        "    }",
+        "    return true;"
+      ],
+      "new": [
+        "default:",
+        "        frame_out = Location::AltFrame::ABOVE_HOME;",
+        "        break;",
+        "    }",
+        "    return true;"
+      ],
+      "reason": "an unknown altitude frame is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-velocity-yaw-rate",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "const float yaw_rate = -float(cmd_vel.twist.angular.z);",
+      "new": "const float yaw_rate = float(cmd_vel.twist.angular.z);",
+      "reason": "the yaw rate of ROS is positive to the left",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-airspeed-y",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (isfinite(vx) && isnan(vy) && isnan(vz)) {",
+      "new": "if (isfinite(vx) && isnan(vz)) {",
+      "reason": "an airspeed has no sideways value",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-airspeed-z",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (isfinite(vx) && isnan(vy) && isnan(vz)) {",
+      "new": "if (isfinite(vx) && isnan(vy)) {",
+      "reason": "an airspeed has no vertical value",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-body-velocity-y",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "linear_velocity_frd { vx, -vy, -vz };",
+      "new": "linear_velocity_frd { vx, vy, -vz };",
+      "reason": "the body frame of ROS is positive to the left",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-body-velocity-z",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "linear_velocity_frd { vx, -vy, -vz };",
+      "new": "linear_velocity_frd { vx, -vy, vz };",
+      "reason": "the body frame of ROS is positive up",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-map-velocity-xy",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "linear_velocity { vy, vx, -vz };",
+      "new": "linear_velocity { vx, vy, -vz };",
+      "reason": "the map of ROS is east, north",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-map-velocity-z",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "linear_velocity { vy, vx, -vz };",
+      "new": "linear_velocity { vy, vx, vz };",
+      "reason": "the map of ROS is positive up",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-frame",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (!enu && msg.frame != TrajectorySetpoint::FRAME_LOCAL_NED) {",
+      "new": "if (false) {",
+      "reason": "a trajectory in an unknown frame is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-no-position",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "sp.use_position = !all_nan(msg.position.x, msg.position.y, msg.position.z);",
+      "new": "sp.use_position = true;",
+      "reason": "three NaN values tell that the position is not commanded",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-no-velocity",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "sp.use_velocity = !all_nan(msg.velocity.x, msg.velocity.y, msg.velocity.z);",
+      "new": "sp.use_velocity = true;",
+      "reason": "three NaN values tell that the velocity is not commanded",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-no-acceleration",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "sp.use_acceleration = !all_nan(msg.acceleration.x, msg.acceleration.y, msg.acceleration.z);",
+      "new": "sp.use_acceleration = true;",
+      "reason": "three NaN values tell that the acceleration is not commanded",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-no-yaw",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "sp.use_yaw = !isnan(msg.yaw);",
+      "new": "sp.use_yaw = true;",
+      "reason": "NaN tells that the yaw angle is not commanded",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-no-yaw-rate",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "sp.use_yaw_rate = !isnan(msg.yaw_rate);",
+      "new": "sp.use_yaw_rate = true;",
+      "reason": "NaN tells that the yaw rate is not commanded",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-position-xy",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "Vector3p(msg.position.y, msg.position.x, -msg.position.z);",
+      "new": "Vector3p(msg.position.x, msg.position.y, -msg.position.z);",
+      "reason": "the position of ROS is east, north",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-position-z",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "Vector3p(msg.position.y, msg.position.x, -msg.position.z);",
+      "new": "Vector3p(msg.position.y, msg.position.x, msg.position.z);",
+      "reason": "the position of ROS is positive up",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-velocity-xy",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "Vector3f(msg.velocity.y, msg.velocity.x, -msg.velocity.z);",
+      "new": "Vector3f(msg.velocity.x, msg.velocity.y, -msg.velocity.z);",
+      "reason": "the velocity of ROS is east, north",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-velocity-z",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "Vector3f(msg.velocity.y, msg.velocity.x, -msg.velocity.z);",
+      "new": "Vector3f(msg.velocity.y, msg.velocity.x, msg.velocity.z);",
+      "reason": "the velocity of ROS is positive up",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-acceleration-xy",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "Vector3f(msg.acceleration.y, msg.acceleration.x, -msg.acceleration.z);",
+      "new": "Vector3f(msg.acceleration.x, msg.acceleration.y, -msg.acceleration.z);",
+      "reason": "the acceleration of ROS is east, north",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-acceleration-z",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "Vector3f(msg.acceleration.y, msg.acceleration.x, -msg.acceleration.z);",
+      "new": "Vector3f(msg.acceleration.y, msg.acceleration.x, msg.acceleration.z);",
+      "reason": "the acceleration of ROS is positive up",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-yaw",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "sp.yaw_rad = float(M_PI_2) - msg.yaw;",
+      "new": "sp.yaw_rad = msg.yaw - float(M_PI_2);",
+      "reason": "the yaw angle of ROS is positive to the left",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-trajectory-yaw-rate",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "sp.yaw_rate_rads = -msg.yaw_rate;",
+      "new": "sp.yaw_rate_rads = msg.yaw_rate;",
+      "reason": "the yaw rate of ROS is positive to the left",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-attitude-frame",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (!flu && msg.frame != AttitudeSetpoint::FRAME_NED_FRD) {",
+      "new": "if (false) {",
+      "reason": "an attitude in an unknown frame is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-attitude-rate-y",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "        sp.body_rates_rads.y = -sp.body_rates_rads.y;",
+        ""
+      ],
+      "new": "",
+      "reason": "the pitch rate of ROS has the other sign",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-attitude-rate-z",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "        sp.body_rates_rads.z = -sp.body_rates_rads.z;",
+        ""
+      ],
+      "new": "",
+      "reason": "the yaw rate of ROS has the other sign",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-attitude-axes",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "flu ? AP_DDS_Frames::attitude_enu_flu_to_ned_frd(attitude) : attitude;",
+      "new": "attitude;",
+      "reason": "an attitude of ROS changes its axes",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-attitude-climb",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "sp.climb_rate_ms = msg.climb_rate;",
+      "new": "sp.climb_rate_ms = -msg.climb_rate;",
+      "reason": "the climb rate is positive up in each frame",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-request-question",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (request.acquire && !external_control->request_control()) {",
+      "new": "if (!external_control->request_control()) {",
+      "reason": "a question is not a request for control (S-126)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-request-control",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "response.in_control = external_control->in_control();",
+      "new": "response.in_control = true;",
+      "reason": "a request gives no control (S-126)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-finite-1",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (!isfinite(request.param1) || !isfinite(request.param2)) {",
+      "new": "if (!isfinite(request.param2)) {",
+      "reason": "a command with a param1 that is not finite is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-finite-2",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (!isfinite(request.param1) || !isfinite(request.param2)) {",
+      "new": "if (!isfinite(request.param1)) {",
+      "reason": "a command with a param2 that is not finite is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-unknown",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "            return Result::INVALID;",
+        "        }",
+        "        return Result::ACCEPTED;",
+        "",
+        "    default:",
+        "        break;",
+        "    }",
+        "    return Result::UNSUPPORTED;"
+      ],
+      "new": [
+        "            return Result::INVALID;",
+        "        }",
+        "        return Result::ACCEPTED;",
+        "",
+        "    default:",
+        "        break;",
+        "    }",
+        "    return Result::ACCEPTED;"
+      ],
+      "reason": "an unknown command is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-home-latitude",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "!in_range(request.latitude, 90)",
+      "new": "false",
+      "reason": "a home with a latitude above 90 degrees is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-home-longitude",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "!in_range(request.longitude, 180)",
+      "new": "false",
+      "reason": "a home with a longitude above 180 degrees is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-home-altitude",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "!in_range(request.altitude, CONVERT_MAX_ALTITUDE_M)",
+      "new": "false",
+      "reason": "a home altitude that does not fit in centimetres is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-range-low",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "return value <= limit && value >= -limit;",
+      "new": "return value <= limit;",
+      "reason": "the range check has a low limit",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-servo-channel-low",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (request.param1 < 1 || request.param1 > NUM_SERVO_CHANNELS) {",
+      "new": "if (request.param1 > NUM_SERVO_CHANNELS) {",
+      "reason": "an output channel below 1 is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-servo-channel-high",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (request.param1 < 1 || request.param1 > NUM_SERVO_CHANNELS) {",
+      "new": "if (request.param1 < 1) {",
+      "reason": "an output channel that does not exist is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-home-armed",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "return armed ? Result::DENIED : Result::ACCEPTED;",
+      "new": "return Result::ACCEPTED;",
+      "reason": "the companion does not move home while the vehicle is armed (EC-03)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-fence",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "companion can set it neither to on nor to off, on each link",
+        "        return Result::DENIED;"
+      ],
+      "new": [
+        "companion can set it neither to on nor to off, on each link",
+        "        return Result::ACCEPTED;"
+      ],
+      "reason": "only the station writes the fence (S-121)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-servo-mask",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "return (servo_mask & (1U << (uint8_t(request.param1) - 1))) != 0 ? Result::ACCEPTED : Result::DENIED;",
+      "new": "return Result::ACCEPTED;",
+      "reason": "the companion moves only an output of DDS_SERVO_MASK",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-servo-mask-bit",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "(1U << (uint8_t(request.param1) - 1))",
+      "new": "(1U << (uint8_t(request.param1) & 31))",
+      "reason": "bit 0 of DDS_SERVO_MASK is the output 1",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-rule",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (rule != Result::ACCEPTED) {",
+      "new": "if (false) {",
+      "reason": "a home, fence or servo command obeys its rule",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-armed",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "other_command_rule(request, hal.util->get_soft_armed(), servo_mask)",
+      "new": "other_command_rule(request, false, servo_mask)",
+      "reason": "the rule of a command reads the armed state (EC-03)",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-check",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "            result = external_control->companion_command_check();"
+      ],
+      "new": [
+        "            result = Result::ACCEPTED;"
+      ],
+      "reason": "a script item or the cut-off refuses a home, fence or servo command",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-request",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "Result result = check_vehicle_command(request);",
+      "new": "Result result = Result::ACCEPTED;",
+      "reason": "the request check comes first",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-count",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "                    external_control->note_rejected(result);",
+        ""
+      ],
+      "new": "",
+      "reason": "a refused home, fence or servo command is counted",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-command-retrace",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "companion_command(Command::RTL, request.param1);",
+      "new": "companion_command(Command::RTL);",
+      "reason": "param1 of a return tells the vehicle to retrace its path",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
     }
   ],
   "required_tables": [

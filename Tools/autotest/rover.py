@@ -22,6 +22,7 @@ from vehicle_test_suite import AutoTestTimeoutException
 from vehicle_test_suite import NotAchievedException
 from vehicle_test_suite import PreconditionFailedException
 from vehicle_test_suite import Test
+from vortex_access_tests import VortexAccessTests
 
 from pymavlink import mavextra
 from pymavlink import mavutil
@@ -35,7 +36,7 @@ SITL_START_LOCATION = mavutil.location(40.071374969556928,
                                        246)
 
 
-class AutoTestRover(vehicle_test_suite.TestSuite):
+class AutoTestRover(VortexAccessTests, vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return ["RTL", "SMART_RTL"]
@@ -7533,6 +7534,7 @@ return update()
             self.DriveEachFrame,
             self.AP_ROVER_AUTO_ARM_ONCE_ENABLED,
         ])
+        ret.extend(self.vortex_access_tests_rover())
         return ret
 
     def disabled_tests(self):

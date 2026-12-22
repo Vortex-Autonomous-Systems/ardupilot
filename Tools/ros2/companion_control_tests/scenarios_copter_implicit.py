@@ -15,6 +15,7 @@ by the pilot or the station gives it.
 
 import time
 
+import scenarios_copter as copter
 from harness import check, critical, stays_true, wait_until
 from helpers import east, expect_refused, north, status, stop_and_hold, wait_stopped
 
@@ -103,7 +104,7 @@ def a_stream_does_not_take_the_vehicle_back(flight):
     companion.wait_control(False, 2, ControlStatus.REASON_PILOT_MODE_CHANGE)
     wait_stopped(flight)
     before = status(flight).rejected_count
-    stays_true(lambda: (flight.gcs.speed() or 0) < 0.6, 3, "vehicle obeys the station, not the stream")
+    stays_true(lambda: flight.gcs.speed() < 0.6, 3, "vehicle obeys the station, not the stream")
     check(status(flight).rejected_count > before + 30, "the stream was not refused for 3 s")
     check(status(flight).last_result == ControlStatus.RESULT_NOT_READY, "the stream was not refused with NOT_READY")
     companion.stop_stream()
@@ -124,29 +125,36 @@ def a_stream_does_not_take_the_vehicle_back(flight):
     wait_stopped(flight)
 
 
-def the_client_writes_an_ordinary_parameter(flight):
-    """Owner rulings S-121, S-128: the client writes an ordinary parameter, but not an operator-only one.
-
-    Inverted by design for the ordinary parameter: before S-121 the
-    companion wrote no parameter (S-89)."""
+def the_client_writes_only_the_update_lease_in_flight(flight):
+    """Owner ruling R1: while the vehicle is armed the client writes no parameter, also not a parameter of the
+    permitted list. The one exception is the update lease DDS_UPD_LOCK, which only stops an arm."""
     companion = flight.companion
-    result = companion.set_param("FS_THR_ENABLE", 1)
-    check(not result.successful, "an operator-only parameter was changed over DDS")
-    check("operator-only" in result.reason, f"refused for the wrong reason: {result.reason}")
-    before = flight.gcs.param_get("GUID_TIMEOUT")
+    check(flight.gcs.armed(), "scenario expects an armed vehicle")
+    for name, value in (("FS_THR_ENABLE", 1), (copter.TUNING_PARAMETER, 25)):
+        before = flight.gcs.param_get(name)
+        check(before != value, f"scenario expects {name} different from {value}")
+        result = companion.set_param(name, value)
+        check(not result.successful, f"{name} was changed over DDS in flight")
+        check("operator-only" in result.reason, f"{name} was refused for the wrong reason: {result.reason}")
+        after = flight.gcs.param_get(name)
+        check(after == before, f"{name} changed from {before} to {after}")
     try:
-        result = companion.set_param("GUID_TIMEOUT", before + 1.5)
-        check(result.successful, f"the client could not write GUID_TIMEOUT: {result.reason}")
-        after = flight.gcs.param_get("GUID_TIMEOUT")
-        check(abs(after - (before + 1.5)) < 1e-3, f"GUID_TIMEOUT is {after} after a write of {before + 1.5}")
+        result = companion.set_param("DDS_UPD_LOCK", 60)
+        check(result.successful, f"the client could not write DDS_UPD_LOCK: {result.reason}")
+        # the lease counts down while the station reads it
+        lease = flight.gcs.param_get("DDS_UPD_LOCK")
+        check(50 <= lease <= 60, f"DDS_UPD_LOCK is {lease} after a write of 60")
     finally:
-        companion.set_param("GUID_TIMEOUT", before)
-    after = flight.gcs.param_get("GUID_TIMEOUT")
-    check(abs(after - before) < 1e-3, f"GUID_TIMEOUT is {after}, expected {before} again")
+        result = companion.set_param("DDS_UPD_LOCK", 0)
+    check(result.successful, f"the client could not write DDS_UPD_LOCK back: {result.reason}")
+    lease = flight.gcs.param_get("DDS_UPD_LOCK")
+    check(lease == 0, f"DDS_UPD_LOCK is {lease} after a write of 0")
+    check(flight.gcs.armed() and flight.gcs.mode() == GUIDED, "the writes changed the state of the vehicle")
+    check(status(flight).in_control, f"the writes ended the control; {companion.describe()}")
 
 
 def pilot_still_outranks_the_client(flight):
-    """The pilot's mode switch still takes the vehicle. The client cannot select GUIDED in flight (S-124).
+    """The pilot's mode switch still takes the vehicle. The client cannot select GUIDED in flight (R2).
     The station gives the vehicle back with a choice of GUIDED (S-123). The client needs no request.
 
     Inverted by design: before S-122 the command of the client waited as a
@@ -189,7 +197,7 @@ def heartbeat_watchdog_set_by_the_operator(flight):
         check(1.6 < took < 3.2, f"the client was lost {took:.2f}s after its first setpoint, expected about 2s")
         flight.gcs.wait_text("companion lost, holding", since, "operator was not told the client was lost")
         stays_true(
-            lambda: flight.gcs.mode() == GUIDED and (flight.gcs.speed() or 0) < 0.6, 2, "vehicle holds in guided"
+            lambda: flight.gcs.mode() == GUIDED and flight.gcs.speed() < 0.6, 2, "vehicle holds in guided"
         )
         velocity = companion.trajectory(NED, velocity=(2, 0, 0))
         expect_refused(
@@ -222,7 +230,7 @@ def heartbeat_watchdog_set_by_the_operator(flight):
 
 
 def land(flight):
-    """Land by command. LAND is a safety mode (S-124), and the choice ends the control."""
+    """Land by command. LAND is a safety mode (R2), and the choice ends the control."""
     companion = flight.companion
     response = companion.command(VehicleCommand.Request.CMD_LAND)
     check(response.accepted, f"land refused with result {response.result}")
@@ -236,7 +244,7 @@ SCENARIOS = [
     no_heartbeat_is_needed_with_the_watchdog_off,
     setpoint_watchdog_still_applies,
     a_stream_does_not_take_the_vehicle_back,
-    the_client_writes_an_ordinary_parameter,
+    the_client_writes_only_the_update_lease_in_flight,
     pilot_still_outranks_the_client,
     heartbeat_watchdog_set_by_the_operator,
     land,

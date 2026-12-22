@@ -353,19 +353,14 @@ void AP_DDS_External_Control::handle_control_authority(const ardupilot_msgs_srv_
 }
 
 /*
-  drive an auxiliary output for the companion.  The channel must be in
-  the allowed mask and must not be assigned to a flight control function.
+  drive an auxiliary output for the companion. The caller made the
+  request check and the check of the allowed mask. The channel must not be
+  assigned to a flight control function.
  */
-static Result set_servo(const float channel_f, const float pwm_f, const uint32_t servo_mask)
+static Result set_servo(const float channel_f, const float pwm_f)
 {
 #if AP_SERVORELAYEVENTS_ENABLED
-    if (!isfinite(channel_f) || !isfinite(pwm_f) || channel_f < 1 || channel_f > NUM_SERVO_CHANNELS) {
-        return Result::INVALID;
-    }
     const uint8_t channel = uint8_t(channel_f);
-    if ((servo_mask & (1U << (channel - 1))) == 0) {
-        return Result::DENIED;
-    }
     const SRV_Channel *c = SRV_Channels::srv_channel(channel - 1);
     AP_ServoRelayEvents *events = AP::servorelayevents();
     if (c == nullptr || events == nullptr) {
@@ -390,7 +385,7 @@ static bool in_range(const double value, const double limit)
   control check: the finite values, the ranges and a known command.
   INVALID or UNSUPPORTED if it refuses.
  */
-static Result check_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Request& request)
+Result AP_DDS_External_Control::check_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Request& request)
 {
     if (!isfinite(request.param1) || !isfinite(request.param2)) {
         return Result::INVALID;
@@ -427,28 +422,15 @@ static Result check_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Requ
     return Result::UNSUPPORTED;
 }
 
-/*
-  the commands of the companion that are not flight commands. The caller
-  made the request check and the command check.
- */
-static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& request, AP_Vehicle &vehicle, uint32_t servo_mask)
+// the rules of the commands of the companion that are not flight commands
+Result AP_DDS_External_Control::other_command_rule(const ardupilot_msgs_srv_VehicleCommand_Request& request,
+        bool armed, uint32_t servo_mask)
 {
-    const bool option = request.param1 >= 0.5;
     switch (request.command) {
     case VehicleCommand::CMD_SET_HOME:
         // Vortex F-19 (EC-03): home is the centre of the fences and the
         // return point. The companion cannot move it while the vehicle is armed
-        if (hal.util->get_soft_armed()) {
-            return Result::DENIED;
-        }
-        if (option) {
-            return vehicle.set_home_to_current_location(false) ? Result::ACCEPTED : Result::DENIED;
-        } else {
-            // check_vehicle_command() made the range checks. They also
-            // keep the altitude in cm within an int32
-            const Location loc(request.latitude * 1E7, request.longitude * 1E7, request.altitude * 100, Location::AltFrame::ABSOLUTE);
-            return vehicle.set_home(loc, false) ? Result::ACCEPTED : Result::DENIED;
-        }
+        return armed ? Result::DENIED : Result::ACCEPTED;
 
     case VehicleCommand::CMD_FENCE_ENABLE:
         // Vortex F-19 (S-121): only the station writes the fence. The
@@ -456,12 +438,47 @@ static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& req
         return Result::DENIED;
 
     case VehicleCommand::CMD_SET_SERVO:
-        return set_servo(request.param1, request.param2, servo_mask);
+#if AP_SERVORELAYEVENTS_ENABLED
+        // only a channel in DDS_SERVO_MASK. The request check made sure
+        // that the channel exists
+        return (servo_mask & (1U << (uint8_t(request.param1) - 1))) != 0 ? Result::ACCEPTED : Result::DENIED;
+#else
+        break;
+#endif
 
     default:
         break;
     }
     return Result::UNSUPPORTED;
+}
+
+/*
+  the commands of the companion that are not flight commands. The caller
+  made the request check and the command check.
+ */
+static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& request, uint32_t servo_mask)
+{
+    const Result rule = AP_DDS_External_Control::other_command_rule(request, hal.util->get_soft_armed(), servo_mask);
+    if (rule != Result::ACCEPTED) {
+        return rule;
+    }
+
+    if (request.command == VehicleCommand::CMD_SET_SERVO) {
+        return set_servo(request.param1, request.param2);
+    }
+
+    // CMD_SET_HOME. A unit test has no vehicle
+    AP_Vehicle *vehicle = AP::vehicle();
+    if (vehicle == nullptr) {
+        return Result::UNSUPPORTED;
+    }
+    if (request.param1 >= 0.5) {
+        return vehicle->set_home_to_current_location(false) ? Result::ACCEPTED : Result::DENIED;
+    }
+    // check_vehicle_command() made the range checks. They also keep the
+    // altitude in cm within an int32
+    const Location loc(request.latitude * 1E7, request.longitude * 1E7, request.altitude * 100, Location::AltFrame::ABSOLUTE);
+    return vehicle->set_home(loc, false) ? Result::ACCEPTED : Result::DENIED;
 }
 
 void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Request& request,
@@ -472,8 +489,7 @@ void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_Ve
     response.result = uint8_t(Result::UNSUPPORTED);
 
     auto *external_control = AP::externalcontrol();
-    AP_Vehicle *vehicle = AP::vehicle();
-    if (external_control == nullptr || vehicle == nullptr) {
+    if (external_control == nullptr) {
         return;
     }
 
@@ -510,7 +526,7 @@ void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_Ve
             // script item check of the front door. It records its own refusal
             result = external_control->companion_command_check();
             if (result == Result::ACCEPTED) {
-                result = other_command(request, *vehicle, servo_mask);
+                result = other_command(request, servo_mask);
                 if (result != Result::ACCEPTED) {
                     external_control->note_rejected(result);
                 }

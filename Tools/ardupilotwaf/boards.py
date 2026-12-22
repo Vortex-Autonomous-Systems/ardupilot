@@ -894,7 +894,9 @@ class SITLBoard(Board):
                 continue
             flags = ['-fsanitize=%s' % sanitizer, '-fno-omit-frame-pointer', '-g']
             env.CFLAGS += flags
-            env.CXXFLAGS += flags
+            # gcc with a sanitizer does not see that a switch has each value
+            # of its enum, and gives a false warning about the end of the function
+            env.CXXFLAGS += flags + ['-Wno-error=return-type']
             env.LINKFLAGS += ['-fsanitize=%s' % sanitizer]
             if 'clang' in cfg.env.COMPILER_CXX:
                 # the static runtime library of clang has its own operator

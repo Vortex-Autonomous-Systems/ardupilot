@@ -9,7 +9,7 @@ flight checks that a hold or a lost companion never starts that transition
 on an aircraft that is hovering, and that forward flight is handled all the
 way to a vertical landing.
 
-Vortex F-19 (owner rulings S-121 to S-129): after a loss of the companion
+Vortex F-19 (owner rulings S-122 to S-129, R1, R2): after a loss of the companion
 there is no latch. The next heartbeat ends the state "companion lost", and
 a choice of GUIDED by the station gives the control back after a loss
 action. Thus the flight needs no landing and no new take-off in the middle.
@@ -50,7 +50,7 @@ def _height(flight):
 
 def _hovering(flight):
     """True while the aircraft is flying as a multicopter."""
-    if (flight.gcs.ground_speed() or 0) > HOVER_SPEED:
+    if flight.gcs.ground_speed() > HOVER_SPEED:
         return False
     state = flight.gcs.get("EXTENDED_SYS_STATE")
     return state is None or state.vtol_state in (
@@ -115,7 +115,7 @@ def position_target_takes_the_aircraft_into_forward_flight(flight):
     for _ in range(3):
         companion.pub_traj.publish(target)
         time.sleep(0.05)
-    took = wait_until(lambda: (flight.gcs.ground_speed() or 0) > CRUISE_SPEED, 90, "forward flight")
+    took = wait_until(lambda: flight.gcs.ground_speed() > CRUISE_SPEED, 90, "forward flight")
     wait_until(lambda: _height(flight) > 45, 90, "climb toward the target height")
     check(status(flight).in_control, f"companion lost control during the transition: {companion.describe()}")
     check(flight.gcs.mode() == GUIDED, "mode changed")
@@ -133,7 +133,7 @@ def hold_in_forward_flight_circles(flight):
         local = flight.gcs.local()
         return (
             local is not None
-            and (flight.gcs.ground_speed() or 0) > 8.0
+            and flight.gcs.ground_speed() > 8.0
             and math.hypot(local.x - here.x, local.y - here.y) < 300
             and -local.z > 30
         )
@@ -148,19 +148,19 @@ def lost_companion_in_forward_flight_returns(flight):
     flight.gcs.param_set("DDS_LOSS_ACT", 1)
     ensure_control(flight, GUIDED)
     wait_until(lambda: status(flight).loss_action == 1, 3, "new loss action to take effect")
-    check((flight.gcs.ground_speed() or 0) > 8.0, "aircraft is not in forward flight")
+    check(flight.gcs.ground_speed() > 8.0, "aircraft is not in forward flight")
 
     died = time.monotonic()
     companion.heartbeat_enabled = False
     wait_until(lambda: flight.gcs.mode() == RTL, 4, "RTL mode")
     took = time.monotonic() - died
     companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
-    stays_true(lambda: (flight.gcs.ground_speed() or 0) > 8.0, 5, "aircraft keeps flying on its way home")
+    stays_true(lambda: flight.gcs.ground_speed() > 8.0, 5, "aircraft keeps flying on its way home")
     return f"returning {took:.2f}s after the companion died"
 
 
 def companion_stays_locked_out_in_forward_flight(flight):
-    """A companion that comes back cannot take the aircraft from the return of the loss action (S-124): GUIDED
+    """A companion that comes back cannot take the aircraft from the return of the loss action (R2): GUIDED
     is refused, and a hold gets NOT_READY. The station can: its choice of GUIDED gives the control back
     (S-123), in forward flight.
 
@@ -180,19 +180,19 @@ def companion_stays_locked_out_in_forward_flight(flight):
         lambda: flight.gcs.mode() == RTL and not status(flight).in_control, 5, "the loss action keeps the aircraft"
     )
     took = station_gives_control(flight, GUIDED)
-    stays_true(lambda: (flight.gcs.ground_speed() or 0) > 8.0, 5, "aircraft keeps flying forward in GUIDED")
+    stays_true(lambda: flight.gcs.ground_speed() > 8.0, 5, "aircraft keeps flying forward in GUIDED")
     return f"control again {took:.2f}s after the station selected GUIDED"
 
 
 def companion_lands_from_forward_flight(flight):
-    """The companion lands the aircraft vertically from forward flight. QLAND is a safety mode (S-124): the
+    """The companion lands the aircraft vertically from forward flight. QLAND is a safety mode (R2): the
     choice ends the control with the reason COMPANION_MODE_CHANGE.
 
     Before S-122 the flight before this scenario ended with a latch, and the
     companion took off and flew forward again first."""
     companion = flight.companion
     ensure_control(flight, GUIDED)
-    check((flight.gcs.ground_speed() or 0) > 8.0, "aircraft is not in forward flight")
+    check(flight.gcs.ground_speed() > 8.0, "aircraft is not in forward flight")
     response = companion.command(VehicleCommand.Request.CMD_LAND)
     check(response.accepted, f"land refused with result {response.result}")
     wait_until(lambda: flight.gcs.mode() == QLAND, 3, "QLAND mode")

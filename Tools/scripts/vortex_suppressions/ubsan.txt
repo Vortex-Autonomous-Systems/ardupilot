@@ -8,4 +8,8 @@
 #  - the form is <check>:<file or function>, for example
 #    signed-integer-overflow:libraries/AP_Example/AP_Example.cpp
 #
-# The list is empty: no report is known.
+
+# The table of the scheduler tasks takes the addresses of the members of the
+# vehicle. A unit test has no vehicle, thus the pointer is null at the start of
+# the program. No test runs these tasks. A vehicle always has the object.
+null:libraries/AP_Vehicle/AP_Vehicle.cpp

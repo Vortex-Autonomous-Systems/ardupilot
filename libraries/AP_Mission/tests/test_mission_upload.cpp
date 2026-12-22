@@ -361,6 +361,13 @@ TEST_F(MissionUpload, NoMemoryChangesNothing)
     // a list with no begin() must not erase the mission
     AP_Mission_ItemList unused;
     EXPECT_FALSE(mission.replace_items(unused));
+    // and also not a list that is empty again
+    AP_Mission_ItemList cleared;
+    fill(cleared, waypoints(8, -340000000), 0, 8);
+    ASSERT_TRUE(cleared.complete());
+    cleared.clear();
+    EXPECT_FALSE(cleared.complete());
+    EXPECT_FALSE(mission.replace_items(cleared));
 
     EXPECT_EQ(storage_bytes(), before);
     EXPECT_EQ(mission.num_commands(), 6);
@@ -369,7 +376,8 @@ TEST_F(MissionUpload, NoMemoryChangesNothing)
 TEST_F(MissionUpload, LargestMission)
 {
     const uint16_t max_items = mission.num_commands_max();
-    ASSERT_GT(max_items, 700);
+    // the unit test has no vehicle type, thus it has only one storage area
+    ASSERT_GT(max_items, 600);
     const Commands cmds = waypoints(max_items);
     ASSERT_TRUE(upload(cmds));
     expect_stored(cmds);
@@ -417,8 +425,38 @@ TEST_F(MissionUpload, PartialList)
         fill(list, Commands{waypoint(3, 1)}, 3, 12);
         EXPECT_FALSE(mission.replace_items(list));
     }
+    // refused: the list has items after the end of the new mission
+    {
+        AP_Mission_ItemList list;
+        fill(list, Commands{waypoint(9, 1), waypoint(10, 1), waypoint(11, 1)}, 9, 11);
+        EXPECT_FALSE(mission.replace_items(list));
+    }
     EXPECT_EQ(storage_bytes(), before);
     expect_stored(want);
+}
+
+TEST_F(MissionUpload, ListGivesOnlyItsOwnItems)
+{
+    AP_Mission_ItemList list;
+    fill(list, Commands{waypoint(3, 1), waypoint(4, 2)}, 3, 10);
+    const uint8_t *first = list.item(3);
+    ASSERT_TRUE(first != nullptr);
+    EXPECT_TRUE(list.item(4) == first + AP_MISSION_EEPROM_COMMAND_SIZE);
+    EXPECT_TRUE(list.item(0) == nullptr);
+    EXPECT_TRUE(list.item(2) == nullptr);
+    EXPECT_TRUE(list.item(5) == nullptr);
+}
+
+// item 0 is home. An upload into an empty mission writes the home of the
+// vehicle there
+TEST_F(MissionUpload, UploadIntoAnEmptyMissionWritesHome)
+{
+    ASSERT_EQ(mission.num_commands(), 0);
+    const StorageAccess storage(StorageManager::StorageMission);
+    const uint16_t home_position = 4;       // after the version number
+    storage.write_byte(home_position, 0xEE);
+    ASSERT_TRUE(upload(waypoints(3)));
+    EXPECT_EQ(storage.read_byte(home_position), uint8_t(MAV_CMD_NAV_WAYPOINT));
 }
 
 TEST_F(MissionUpload, EachChangeHasItsOwnTime)
@@ -591,6 +629,52 @@ TEST_F(MissionUpload, DoCommandDoesNotStartTwoTimes)
     EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4, 5, 6}));
 }
 
+// the new mission ends before the present item. The command that waits
+// belongs to the old mission: it does not start
+TEST_F(MissionUpload, DoCommandDoesNotStartAfterTheEnd)
+{
+    fly(do_mission(5, 1));
+    finish_nav();
+    run();
+    ASSERT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+    Commands cmds = do_mission(5, 1);
+    cmds.resize(4);
+    ASSERT_TRUE(upload(cmds));
+    vehicle.do_done = true;
+    run();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+    fly_to_end();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+}
+
+// a landing restart and a resume go back to the previous item. It must be
+// an item that the vehicle flew
+TEST_F(MissionUpload, PreviousItemIsAnItemOfTheNewMission)
+{
+    Commands changed = waypoints(8);
+    changed[2] = waypoint(2, 1111);
+    const struct {
+        Commands cmds;
+        uint16_t previous;
+    } uploads[] {
+        { waypoints(6), 2 },                            // item 2 is the same
+        { changed, AP_MISSION_CMD_INDEX_NONE },         // item 2 changed
+        { waypoints(2), AP_MISSION_CMD_INDEX_NONE },    // no item 2
+    };
+    for (const auto &u : uploads) {
+        SetUp();
+        fly(waypoints(8));
+        finish_nav();
+        finish_nav();
+        ASSERT_EQ(mission.get_current_nav_index(), 3);
+        ASSERT_EQ(mission.get_prev_nav_cmd_index(), 2);
+        ASSERT_EQ(mission.get_prev_nav_cmd_with_wp_index(), 2);
+        ASSERT_TRUE(upload(u.cmds));
+        EXPECT_EQ(mission.get_prev_nav_cmd_index(), u.previous) << u.cmds.size();
+        EXPECT_EQ(mission.get_prev_nav_cmd_with_wp_index(), u.previous) << u.cmds.size();
+    }
+}
+
 // Copter and Rover restart the present item after a change of the path
 TEST_F(MissionUpload, RestartKeepsTheDoCommandThatWaits)
 {
@@ -599,6 +683,9 @@ TEST_F(MissionUpload, RestartKeepsTheDoCommandThatWaits)
     run();
     ASSERT_TRUE(upload(do_mission(5, 2)));
     ASSERT_TRUE(mission.restart_current_nav_cmd());
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4, 4}));
+    // the delay is not at its end: the speed still waits
+    run();
     EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4, 4}));
     vehicle.do_done = true;
     run();
@@ -646,6 +733,57 @@ TEST_F(MissionUpload, LandingFlagAgreesWithTheNewMission)
     // no landing after the present item
     ASSERT_TRUE(upload(landing_mission(MAV_CMD_NAV_WAYPOINT)));
     EXPECT_FALSE(mission.get_in_landing_sequence_flag());
+}
+
+// 1, start of the sequence, 3, 4, 5, land. The vehicle flies to 4 when the
+// new mission comes. The two flags have the same rule
+TEST_F(MissionUpload, SequenceOfTheNewMission)
+{
+    const struct {
+        uint16_t index;
+        uint16_t id;
+        bool in_sequence;
+    } changes[] {
+        { 6, MAV_CMD_NAV_LAND, true },              // no change
+        { 6, MAV_CMD_NAV_RETURN_TO_LAUNCH, true },  // a return is also an end
+        { 6, MAV_CMD_NAV_WAYPOINT, false },         // no landing
+        { 5, MAV_CMD_NAV_TAKEOFF, false },          // a take-off before the landing
+        { 3, MAV_CMD_NAV_TAKEOFF, false },          // a take-off after the start
+        { 2, MAV_CMD_NAV_WAYPOINT, false },         // no start
+    };
+    for (const uint16_t start_id : { MAV_CMD_DO_LAND_START, MAV_CMD_DO_RETURN_PATH_START }) {
+        const auto flag = [&]() {
+            return start_id == MAV_CMD_DO_LAND_START ? mission.get_in_landing_sequence_flag() : mission.get_in_return_path_flag();
+        };
+        Commands old = waypoints(7);
+        old[2] = command(2, start_id);
+        old[6].id = MAV_CMD_NAV_LAND;
+        const auto fly_sequence = [&](uint16_t index) {
+            SetUp();
+            fly(old);
+            ASSERT_TRUE(mission.set_current_cmd(2));
+            while (mission.get_current_nav_index() < index) {
+                finish_nav();
+                ASSERT_EQ(mission.state(), AP_Mission::MISSION_RUNNING);
+            }
+            ASSERT_TRUE(flag());
+        };
+        for (const auto &change : changes) {
+            fly_sequence(4);
+            Commands cmds = old;
+            cmds[change.index].id = change.id;
+            ASSERT_TRUE(upload(cmds));
+            EXPECT_EQ(flag(), change.in_sequence) << start_id << ", item " << change.index << " is " << change.id;
+        }
+        // the landing itself continues with each new mission
+        fly_sequence(6);
+        ASSERT_TRUE(upload(waypoints(3)));
+        EXPECT_TRUE(flag()) << start_id;
+        // a restart of the present item is not a jump out of the sequence
+        fly_sequence(4);
+        ASSERT_TRUE(mission.restart_current_nav_cmd());
+        EXPECT_TRUE(flag()) << start_id;
+    }
 }
 
 TEST_F(MissionUpload, ChangeDetector)

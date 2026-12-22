@@ -28,6 +28,8 @@
 #include <tuple>
 #include <vector>
 
+#include <AP_DDS/AP_DDS_config.h>
+#include <AP_ExternalControl/AP_ExternalControl_config.h>
 #include <AP_HAL/AP_HAL.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
 #include <GCS_MAVLink/GCS_Companion_Tables.h>
@@ -792,6 +794,24 @@ TEST(AccessModel, NoMissionChangeWhileAFailsafeFliesTheMission)
     EXPECT_EQ(message_cell(Source::COMPANION, mission_item_int(MAV_CMD_NAV_RALLY_POINT, MAV_MISSION_TYPE_RALLY), failsafe), 'Y');
 }
 
+// R3: in make_state() the cut-off also closes the mission. Here only the
+// cut-off refuses
+TEST(AccessModel, TheCutOffAloneStopsEachMissionChange)
+{
+    State state = make_state(2);    // armed
+    state.cut_off = true;
+    ASSERT_TRUE(state.mission_permitted);
+    for (const uint32_t msgid : { MAVLINK_MSG_ID_MISSION_COUNT, MAVLINK_MSG_ID_MISSION_CLEAR_ALL,
+                                  MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST, MAVLINK_MSG_ID_MISSION_ITEM,
+                                  MAVLINK_MSG_ID_MISSION_ITEM_INT }) {
+        EXPECT_EQ(message_cell(Source::COMPANION, correct_message(msgid), state), 'a') << msgid;
+    }
+    EXPECT_EQ(message_cell(Source::COMPANION, correct_message(MAVLINK_MSG_ID_MISSION_SET_CURRENT), state), '-');
+    for (const uint16_t command : { MAV_CMD_DO_SET_MISSION_CURRENT, MAV_CMD_DO_JUMP_TAG }) {
+        EXPECT_EQ(command_cell(Source::COMPANION, correct_command(command), state), '-') << command;
+    }
+}
+
 TEST(AccessModel, EachCommandForEachSource)
 {
     for (const Source source : restricted_sources) {
@@ -970,6 +990,10 @@ TEST(AccessModel, LiveStateWithNoVehicle)
     EXPECT_FALSE(state.safety_mode_permitted);
     EXPECT_FALSE(state.mission_permitted);
     EXPECT_TRUE(state.mode_permitted == nullptr || !state.mode_permitted(5));
+#if AP_EXTERNAL_CONTROL_ENABLED && AP_DDS_ENABLED && AP_DDS_COMPANION_CONTROL_ENABLED
+    // a build with the update lock, and no lease (S-150)
+    EXPECT_FALSE(state.bootloader_permitted);
+#endif
     hal.util->set_soft_armed(true);
     state = Access::companion_state();
     EXPECT_TRUE(state.armed);
@@ -1456,6 +1480,24 @@ TEST(AccessModel, LinkClassOfEachCombination)
         }
     }
     EXPECT_EQ(count, 2U * 10 * 8 * 7 * 7 * 8 * 4);
+}
+
+// bit 0 of MAVn_OPTIONS goes to the class in two ways. Each one alone is
+// sufficient, and also a key that the link did not load
+TEST(AccessModel, EachSignOfAnUnsignedLinkIsSufficient)
+{
+    const uint8_t no_mark = Access::class_inputs(false, 2, 0, -1, -1, 0);
+    const uint8_t option = Access::class_inputs(false, 2, OPTION_UNSIGNED, -1, -1, 0);
+    EXPECT_EQ(Access::class_from_inputs(false, no_mark, false), Source::UNRESTRICTED);
+    EXPECT_EQ(Access::class_from_inputs(false, option, false), Source::UNSIGNED);
+    EXPECT_EQ(Access::class_from_inputs(false, no_mark, true), Source::UNSIGNED);
+
+    // the option, a key is stored, the link loaded the key
+    EXPECT_FALSE(Access::link_checks_no_signature(false, false, false));
+    EXPECT_FALSE(Access::link_checks_no_signature(false, true, true));
+    EXPECT_TRUE(Access::link_checks_no_signature(false, true, false));
+    EXPECT_TRUE(Access::link_checks_no_signature(true, false, false));
+    EXPECT_TRUE(Access::link_checks_no_signature(true, true, true));
 }
 
 TEST(AccessModel, LinkClassOrderOfPriority)

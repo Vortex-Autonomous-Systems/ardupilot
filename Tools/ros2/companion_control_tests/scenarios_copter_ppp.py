@@ -10,11 +10,12 @@ The whole Copter flight is flown over that link, then the link itself is
 tested: MAVLink has to work beside DDS, and the vehicle has to cope with the
 cable being pulled in flight and plugged back in.
 
-Vortex F-18, F-19 (owner rulings S-121 to S-129): the companion's MAVLink
-link is trusted like a station, with a short list of refusals: the
-operator-only parameters, the fence, the signing key, the arm, RC input,
-flight setpoints, and a mode that the mode rule refuses (in flight only a
-safety mode). After a loss of the link the next heartbeat gives the control
+Vortex F-18, F-19 (owner rulings S-122 to S-129, and R1 to R3 of 2026-12-23):
+the companion's MAVLink link has a permitted list. The companion writes the
+tuning parameters while the vehicle is disarmed, uploads a mission with
+permitted items, commands the gripper, and selects a mode that the mode rule
+permits. Everything else is refused: each other parameter, the fence, the
+signing key, the arm, RC input and flight setpoints. After a loss of the link the next heartbeat gives the control
 back in GUIDED: there is no latch.
 """
 
@@ -151,11 +152,24 @@ def _command_over(link, command, *params, timeout=5):
     return None
 
 
+def _command_int_over(link, command, x, y, z, timeout=5):
+    """Send COMMAND_INT with a location over link; returns the COMMAND_ACK result (None if no answer)."""
+    deadline = time.monotonic() + timeout
+    link.mav.command_int_send(
+        link.target_system, link.target_component, mavutil.mavlink.MAV_FRAME_GLOBAL, command, 0, 0, 0, 0, 0, 0, x, y, z
+    )
+    while time.monotonic() < deadline:
+        ack = link.recv_match(type="COMMAND_ACK", blocking=True, timeout=1)
+        if ack is not None and ack.command == command:
+            return ack.result
+    return None
+
+
 FENCE = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
 
 # S-120: AP_DDS_COMPANION_INTERFACE_VERSION of the firmware under test
-# (2: DDS control 0.2.x and MAVLink profile 0.5.x, S-121 to S-129)
-IF_VER = 2
+# (3: DDS control 0.3.x and MAVLink profile 0.6.x, owner rulings of 2026-12-23)
+IF_VER = 3
 
 
 def _envelope_fence(flight, half_side_deg=0.005):
@@ -249,16 +263,13 @@ def _mission_upload_over(link, items, timeout=15):
 
 
 def companion_mavlink_link_is_restricted(flight):
-    """The companion's unsigned MAVLink over PPP is trusted like a station, with a short list of refusals
-    (S-121). Runs before the takeoff, with the key provisioned.
+    """Owner ruling R1: the companion's unsigned MAVLink over PPP has the permitted list. Runs before the
+    takeoff, with the key provisioned.
 
-    Refused: the signing key, an operator-only parameter (ARMING_SKIPCHK),
-    the fence disable, the arm (S-125) and the flight termination.
-    Accepted: an ordinary parameter (GUID_TIMEOUT) and a mission upload
-    (S-121, S-127). Inverted by design for the parameter and the mission:
-    before S-121 the companion wrote no parameter (S-89) and uploaded no
-    mission. The failure creation sequence is not sent now: the companion
-    is trusted like a station, and the sequence would run.
+    Refused: the signing key, a parameter that is not on the list
+    (ARMING_SKIPCHK, SERVO9_FUNCTION, SCR_ENABLE), the fence disable, the arm
+    (S-125), the flight termination, the home position, and a mission with a
+    servo item. Accepted: a tuning parameter and a mission upload (R3).
 
     The vehicle sends no text for each refusal, so each refusal is proved by
     the state of the vehicle or the answer of the protocol."""
@@ -279,15 +290,22 @@ def companion_mavlink_link_is_restricted(flight):
         after = flight.gcs.param_get("ARMING_SKIPCHK")
         check(abs(after - before) < 1e-4, f"ARMING_SKIPCHK changed from {before} to {after}")
 
-        # inverted by design (S-121): the companion writes an ordinary parameter
-        before = flight.gcs.param_get("GUID_TIMEOUT")
-        reported = _param_set_over(link, "GUID_TIMEOUT", before + 1.5)
-        check(reported is not None, "no answer to an ordinary parameter set over the PPP link")
-        check(abs(reported - (before + 1.5)) < 1e-3, f"the companion could not write GUID_TIMEOUT: {reported}")
-        after = flight.gcs.param_get("GUID_TIMEOUT")
-        check(abs(after - (before + 1.5)) < 1e-3, f"GUID_TIMEOUT is {after} after a write of {before + 1.5}")
-        reported = _param_set_over(link, "GUID_TIMEOUT", before)
-        check(reported is not None and abs(reported - before) < 1e-3, "the companion could not write GUID_TIMEOUT back")
+        for name, value in (("SERVO9_FUNCTION", 51), ("SCR_ENABLE", 1), ("SCR_LD_CHECKSUM", 1)):
+            before = flight.gcs.param_get(name)
+            reported = _param_set_over(link, name, value)
+            check(reported is not None, f"no answer to the write of {name} over the PPP link")
+            after = flight.gcs.param_get(name)
+            check(before != value and after == before, f"{name} changed from {before} to {after}, the write asked {value}")
+
+        # positive control: a parameter of the permitted list
+        name = copter.TUNING_PARAMETER
+        before = flight.gcs.param_get(name)
+        reported = _param_set_over(link, name, before + 2)
+        check(reported is not None, f"no answer to the write of {name} over the PPP link")
+        after = flight.gcs.param_get(name)
+        check(abs(after - (before + 2)) < 1e-3, f"{name} is {after} after a write of {before + 2}")
+        reported = _param_set_over(link, name, before)
+        check(reported is not None and abs(reported - before) < 1e-3, f"the companion could not write {name} back")
         # the companion reads each parameter
         check(_param_read_over(link, "GUID_TIMEOUT") is not None, "the companion could not read a parameter")
 
@@ -301,20 +319,27 @@ def companion_mavlink_link_is_restricted(flight):
         result = _command_over(link, m.MAV_CMD_DO_FLIGHTTERMINATION, 0)
         check(result == m.MAV_RESULT_DENIED, f"flight termination from the companion: result {result}")
 
-        # inverted by design (S-121, S-127): the companion uploads a mission, and clears it
         here = flight.gcs.get("GLOBAL_POSITION_INT", max_age=5)
         check(here is not None, "no position for the mission")
+        # home is not for the companion: a location 0.01 degree to the north
+        result = _command_int_over(link, m.MAV_CMD_DO_SET_HOME, here.lat + 100000, here.lon, here.alt / 1000.0)
+        check(result == m.MAV_RESULT_DENIED, f"set home from the companion: result {result}")
+
+        # R3: the companion uploads a mission, and clears it
         mission = [
             (m.MAV_FRAME_GLOBAL, m.MAV_CMD_NAV_WAYPOINT, here.lat, here.lon, here.alt / 1000.0),
             (m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, m.MAV_CMD_NAV_WAYPOINT, here.lat, here.lon, 20),
         ]
+        servo_item = (m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, m.MAV_CMD_DO_SET_SERVO, 0, 0, 0)
+        result = _mission_upload_over(link, mission + [servo_item])
+        check(result == m.MAV_MISSION_DENIED, f"a mission with a servo item from the companion answered {result}")
         result = _mission_upload_over(link, mission)
         check(result == m.MAV_MISSION_ACCEPTED, f"the mission upload from the companion answered {result}")
         result = _fence_clear(link, mission_type=MISSION)
         check(result == m.MAV_MISSION_ACCEPTED, f"the mission clear from the companion answered {result}")
     finally:
         link.close()
-    return "signing key, ARMING_SKIPCHK, fence disable, arm and termination refused; GUID_TIMEOUT and a mission accepted"
+    return "signing key, parameters, fence, arm, termination, home and servo item refused; tuning and a mission accepted"
 
 
 # the fence parameters and values a companion could use to mirror its
@@ -348,12 +373,8 @@ def _assert_companion_cannot_write_the_fence(flight, link, where):
 
 
 def companion_cannot_write_the_fence_on_the_ground(flight):
-    """F-11: the station is the only fence writer (D-97, S-121). On the ground the companion may read the fence
-    back, but it can neither upload nor clear it, nor change a fence parameter, over MAVLink or DDS.
-
-    Before S-121 the DDS parameter service needed the authority of the
-    companion. Now the companion writes each parameter but the
-    operator-only parameters, so no state is necessary for the proof."""
+    """F-11: the station is the only fence writer (D-97, R1). On the ground the companion may read the fence
+    back, but it can neither upload nor clear it, nor change a fence parameter, over MAVLink or DDS."""
     check(not flight.gcs.armed(), "the vehicle is armed")
     companion = flight.companion
     companion.heartbeat_enabled = True
@@ -562,7 +583,7 @@ def _vehicle_holds_without_the_link(flight, since):
     released = time.monotonic() - since
     _wait_stopped(flight)
     stays_true(
-        lambda: flight.gcs.mode() == GUIDED and flight.gcs.armed() and (flight.gcs.speed() or 0) < 0.6,
+        lambda: flight.gcs.mode() == GUIDED and flight.gcs.armed() and flight.gcs.speed() < 0.6,
         5,
         "vehicle holds in guided with the link down",
     )
@@ -578,7 +599,7 @@ def _control_works_again(flight):
     companion = flight.companion
     count = companion.status_count
     back = wait_until(lambda: companion.status_count > count + 3, 90, "control status after the link came back")
-    stays_true(lambda: (flight.gcs.speed() or 0) < 0.6, 2, "vehicle does not move when the link returns")
+    stays_true(lambda: flight.gcs.speed() < 0.6, 2, "vehicle does not move when the link returns")
 
     # MAVLink is back as well
     link = _mavlink_over_ppp(flight, timeout=60)
@@ -598,11 +619,11 @@ def _control_works_again(flight):
 
 
 def companion_mavlink_mode_rule_in_flight(flight):
-    """Owner rulings S-121, S-124: in flight the companion's MAVLink link selects only a safety mode. GUIDED and
-    AUTO are refused (DENIED), and so is the arm. A flight setpoint and RC input over MAVLink are refused
-    with no answer: the companion flies through DDS only (S-104). LOITER is accepted, and it ends the
-    control of the companion with the reason PILOT_MODE_CHANGE: a MAVLink mode change has the reason of a
-    station. The station then gives the control back with a choice of GUIDED."""
+    """Owner ruling R2: in flight the companion's MAVLink link selects only a safety mode. GUIDED and AUTO are
+    refused (DENIED), and so is the arm. A flight setpoint and RC input over MAVLink are refused with no
+    answer: the companion flies through DDS only (S-104). LOITER is accepted while the companion is in
+    control, and it ends the control with the reason COMPANION_MODE_CHANGE. In a LOITER of the station the
+    companion changes no mode. The station then gives the control back with a choice of GUIDED."""
     companion = flight.companion
     m = mavutil.mavlink
     ensure_control(flight, GUIDED)
@@ -642,7 +663,7 @@ def companion_mavlink_mode_rule_in_flight(flight):
             )
             time.sleep(0.1)
         stays_true(
-            lambda: (flight.gcs.speed() or 0) < 0.6 and abs((flight.gcs.rc(3) or 0) - throttle) < 15,
+            lambda: flight.gcs.speed() < 0.6 and abs((flight.gcs.rc(3) or 0) - throttle) < 15,
             2,
             "the vehicle ignores the MAVLink setpoint and the RC input of the companion",
         )
@@ -651,7 +672,17 @@ def companion_mavlink_mode_rule_in_flight(flight):
         result = _command_over(link, m.MAV_CMD_DO_SET_MODE, m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, LOITER)
         check(result == m.MAV_RESULT_ACCEPTED, f"LOITER from the companion's MAVLink in flight: result {result}")
         wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode on the ground station")
-        companion.wait_control(False, 2, ControlStatus.REASON_PILOT_MODE_CHANGE)
+        companion.wait_control(False, 2, ControlStatus.REASON_COMPANION_MODE_CHANGE)
+
+        # the station selects LOITER new: the mode is not the mode of the companion now
+        flight.gcs.set_mode(copter.BRAKE)
+        wait_until(lambda: flight.gcs.mode() == copter.BRAKE, 3, "brake mode from the station")
+        flight.gcs.set_mode(LOITER)
+        wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode from the station")
+        for command, mode in ((m.MAV_CMD_NAV_LAND, "LAND"), (m.MAV_CMD_NAV_RETURN_TO_LAUNCH, "RTL")):
+            result = _command_over(link, command)
+            check(result == m.MAV_RESULT_DENIED, f"{mode} of the companion in the LOITER of the station: result {result}")
+        stays_true(lambda: flight.gcs.mode() == LOITER, 1.5, "the mode of the station stays")
     finally:
         link.close()
     took = station_gives_control(flight, GUIDED)

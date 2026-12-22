@@ -124,7 +124,8 @@ def build_unit_tests(**kwargs):
 def run_unit_test(test):
     """Run unit test file."""
     print("Running (%s)" % test)
-    subprocess.check_call([test])
+    # Vortex: a test that never ends must not hold the job for hours
+    subprocess.check_call([test], timeout=600)
 
 
 def run_unit_tests():
@@ -140,8 +141,8 @@ def run_unit_tests():
         for test in tests:
             try:
                 run_unit_test(test)
-            except subprocess.CalledProcessError:
-                print("Exception running (%s)" % test)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                print("Exception running (%s): %s" % (test, e))
                 fail_list.append(target + '/' + os.path.basename(test))
                 success = False
 

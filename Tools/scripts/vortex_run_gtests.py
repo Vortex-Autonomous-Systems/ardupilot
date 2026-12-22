@@ -89,7 +89,9 @@ def environment(out, name, suppressions):
     def options(kind, *more):
         return ":".join([f"log_path={os.path.join(out, name)}.{kind}"] + list(more))
 
-    env["ASAN_OPTIONS"] = options("asan", "detect_leaks=0", "detect_stack_use_after_return=1")
+    # the memory of "new" is zero in ArduPilot (AP_Common/c++.cpp). One test
+    # checks this with the "new" of the sanitizer
+    env["ASAN_OPTIONS"] = options("asan", "detect_leaks=0", "detect_stack_use_after_return=1", "malloc_fill_byte=0")
     env["UBSAN_OPTIONS"] = options("ubsan", "halt_on_error=0", "print_stacktrace=1",
                                    f"suppressions={suppressions['undefined']}")
     env["TSAN_OPTIONS"] = options("tsan", "halt_on_error=0", "second_deadlock_stack=1",

@@ -1030,6 +1030,50 @@ TEST_F(CompanionControl, ModeFromBeforeTheArmIsNotTheModeOfTheCompanion)
     EXPECT_EQ(vehicle.companion_set_mode(MODE_RTL), Result::ACCEPTED);
 }
 
+// the last run of the watchdog can be older than the last mode change. The
+// mode rule compares the two
+TEST_F(CompanionControl, NewModeOfTheCompanionBelongsToItAtOnce)
+{
+    // no mode change after the arm. Then the MAVLink link of the companion
+    // selects LOITER. The front door does not see that selection
+    vehicle.set_mode(MODE_LOITER, ModeReason::COMPANION_COMMAND);
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_RTL));
+
+    struct {
+        uint8_t mode;
+        ModeReason why;
+    } const armed_in[] {
+        { MODE_LOITER, ModeReason::RC_COMMAND },            // the same mode, a new reason
+        { MODE_GUIDED, ModeReason::COMPANION_COMMAND },     // the same reason, a new mode
+    };
+    for (const auto &before : armed_in) {
+        hal.util->set_soft_armed(false);
+        select_mode(before.mode, before.why);
+        hal.util->set_soft_armed(true);
+        advance_with_heartbeat_ms(50);
+        vehicle.set_mode(MODE_LOITER, ModeReason::COMPANION_COMMAND);
+        EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_RTL)) << "mode " << unsigned(before.mode);
+    }
+
+    // a selection just before the arm is a mode from before the arm
+    hal.util->set_soft_armed(false);
+    select_mode(MODE_STABILIZE, ModeReason::RC_COMMAND);
+    vehicle.set_mode(MODE_LOITER, ModeReason::COMPANION_COMMAND);
+    hal.util->set_soft_armed(true);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_RTL));
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_RTL));
+}
+
+// only a safety mode can be the own mode of the companion in flight
+TEST_F(CompanionControl, AutoIsNeverTheModeOfTheCompanion)
+{
+    select_mode(MODE_AUTO, ModeReason::COMPANION_COMMAND);
+    ASSERT_FALSE(vehicle.in_control());
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::DENIED);
+}
+
 // the switch goes off after 0.5 s. The mode rule follows it
 TEST_F(CompanionControl, ModeRuleFollowsTheCutoffFilter)
 {

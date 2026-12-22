@@ -11,3 +11,15 @@
 #
 # The checks of clang-tidy that are off for all files are in the script
 # (TIDY_OFF), with their reasons.
+
+# A file of the flight controllers. The analysis uses the SITL build. The
+# workflow "test chibios" compiles it with the warnings of the build.
+build:not-in-the-build:libraries/AP_HAL_ChibiOS/Storage.cpp
+
+# cppcheck cannot read the #if blocks inside the long upstream switch of this
+# file. gcc and clang-tidy read the complete file.
+cppcheck:not-analysed:libraries/RC_Channel/RC_Channel.cpp
+
+# A note of cppcheck about its limit of 12 configurations. It names no file.
+# gcc and clang-tidy read the configuration of the build.
+cppcheck:toomanyconfigs:nofile

@@ -14,7 +14,6 @@ import os
 import shutil
 import tempfile
 import time
-import zlib
 import numpy
 import pathlib
 import re
@@ -38,6 +37,9 @@ from vehicle_test_suite import WaitAndMaintainAttitude
 from vehicle_test_suite import WaitModeTimeout
 
 from pymavlink.rotmat import Vector3, Matrix3
+from vortex_access_tests import VortexAccessTests
+from vortex_fault_tests import VortexFaultTests
+from vortex_mission_tests import VortexMissionTests
 
 # get location of scripts
 testdir = os.path.dirname(os.path.realpath(__file__))
@@ -57,7 +59,7 @@ SITL_START_LOCATION = mavutil.location(
 #   switch 6 = Stabilize
 
 
-class AutoTestCopter(vehicle_test_suite.TestSuite):
+class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexMissionTests, vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return ["AUTO", "AUTOTUNE", "BRAKE", "CIRCLE", "FLIP", "LAND", "RTL", "SMART_RTL", "AVOID_ADSB", "FOLLOW"]
@@ -13759,15 +13761,6 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 prefixes += re.findall(r'add_table\s*\(\s*\w+\s*,\s*"([A-Z0-9_]+)"', f.read())
         return prefixes
 
-    def vortex_script_checksum(self, paths):
-        """SCR_LD_CHECKSUM for a script set: ArduPilot crc_crc32 (initial 0, no
-        final xor) of each file, XOR over the set, masked to 23 bits (S-60)"""
-        checksum = 0
-        for path in paths:
-            with open(path, "rb") as f:
-                checksum ^= zlib.crc32(f.read(), 0xFFFFFFFF) ^ 0xFFFFFFFF
-        return checksum & 0x007FFFFF
-
     def VortexAirframeParameters(self):
         """F-8 (S-59, S-60, S-72): an airframe's pinned parameter file loads in SITL with no unknown or refused
         parameter, pins MAV_GCS_SYSID 255, the admitted MAV_SYSID and its script set's SCR_LD_CHECKSUM, passes
@@ -13781,7 +13774,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         - VORTEX_RC_ESTOP: the airframe's RC emergency-stop policy (S-59, owner 2026-12-08): "switch" (the default)
           or "none". VORTEX_S59_ESTOP_EXCEPTION=1 (the earlier name) means "none"
         - VORTEX_GRIPPER_RC_RULING: the owner ruling that permits an RC gripper switch (RCx_OPTION 19), if any
-        Without VORTEX_AIRFRAME_PARM the test only says so: the airframe files are not in this repository.
+        Without VORTEX_AIRFRAME_PARM a test group skips the test and reports the skip (disabled_tests()), and a run of
+        the test by its name fails: the airframe files are not in this repository.
 
         F-26: a parameter that a script of the set makes (its name starts with a param:add_table prefix of
         that script, for example LTS_BTN_TYPE of lights.lua) exists only after the script ran. The test loads
@@ -13789,8 +13783,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         SITL cannot simulate is replaced in the simulated vehicle (VORTEX_SITL_BATT_MONITORS)."""
         path = os.environ.get("VORTEX_AIRFRAME_PARM")
         if not path:
-            self.progress("VORTEX_AIRFRAME_PARM is not set: the fw-e2e airframe job runs this check")
-            return
+            raise PreconditionFailedException("VORTEX_AIRFRAME_PARM is not set: the fw-e2e airframe job runs this check")
         scripts = [p for p in os.environ.get("VORTEX_AIRFRAME_SCRIPTS", "").split(",") if p]
         admitted = os.environ.get("VORTEX_ADMITTED_SYSID")
         if admitted is None:
@@ -15582,8 +15575,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.reboot_sitl()
 
     def tests3a(self):
-        '''the Vortex fault tests (F-24, CR-0015 rule 11): a group of their own, so that the other groups keep their
-        run time'''
+        '''the Vortex fault tests (F-24, CR-0015 rule 11) and the tests of the access model (F-18, F-19): a group of
+        their own, so that the other groups keep their run time'''
         ret = ([
             self.VortexFaultRCLoss,
             self.VortexFaultBattery,
@@ -15595,6 +15588,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.VortexFaultMotor,
             self.VortexFaultFence,
         ])
+        ret.extend(self.vortex_fault_tests_copter())
+        ret.extend(self.vortex_access_tests_copter())
+        ret.extend(self.vortex_mission_tests_copter())
         return ret
 
     def tests1a(self):
@@ -15836,7 +15832,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
     def VortexLandDetectorNoFalseGroundContact(self):
         """Vortex: the ground-contact relax (land detector deadlock fix) must not act in flight. In flight states
-        with the motors near the lower limit (a strong updraft while holding, a strong updraft while the pilot
+        with the motors at or near the lower limit (a strong updraft while holding, a strong updraft while the pilot
         demands a descent, a full-rate descent with a large lean, a hard brake near the ground) the land detector
         stays in the air, and GROUND_CONTACT_MAYBE (LDET bit 11) is not set above 2 m. Where the relax can act in
         flight (an updraft as strong as the demanded descent), the horizontal drift stays under a bound"""
@@ -15855,8 +15851,21 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.takeoff(40, mode="LOITER")
 
             self.start_subtest("strong updraft while holding (no descent demanded): no relax")
-            self.set_parameters({"SIM_WIND_SPD": 8, "SIM_WIND_DIR_Z": 90})
+            # the updraft is measured: a weaker one does not put the motors at
+            # the lower limit, and the subtest then proves nothing. "Force
+            # flying" (RCx_OPTION 159) stops the landing detection in the
+            # updraft (refer to VortexLandDetectorUpdraftHold); the
+            # ground-contact signs do not use it
+            self.set_parameter("SIM_WIND_DIR_Z", 90)
+            self.run_auxfunc(159, 2)
+            wind_ms = self.vortex_find_motor_limit_updraft()
+            hold_start_s = self.get_sim_time()
+            self.set_parameter("SIM_WIND_SPD", wind_ms)
             self.vortex_assert_in_air_for(20, "updraft hold")
+            hold_end_s = self.get_sim_time()
+            self.set_parameter("SIM_WIND_SPD", 0)
+            self.run_auxfunc(159, 0)
+            self.delay_sim_time(20, reason="the vehicle recovers from the updraft")
 
             self.start_subtest("updraft with horizontal wind while the pilot demands the full descent: drift bound")
             # SIM_WIND_DIR_Z 60: vertical 0.87 and horizontal 0.5 of the speed
@@ -15911,6 +15920,12 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
             self.change_mode("LAND")
             self.wait_disarmed(timeout=60)
+            # positive control: in the updraft hold (mode 5, LOITER) the
+            # vehicle had the signs for longer than the trigger time
+            (_, longest) = self.vortex_contact_signs_in_flight(2.0, window=(hold_start_s, hold_end_s))
+            if longest.get(5, 0) < self.VORTEX_LDET_TRIGGER_S:
+                raise NotAchievedException("updraft hold: the longest period with the contact signs is %.2f s, want %.1f s "
+                                           "or more" % (longest.get(5, 0), self.VORTEX_LDET_TRIGGER_S))
             found = self.vortex_ground_contact_in_flight(2.0)
             if found:
                 raise NotAchievedException("GROUND_CONTACT_MAYBE in flight above 2 m: %s" % found[:5])
@@ -15927,15 +15942,24 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
     # DESCENT_RATE_LOW, ACCEL_STATIONARY, MOTOR_AT_LOWER_LIMIT
     VORTEX_LDET_CONTACT_SIGNS = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 9)
 
-    def vortex_contact_signs_in_flight(self, min_alt_m):
+    # LAND_DETECTOR_MAYBE_TRIGGER_SEC (ArduCopter/config.h): the vehicle sets
+    # GROUND_CONTACT_MAYBE when the signs stay for this time in s with no
+    # interruption
+    VORTEX_LDET_TRIGGER_S = 0.2
+
+    def vortex_contact_signs_in_flight(self, min_alt_m, window=None):
         """the time in s for each flight mode number, in the current onboard
         log, in which all the VORTEX_LDET_CONTACT_SIGNS were set while
         CTUN.Alt was above min_alt_m. LDET is logged on a change, so its
         last value stays valid until the next LDET. Returns the total time
-        and the longest period with no interruption, for each mode. Prints
-        the time without each sign, so that a failure shows its cause"""
+        and the longest period with no interruption, for each mode. An LDET
+        without the signs is an interruption, also between two CTUN records.
+        window is (start, end) in s of vehicle time (get_sim_time()): only
+        that part of the log counts. Prints the time without each sign, so
+        that a failure shows its cause"""
         dfreader = self.dfreader_for_current_onboard_log()
         flags = 0
+        interrupted = False
         mode = None
         last_us = None
         seconds = {}
@@ -15951,11 +15975,18 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 return (seconds, longest)
             if m.get_type() == "LDET":
                 flags = m.Flags
+                if (flags & self.VORTEX_LDET_CONTACT_SIGNS) != self.VORTEX_LDET_CONTACT_SIGNS:
+                    interrupted = True
             elif m.get_type() == "MODE":
                 mode = m.ModeNum
+                interrupted = True
+            elif window is not None and not window[0] <= m.TimeUS * 1.0e-6 <= window[1]:
+                last_us = None
                 period_s = 0
             else:
-                signs = (flags & self.VORTEX_LDET_CONTACT_SIGNS) == self.VORTEX_LDET_CONTACT_SIGNS
+                signs = (not interrupted and
+                         (flags & self.VORTEX_LDET_CONTACT_SIGNS) == self.VORTEX_LDET_CONTACT_SIGNS)
+                interrupted = False
                 if last_us is not None and m.Alt > min_alt_m:
                     times = missing.setdefault(mode, {})
                     for bit in range(16):
@@ -16244,6 +16275,11 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 if seconds.get(mode, 0) < want_s:
                     raise NotAchievedException("mode %u: the signs were true for %.1f s, want %.1f s or more" %
                                                (mode, seconds.get(mode, 0), want_s))
+                # the sum is not sufficient: many short periods give no
+                # GROUND_CONTACT_MAYBE, also without the descent guard
+                if longest.get(mode, 0) < self.VORTEX_LDET_TRIGGER_S:
+                    raise NotAchievedException("mode %u: the longest period with the signs is %.2f s, want %.1f s or more" %
+                                               (mode, longest.get(mode, 0), self.VORTEX_LDET_TRIGGER_S))
         finally:
             self.set_rc(3, 1000)
             self.context_pop()
@@ -19357,7 +19393,6 @@ return update, 1000
             self.VortexPayloadGripperAcks,
             self.VortexPayloadGripperResults,
             self.VortexPayloadGripperLostAnswers,
-            self.VortexPayloadPlaceRelease,
             self.VortexPayloadSignedForward,
             self.VortexCompanionFenceMask,
             self.VortexCompanionCrashEvent,
@@ -19551,7 +19586,7 @@ return update, 1000
         return ret
 
     def disabled_tests(self):
-        return {
+        ret = {
             "Parachute": "See https://github.com/ArduPilot/ardupilot/issues/4702",
             "GroundEffectCompensation_takeOffExpected": "Flapping",
             "GroundEffectCompensation_touchDownExpected": "Flapping",
@@ -19564,6 +19599,12 @@ return update, 1000
             # (config sitltest) runs the test by its name on a DDS build
             "VortexUpdateLock": "runs in test dds (needs --enable-DDS)",
         }
+        ret.update(self.VORTEX_ACCESS_DISABLED)
+        ret.update(self.VORTEX_FAULT_DISABLED)
+        if not os.environ.get("VORTEX_AIRFRAME_PARM"):
+            # a skip, not a pass: the test examined nothing
+            ret["VortexAirframeParameters"] = "needs VORTEX_AIRFRAME_PARM (the fw-e2e airframe job)"
+        return ret
 
 
 class AutoTestCopterTests1a(AutoTestCopter):

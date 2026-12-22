@@ -3,7 +3,8 @@
   the DDS message, through the front door of AP_ExternalControl, to a fake
   vehicle. Each good message must give the exact values at the vehicle.
   Each bad message must give INVALID and one count, and nothing may reach
-  the vehicle.
+  the vehicle. The second part has the vehicle commands: the request check,
+  the rules of home, fence and servo, and the path to the front door.
  */
 #include <AP_gtest.h>
 
@@ -23,6 +24,8 @@ GCS_Dummy _gcs;
 #include <AP_DDS/AP_DDS_Frames.h>
 #include <AP_ExternalControl/AP_ExternalControl.h>
 #include <AP_Scheduler/AP_Scheduler.h>
+#include <AP_ServoRelayEvents/AP_ServoRelayEvents_config.h>
+#include <SRV_Channel/SRV_Channel_config.h>
 
 using Result = AP_ExternalControl::Result;
 
@@ -50,6 +53,34 @@ public:
     Location location;
     TrajectorySetpoint trajectory {};
     AttitudeSetpoint attitude {};
+    uint16_t hold_calls = 0;
+    uint16_t land_calls = 0;
+    uint16_t rtl_calls = 0;
+    uint16_t end_segment_calls = 0;
+    bool rtl_smart = false;
+    bool script_item = false;
+
+    bool hold() override
+    {
+        hold_calls++;
+        return true;
+    }
+    bool land(ModeReason reason) override
+    {
+        land_calls++;
+        return true;
+    }
+    bool return_to_launch(bool smart, ModeReason reason) override
+    {
+        rtl_calls++;
+        rtl_smart = smart;
+        return true;
+    }
+    bool end_segment() override
+    {
+        end_segment_calls++;
+        return true;
+    }
 
     bool set_linear_velocity_and_yaw_rate(const Vector3f &linear_velocity_ned_ms, float yaw_rate_rads) override
     {
@@ -100,6 +131,10 @@ protected:
         _mode = mode;
         _reason = ModeReason::GCS_COMMAND;
         return true;
+    }
+    bool in_script_control() const override
+    {
+        return script_item;
     }
     bool companion_mode(uint8_t &_mode) const override
     {
@@ -698,6 +733,257 @@ TEST_F(AttitudeConverter, UnknownFrame)
             expect_invalid(send(message(uint8_t(frame), 1, 0, 0, 0)), "unknown frame");
         }
     }
+}
+
+// S-126: a request for control changes no state. One text goes out in 10 s
+TEST_F(Converters, ControlRequest)
+{
+    ardupilot_msgs_srv_ControlAuthority_Request request {};
+    ardupilot_msgs_srv_ControlAuthority_Response response {};
+    // acquire is false: only a question
+    for (uint8_t i = 0; i < 2; i++) {
+        AP_DDS_External_Control::handle_control_authority(request, response);
+        EXPECT_EQ(response.result, 0);
+        EXPECT_TRUE(response.in_control);
+    }
+    request.acquire = true;
+    AP_DDS_External_Control::handle_control_authority(request, response);
+    EXPECT_EQ(response.result, 0);
+    AP_DDS_External_Control::handle_control_authority(request, response);
+    EXPECT_EQ(response.result, 1);
+    EXPECT_TRUE(response.in_control);
+    // the pilot took the vehicle. The question does not give it back
+    vehicle.mode = MODE_LOITER;
+    vehicle.update();
+    request.acquire = false;
+    AP_DDS_External_Control::handle_control_authority(request, response);
+    EXPECT_EQ(response.result, 0);
+    EXPECT_FALSE(response.in_control);
+}
+
+// ---------------------------------------------------------------------------
+// the vehicle commands
+// ---------------------------------------------------------------------------
+
+using CommandRequest = ardupilot_msgs_srv_VehicleCommand_Request;
+
+// the numbers of the DDS contract
+static constexpr uint8_t CMD_HOLD = 1;
+static constexpr uint8_t CMD_LAND = 2;
+static constexpr uint8_t CMD_RTL = 3;
+static constexpr uint8_t CMD_SET_HOME = 4;
+static constexpr uint8_t CMD_FENCE_ENABLE = 5;
+static constexpr uint8_t CMD_SET_SERVO = 6;
+static constexpr uint8_t CMD_END_SEGMENT = 7;
+
+static CommandRequest command(uint8_t number, float param1 = 0, float param2 = 0)
+{
+    CommandRequest request {};
+    request.command = number;
+    request.param1 = param1;
+    request.param2 = param2;
+    return request;
+}
+
+static CommandRequest home(double latitude, double longitude, float altitude)
+{
+    CommandRequest request = command(CMD_SET_HOME);
+    request.latitude = latitude;
+    request.longitude = longitude;
+    request.altitude = altitude;
+    return request;
+}
+
+static Result check(const CommandRequest &request)
+{
+    return AP_DDS_External_Control::check_vehicle_command(request);
+}
+
+static Result rule(const CommandRequest &request, bool armed, uint32_t servo_mask)
+{
+    return AP_DDS_External_Control::other_command_rule(request, armed, servo_mask);
+}
+
+TEST(VehicleCommandCheck, KnownCommandsAndFiniteValues)
+{
+    for (uint16_t number = 0; number <= UINT8_MAX; number++) {
+        const bool known = number >= CMD_HOLD && number <= CMD_END_SEGMENT;
+        // a value that is good for each command
+        EXPECT_EQ(check(command(uint8_t(number), 1, 1500)), known ? Result::ACCEPTED : Result::UNSUPPORTED) << number;
+        for (const float bad : { INFINITY, -INFINITY, NAN }) {
+            EXPECT_EQ(check(command(uint8_t(number), bad, 1500)), Result::INVALID) << number;
+            EXPECT_EQ(check(command(uint8_t(number), 1, bad)), Result::INVALID) << number;
+        }
+    }
+}
+
+TEST(VehicleCommandCheck, HomeLocation)
+{
+    EXPECT_EQ(check(home(51.5, -0.25, 100)), Result::ACCEPTED);
+    // the limits
+    EXPECT_EQ(check(home(90, 180, 1.0e6f)), Result::ACCEPTED);
+    EXPECT_EQ(check(home(-90, -180, -1.0e6f)), Result::ACCEPTED);
+    EXPECT_EQ(check(home(90.001, 0, 0)), Result::INVALID);
+    EXPECT_EQ(check(home(-90.001, 0, 0)), Result::INVALID);
+    EXPECT_EQ(check(home(0, 180.001, 0)), Result::INVALID);
+    EXPECT_EQ(check(home(0, -180.001, 0)), Result::INVALID);
+    EXPECT_EQ(check(home(0, 0, 1.1e6f)), Result::INVALID);
+    EXPECT_EQ(check(home(0, 0, -1.1e6f)), Result::INVALID);
+    for (const double bad : { 1e300, -1e300, double(INFINITY), -double(INFINITY), double(NAN) }) {
+        EXPECT_EQ(check(home(bad, 1, 1)), Result::INVALID);
+        EXPECT_EQ(check(home(1, bad, 1)), Result::INVALID);
+    }
+    EXPECT_EQ(check(home(1, 1, NAN)), Result::INVALID);
+
+    // param1 1: the position of the vehicle. The location has no effect
+    CommandRequest request = home(NAN, 500, INFINITY);
+    request.param1 = 1;
+    EXPECT_EQ(check(request), Result::ACCEPTED);
+    request.param1 = 0.25f;
+    EXPECT_EQ(check(request), Result::INVALID);
+}
+
+TEST(VehicleCommandCheck, ServoChannel)
+{
+    EXPECT_EQ(check(command(CMD_SET_SERVO, 1, 1500)), Result::ACCEPTED);
+    EXPECT_EQ(check(command(CMD_SET_SERVO, NUM_SERVO_CHANNELS, 1500)), Result::ACCEPTED);
+    for (const float bad : { 0.0f, 0.5f, -1.0f, float(NUM_SERVO_CHANNELS + 1), 257.0f, 1e10f }) {
+        EXPECT_EQ(check(command(CMD_SET_SERVO, bad, 1500)), Result::INVALID) << bad;
+    }
+}
+
+// EC-03: home moves the centre of the fences and the return point
+TEST(VehicleCommandRule, HomeOnlyWhileDisarmed)
+{
+    for (const float option : { 0.0f, 1.0f }) {
+        EXPECT_EQ(rule(command(CMD_SET_HOME, option), false, 0), Result::ACCEPTED);
+        EXPECT_EQ(rule(command(CMD_SET_HOME, option), true, 0), Result::DENIED);
+        EXPECT_EQ(rule(command(CMD_SET_HOME, option), true, UINT32_MAX), Result::DENIED);
+    }
+}
+
+// S-121: only the station writes the fence
+TEST(VehicleCommandRule, FenceIsAlwaysDenied)
+{
+    for (const float value : { 0.0f, 1.0f, 2.0f }) {
+        for (const bool armed : { false, true }) {
+            EXPECT_EQ(rule(command(CMD_FENCE_ENABLE, value), armed, 0), Result::DENIED);
+            EXPECT_EQ(rule(command(CMD_FENCE_ENABLE, value), armed, UINT32_MAX), Result::DENIED);
+        }
+    }
+}
+
+// a flight command does not come to this rule
+TEST(VehicleCommandRule, OtherCommandsAreUnsupported)
+{
+    for (const uint8_t number : { uint8_t(0), CMD_HOLD, CMD_LAND, CMD_RTL, CMD_END_SEGMENT, uint8_t(8), uint8_t(255) }) {
+        EXPECT_EQ(rule(command(number, 1), false, UINT32_MAX), Result::UNSUPPORTED) << unsigned(number);
+    }
+}
+
+#if AP_SERVORELAYEVENTS_ENABLED
+// DDS_SERVO_MASK: each channel with each bit
+TEST(VehicleCommandRule, ServoOnlyInTheMask)
+{
+    for (uint8_t channel = 1; channel <= NUM_SERVO_CHANNELS; channel++) {
+        const CommandRequest request = command(CMD_SET_SERVO, channel, 1500);
+        for (const bool armed : { false, true }) {
+            EXPECT_EQ(rule(request, armed, 0), Result::DENIED) << unsigned(channel);
+            EXPECT_EQ(rule(request, armed, UINT32_MAX), Result::ACCEPTED) << unsigned(channel);
+            for (uint8_t bit = 0; bit < 32; bit++) {
+                EXPECT_EQ(rule(request, armed, 1U << bit), bit == channel - 1 ? Result::ACCEPTED : Result::DENIED)
+                        << unsigned(channel) << " bit " << unsigned(bit);
+            }
+        }
+    }
+}
+#endif // AP_SERVORELAYEVENTS_ENABLED
+
+class VehicleCommands : public Converters
+{
+protected:
+    // the complete path of a command. The answer and the status agree. A
+    // refusal is one count
+    Result send(const CommandRequest &request, uint32_t servo_mask = 0)
+    {
+        const uint32_t refused = vehicle.status().rejected_count;
+        ardupilot_msgs_srv_VehicleCommand_Response response {};
+        // the answer of an earlier call must not stay
+        response.accepted = true;
+        response.result = 99;
+        AP_DDS_External_Control::handle_vehicle_command(request, response, servo_mask);
+        const Result result = Result(response.result);
+        EXPECT_EQ(response.accepted, result == Result::ACCEPTED);
+        EXPECT_EQ(vehicle.status().rejected_count, refused + (response.accepted ? 0U : 1U));
+        if (!response.accepted) {
+            EXPECT_EQ(vehicle.status().last_result, result);
+        }
+        return result;
+    }
+};
+
+TEST_F(VehicleCommands, FlightCommandsReachTheVehicle)
+{
+    EXPECT_EQ(send(command(CMD_HOLD)), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(send(command(CMD_END_SEGMENT)), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.end_segment_calls, 1);
+    EXPECT_EQ(send(command(CMD_LAND)), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.land_calls, 1);
+    EXPECT_EQ(send(command(CMD_RTL)), Result::ACCEPTED);
+    EXPECT_FALSE(vehicle.rtl_smart);
+    EXPECT_EQ(send(command(CMD_RTL, 1)), Result::ACCEPTED);
+    EXPECT_TRUE(vehicle.rtl_smart);
+    EXPECT_EQ(vehicle.rtl_calls, 2);
+
+    // the pilot has the vehicle
+    vehicle.mode = MODE_LOITER;
+    EXPECT_EQ(send(command(CMD_HOLD)), Result::NOT_READY);
+    EXPECT_EQ(send(command(CMD_END_SEGMENT)), Result::NOT_READY);
+    EXPECT_EQ(send(command(CMD_LAND)), Result::DENIED);
+    EXPECT_EQ(send(command(CMD_RTL)), Result::DENIED);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(vehicle.end_segment_calls, 1);
+    EXPECT_EQ(vehicle.land_calls, 1);
+    EXPECT_EQ(vehicle.rtl_calls, 2);
+}
+
+TEST_F(VehicleCommands, HomeFenceAndServo)
+{
+    // armed
+    EXPECT_EQ(send(home(51.5, -0.25, 100)), Result::DENIED);
+    EXPECT_EQ(send(command(CMD_SET_HOME, 1)), Result::DENIED);
+    EXPECT_EQ(send(command(CMD_FENCE_ENABLE, 0)), Result::DENIED);
+    EXPECT_EQ(send(command(CMD_FENCE_ENABLE, 1)), Result::DENIED);
+#if AP_SERVORELAYEVENTS_ENABLED
+    EXPECT_EQ(send(command(CMD_SET_SERVO, 9, 1500), 0), Result::DENIED);
+    EXPECT_EQ(send(command(CMD_SET_SERVO, 9, 1500), ~(1U << 8)), Result::DENIED);
+#endif
+
+    // disarmed. This test has no AP_Vehicle: a home that the rule permits
+    // gives UNSUPPORTED here
+    hal.util->set_soft_armed(false);
+    EXPECT_EQ(send(home(51.5, -0.25, 100)), Result::UNSUPPORTED);
+    EXPECT_EQ(send(command(CMD_SET_HOME, 1)), Result::UNSUPPORTED);
+    EXPECT_EQ(send(command(CMD_FENCE_ENABLE, 1)), Result::DENIED);
+}
+
+// the request check comes first, then the check of the front door
+TEST_F(VehicleCommands, SequenceOfTheChecks)
+{
+    EXPECT_EQ(send(home(91, 0, 0)), Result::INVALID);
+    EXPECT_EQ(send(command(CMD_FENCE_ENABLE, NAN)), Result::INVALID);
+    EXPECT_EQ(send(command(CMD_HOLD, INFINITY)), Result::INVALID);
+    EXPECT_EQ(send(command(CMD_SET_SERVO, 0, 1500), UINT32_MAX), Result::INVALID);
+    EXPECT_EQ(send(command(8)), Result::UNSUPPORTED);
+
+    // a script item has the control: no home, fence or servo
+    vehicle.script_item = true;
+    EXPECT_EQ(send(command(CMD_SET_HOME, 1)), Result::NOT_READY);
+    EXPECT_EQ(send(command(CMD_FENCE_ENABLE, 1)), Result::NOT_READY);
+    EXPECT_EQ(send(command(CMD_SET_SERVO, 9, 1500), UINT32_MAX), Result::NOT_READY);
+    EXPECT_EQ(send(home(91, 0, 0)), Result::INVALID);
+    EXPECT_EQ(vehicle.hold_calls, 0);
 }
 
 // the companion never arms (S-125)

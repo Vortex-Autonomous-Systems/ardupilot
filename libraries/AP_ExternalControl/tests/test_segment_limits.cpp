@@ -77,6 +77,32 @@ TEST(SegmentLimits, ZeroDisablesALimit)
     }
 }
 
+TEST(SegmentLimits, EachLimitAlone)
+{
+    const SegmentLimits::Position low { true, -500.0f, true, 1.0f };
+    const SegmentLimits::Position high { true, 1.0e6f, true, 1.0f };
+    const SegmentLimits::Position far_away { true, 50.0f, true, 1.0e6f };
+    SegmentLimits s;
+
+    SegmentLimits::Limits limits = no_limits;
+    limits.alt_min_m = 20.0f;
+    EXPECT_EQ(Trip::LOWEST_HEIGHT, s.check(limits, low, 0, 1000));
+    EXPECT_EQ(Trip::NONE, s.check(limits, high, 0, 1000));
+    EXPECT_EQ(Trip::NONE, s.check(limits, far_away, 0, 1000));
+
+    limits = no_limits;
+    limits.alt_max_m = 100.0f;
+    EXPECT_EQ(Trip::NONE, s.check(limits, low, 0, 1000));
+    EXPECT_EQ(Trip::HIGHEST_HEIGHT, s.check(limits, high, 0, 1000));
+    EXPECT_EQ(Trip::NONE, s.check(limits, far_away, 0, 1000));
+
+    limits = no_limits;
+    limits.horiz_max_m = 50.0f;
+    EXPECT_EQ(Trip::NONE, s.check(limits, low, 0, 1000));
+    EXPECT_EQ(Trip::NONE, s.check(limits, high, 0, 1000));
+    EXPECT_EQ(Trip::DISTANCE, s.check(limits, far_away, 0, 1000));
+}
+
 TEST(SegmentLimits, PositionLostAfter2Seconds)
 {
     for (const auto &missing : {no_data, no_height, no_distance}) {

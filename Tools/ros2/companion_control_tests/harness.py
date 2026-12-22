@@ -15,7 +15,7 @@ The companion commands the vehicle over DDS only.  The ground station is
 used to watch what the vehicle really does, so the checks do not depend on
 the interface being tested.
 
-Vortex F-19 (owner rulings S-121 to S-129): the flight mode is the
+Vortex F-19 (owner rulings S-122 to S-129, R1, R2): the flight mode is the
 authority. The companion is in control while the vehicle is armed, in
 GUIDED (or in a companion segment of a mission), the RC cut-off is off and
 the companion was not lost. The ground station arms the vehicle and
@@ -572,8 +572,12 @@ class GroundStation(threading.Thread):
         return None if hb is None else hb.custom_mode
 
     def armed(self):
+        """True if the vehicle is armed. Fails the scenario if the vehicle has sent no HEARTBEAT for 5 s: with no
+        data the state is not known, and "not armed" would let a check pass that proved nothing."""
         hb = self.get("HEARTBEAT", max_age=5.0)
-        return False if hb is None else bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        if hb is None:
+            raise CheckFailed("no HEARTBEAT from the vehicle for 5 s: the armed state is not known")
+        return bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
 
     def local(self):
         """Latest local position and velocity (north, east, down).
@@ -590,12 +594,14 @@ class GroundStation(threading.Thread):
         return pos
 
     def speed(self):
-        pos = self.get("LOCAL_POSITION_NED")
-        return None if pos is None else math.sqrt(pos.vx ** 2 + pos.vy ** 2 + pos.vz ** 2)
+        """Speed in m/s. Fails the scenario if the vehicle has sent no position for 2 s, as local() does."""
+        pos = self.local()
+        return math.sqrt(pos.vx ** 2 + pos.vy ** 2 + pos.vz ** 2)
 
     def ground_speed(self):
-        pos = self.get("LOCAL_POSITION_NED")
-        return None if pos is None else math.hypot(pos.vx, pos.vy)
+        """Horizontal speed in m/s. Fails the scenario if the vehicle has sent no position for 2 s."""
+        pos = self.local()
+        return math.hypot(pos.vx, pos.vy)
 
     def yaw(self):
         """Latest heading; fails the scenario if the vehicle has sent none for 2 s."""
@@ -604,12 +610,14 @@ class GroundStation(threading.Thread):
             raise CheckFailed("no ATTITUDE from the vehicle for 2 s: the MAVLink stream stalled")
         return att.yaw
 
-    def saw_text(self, fragment, since):
+    def saw_text(self, fragment, since, at_start=False):
+        """True if a text since a moment contains the fragment, or starts with it if at_start is true."""
         with self.lock:
-            return any(fragment in text for t, text in self.texts if t >= since)
+            texts = [text for t, text in self.texts if t >= since]
+        return any(text.startswith(fragment) if at_start else fragment in text for text in texts)
 
-    def wait_text(self, fragment, since, description, timeout=3.0):
-        """Wait for a message to the operator that contains a fragment.
+    def wait_text(self, fragment, since, description, timeout=3.0, at_start=False):
+        """Wait for a message to the operator that contains a fragment (that starts with it if at_start is true).
 
         The autopilot puts a STATUSTEXT in a queue (GCS_SEND_TEXT), and each
         channel sends it at its next update. A reply (an ACK or a
@@ -619,7 +627,7 @@ class GroundStation(threading.Thread):
         seen since the start of the check as evidence."""
         start = time.monotonic()
         while time.monotonic() - start < timeout:
-            if self.saw_text(fragment, since):
+            if self.saw_text(fragment, since, at_start=at_start):
                 return time.monotonic() - start
             time.sleep(0.05)
         with self.lock:

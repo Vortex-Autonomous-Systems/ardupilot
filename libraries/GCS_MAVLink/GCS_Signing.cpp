@@ -123,8 +123,8 @@ bool GCS_MAVLINK::signing_key_provisioned()
     if (key.timestamp != 0) {
         return true;
     }
-    for (uint8_t i=0; i<sizeof(key.secret_key); i++) {
-        if (key.secret_key[i] != 0) {
+    for (const uint8_t b : key.secret_key) {
+        if (b != 0) {
             return true;
         }
     }

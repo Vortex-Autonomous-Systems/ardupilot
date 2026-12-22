@@ -570,7 +570,12 @@ bool AP_Mission::replace_items(const AP_Mission_ItemList &list)
         const uint16_t n = MIN(uint16_t(list.end() - i), items_per_write);
         _storage.write_block(storage_position(i), list.item(i), n * AP_MISSION_EEPROM_COMMAND_SIZE);
     }
-    _cmd_total.set_and_save(new_total);
+    if (new_total != old_total || new_total == 0) {
+        // no save of an equal number: many uploads must not fill the queue
+        // of the parameters that wait for a save. The number 0 can be in
+        // memory only (see init())
+        _cmd_total.set_and_save(new_total);
+    }
     if (old_total == 0 && new_total > 0) {
         write_home_to_storage();
     }

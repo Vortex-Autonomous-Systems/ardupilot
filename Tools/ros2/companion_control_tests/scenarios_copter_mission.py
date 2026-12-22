@@ -28,7 +28,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import expect_refused, status, stop_and_hold
+from helpers import expect_refused, safety_modes_are_refused, status, stop_and_hold
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -127,7 +127,7 @@ def two_segments_one_after_the_other(flight):
 
     Before the segments, in the take-off item, the companion is not in
     control. In the segment it cannot select GUIDED: it does not leave the
-    mission of the station (S-124). Each segment ends at its time limit:
+    mission of the station (R2). Each segment ends at its time limit:
     Copter has no end of a segment on request. Before S-122 each segment
     needed a request and a grant with its own session number."""
     companion = flight.companion
@@ -213,11 +213,11 @@ def two_segments_one_after_the_other(flight):
 def script_item_is_not_the_control_of_the_companion(flight):
     """Vortex F-19 (script item fault, S-116, S-122): in a NAV_SCRIPT_TIME item a Lua script flies the
     vehicle. The companion is not in control. Each setpoint, each flight command (hold, take-off, end of a
-    segment) and each other command (servo, fence) gets NOT_READY. GUIDED is refused (S-124). The vehicle
+    segment) and each other command (servo, fence) gets NOT_READY. GUIDED is refused (R2). The vehicle
     stays in the item. The script ends the item before its time limit.
 
-    LAND and RTL are safety modes: the companion can select them here too
-    (S-124). The scenario does not send them, because they end the item."""
+    The companion is not in control here, so a safety mode is refused also
+    (R2): it does not end the item of the script."""
     companion = flight.companion
     request = VehicleCommand.Request
     not_ready = ControlStatus.RESULT_NOT_READY
@@ -278,11 +278,13 @@ def script_item_is_not_the_control_of_the_companion(flight):
     result = status(flight).last_result
     check(result == ControlStatus.RESULT_DENIED, f"GUIDED in the script item gave the result {result}, expected DENIED")
 
+    safety_modes_are_refused(flight, copter.SAFETY_MODES, "the mission of the station")
+
     # the script keeps the vehicle
     stays_true(
         lambda: flight.gcs.mode() == AUTO
         and flight.gcs.mission_current() == SCRIPT_ITEM
-        and (flight.gcs.speed() or 0) < 1.0,
+        and flight.gcs.speed() < 1.0,
         2,
         "the vehicle stays in the script item",
     )

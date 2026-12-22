@@ -6,7 +6,7 @@ Plane's guided mode takes position targets only, so a QuadPlane is
 commanded with take-off, position targets, hold, return and land.
 Velocity and attitude setpoints are refused and reported.
 
-Vortex F-19 (owner rulings S-121 to S-129): the flight mode is the
+Vortex F-19 (owner rulings S-122 to S-129, R1, R2): the flight mode is the
 authority. The station arms, and GUIDED or a companion segment of a
 mission gives the control to the companion. In flight the companion
 selects only a safety mode (RTL, LOITER, QLAND, QRTL, QLOITER).
@@ -20,10 +20,12 @@ from helpers import (
     check_arming_needs_the_cutoff,
     check_fence_refuses_a_far_target,
     check_mode_rule_in_flight,
+    companion_selects_guided_on_the_ground,
     ensure_control,
     expect_refused,
     rejected,
     relaunch,
+    safety_modes_are_refused,
     station_gives_control,
     status,
 )
@@ -36,7 +38,7 @@ from ardupilot_msgs.srv import VehicleCommand
 FBWA, AUTO, RTL, LOITER, GUIDED, QLOITER, QLAND, QRTL = 5, 10, 11, 12, 15, 19, 20, 21
 # the last mode number of Plane (AUTOLAND)
 LAST_MODE = 26
-# Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can select in flight
+# Vortex F-18, F-19 (owner ruling R2): the modes that the companion can select in flight
 SAFETY_MODES = (RTL, LOITER, QLOITER, QLAND, QRTL)
 
 # RC channel used for the pilot's flight mode switch and its positions
@@ -116,12 +118,11 @@ def arming_needs_the_cutoff_switch(flight):
 
 @critical
 def vtol_takeoff(flight):
-    """The companion selects guided on the ground (S-124), the station arms (S-125), and the companion takes
+    """The companion selects guided on the ground (R2), the station arms (S-125), and the companion takes
     off vertically."""
     companion = flight.companion
     companion.heartbeat_enabled = True
-    check(companion.set_mode(GUIDED), "the companion could not select guided on the ground (S-124)")
-    wait_until(lambda: flight.gcs.mode() == GUIDED, 5, "guided mode")
+    companion_selects_guided_on_the_ground(flight, GUIDED)
     flight.gcs.arm(180)
     companion.wait_control(True, 3)
     check(companion.takeoff(TAKEOFF_ALT), f"take-off was refused; {companion.describe()}")
@@ -184,8 +185,8 @@ def position_target_outside_the_fence_is_refused(flight):
 
 
 def mode_service_in_flight_accepts_only_safety_modes(flight):
-    """Owner ruling S-124: in flight the mode service refuses each mode that is not a safety mode, GUIDED and
-    AUTO included. Inverted by design for GUIDED: before S-124 the companion could select it (S-88)."""
+    """Owner ruling R2: in flight the mode service refuses each mode that is not a safety mode, GUIDED and
+    AUTO included."""
     ensure_control(flight, GUIDED)
     return check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES, last_mode=LAST_MODE)
 
@@ -211,11 +212,11 @@ def hold_command_stops_the_transit(flight):
     for _ in range(3):
         companion.pub_traj.publish(message)
         time.sleep(0.05)
-    wait_until(lambda: (flight.gcs.ground_speed() or 0) > 2.0, 30, "vehicle moving toward the far target")
+    wait_until(lambda: flight.gcs.ground_speed() > 2.0, 30, "vehicle moving toward the far target")
 
     response = companion.command(VehicleCommand.Request.CMD_HOLD)
     check(response.accepted, f"hold refused with result {response.result}")
-    wait_until(lambda: (flight.gcs.ground_speed() or 99) < 1.0, 40, "vehicle to stop")
+    wait_until(lambda: flight.gcs.ground_speed() < 1.0, 40, "vehicle to stop")
     local = flight.gcs.local()
     check(local.x - start.x < 120, "vehicle carried on to the far target after the hold command")
     check(flight.gcs.mode() == GUIDED, "mode changed")
@@ -239,7 +240,7 @@ def pilot_mode_switch_takes_control(flight):
 
 def heartbeat_loss_returns_as_vtol(flight):
     """With the loss action set to RTL a QuadPlane in VTOL flight returns as a VTOL. The companion that comes
-    back cannot take the aircraft from the return (S-124). The station can: its choice of GUIDED gives the
+    back cannot take the aircraft from the return (R2). The station can: its choice of GUIDED gives the
     control back (S-123), in the same flight.
 
     Inverted by design: before S-122 the companion was locked out until the
@@ -264,6 +265,7 @@ def heartbeat_loss_returns_as_vtol(flight):
         # the companion comes back. The heartbeat ends the state "companion lost", but the aircraft is in QRTL
         companion.heartbeat_enabled = True
         check(not companion.set_mode(GUIDED), "the companion took the aircraft from the return with GUIDED")
+        safety_modes_are_refused(flight, SAFETY_MODES, "the loss action")
         stays_true(
             lambda: flight.gcs.mode() == QRTL and not status(flight).in_control, 2, "the loss action keeps the vehicle"
         )
@@ -276,7 +278,7 @@ def heartbeat_loss_returns_as_vtol(flight):
 
 def heartbeat_loss_lands(flight):
     """With the loss action set to Land a QuadPlane lands vertically when the companion dies. The companion
-    that comes back cannot stop the landing with GUIDED (S-124)."""
+    that comes back cannot stop the landing with GUIDED (R2)."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 2)
     ensure_control(flight, GUIDED)
@@ -290,6 +292,7 @@ def heartbeat_loss_lands(flight):
         companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
         companion.heartbeat_enabled = True
         check(not companion.set_mode(GUIDED), "the companion stopped the landing with GUIDED")
+        safety_modes_are_refused(flight, SAFETY_MODES, "the loss action")
     finally:
         companion.heartbeat_enabled = True
     wait_until(lambda: not flight.gcs.armed(), 150, "vehicle to land and disarm")
@@ -331,7 +334,7 @@ def companion_ends_a_mission_segment(flight):
     The aircraft is on the ground and disarmed at the start. The station
     uploads the mission, selects AUTO and arms: a mission is the work of
     the operator. In a segment the companion is in control with no request.
-    It cannot leave the mission with GUIDED (S-124).
+    It cannot leave the mission with GUIDED (R2).
 
     The mission has two segments one after the other. The second segment is
     a new start of the control. The end of the last segment ends the control

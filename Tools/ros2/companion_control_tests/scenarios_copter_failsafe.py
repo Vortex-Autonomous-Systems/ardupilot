@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # AP_FLAKE8_CLEAN
-"""A failsafe takes the vehicle from the companion, on a Copter (Vortex F-24, owner rulings S-122 to S-124).
+"""A failsafe takes the vehicle from the companion, on a Copter (Vortex F-24, owner rulings S-122, S-123, R2).
 
 The companion is in control in GUIDED and streams setpoints. A failsafe of
 the vehicle then selects its own mode. In each scenario this flight proves:
@@ -17,6 +17,9 @@ The failsafe causes are: the loss of the RC link, the loss of the GPS, a
 variance of the EKF over its limit, a breach of the circle fence, a low
 battery and a critical battery.
 
+Three scenarios have two faults: the DDS link stops in the climb of the
+take-off, and the companion and the RC link stop in each sequence.
+
 The flight has its own parameter set. It has the failsafe values of the
 SENTINEL and RANGER airframes. The battery voltages have the scale 0.5 of
 the aircraft values, because a SITL battery has 12.6 V at most (S-77).
@@ -27,15 +30,15 @@ The action of `FS_DR_ENABLE` is not tested here: the autotest
 the EKF failsafe.
 
 The scenarios are not independent: each one ends in flight in GUIDED with
-the companion in control, but the last one. The last scenario lands the
-vehicle.
+the companion in control, but the first one and the last one. These two
+land the vehicle.
 """
 
 import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import stop_and_hold
+from helpers import companion_selects_guided_on_the_ground, safety_modes_are_refused, stop_and_hold
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -125,7 +128,7 @@ def _failsafe_wins(flight, modes, timeout, trigger):
 
 
 def _control_stays_away(flight):
-    """The cause of the failsafe is gone. The companion does not get the control back by itself (S-122, S-124).
+    """The cause of the failsafe is gone. The companion does not get the control back by itself (S-122, R2).
 
     The companion cannot select GUIDED in flight. A control request only
     sends a text to the stations (S-126): it gives no control."""
@@ -136,6 +139,8 @@ def _control_stays_away(flight):
     before = _rejected(flight)
     check(not companion.set_mode(GUIDED), "the companion took the vehicle from the failsafe with GUIDED")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "GUIDED from the companion in a failsafe")
+    # R2: a hold, a return or a landing of the companion does not replace the failsafe
+    safety_modes_are_refused(flight, copter.SAFETY_MODES, "the failsafe")
     response = companion.request_control()
     check(not response.in_control, f"the control request gave the control; {companion.describe()}")
     check(flight.gcs.mode() == mode, f"the mode changed from {mode} to {flight.gcs.mode()} with no choice of the station")
@@ -195,6 +200,122 @@ def rc_loss_takes_the_vehicle_from_the_companion(flight):
     companion.stop_stream()
     given = _station_gives_control_back(flight)
     return f"mode {mode} {took:.2f}s after the receiver went quiet; control again {given:.2f}s after GUIDED"
+
+
+def dds_link_loss_in_the_takeoff_climb_holds(flight):
+    """The DDS agent stops while the vehicle climbs in the take-off of the companion. The climb stops, and the
+    vehicle holds in GUIDED below the target altitude (`DDS_LOSS_ACT` 0).
+
+    Source: `AP_ExternalControl::update()` runs the loss action when the
+    link or the heartbeat stops, and `hold()` of Copter gives a velocity of
+    zero, which replaces the take-off. The target is 60 m: at the climb
+    speed of this vehicle (2.5 m/s) the climb takes more than 20 s, and the
+    loss is found in 8 s. The station then lands the vehicle."""
+    companion = flight.companion
+    target = 60.0
+    wait_until(lambda: _status(flight).loss_action == 0, 3, "loss action hold")
+    companion.heartbeat_enabled = True
+    companion_selects_guided_on_the_ground(flight, GUIDED)
+    flight.gcs.arm(120)
+    companion.wait_control(True, 3)
+    check(companion.takeoff(target), f"take-off was refused; {companion.describe()}")
+    wait_until(lambda: (_relative_alt(flight) or 0) > 5.0, 20, "the climb of the take-off")
+    stopped = time.monotonic()
+    flight.agent.stop()
+    try:
+        flight.gcs.wait_text("companion lost, holding", stopped, "no text for the lost companion", timeout=8)
+        took = time.monotonic() - stopped
+        _wait_stopped(flight)
+        held = _relative_alt(flight)
+        check(held < target - 10, f"the vehicle climbed to {held:.1f} m: the climb did not stop")
+        stays_true(
+            lambda: flight.gcs.mode() == GUIDED and flight.gcs.armed() and abs(_relative_alt(flight) - held) < 1.0,
+            5,
+            "the vehicle holds its altitude in GUIDED",
+        )
+    finally:
+        flight.agent.start()
+    count = companion.status_count
+    wait_until(lambda: companion.status_count > count + 3, 60, "control status after the link came back")
+    flight.gcs.set_mode(LAND)
+    wait_until(lambda: not flight.gcs.armed(), 150, "the vehicle to land and disarm")
+    return f"hold at {held:.1f} m of {target:.0f} m, {took:.1f}s after the link stopped"
+
+
+def _heartbeat_returns_after_the_failsafe(flight):
+    """The RC link is good again and the companion sends heartbeats and setpoints. The control stays away."""
+    companion = flight.companion
+    throttle = flight.pilot.pwm[2]
+    wait_until(lambda: abs((flight.gcs.rc(3) or 0) - throttle) < 50, 5, "receiver input back")
+    companion.heartbeat_enabled = True
+    wait_until(lambda: _status(flight).heartbeat_age_ms < 500, 3, "new heartbeats to count")
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 1, 0)))
+    _control_stays_away(flight)
+    companion.stop_stream()
+
+
+def companion_loss_then_rc_loss_returns(flight):
+    """The companion stops in GUIDED, and the vehicle holds (`DDS_LOSS_ACT` 0). Then the RC link stops: RTL.
+
+    The hold is GUIDED, and `FS_OPTIONS` 24 does not have bit 2 (continue in
+    GUIDED). So `failsafe_radio_on_event()` selects RTL. The companion that
+    comes back does not get the vehicle; the station gives the control."""
+    companion = flight.companion
+    _start_flying(flight)
+    stopped = time.monotonic()
+    try:
+        companion.stop_stream()
+        companion.heartbeat_enabled = False
+        flight.gcs.wait_text("companion lost, holding", stopped, "no text for the lost companion", timeout=10)
+        companion.wait_control(False, 3, ControlStatus.REASON_HEARTBEAT_LOST)
+        _wait_stopped(flight)
+        check(flight.gcs.mode() == GUIDED, f"the hold of the loss action is not GUIDED but {flight.gcs.mode()}")
+        flight.gcs.param_set("FS_THR_ENABLE", 1)
+        since = time.monotonic()
+        flight.gcs.param_set("SIM_RC_FAIL", 1)
+        wait_until(lambda: flight.gcs.mode() in RETURN_MODES, 8, "the failsafe mode after the second fault")
+        took = time.monotonic() - since
+        mode = flight.gcs.mode()
+        stays_true(lambda: flight.gcs.mode() == mode, 3, "the failsafe keeps the vehicle")
+    finally:
+        flight.gcs.param_set("SIM_RC_FAIL", 0)
+        flight.gcs.param_set("FS_THR_ENABLE", 0)
+        companion.heartbeat_enabled = True
+    _heartbeat_returns_after_the_failsafe(flight)
+    given = _station_gives_control_back(flight)
+    return f"hold, then mode {_mode_names((mode,))} {took:.1f}s after the RC loss; control again {given:.1f}s after GUIDED"
+
+
+def rc_loss_then_companion_loss_keeps_the_return(flight):
+    """The RC link stops in GUIDED: RTL. Then the companion stops. The return continues, with no loss action.
+
+    `AP_ExternalControl::update()` runs the watchdog only while the companion
+    is in control, and the failsafe ended the control."""
+    companion = flight.companion
+    since = time.monotonic()
+    limit_ms = 2000
+    old_limit = flight.gcs.param_get("DDS_HB_TIMEOUT")
+    try:
+        # a short limit: the check ends before the landing of the return
+        flight.gcs.param_set("DDS_HB_TIMEOUT", limit_ms)
+        wait_until(lambda: _status(flight).heartbeat_timeout_ms == limit_ms, 3, "the new limit of the watchdog")
+        flight.gcs.param_set("FS_THR_ENABLE", 1)
+        _start_flying(flight)
+        took, mode = _failsafe_wins(flight, RETURN_MODES, 8, lambda: flight.gcs.param_set("SIM_RC_FAIL", 1))
+        companion.stop_stream()
+        companion.heartbeat_enabled = False
+        stays_true(lambda: flight.gcs.mode() == mode, limit_ms * 0.001 + 3, "the return continues with no companion")
+        check(_status(flight).heartbeat_age_ms > limit_ms, "test error: the companion still sends heartbeats")
+        check(not flight.gcs.saw_text("companion lost", since), "the loss action ran in the failsafe")
+    finally:
+        flight.gcs.param_set("DDS_HB_TIMEOUT", old_limit)
+        flight.gcs.param_set("SIM_RC_FAIL", 0)
+        flight.gcs.param_set("FS_THR_ENABLE", 0)
+        companion.heartbeat_enabled = True
+    _heartbeat_returns_after_the_failsafe(flight)
+    given = _station_gives_control_back(flight)
+    names = _mode_names((mode,))
+    return f"mode {names} {took:.1f}s after the RC loss, no loss action; control again {given:.1f}s after GUIDED"
 
 
 def gps_loss_takes_the_vehicle_from_the_companion(flight):
@@ -323,8 +444,11 @@ def battery_critical_lands_the_vehicle_and_ends_the_companion_control(flight):
 
 
 SCENARIOS = [
+    dds_link_loss_in_the_takeoff_climb_holds,
     copter.takeoff,
     rc_loss_takes_the_vehicle_from_the_companion,
+    companion_loss_then_rc_loss_returns,
+    rc_loss_then_companion_loss_keeps_the_return,
     gps_loss_takes_the_vehicle_from_the_companion,
     ekf_failsafe_takes_the_vehicle_from_the_companion,
     circle_fence_breach_takes_the_vehicle_from_the_companion,
