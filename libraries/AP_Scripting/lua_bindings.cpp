@@ -19,6 +19,7 @@
 
 #include <AP_Scheduler/AP_Scheduler.h>
 #include <AP_Scripting/AP_Scripting.h>
+#include <AP_Scripting/AP_Scripting_checksum.h>
 #include <string.h>
 
 #include "lua/src/lauxlib.h"
@@ -1031,6 +1032,11 @@ const char* lua_get_modules_path()
 
     uint16_t dir_disable = AP_Scripting::get_singleton()->get_disabled_dir();
     dir_disable &= uint16_t(AP_Scripting::SCR_DIR::SCRIPTS) | uint16_t(AP_Scripting::SCR_DIR::ROMFS);
+    if (AP_Scripting::get_singleton()->get_required_loaded_checksum() != AP_Scripting_Checksum::NO_PIN) {
+        // Vortex: SCR_LD_CHECKSUM does not cover the modules, so with a pin
+        // no script loads a module from the microSD
+        dir_disable |= uint16_t(AP_Scripting::SCR_DIR::SCRIPTS);
+    }
     if (dir_disable == 0) {
         // Both directory's are enabled, return both, ROMFS takes priority
         return LUA_PATH_ROMFS ";" LUA_PATH_SCRIPTS;

@@ -149,6 +149,16 @@ public:
     void set_aux_auth_failed(uint8_t auth_id, const char* fail_msg);
     // Vortex: arming with the sticks or an RC switch skips this authoriser
     void set_aux_auth_pilot_exempt(uint8_t auth_id);
+    // Vortex: a time limit for the "passed" state of this authoriser. If it
+    // does not call set_aux_auth_passed() again in this time, its state is
+    // "no response", as before its first answer. So the permission ends
+    // when its script stops. 0 is no limit, the default
+    void set_aux_auth_timeout(uint8_t auth_id, uint16_t timeout_ms);
+    // true if a "passed" state of pass_ms is too old at now_ms
+    static bool aux_auth_pass_expired(uint16_t timeout_ms, uint32_t pass_ms, uint32_t now_ms)
+    {
+        return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;
+    }
     // Vortex: RC_Channel sets this around an aux-switch arm that a physical
     // RC switch triggered (not MAVLink, a script or a button)
     void set_physical_switch_arming(bool physical) { physical_switch_arming = physical; }
@@ -176,6 +186,11 @@ public:
     }
 
     void send_arm_disarm_statustext(const char *string) const;
+
+    // Vortex S-150: true while the update lock (DDS_UPD_LOCK) is above 0.
+    // No motor must start then: also a motor start that is not an arm (a
+    // motor test, a calibration) asks this
+    static bool update_lock_active();
 
     static bool method_is_GCS(Method method) {
         return (method == Method::MAVLINK || method == Method::DDS);
@@ -275,6 +290,8 @@ protected:
     bool port_settings_checks(bool display_failure);
     // Vortex (F-19): companion control is not on without an RC cut-off channel
     bool companion_cutoff_checks(bool display_failure);
+    // Vortex F-19: the pilot does not arm in a GUIDED that the companion selected
+    bool companion_mode_checks(Method method) const;
     
     bool estop_checks(bool display_failure);
 
@@ -344,6 +361,8 @@ private:
     } aux_auth_state[aux_auth_count_max] = {};  // state of each auxiliary authorisation
     uint8_t aux_auth_count;     // number of auxiliary authorisers
     uint8_t aux_auth_pilot_exempt_mask; // Vortex: bit per auth_id that stick/RC switch arming skips
+    uint16_t aux_auth_timeout_ms[aux_auth_count_max]; // Vortex: see set_aux_auth_timeout()
+    uint32_t aux_auth_pass_ms[aux_auth_count_max];    // Vortex: time of the last set_aux_auth_passed()
     bool physical_switch_arming;        // Vortex: see set_physical_switch_arming()
     uint8_t aux_auth_fail_msg_source;   // authorisation id who set aux_auth_fail_msg
     char* aux_auth_fail_msg;    // buffer for holding failure messages

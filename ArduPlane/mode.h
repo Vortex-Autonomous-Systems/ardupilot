@@ -313,6 +313,9 @@ private:
         uint32_t time_start_ms;
     } nav_delay;
 
+    // Vortex (R4): AP_Mission::last_change_time_ms() of the last check
+    uint32_t mission_change_ms;
+
     // wiggle state and timer for NAV_ALTITUDE_WAIT
     void wiggle_servos();
     struct {

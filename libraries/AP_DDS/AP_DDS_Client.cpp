@@ -13,6 +13,7 @@
 #include <AP_RTC/AP_RTC.h>
 #include <AP_Math/AP_Math.h>
 #include <AP_InertialSensor/AP_InertialSensor.h>
+#include <AP_Logger/AP_Logger.h>
 #include <GCS_MAVLink/GCS.h>
 #include <AP_BattMonitor/AP_BattMonitor.h>
 #include <AP_AHRS/AP_AHRS.h>
@@ -53,6 +54,10 @@
 #include "AP_DDS_Topic_Table.h"
 #include "AP_DDS_Service_Table.h"
 #include "AP_DDS_External_Odom.h"
+#include "AP_DDS_Update_Lock.h"
+#if AP_DDS_PARAMETER_SERVER_ENABLED
+#include "AP_DDS_Param_Value.h"
+#endif // AP_DDS_PARAMETER_SERVER_ENABLED
 
 #define STRCPY(D,S) strncpy(D, S, ARRAY_SIZE(D))
 
@@ -136,8 +141,15 @@ rcl_interfaces_srv_SetParameters_Request AP_DDS_Client::set_parameter_request {}
 rcl_interfaces_srv_SetParameters_Response AP_DDS_Client::set_parameter_response {};
 rcl_interfaces_srv_GetParameters_Request AP_DDS_Client::get_parameters_request {};
 rcl_interfaces_srv_GetParameters_Response AP_DDS_Client::get_parameters_response {};
-rcl_interfaces_msg_Parameter AP_DDS_Client::param {};
+
+// Vortex F-19: the places of the parameter save queue that the companion
+// leaves free. When the queue is full, a save of the main thread is lost
+// while the vehicle is armed
+static constexpr uint16_t SAVE_QUEUE_RESERVE = 10;
 #endif
+
+// Vortex F-19 (M-5): the shortest time between two texts of one service
+static constexpr uint32_t SERVICE_TEXT_MS = 5000;
 
 const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
@@ -196,7 +208,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     // @Param: _OPTIONS
     // @DisplayName: DDS options
-    // @Description: Options for the DDS companion interface. Bits 0 and 1 are reserved and have no effect: the flight mode is the authority of the companion (GUIDED or its mission segment), and the companion writes each parameter but the operator-only parameters. Set No RC by design only on an airframe that has no RC receiver: the vehicle then arms with DDS_RC_CUT_CH at 0, and the pilot has no cut-off switch. With External odometry set, the autopilot uses the odometry that the companion sends on the transform topic.
+    // @Description: Options for the DDS companion interface. Bits 0 and 1 are reserved and have no effect: the flight mode is the authority of the companion (GUIDED or its mission segment), and the companion writes only the parameters of its permitted list. Set No RC by design only on an airframe that has no RC receiver: the vehicle then arms with DDS_RC_CUT_CH at 0, and the pilot has no cut-off switch. With External odometry set, the autopilot uses the odometry that the companion sends on the transform topic.
     // @Bitmask: 0:Reserved,1:Reserved,2:No RC by design,3:External odometry
     // @User: Advanced
     AP_GROUPINFO("_OPTIONS", 10, AP_DDS_Client, options, 0),
@@ -228,7 +240,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _RC_CUT_CH
     // @DisplayName: DDS companion RC cut-off channel
-    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (1700 or above) the companion is not in control, and its setpoints, its commands and its mode changes are refused, over DDS and over MAVLink. The lock-out ends when the channel is at 1500 or below with valid RC input. With DDS_ENABLE at 1 and this parameter at 0 the vehicle does not arm, unless DDS_OPTIONS bit 2 (No RC by design) is set.
+    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (1700 or above) the companion is not in control, and its setpoints, its commands and its mode changes are refused, over DDS and over MAVLink. The lock-out ends when the channel stays at 1500 or below for 0.5 s with valid RC input. With DDS_ENABLE at 1 and this parameter at 0 the vehicle does not arm, unless DDS_OPTIONS bit 2 (No RC by design) is set.
     // @Range: 0 16
     // @Increment: 1
     // @User: Standard
@@ -288,7 +300,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
     // @Range: 0 1800
     // @Increment: 1
     // @User: Advanced
-    AP_GROUPINFO("_UPD_LOCK", 41, AP_DDS_Client, update_lock_s, 0),
+    AP_GROUPINFO("_UPD_LOCK", AP_DDS_Update_Lock::PARAM_INDEX, AP_DDS_Client, update_lock_s, 0),
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_DDS_CLOCK_PUB_ENABLED
@@ -974,7 +986,10 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
 #endif // AP_DDS_VISUALODOM_ENABLED
 
         } else {
-            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Received tf2_msgs/TFMessage: TF is empty", msg_prefix);
+            const char *text_end = service_text_end(ServiceText::TRANSFORM);
+            if (text_end != nullptr) {
+                GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Received tf2_msgs/TFMessage: TF is empty%s", msg_prefix, text_end);
+            }
         }
         break;
     }
@@ -1070,11 +1085,22 @@ void AP_DDS_Client::send_reply(uxrSession* uxr_session, uxrObjectId replier_id, 
             pending.length = length;
             pending.queued_ms = AP_HAL::millis();
             memcpy(pending.data, buffer, length);
-            GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "%s service reply delayed", msg_prefix);
+            const char *text_end = service_text_end(ServiceText::REPLY_DELAYED);
+            if (text_end != nullptr) {
+                GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "%s service reply delayed%s", msg_prefix, text_end);
+            }
             return;
         }
     }
-    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s service reply dropped", msg_prefix);
+    reply_dropped_text();
+}
+
+void AP_DDS_Client::reply_dropped_text()
+{
+    const char *text_end = service_text_end(ServiceText::REPLY_DROPPED);
+    if (text_end != nullptr) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s service reply dropped%s", msg_prefix, text_end);
+    }
 }
 
 void AP_DDS_Client::send_pending_replies()
@@ -1088,10 +1114,114 @@ void AP_DDS_Client::send_pending_replies()
             pending.waiting = false;
         } else if (now_ms - pending.queued_ms > REPLY_RETRY_TIMEOUT_MS) {
             pending.waiting = false;
-            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s service reply dropped", msg_prefix);
+            reply_dropped_text();
         }
     }
 }
+
+/*
+  Vortex F-19 (M-5): the limit of the texts of a service. Returns nullptr
+  if no text can go out now. Else it returns the end of the text: the
+  number of the texts that did not go out, or an empty string.
+ */
+const char *AP_DDS_Client::service_text_end(ServiceText service)
+{
+    uint16_t not_sent;
+    if (!service_text_limit[uint8_t(service)].allow(AP_HAL::millis(), SERVICE_TEXT_MS, not_sent)) {
+        return nullptr;
+    }
+    service_text_count[0] = '\0';
+    if (not_sent > 0) {
+        hal.util->snprintf(service_text_count, sizeof(service_text_count), " (+%u)", unsigned(not_sent));
+    }
+    return service_text_count;
+}
+
+#if AP_DDS_PARAMETER_SERVER_ENABLED
+/*
+  Vortex F-19 (R1): write one parameter for the companion. The one list of
+  the permitted parameters is in GCS_MAVLink, for DDS and MAVLink. The
+  value goes into the parameter as with a PARAM_SET of MAVLink. This
+  function never waits while it holds the scheduler semaphore: when the
+  save queue has too few free places, it changes nothing and the companion
+  tries again.
+ */
+bool AP_DDS_Client::set_parameter(const rcl_interfaces_msg_Parameter &request, const char *&reason)
+{
+    char param_key[AP_MAX_NAME_SIZE + 1];
+    strncpy(param_key, (const char *)request.name, AP_MAX_NAME_SIZE);
+    param_key[AP_MAX_NAME_SIZE] = 0;
+
+    // Currently only integer and double value types can be set.
+    // The following parameter value types are not handled:
+    // bool, string, byte_array, bool_array, integer_array, double_array and string_array
+    float value = 0.0f;
+    bool value_valid = false;
+    switch (request.value.type) {
+    case ParameterType::PARAMETER_INTEGER:
+        value_valid = AP_DDS_Param_Value::to_float(double(request.value.integer_value), value);
+        break;
+    case ParameterType::PARAMETER_DOUBLE:
+        value_valid = AP_DDS_Param_Value::to_float(request.value.double_value, value);
+        break;
+    default:
+        break;
+    }
+
+    float new_value;
+    {
+        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+
+#if HAL_GCS_ENABLED
+        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(param_key, hal.util->get_soft_armed());
+#else
+        // the list is in GCS_MAVLink. With no list nothing is permitted
+        const bool permitted = false;
+#endif // HAL_GCS_ENABLED
+        if (!permitted) {
+            reason = "Parameter is operator-only";
+            return false;
+        }
+
+        enum ap_var_type var_type;
+        uint16_t parameter_flags = 0;
+        AP_Param *vp = AP_Param::find(param_key, &var_type, &parameter_flags);
+        if (vp == nullptr || !value_valid || !AP_DDS_Param_Value::type_supported(var_type)) {
+            reason = "Parameter not found";
+            return false;
+        }
+        if (!vp->allow_set_via_mavlink(parameter_flags)) {
+            reason = "Parameter is read only";
+            return false;
+        }
+        if (AP_Param::save_queue_space() <= SAVE_QUEUE_RESERVE) {
+            reason = "Busy, try again";
+            return false;
+        }
+
+        // Set and save the value if it changed
+        const float old_value = vp->cast_to_float(var_type);
+        AP_DDS_Param_Value::set(*vp, var_type, value);
+        new_value = vp->cast_to_float(var_type);
+        reason = "Parameter accepted";
+        if (is_equal(new_value, old_value)) {
+            return true;
+        }
+        vp->save(true);
+        if (parameter_flags & AP_PARAM_FLAG_ENABLE) {
+            AP_Param::invalidate_count();
+        }
+    }
+
+#if HAL_LOGGING_ENABLED
+    AP_Logger *logger = AP_Logger::get_singleton();
+    if (logger != nullptr) {
+        logger->Write_Parameter(param_key, new_value);
+    }
+#endif
+    return true;
+}
+#endif // AP_DDS_PARAMETER_SERVER_ENABLED
 
 void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, uint16_t request_id, SampleIdentity* sample_id, ucdrBuffer* ub, uint16_t length)
 {
@@ -1107,9 +1237,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for %sing received", msg_prefix, arm_motors_request.arm ? "arm" : "disarm");
+        // no external control: no companion disarm
+        arm_motors_response.result = false;
 #if AP_EXTERNAL_CONTROL_ENABLED
-        // Vortex F-19: the arm has all the arming checks. The disarm is
+        // Vortex F-19 (S-125): the arm is always refused. The disarm is
         // accepted only when the vehicle is on the ground
         arm_motors_response.result = arm_motors_request.arm ? AP_DDS_External_Control::arm() : AP_DDS_External_Control::disarm();
         if (!arm_motors_response.result) {
@@ -1132,7 +1263,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Arming/Disarming : %s", msg_prefix, arm_motors_response.result ? "SUCCESS" : "FAIL");
+        const char *text_end = service_text_end(ServiceText::ARM);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for %s : %s%s", msg_prefix, arm_motors_request.arm ? "Arming" : "Disarming",
+                          arm_motors_response.result ? "SUCCESS" : "FAIL", text_end);
+        }
         break;
     }
 #endif // AP_DDS_ARM_SERVER_ENABLED
@@ -1147,7 +1282,9 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 #if AP_EXTERNAL_CONTROL_ENABLED
         mode_switch_response.status = AP_DDS_External_Control::set_mode(mode_switch_request.mode);
 #else
-        mode_switch_response.status = AP::vehicle()->set_mode(mode_switch_request.mode, ModeReason::DDS_COMMAND);
+        // Vortex F-19: the mode rule is in AP_ExternalControl. With no rule
+        // the companion selects no mode
+        mode_switch_response.status = false;
 #endif // AP_EXTERNAL_CONTROL_ENABLED
         mode_switch_response.curr_mode = AP::vehicle()->get_mode();
 
@@ -1166,7 +1303,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Mode Switch : %s", msg_prefix, mode_switch_response.status ? "SUCCESS" : "FAIL");
+        const char *text_end = service_text_end(ServiceText::MODE);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Mode Switch : %s%s", msg_prefix, mode_switch_response.status ? "SUCCESS" : "FAIL", text_end);
+        }
         break;
     }
 #endif // AP_DDS_MODE_SWITCH_SERVER_ENABLED
@@ -1199,7 +1339,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Takeoff : %s", msg_prefix, takeoff_response.status ? "SUCCESS" : "FAIL");
+        const char *text_end = service_text_end(ServiceText::TAKEOFF);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Takeoff : %s%s", msg_prefix, takeoff_response.status ? "SUCCESS" : "FAIL", text_end);
+        }
         break;
     }
 #endif // AP_DDS_VTOL_TAKEOFF_SERVER_ENABLED
@@ -1258,7 +1401,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Control request : %s", msg_prefix, authority_response.result == 0 ? "SENT" : "TOO SOON");
+        const char *text_end = service_text_end(ServiceText::CONTROL);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Control request : %s%s", msg_prefix, authority_response.result == 0 ? "SENT" : "TOO SOON", text_end);
+        }
         break;
     }
     case services[to_underlying(ServiceIndex::VEHICLE_COMMAND)].rep_id: {
@@ -1285,7 +1431,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Command %u : %s (%u)", msg_prefix, unsigned(command_request.command), command_response.accepted ? "ACCEPTED" : "REFUSED", unsigned(command_response.result));
+        const char *text_end = service_text_end(ServiceText::COMMAND);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Command %u : %s (%u)%s", msg_prefix, unsigned(command_request.command), command_response.accepted ? "ACCEPTED" : "REFUSED", unsigned(command_response.result), text_end);
+        }
         break;
     }
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
@@ -1293,7 +1442,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
     case services[to_underlying(ServiceIndex::SET_PARAMETERS)].rep_id: {
         const bool deserialize_success = rcl_interfaces_srv_SetParameters_Request_deserialize_topic(ub, &set_parameter_request);
         if (deserialize_success == false) {
-            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Set Parameters Request : Failed to deserialize request.", msg_prefix);
+            const char *text_end = service_text_end(ServiceText::SET_PARAMETERS);
+            if (text_end != nullptr) {
+                GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Set Parameters Request : Failed to deserialize request.%s", msg_prefix, text_end);
+            }
             break;
         }
 
@@ -1301,90 +1453,12 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
-
-
         // Set parameters and responses for each one requested
         set_parameter_response.results_size = set_parameter_request.parameters_size;
         for (size_t i = 0; i < set_parameter_request.parameters_size; i++) {
-            param = set_parameter_request.parameters[i];
-
-            enum ap_var_type var_type;
-
-            // set parameter
-            AP_Param *vp;
-            char param_key[AP_MAX_NAME_SIZE + 1];
-            strncpy(param_key, (char *)param.name, AP_MAX_NAME_SIZE);
-            param_key[AP_MAX_NAME_SIZE] = 0;
-
-#if AP_DDS_COMPANION_CONTROL_ENABLED && HAL_GCS_ENABLED
-            // Vortex F-19 (owner rulings S-121, S-128): the companion
-            // writes each parameter but the operator-only parameters,
-            // through DDS as through MAVLink. One table for the two links
-            if (GCS_MAVLINK::companion_protected_parameter(param_key)) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, "Parameter is operator-only", sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
-#endif // AP_DDS_COMPANION_CONTROL_ENABLED && HAL_GCS_ENABLED
-
-            // Currently only integer and double value types can be set.
-            // The following parameter value types are not handled:
-            // bool, string, byte_array, bool_array, integer_array, double_array and string_array
-            bool param_isnan = true;
-            bool param_isinf = true;
-            float param_value = 0.0f;
-            switch (param.value.type) {
-            case ParameterType::PARAMETER_INTEGER: {
-                param_isnan = isnan(param.value.integer_value);
-                param_isinf = isinf(param.value.integer_value);
-                param_value = float(param.value.integer_value);
-                break;
-            }
-            case ParameterType::PARAMETER_DOUBLE: {
-                param_isnan = isnan(param.value.double_value);
-                param_isinf = isinf(param.value.double_value);
-                param_value = float(param.value.double_value);
-                break;
-            }
-            default: {
-                break;
-            }
-            }
-
-            // find existing param to get the old value
-            uint16_t parameter_flags = 0;
-            vp = AP_Param::find(param_key, &var_type, &parameter_flags);
-            if (vp == nullptr || param_isnan || param_isinf) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, "Parameter not found", sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
-
-            // Add existing parameter checks used in GCS_Param.cpp
-            if (parameter_flags & AP_PARAM_FLAG_INTERNAL_USE_ONLY) {
-                // The user can set BRD_OPTIONS to enable set of internal
-                // parameters, for developer testing or unusual use cases
-                if (AP_BoardConfig::allow_set_internal_parameters()) {
-                    parameter_flags &= ~AP_PARAM_FLAG_INTERNAL_USE_ONLY;
-                }
-            }
-
-            if ((parameter_flags & AP_PARAM_FLAG_INTERNAL_USE_ONLY) || vp->is_read_only()) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, "Parameter is read only",sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
-
-            // Set and save the value if it changed
-            bool force_save = vp->set_and_save_by_name_ifchanged(param_key, param_value);
-
-            if (force_save && (parameter_flags & AP_PARAM_FLAG_ENABLE)) {
-                AP_Param::invalidate_count();
-            }
-
-            set_parameter_response.results[i].successful = true;
-            strncpy(set_parameter_response.results[i].reason, "Parameter accepted", sizeof(set_parameter_response.results[i].reason));
+            const char *reason;
+            set_parameter_response.results[i].successful = set_parameter(set_parameter_request.parameters[i], reason);
+            strncpy(set_parameter_response.results[i].reason, reason, sizeof(set_parameter_response.results[i].reason));
         }
 
         const uxrObjectId replier_id = {
@@ -1409,13 +1483,19 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             // Check that all the parameters were set successfully
             successful_params &= set_parameter_response.results[i].successful;
         }
-        GCS_SEND_TEXT(successful_params ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Set Parameters Request : %s", msg_prefix, successful_params ? "SUCCESSFUL" : "ONE OR MORE PARAMS FAILED" );
+        const char *text_end = service_text_end(ServiceText::SET_PARAMETERS);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(successful_params ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Set Parameters Request : %s%s", msg_prefix, successful_params ? "SUCCESSFUL" : "ONE OR MORE PARAMS FAILED", text_end);
+        }
         break;
     }
     case services[to_underlying(ServiceIndex::GET_PARAMETERS)].rep_id: {
         const bool deserialize_success = rcl_interfaces_srv_GetParameters_Request_deserialize_topic(ub, &get_parameters_request);
         if (deserialize_success == false) {
-            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Get Parameters Request : Failed to deserialize request.", msg_prefix);
+            const char *text_end = service_text_end(ServiceText::GET_PARAMETERS);
+            if (text_end != nullptr) {
+                GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Get Parameters Request : Failed to deserialize request.%s", msg_prefix, text_end);
+            }
             break;
         }
 
@@ -1432,6 +1512,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             char param_key[AP_MAX_NAME_SIZE + 1];
             strncpy(param_key, (char *)get_parameters_request.names[i], AP_MAX_NAME_SIZE);
             param_key[AP_MAX_NAME_SIZE] = 0;
+
+            // Vortex F-19 (EC-20): the main thread and a script can change
+            // the parameter tables. The semaphore is held for one name
+            WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
             vp = AP_Param::find(param_key, &var_type);
             if (vp == nullptr) {
@@ -1491,7 +1575,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
 
-        GCS_SEND_TEXT(successful_read ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Get Parameters Request : %s", msg_prefix, successful_read ? "SUCCESSFUL" : "ONE OR MORE PARAM NOT FOUND");
+        const char *text_end = service_text_end(ServiceText::GET_PARAMETERS);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(successful_read ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Get Parameters Request : %s%s", msg_prefix, successful_read ? "SUCCESSFUL" : "ONE OR MORE PARAM NOT FOUND", text_end);
+        }
         break;
     }
 #endif // AP_DDS_PARAMETER_SERVER_ENABLED
@@ -2129,6 +2216,28 @@ void AP_DDS_Client::write_control_status_topic()
             control_status_published = false;
         }
     }
+}
+
+/*
+  Vortex S-150: read the saved lease from storage. The DDS client does not
+  exist yet at that time, so the parameter has no object: the key and the
+  two index numbers find it, as for an old parameter in a conversion.
+ */
+int16_t AP_DDS_Update_Lock::saved_lease_s()
+{
+    uint16_t vehicle_key;
+    if (!AP_Param::find_top_level_key_by_pointer(AP::vehicle(), vehicle_key)) {
+        return 0;
+    }
+    const AP_Param::ConversionInfo info {
+        vehicle_key, AP_GROUP_ELEM_IDX(DDS_GROUP_INDEX, PARAM_INDEX), AP_PARAM_INT16, nullptr
+    };
+    AP_Int16 lease_s;
+    if (!AP_Param::find_old_parameter(&info, &lease_s)) {
+        // not saved: the default is 0
+        return 0;
+    }
+    return lease_s.get();
 }
 
 /*

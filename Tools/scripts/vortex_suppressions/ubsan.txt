@@ -1,0 +1,11 @@
+# Vortex: reports of the undefined behaviour sanitizer that are permitted.
+#
+# Tools/scripts/vortex_run_gtests.py reads this file. The rules:
+#  - one entry for one fault in upstream code that the fleet does not change;
+#  - never an entry for a Vortex file: correct the code;
+#  - the line above the entry is the reason. An entry with no reason stops
+#    the tool;
+#  - the form is <check>:<file or function>, for example
+#    signed-integer-overflow:libraries/AP_Example/AP_Example.cpp
+#
+# The list is empty: no report is known.

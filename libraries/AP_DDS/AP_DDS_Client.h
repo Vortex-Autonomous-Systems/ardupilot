@@ -73,6 +73,8 @@
 
 #include <AP_Param/AP_Param.h>
 
+#include "AP_DDS_Text_Limit.h"
+
 #define DDS_MTU             512
 #define DDS_STREAM_HISTORY  8
 #define DDS_BUFFER_SIZE     DDS_MTU * DDS_STREAM_HISTORY
@@ -274,8 +276,29 @@ private:
     static rcl_interfaces_srv_SetParameters_Response set_parameter_response;
     static rcl_interfaces_srv_GetParameters_Request get_parameters_request;
     static rcl_interfaces_srv_GetParameters_Response get_parameters_response;
-    static rcl_interfaces_msg_Parameter param;
+    // Vortex F-19 (R1): write one parameter for the companion. reason is
+    // the text of the result
+    static bool set_parameter(const rcl_interfaces_msg_Parameter &request, const char *&reason) WARN_IF_UNUSED;
 #endif
+
+    // Vortex F-19 (M-5): each of these has at most one text in 5 s
+    enum class ServiceText : uint8_t {
+        ARM = 0,
+        MODE,
+        TAKEOFF,
+        CONTROL,
+        COMMAND,
+        SET_PARAMETERS,
+        GET_PARAMETERS,
+        TRANSFORM,
+        REPLY_DELAYED,
+        REPLY_DROPPED,
+        COUNT,  // must be last
+    };
+    AP_DDS_Text_Limit service_text_limit[uint8_t(ServiceText::COUNT)];
+    char service_text_count[10];
+    const char *service_text_end(ServiceText service) WARN_IF_UNUSED;
+    void reply_dropped_text();
 
     // connection parametrics
     bool status_ok{false};

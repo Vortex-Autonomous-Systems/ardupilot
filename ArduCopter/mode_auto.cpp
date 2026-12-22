@@ -1,5 +1,7 @@
 #include "Copter.h"
 
+#include <AP_Gripper/AP_Gripper_Place.h>
+
 #if MODE_AUTO_ENABLED
 
 /*
@@ -40,6 +42,7 @@ bool ModeAuto::init(bool ignore_checks)
 
         // initialise waypoint and spline controller
         wp_nav->wp_and_spline_init_m();
+        next_leg_cmd.index = AP_MISSION_CMD_INDEX_NONE;
 
         // initialise desired speed overrides
         desired_speed_override_ms = {0, 0, 0};
@@ -103,6 +106,12 @@ void ModeAuto::run()
             if ((mission.state() == AP_Mission::MISSION_RUNNING) && (_mode == SubMode::WP)) {
                 if (mission.restart_current_nav_cmd()) {
                     gcs().send_text(MAV_SEVERITY_CRITICAL, "Auto mission changed, restarted command");
+                } else if (mission.state() == AP_Mission::MISSION_RUNNING) {
+                    // Vortex (R4): the new mission has no item with the present index. The vehicle
+                    // flies to its present target and holds there, because the mission then completes
+                    stop_at_wp_destination();
+                    gcs().send_text(MAV_SEVERITY_CRITICAL, "Auto mission changed, no item %u, stop at target",
+                                    (unsigned)mission.get_current_nav_index());
                 } else {
                     // failed to restart mission for some reason
                     gcs().send_text(MAV_SEVERITY_CRITICAL, "Auto mission changed but failed to restart command");
@@ -368,6 +377,9 @@ bool ModeAuto::loiter_start()
     }
     _mode = SubMode::LOITER;
 
+    // Vortex (R4): do not fly a leg of the mission to the stopping point
+    drop_next_leg_unless(nullptr);
+
     // calculate stopping point
     Vector3p stopping_point_ned_m;
     wp_nav->get_wp_stopping_point_NED_m(stopping_point_ned_m);
@@ -448,6 +460,63 @@ void ModeAuto::takeoff_start(const Location& dest_loc)
     set_submode(SubMode::TAKEOFF);
 }
 
+// initialise wp_nav with the speeds of the mission. The next leg starts at the stopping point
+// a stopping point of zero means that wp_nav calculates it
+void ModeAuto::init_wp_nav(const Vector3p &stopping_point_ned_m)
+{
+    float des_speed_xy_ms = is_positive(desired_speed_override_ms.xy) ? desired_speed_override_ms.xy : 0;
+    wp_nav->wp_and_spline_init_m(des_speed_xy_ms, stopping_point_ned_m);
+
+    // override speeds up and down if necessary
+    if (is_positive(desired_speed_override_ms.up)) {
+        wp_nav->set_speed_up_ms(desired_speed_override_ms.up);
+    }
+    if (is_positive(desired_speed_override_ms.down)) {
+        wp_nav->set_speed_down_ms(desired_speed_override_ms.down);
+    }
+}
+
+// Vortex (R4): call this before a new wp_nav destination. If the vehicle is at its present destination, wp_nav
+// uses the leg that it has loaded. This is correct only if the leg belongs to the item that starts (cmd).
+// cmd is nullptr if the new destination is not from a mission item
+void ModeAuto::drop_next_leg_unless(const AP_Mission::Mission_Command *cmd)
+{
+    const bool loaded = next_leg_cmd.index != AP_MISSION_CMD_INDEX_NONE;
+    const bool same = cmd != nullptr &&
+                      cmd->index == next_leg_cmd.index &&
+                      cmd->id == next_leg_cmd.id &&
+                      cmd->p1 == next_leg_cmd.p1 &&
+                      cmd->type_specific_bits == next_leg_cmd.type_specific_bits &&
+                      cmd->content.location.lat == next_leg_cmd.content.location.lat &&
+                      cmd->content.location.lng == next_leg_cmd.content.location.lng &&
+                      cmd->content.location.alt == next_leg_cmd.content.location.alt &&
+                      cmd->content.location.get_alt_frame() == next_leg_cmd.content.location.get_alt_frame() &&
+                      cmd->content.location.loiter_ccw == next_leg_cmd.content.location.loiter_ccw;
+    next_leg_cmd.index = AP_MISSION_CMD_INDEX_NONE;
+
+    // if the vehicle is not at its destination, wp_nav itself starts again from the stopping point
+    if (loaded && !same && wp_nav->is_active() && wp_nav->reached_wp_destination()) {
+        init_wp_nav(Vector3p{});
+    }
+}
+
+// Vortex (R4): fly to the present destination and stop there, with no leg after it
+void ModeAuto::stop_at_wp_destination()
+{
+    Location dest;
+    if (!wp_nav->get_wp_destination_loc(dest)) {
+        // this should never happen, there is an EKF origin
+        INTERNAL_ERROR(AP_InternalError::error_t::flow_of_control);
+        return;
+    }
+    next_leg_cmd.index = AP_MISSION_CMD_INDEX_NONE;
+    init_wp_nav(Vector3p{});
+    if (!wp_nav->set_wp_destination_loc(dest)) {
+        // failure to set destination can only be because of missing terrain data
+        copter.failsafe_terrain_on_event();
+    }
+}
+
 // auto_wp_start - initialises waypoint controller to implement flying to a particular destination
 bool ModeAuto::wp_start(const Location& dest_loc)
 {
@@ -460,16 +529,7 @@ bool ModeAuto::wp_start(const Location& dest_loc)
                 stopping_point_ned_m = takeoff_complete_pos_ned_m;
             }
         }
-        float des_speed_xy_ms = is_positive(desired_speed_override_ms.xy) ? desired_speed_override_ms.xy : 0;
-        wp_nav->wp_and_spline_init_m(des_speed_xy_ms, stopping_point_ned_m);
-
-        // override speeds up and down if necessary
-        if (is_positive(desired_speed_override_ms.up)) {
-            wp_nav->set_speed_up_ms(desired_speed_override_ms.up);
-        }
-        if (is_positive(desired_speed_override_ms.down)) {
-            wp_nav->set_speed_down_ms(desired_speed_override_ms.down);
-        }
+        init_wp_nav(stopping_point_ned_m);
     }
 
     if (!wp_nav->set_wp_destination_loc(dest_loc)) {
@@ -707,6 +767,11 @@ bool ModeAuto::set_speed_down_ms(float speed_down_ms)
 // start_command - this function will be called when the ap_mission lib wishes to start a new command
 bool ModeAuto::start_command(const AP_Mission::Mission_Command& cmd)
 {
+    // Vortex (R4): the item can be a different one than the one of the leg that wp_nav has loaded
+    if (AP_Mission::is_nav_cmd(cmd)) {
+        drop_next_leg_unless(&cmd);
+    }
+
     switch(cmd.id) {
 
     ///
@@ -1276,15 +1341,52 @@ void ModeAuto::nav_attitude_time_run()
 }
 
 #if AC_PAYLOAD_PLACE_ENABLED
-// Vortex F-21 (GR-1): the release did not complete. Warn, then climb to the start
-// altitude of the descent (Ascent_Start). The Ascent state then stops the mission.
+// Vortex F-21 (GR-1): the release did not complete. Warn, then find out if the aircraft is on
+// the ground (GroundCheck). On the ground it stays there. In the air it climbs to the start
+// altitude of the descent (Ascent_Start), and the Ascent state then stops the mission.
 void PayloadPlace::fail_release(const char *prefix_str, const char *reason)
 {
     gcs().send_text(MAV_SEVERITY_WARNING, "%s release failed, %s", prefix_str, reason);
     release_failed = true;
-    state = State::Ascent_Start;
-    // the aircraft can have been on the ground: it takes off again, as the take-off code does
-    copter.set_land_complete(false);
+    release_failed_ms = AP_HAL::millis();
+    state = State::GroundCheck;
+}
+
+// Vortex: the release failed and the aircraft is on the ground. A person can be near it, so it
+// does not take off. The motors stay at ground idle until the normal disarm. The state changes
+// only when the place item starts again (do_payload_place()). An item that starts on the ground
+// does not take off either: run() stays in run_landed().
+void PayloadPlace::stay_on_ground(const char *prefix_str)
+{
+    state = State::FailedLanded;
+    copter.mode_auto.mission.stop();
+    gcs().send_text(MAV_SEVERITY_NOTICE, "%s mission stopped, on the ground", prefix_str);
+}
+
+// Vortex: the aircraft landed. The motors go to ground idle in each state, also while the place
+// waits for the payload board. Only the wait and the decision after a failure continue.
+void PayloadPlace::run_landed(const char *prefix_str)
+{
+    copter.flightmode->make_safe_ground_handling();
+
+#if AP_GRIPPER_ENABLED
+    if (state == State::Releasing && AP::gripper().release_needs_confirmation()) {
+        switch (AP_Gripper_Place::wait_for_release(AP::gripper().released(), release_start_ms, AP_HAL::millis())) {
+        case AP_Gripper_Place::Wait::CONTINUE:
+            break;
+        case AP_Gripper_Place::Wait::RELEASED:
+            // as for each other gripper type: an aircraft that landed stays on the ground
+            state = State::Delay;
+            break;
+        case AP_Gripper_Place::Wait::FAILED:
+            fail_release(prefix_str, "no confirmed release in 5 s");
+            break;
+        }
+    }
+#endif
+    if (state == State::GroundCheck) {
+        stay_on_ground(prefix_str);
+    }
 }
 
 // auto_payload_place_run - places an object in auto mode
@@ -1293,17 +1395,20 @@ void PayloadPlace::run()
 {
     const char* prefix_str = "PayloadPlace:";
 
-    // Vortex F-21 (GR-1): a release that a payload board must confirm, and the climb of a failed
-    // release, run also when the land detector says landed. The wait for the board is 5 s on the
-    // ground. If the state machine stopped there, the place would not end.
-    bool run_when_landed = release_failed;
-#if AP_GRIPPER_ENABLED
-    if (state == State::Releasing && AP::gripper().release_needs_confirmation()) {
-        run_when_landed = true;
-    }
-#endif
-    if (!copter.motors->armed() || !copter.ap.auto_armed || (copter.ap.land_complete && !run_when_landed)) {
+    if (!copter.motors->armed() || !copter.ap.auto_armed || state == State::FailedLanded) {
         copter.flightmode->make_safe_ground_handling();
+        if (state == State::GroundCheck) {
+            // the landing of a failed release can also disarm the aircraft
+            stay_on_ground(prefix_str);
+        }
+        return;
+    }
+    // Vortex F-21 (GR-1): the climb of a failed release starts only in the air, and it does not
+    // stop for the land detector
+    const bool failed_climb = release_failed &&
+                              (state == State::Ascent_Start || state == State::Ascent || state == State::Failed);
+    if (copter.ap.land_complete && !failed_climb) {
+        run_landed(prefix_str);
         return;
     }
 
@@ -1312,9 +1417,6 @@ void PayloadPlace::run()
 
     const uint32_t descent_thrust_cal_duration_ms = 2000; // milliseconds
     const uint32_t placed_check_duration_ms = 500; // how long we have to be below a throttle threshold before considering placed
-#if AP_GRIPPER_ENABLED
-    const uint32_t release_confirm_timeout_ms = 5000; // Vortex F-21: how long a payload board has to confirm a release
-#endif
 
     auto &g2 = copter.g2;
     auto *attitude_control = copter.attitude_control;
@@ -1338,6 +1440,7 @@ void PayloadPlace::run()
             break;
         case State::Descent:
             gcs().send_text(MAV_SEVERITY_INFO, "%s landed", prefix_str);
+            touchdown = true;
             state = State::Release;
             break;
         case State::Release:
@@ -1347,6 +1450,8 @@ void PayloadPlace::run()
         case State::Ascent:
         case State::Done:
         case State::Failed:
+        case State::GroundCheck:
+        case State::FailedLanded:
             break;
         }
     }
@@ -1373,6 +1478,8 @@ void PayloadPlace::run()
         case State::Ascent:
         case State::Done:
         case State::Failed:
+        case State::GroundCheck:
+        case State::FailedLanded:
             break;
         }
     }
@@ -1391,6 +1498,7 @@ void PayloadPlace::run()
         // limiting the decent rate to the limit set in wp_nav is not necessary but done for safety
         descent_speed_ms = MIN((is_positive(g2.pldp_descent_speed_ms)) ? g2.pldp_descent_speed_ms : copter.mode_land.get_land_speed_ms(), wp_nav->get_default_speed_down_ms());
         descent_thrust_level = 1.0;
+        touchdown = false;
         state = State::Descent;
         FALLTHROUGH;
 
@@ -1439,6 +1547,7 @@ void PayloadPlace::run()
         // payload touchdown must be detected for 0.5 seconds
 
         if (now_ms - place_start_time_ms > placed_check_duration_ms) {
+            touchdown = true;
             state = State::Release;
             gcs().send_text(MAV_SEVERITY_INFO, "%s payload release thrust threshold: %f", prefix_str, static_cast<double>(g2.pldp_thrust_placed_fraction * descent_thrust_level));
         }
@@ -1470,10 +1579,11 @@ void PayloadPlace::run()
         if (AP::gripper().release_needs_confirmation()) {
             // Vortex F-21 (GR-1): a payload board must confirm the release in 5 s. A link that
             // is lost meanwhile is not a release.
-            if (!AP::gripper().released()) {
-                if (now_ms - release_start_ms >= release_confirm_timeout_ms) {
-                    fail_release(prefix_str, "no confirmed release in 5 s");
-                }
+            const auto release_result = AP_Gripper_Place::wait_for_release(AP::gripper().released(), release_start_ms, now_ms);
+            if (release_result == AP_Gripper_Place::Wait::FAILED) {
+                fail_release(prefix_str, "no confirmed release in 5 s");
+            }
+            if (release_result != AP_Gripper_Place::Wait::RELEASED) {
                 break;
             }
         } else if (AP::gripper().valid() && !AP::gripper().released()) {
@@ -1515,8 +1625,22 @@ void PayloadPlace::run()
         }
         break;
     }
+    case State::GroundCheck:
+        // Vortex: a failed release. run_landed() handles an aircraft that landed
+        switch (AP_Gripper_Place::failed_release(copter.ap.land_complete,
+                                                 copter.ap.land_complete_maybe || copter.ground_contact_maybe,
+                                                 touchdown, release_failed_ms, now_ms)) {
+        case AP_Gripper_Place::Failure::STAY_ON_GROUND:
+        case AP_Gripper_Place::Failure::CHECK_GROUND:
+            break;
+        case AP_Gripper_Place::Failure::CLIMB:
+            state = State::Ascent_Start;
+            break;
+        }
+        break;
     case State::Done:
     case State::Failed:
+    case State::FailedLanded:
         break;
     default:
         // this should never happen
@@ -1542,6 +1666,14 @@ void PayloadPlace::run()
         // update altitude target and call position controller
         pos_control->D_set_pos_target_from_climb_rate_ms(0.0);
         break;
+    case State::GroundCheck:
+        // Vortex: descend slowly, so that the land detector can decide
+        copter.flightmode->land_run_horizontal_control();
+        pos_control->D_set_pos_target_from_climb_rate_ms(-MIN(descent_speed_ms, float(AP_Gripper_Place::GROUND_CHECK_SPEED_MAX_MS)), true);
+        break;
+    case State::FailedLanded:
+        // run() does not come here in this state
+        return;
     case State::Ascent:
     case State::Done:
     case State::Failed:
@@ -1660,6 +1792,9 @@ bool ModeAuto::set_next_wp(const AP_Mission::Mission_Command& current_cmd, const
     if (!mission.get_next_nav_cmd(current_cmd.index+1, next_cmd)) {
         return true;
     }
+
+    // Vortex (R4): remember the item of the next leg, see drop_next_leg_unless()
+    next_leg_cmd = next_cmd;
 
     // whether vehicle should stop at the target position depends upon the next command
     switch (next_cmd.id) {
@@ -2238,6 +2373,8 @@ bool PayloadPlace::verify()
     case State::Ascent_Start:
     case State::Ascent:
     case State::Failed:
+    case State::GroundCheck:
+    case State::FailedLanded:
         return false;
     case State::Done:
         return true;

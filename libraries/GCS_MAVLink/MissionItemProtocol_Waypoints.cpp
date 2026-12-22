@@ -30,24 +30,41 @@
 
 MAV_MISSION_RESULT MissionItemProtocol_Waypoints::append_item(const mavlink_mission_item_int_t &mission_item_int)
 {
-    // sanity check for DO_JUMP command
-    AP_Mission::Mission_Command cmd {};
+    return replace_item(mission_item_int);
+}
 
-    const MAV_MISSION_RESULT res = AP_Mission::mavlink_int_to_mission_cmd(mission_item_int, cmd);
-    if (res != MAV_MISSION_ACCEPTED) {
-        return res;
+MAV_MISSION_RESULT MissionItemProtocol_Waypoints::allocate_receive_resources(const uint16_t count)
+{
+    partial = false;
+    return allocate_items(0, count, count);
+}
+
+MAV_MISSION_RESULT MissionItemProtocol_Waypoints::allocate_update_resources(const uint16_t first, const uint16_t last)
+{
+    // the item after the last stored item makes the mission longer
+    const uint16_t total = MAX(mission.num_commands(), uint16_t(last + 1));
+    if (total > max_items()) {
+        return MAV_MISSION_NO_SPACE;
     }
+    partial = true;
+    partial_change_time_ms = mission.last_change_time_ms();
+    return allocate_items(first, last - first + 1, total);
+}
 
-    if (cmd.id == MAV_CMD_DO_JUMP) {
-        if ((cmd.content.jump.target >= item_count() && cmd.content.jump.target > request_last) || cmd.content.jump.target == 0) {
-            return MAV_MISSION_ERROR;
-        }
-    }
-
-    if (!mission.add_cmd(cmd)) {
-        return MAV_MISSION_ERROR;
+MAV_MISSION_RESULT MissionItemProtocol_Waypoints::allocate_items(uint16_t first, uint16_t count, uint16_t total)
+{
+    // there is no direct write as a fallback, also not on the ground: the
+    // list needs at most the size of the mission storage
+    if (!items.begin(first, count, total)) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "No memory for upload, mission not changed");
+        return MAV_MISSION_NO_SPACE;
     }
     return MAV_MISSION_ACCEPTED;
+}
+
+void MissionItemProtocol_Waypoints::free_upload_resources()
+{
+    items.clear();
 }
 
 bool MissionItemProtocol_Waypoints::clear_all_items()
@@ -57,6 +74,17 @@ bool MissionItemProtocol_Waypoints::clear_all_items()
 
 MAV_MISSION_RESULT MissionItemProtocol_Waypoints::complete(const GCS_MAVLINK &_link)
 {
+    if (partial && mission.last_change_time_ms() != partial_change_time_ms) {
+        // a script or an RC switch changed the mission in the meantime.
+        // The indexes of the partial list can be wrong now
+        _link.send_text(MAV_SEVERITY_WARNING, "Mission changed during update, update refused");
+        return MAV_MISSION_ERROR;
+    }
+    if (!mission.replace_items(items)) {
+        _link.send_text(MAV_SEVERITY_WARNING, "Mission upload failed, mission not changed");
+        return MAV_MISSION_ERROR;
+    }
+
     _link.send_text(MAV_SEVERITY_INFO, "Flight plan received");
 #if HAL_LOGGING_ENABLED
     AP::logger().Write_EntireMission();
@@ -92,6 +120,9 @@ MAV_MISSION_RESULT MissionItemProtocol_Waypoints::get_item(uint16_t seq, mavlink
 }
 
 uint16_t MissionItemProtocol_Waypoints::item_count() const {
+    if (receiving) {
+        return items.total();
+    }
     return mission.num_commands();
 }
 
@@ -108,27 +139,17 @@ MAV_MISSION_RESULT MissionItemProtocol_Waypoints::replace_item(const mavlink_mis
         return res;
     }
 
-    // sanity check for DO_JUMP command
-    if (cmd.id == MAV_CMD_DO_JUMP) {
-        if ((cmd.content.jump.target >= item_count() && cmd.content.jump.target > request_last) || cmd.content.jump.target == 0) {
-            return MAV_MISSION_ERROR;
-        }
-    }
-    if (!mission.replace_cmd(cmd.index, cmd)) {
-        return MAV_MISSION_ERROR;
-    }
-    return MAV_MISSION_ACCEPTED;
+    return items.append(cmd);
 }
 
 void MissionItemProtocol_Waypoints::timeout()
 {
-    link->send_text(MAV_SEVERITY_WARNING, "Mission upload timeout");
+    link->send_text(MAV_SEVERITY_WARNING, "Mission upload timeout, mission not changed");
 }
 
-void MissionItemProtocol_Waypoints::truncate(const mavlink_mission_count_t &packet)
+void MissionItemProtocol_Waypoints::refused(const GCS_MAVLINK &_link, uint16_t seq)
 {
-    // new mission arriving, truncate mission to be the same length
-    mission.truncate(packet.count);
+    _link.send_text(MAV_SEVERITY_WARNING, "Mission item %u refused, mission not changed", (unsigned)seq);
 }
 
 #endif  // HAL_GCS_ENABLED && AP_MISSION_ENABLED

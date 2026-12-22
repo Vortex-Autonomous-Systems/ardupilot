@@ -498,7 +498,7 @@ MAV_RESULT GCS_MAVLINK_Rover::handle_command_int_packet(const mavlink_command_in
         return MAV_RESULT_ACCEPTED;
 
     case MAV_CMD_NAV_RETURN_TO_LAUNCH:
-        if (rover.set_mode(rover.mode_rtl, ModeReason::GCS_COMMAND)) {
+        if (rover.set_mode(rover.mode_rtl, mode_reason(msg))) {
             return MAV_RESULT_ACCEPTED;
         }
         return MAV_RESULT_FAILED;

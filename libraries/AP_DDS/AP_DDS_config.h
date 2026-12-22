@@ -187,9 +187,18 @@
 // MAJOR version of either contract raises it; a PATCH keeps it.
 // 1: DDS control 0.1.x and MAVLink profile 0.4.x (vortex-contracts 55a535a,
 // 74270a2). 2: DDS control 0.2.x and MAVLink profile 0.5.x (S-121 to S-129:
-// the mode is the authority, the trusted companion link)
+// the mode is the authority, the trusted companion link).
+// 3: DDS control 0.3.x and MAVLink profile 0.6.x (owner rulings of
+// 2026-12-23). For DDS:
+// - a safety mode in flight needs control, or a present safety mode of the
+//   companion itself. The present mode is refused
+// - on the ground only the safety modes and GUIDED
+// - in a GUIDED that the companion selected only the station arms
+// - /ap/set_parameters writes only the parameters of the permitted list.
+//   A full save queue gives "Busy, try again"
+// - the RC cut-off ends after 0.5 s of low values
 #ifndef AP_DDS_COMPANION_INTERFACE_VERSION
-#define AP_DDS_COMPANION_INTERFACE_VERSION 2
+#define AP_DDS_COMPANION_INTERFACE_VERSION 3
 #endif
 
 #ifndef AP_DDS_COMPANION_CONTROL_ENABLED

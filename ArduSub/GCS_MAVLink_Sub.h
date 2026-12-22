@@ -56,7 +56,7 @@ private:
     MAV_RESULT handle_MAV_CMD_DO_CHANGE_SPEED(const mavlink_command_int_t &packet);
     MAV_RESULT handle_MAV_CMD_DO_MOTOR_TEST(const mavlink_command_int_t &packet);
     MAV_RESULT handle_MAV_CMD_NAV_LOITER_UNLIM(const mavlink_command_int_t &packet);
-    MAV_RESULT handle_MAV_CMD_NAV_LAND(const mavlink_command_int_t &packet);
+    MAV_RESULT handle_MAV_CMD_NAV_LAND(const mavlink_command_int_t &packet, const mavlink_message_t &msg);
 
 #if AP_RANGEFINDER_ENABLED
     // send WATER_DEPTH - metres and temperature

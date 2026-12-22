@@ -95,7 +95,7 @@ const AP_Param::GroupInfo AP_Scripting::var_info[] = {
     // @Bitmask: 1: Runtime messages for memory usage and execution time
     // @Bitmask: 2: Suppress logging scripts to dataflash
     // @Bitmask: 3: log runtime memory usage and execution time
-    // @Bitmask: 4: Disable pre-arm check
+    // @Bitmask: 4: Disable pre-arm check. This does not start scripts that SCR_LD_CHECKSUM refused
     // @Bitmask: 5: Save CRC of current scripts to loaded and running checksum parameters enabling pre-arm
     // @Bitmask: 6: Disable heap expansion on allocation failure
     // @User: Advanced
@@ -147,13 +147,13 @@ const AP_Param::GroupInfo AP_Scripting::var_info[] = {
 
     // @Param: LD_CHECKSUM
     // @DisplayName: Loaded script checksum
-    // @Description: Required XOR of CRC32 checksum of loaded scripts, vehicle will not arm with incorrect scripts loaded, -1 disables
+    // @Description: Required checksum of the loaded scripts, -1 disables. It is the sum of (CRC32 + 1) of each script in the microSD and ROMFS script directories, masked to 23 bits. If the value is not correct at the start of scripting, no script of the microSD runs and the vehicle will not arm. The scripts in ROMFS run. When the value is not -1, scripts can load modules only from ROMFS. A change has its full effect after a restart of scripting or a reboot
     // @User: Advanced
     AP_GROUPINFO("LD_CHECKSUM", 12, AP_Scripting, _required_loaded_checksum, -1),
 
     // @Param: RUN_CHECKSUM
     // @DisplayName: Running script checksum
-    // @Description: Required XOR of CRC32 checksum of running scripts, vehicle will not arm with incorrect scripts running, -1 disables
+    // @Description: Required checksum of the running scripts, vehicle will not arm with incorrect scripts running, -1 disables. It is the sum of (CRC32 + 1) of each script, masked to 23 bits
     // @User: Advanced
     AP_GROUPINFO("RUN_CHECKSUM", 13, AP_Scripting, _required_running_checksum, -1),
 
@@ -446,22 +446,23 @@ bool AP_Scripting::arming_checks(size_t buflen, char *buffer) const
     lua_scripts::get_last_error_semaphore()->give();
 
     // Use -1 for disabled, this means we don't have to avoid 0 in the CRC, the sign bit is masked off anyway
-    if (_required_loaded_checksum != -1) {
-        const uint32_t expected_loaded = (uint32_t)_required_loaded_checksum.get() & checksum_param_mask;
-        const uint32_t loaded = lua_scripts::get_loaded_checksum() & checksum_param_mask;
-        if (expected_loaded != loaded) {
-            hal.util->snprintf(buffer, buflen, "Scripting: loaded CRC incorrect want: 0x%x", (unsigned int)loaded);
-            return false;
-        }
+    const uint32_t loaded = lua_scripts::get_loaded_checksum();
+    if (!AP_Scripting_Checksum::agrees(_required_loaded_checksum, loaded)) {
+        hal.util->snprintf(buffer, buflen, "Scripting: loaded CRC incorrect want: 0x%x", (unsigned int)loaded);
+        return false;
     }
 
-    if (_required_running_checksum != -1) {
-        const uint32_t expected_running = (uint32_t)_required_running_checksum.get() & checksum_param_mask;
-        const uint32_t running = lua_scripts::get_running_checksum() & checksum_param_mask;
-        if (expected_running != running) {
-            hal.util->snprintf(buffer, buflen, "Scripting: running CRC incorrect want: 0x%x", (unsigned int)running);
-            return false;
-        }
+    // Vortex: the pin is correct now, but it was not at the start of the
+    // engine. The scripts of the microSD run only after a restart
+    if (lua_scripts::get_sdcard_scripts_refused()) {
+        hal.util->snprintf(buffer, buflen, "Scripting: SD scripts refused, restart");
+        return false;
+    }
+
+    const uint32_t running = lua_scripts::get_running_checksum();
+    if (!AP_Scripting_Checksum::agrees(_required_running_checksum, running)) {
+        hal.util->snprintf(buffer, buflen, "Scripting: running CRC incorrect want: 0x%x", (unsigned int)running);
+        return false;
     }
 
     return true;
@@ -526,8 +527,12 @@ void AP_Scripting::save_checksum() {
     }
 
     // Save two checksum parameters to there current values
-    _required_loaded_checksum.set_and_save(lua_scripts::get_loaded_checksum() & checksum_param_mask);
-    _required_running_checksum.set_and_save(lua_scripts::get_running_checksum() & checksum_param_mask);
+    // Vortex: if the scripts of the microSD did not run, all loaded scripts
+    // run after the restart that the new value needs
+    const uint32_t loaded = lua_scripts::get_loaded_checksum();
+    const uint32_t running = lua_scripts::get_sdcard_scripts_refused() ? loaded : lua_scripts::get_running_checksum();
+    _required_loaded_checksum.set_and_save(loaded);
+    _required_running_checksum.set_and_save(running);
 
     // Un-set debug option bit
     option_clear(DebugOption::SAVE_CHECKSUM);

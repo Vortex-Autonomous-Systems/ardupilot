@@ -1,0 +1,547 @@
+{
+  "description": [
+    "The mutants of Tools/scripts/vortex_mutation_check.py. The tool explains the two kinds of mutants.",
+    "mutants: one wrong rule each. old must be in the file exactly one time. A list of texts is a list of lines. The mutant must compile. reason names the rule that the test must prove. tests is optional: the patterns of the GTest sources. The default is <directory of the file>/tests/*.cpp.",
+    "The rule tables between the comments VORTEX-TABLE-BEGIN and VORTEX-TABLE-END need no entry: the tool removes each row in turn.",
+    "required_tables: the names of the tables that the code must have. Add each new table here, so that the loss of its comments is an error.",
+    "table_tests: the test patterns of a table, if the default is not correct.",
+    "skip_rows: a row that no GTest can see, with the reason. The form is {\"table\": ..., \"row\": ..., \"reason\": ...}. A row that is not in the code is an error.",
+    "Use a .cpp file for a mutant, if possible: a header compiles many files again."
+  ],
+  "mutants": [
+    {
+      "id": "control-armed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "now = armed && in_mode && !cutoff && !ctrl.lost;",
+      "new": "now = in_mode && !cutoff && !ctrl.lost;",
+      "reason": "the companion has no control while the vehicle is disarmed (S-122)"
+    },
+    {
+      "id": "control-cutoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "now = armed && in_mode && !cutoff && !ctrl.lost;",
+      "new": "now = armed && in_mode && !ctrl.lost;",
+      "reason": "the RC cut-off ends the control of the companion (S-80)"
+    },
+    {
+      "id": "control-lost",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "now = armed && in_mode && !cutoff && !ctrl.lost;",
+      "new": "now = armed && in_mode && !cutoff;",
+      "reason": "a companion that was lost has no control (S-122)"
+    },
+    {
+      "id": "cutoff-high",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "RC_CUTOFF_PWM_HIGH = 1700",
+      "new": "RC_CUTOFF_PWM_HIGH = 1750",
+      "reason": "the RC cut-off is on at 1700 (EC-24)"
+    },
+    {
+      "id": "cutoff-low",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "RC_CUTOFF_PWM_LOW = 1500",
+      "new": "RC_CUTOFF_PWM_LOW = 1400",
+      "reason": "the RC cut-off goes off at 1500 (EC-24)"
+    },
+    {
+      "id": "cutoff-valid-input",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "pwm <= RC_CUTOFF_PWM_LOW && rc_input_valid()",
+      "new": "pwm <= RC_CUTOFF_PWM_LOW",
+      "reason": "a receiver with no valid input does not end the RC cut-off (EC-24)"
+    },
+    {
+      "id": "cutoff-hold",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "hold_now = cutoff && ctrl.following && armed && in_mode;",
+      "new": "hold_now = false;",
+      "reason": "the RC cut-off stops the last command of the companion"
+    },
+    {
+      "id": "lockout-client",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (!config.companion_running) {",
+        "            return false;"
+      ],
+      "new": [
+        "if (false) {",
+        "            return false;"
+      ],
+      "reason": "no lock-out while the DDS client does not run (S-101)"
+    },
+    {
+      "id": "script-item-armed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return hal.util->get_soft_armed() && in_script_control();",
+      "new": "return in_script_control();",
+      "reason": "the rule of a script item applies only while the vehicle is armed (S-116)"
+    },
+    {
+      "id": "arm-refused",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (arm_vehicle) {",
+        "        result = Result::DENIED;"
+      ],
+      "new": [
+        "if (arm_vehicle) {",
+        "        result = Result::ACCEPTED;"
+      ],
+      "reason": "the companion never arms (S-125)"
+    },
+    {
+      "id": "disarm-cutoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "} else if (sample_cutoff()) {",
+        "        result = Result::CUT_OFF;",
+        "    } else if (!landed()) {"
+      ],
+      "new": "} else if (!landed()) {",
+      "reason": "the RC cut-off refuses the disarm of the companion"
+    },
+    {
+      "id": "disarm-landed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "} else if (!landed()) {",
+        "        result = Result::DENIED;",
+        "    } else if (!disarm("
+      ],
+      "new": "} else if (!disarm(",
+      "reason": "the companion disarms only on the ground (S-125)"
+    },
+    {
+      "id": "disarm-checks",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "disarm(AP_Arming::Method::DDS, true)",
+      "new": "disarm(AP_Arming::Method::DDS, false)",
+      "reason": "the disarm of the companion is never forced (S-125)"
+    },
+    {
+      "id": "heartbeat-counter",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (ctrl.heartbeat_seen && counter == ctrl.last_counter) {",
+      "new": "if (false) {",
+      "reason": "a heartbeat with the same counter does not count (S-122)"
+    },
+    {
+      "id": "heartbeat-limit",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "time_ms - ctrl.watch_ms > config.heartbeat_timeout_ms;",
+      "new": "time_ms - ctrl.watch_ms > 2U * config.heartbeat_timeout_ms;",
+      "reason": "the time limit of the heartbeat"
+    },
+    {
+      "id": "loss-link",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "can_be_lost && (link_lost || heartbeat_expired_locked(time_ms))",
+      "new": "can_be_lost && heartbeat_expired_locked(time_ms)",
+      "reason": "a DDS link that stops is a loss"
+    },
+    {
+      "id": "loss-state",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "            lost = true;",
+        "            ctrl.lost = true;"
+      ],
+      "new": "            lost = true;",
+      "reason": "after a loss the companion has no control"
+    },
+    {
+      "id": "loss-no-companion",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "ctrl.segment ? config.companion_enabled : ctrl.present",
+      "new": "true",
+      "reason": "no loss action when the station flies in GUIDED with no companion"
+    },
+    {
+      "id": "loss-segment",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "ctrl.segment ? config.companion_enabled : ctrl.present",
+      "new": "ctrl.present",
+      "reason": "a companion that never came to its segment is a loss"
+    },
+    {
+      "id": "loss-rtl",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (return_to_launch(true, ModeReason::FAILSAFE)) {",
+      "new": "if (false) {",
+      "reason": "the loss action RTL returns"
+    },
+    {
+      "id": "loss-land",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (land(ModeReason::FAILSAFE)) {",
+      "new": "if (false) {",
+      "reason": "the loss action LAND lands, also when RTL does not operate"
+    },
+    {
+      "id": "loss-hold",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (hold()) {",
+        "        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, \"ExtCtrl: companion lost, holding\");"
+      ],
+      "new": [
+        "if (true) {",
+        "        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, \"ExtCtrl: companion lost, holding\");"
+      ],
+      "reason": "the last loss action holds"
+    },
+    {
+      "id": "setpoint-limit",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "time_ms - ctrl.last_setpoint_ms > config.setpoint_timeout_ms) {",
+      "new": "time_ms - ctrl.last_setpoint_ms > 2U * config.setpoint_timeout_ms) {",
+      "reason": "the time limit of a setpoint stream"
+    },
+    {
+      "id": "setpoint-hold",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    if (stale) {",
+        "        if (hold()) {"
+      ],
+      "new": [
+        "    if (stale) {",
+        "        if (true) {"
+      ],
+      "reason": "a setpoint stream that stops gives a hold"
+    },
+    {
+      "id": "limit-tolerance",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "LIMIT_TOLERANCE = 1.02f",
+      "new": "LIMIT_TOLERANCE = 1.1f",
+      "reason": "a setpoint can be only 2 % above a limit (EC-14)"
+    },
+    {
+      "id": "limit-speed-horizontal",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "is_positive(limits.speed_ne_ms) &&",
+      "new": "false &&",
+      "reason": "the horizontal speed limit (EC-14)"
+    },
+    {
+      "id": "limit-speed-up",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "is_positive(limits.speed_up_ms) && -velocity_ned_ms.z",
+      "new": "false && -velocity_ned_ms.z",
+      "reason": "the climb speed limit of a velocity (EC-14)"
+    },
+    {
+      "id": "limit-speed-down",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "is_positive(limits.speed_down_ms) && velocity_ned_ms.z",
+      "new": "false && velocity_ned_ms.z",
+      "reason": "the descent speed limit of a velocity (EC-14)"
+    },
+    {
+      "id": "limit-climb-rate-up",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "is_positive(limits.speed_up_ms) && sp.climb_rate_ms",
+      "new": "false && sp.climb_rate_ms",
+      "reason": "the climb limit of an attitude setpoint (EC-09)"
+    },
+    {
+      "id": "limit-climb-rate-down",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "is_positive(limits.speed_down_ms) && -sp.climb_rate_ms",
+      "new": "false && -sp.climb_rate_ms",
+      "reason": "the descent limit of an attitude setpoint (EC-09)"
+    },
+    {
+      "id": "limit-acceleration-horizontal",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "is_positive(limits.accel_ne_mss) &&",
+      "new": "false &&",
+      "reason": "the horizontal acceleration limit (EC-14)"
+    },
+    {
+      "id": "limit-acceleration-vertical",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "is_positive(limits.accel_d_mss) &&",
+      "new": "false &&",
+      "reason": "the vertical acceleration limit (EC-14)"
+    },
+    {
+      "id": "limit-lean",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "tilt_rad > limits.lean_max_rad * LIMIT_TOLERANCE",
+      "new": "tilt_rad > limits.lean_max_rad * 2.0f",
+      "reason": "the lean limit (EC-09)"
+    },
+    {
+      "id": "limit-rate",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "is_positive(limits.rate_max_rads[i]) &&",
+      "new": "false &&",
+      "reason": "the body rate limits (EC-09)"
+    },
+    {
+      "id": "limit-thrust-min",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "(sp.thrust < limits.thrust_min || sp.thrust > limits.thrust_max)",
+      "new": "(sp.thrust > limits.thrust_max)",
+      "reason": "the lowest thrust (EC-09)"
+    },
+    {
+      "id": "limit-thrust-max",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "(sp.thrust < limits.thrust_min || sp.thrust > limits.thrust_max)",
+      "new": "(sp.thrust < limits.thrust_min)",
+      "reason": "the highest thrust (EC-09)"
+    },
+    {
+      "id": "limit-quaternion",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "valid = length >= 0.9f && length <= 1.1f;",
+      "new": "valid = length >= 0.01f && length <= 1.1f;",
+      "reason": "a quaternion that is not a rotation is refused"
+    },
+    {
+      "id": "limit-floor",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return height_m < alt_min_m ? Result::INVALID",
+      "new": "return height_m < alt_min_m - 5.0f ? Result::INVALID",
+      "reason": "the altitude floor of a position target (S-102)"
+    },
+    {
+      "id": "limit-fence",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (!inside_fence(loc)) {",
+        "        return refusal_reason();"
+      ],
+      "new": [
+        "if (false) {",
+        "        return refusal_reason();"
+      ],
+      "reason": "a position target is inside the fence (EC-07)"
+    },
+    {
+      "id": "attitude-landed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (is_positive(limits.lean_max_rad) && landed()) {",
+      "new": "if (false) {",
+      "reason": "an attitude setpoint does not lift the vehicle from the ground"
+    },
+    {
+      "id": "takeoff-mode",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": " || mode != guided_mode) {",
+      "new": ") {",
+      "reason": "the takeoff command needs the guided mode (EC-02)"
+    },
+    {
+      "id": "takeoff-landed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (!landed()) {",
+        "        return Result::DENIED;"
+      ],
+      "new": [
+        "if (false) {",
+        "        return Result::DENIED;"
+      ],
+      "reason": "the takeoff command needs a vehicle on the ground (EC-02)"
+    },
+    {
+      "id": "takeoff-fence",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "if (!inside_fence(loc)) {",
+        "        return Result::DENIED;"
+      ],
+      "new": [
+        "if (false) {",
+        "        return Result::DENIED;"
+      ],
+      "reason": "the takeoff height is inside the fence (EC-02)"
+    },
+    {
+      "id": "lease-arm",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (update_lock_get(lock_s) && lock_s > 0) {",
+      "new": "if (update_lock_get(lock_s) && lock_s > 1) {",
+      "reason": "the update lease stops each arm to its last second (S-150)"
+    },
+    {
+      "id": "lease-limit",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "lease_s = constrain_int16(value, 0, UPDATE_LOCK_MAX_S);",
+      "new": "lease_s = constrain_int16(value, 0, INT16_MAX);",
+      "reason": "the longest lease"
+    },
+    {
+      "id": "lease-save",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "update_lock_set(lease_s, true);",
+      "new": "update_lock_set(lease_s, false);",
+      "reason": "a new lease is saved, so that it holds after a reboot"
+    },
+    {
+      "id": "lease-end-save",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "update_lock_set(0, true);",
+      "new": "update_lock_set(0, false);",
+      "reason": "the end of the lease is saved"
+    },
+    {
+      "id": "lease-count",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "(time_ms - update_lock.step_ms) / 1000U;",
+      "new": "(time_ms - update_lock.step_ms) / 500U;",
+      "reason": "the lease counts in seconds"
+    },
+    {
+      "id": "lease-boot",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "const bool write = update_lock.started;",
+      "new": "const bool write = true;",
+      "reason": "the value of the boot is not a write"
+    },
+    {
+      "id": "prearm-cutoff-input",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (rc_input_pwm(channel) < RC_CUTOFF_PWM_MIN) {",
+      "new": "if (false) {",
+      "reason": "the vehicle does not arm with no input on the cut-off channel (S-90)"
+    },
+    {
+      "id": "forward-to-adsb",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "if (out_class == SourceClass::ADSB) {",
+      "new": "if (false) {",
+      "reason": "nothing goes to the link of the ADS-B receiver (F-18)"
+    },
+    {
+      "id": "forward-companion-identity",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": [
+        "companion_identity_valid(msg)) {",
+        "            return false;"
+      ],
+      "new": [
+        "companion_identity_valid(msg)) {",
+        "            return true;"
+      ],
+      "reason": "only a frame with the identity of the companion goes to a different link (F-18)"
+    },
+    {
+      "id": "forward-companion-heartbeat",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": [
+        "            // companion operates",
+        "            return true;"
+      ],
+      "new": [
+        "            // companion operates",
+        "            return false;"
+      ],
+      "reason": "a payload board gets the heartbeat of the companion"
+    },
+    {
+      "id": "forward-companion-station-only",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "return out_class == SourceClass::UNRESTRICTED;",
+      "new": "return true;",
+      "reason": "the texts of the companion go only to the station (F-18)"
+    },
+    {
+      "id": "forward-companion-target",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "return out_class == SourceClass::UNRESTRICTED && (to_all || to_station);",
+      "new": "return out_class == SourceClass::UNRESTRICTED;",
+      "reason": "an acknowledgement of the companion does not go to a different vehicle (F-18)"
+    },
+    {
+      "id": "forward-companion-target-link",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "return out_class == SourceClass::UNRESTRICTED && (to_all || to_station);",
+      "new": "return to_all || to_station;",
+      "reason": "an acknowledgement of the companion goes only to an unrestricted link (F-18)"
+    },
+    {
+      "id": "forward-payload-link",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": [
+        "if (out_class != SourceClass::PAYLOAD ||",
+        "                msg.compid <"
+      ],
+      "new": "if (msg.compid <",
+      "reason": "a command of the companion goes only to a payload board (CR-0007)"
+    },
+    {
+      "id": "forward-payload-component",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": [
+        "msg.compid < MAV_COMP_ID_ONBOARD_COMPUTER ||",
+        "                msg.compid > MAV_COMP_ID_ONBOARD_COMPUTER + 3) {"
+      ],
+      "new": "false) {",
+      "reason": "only an onboard-computer component commands a payload board (CR-0007)"
+    },
+    {
+      "id": "forward-payload-files",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": [
+        "if (msg.msgid == MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL) {",
+        "                return true;"
+      ],
+      "new": [
+        "if (msg.msgid == MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL) {",
+        "                return false;"
+      ],
+      "reason": "the companion can send an update to a payload board (CR-0007)"
+    },
+    {
+      "id": "forward-board-link",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "if (out_class != SourceClass::UNRESTRICTED && out_class != SourceClass::COMPANION) {",
+      "new": "if (false) {",
+      "reason": "the frames of a payload board go only to the station and the companion (F-9)"
+    },
+    {
+      "id": "forward-board-target",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "if (!to_all && !to_station && target_system != mavlink_system.sysid) {",
+      "new": "if (false) {",
+      "reason": "the vehicle does not sign the frame of a board for a second vehicle (F-9)"
+    },
+    {
+      "id": "forward-adsb-source",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": [
+        "// the vehicle sends the traffic with its own stream",
+        "        return false;"
+      ],
+      "new": [
+        "// the vehicle sends the traffic with its own stream",
+        "        return true;"
+      ],
+      "reason": "nothing from the ADS-B receiver is forwarded (F-18)"
+    },
+    {
+      "id": "forward-unsigned-message",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "return msg.msgid == MAVLINK_MSG_ID_HEARTBEAT && out_class != SourceClass::PAYLOAD;",
+      "new": "return out_class != SourceClass::PAYLOAD;",
+      "reason": "only the heartbeat of an unsigned link is forwarded (F-18)"
+    },
+    {
+      "id": "forward-unsigned-link",
+      "file": "libraries/GCS_MAVLink/MAVLink_routing.cpp",
+      "old": "return msg.msgid == MAVLINK_MSG_ID_HEARTBEAT && out_class != SourceClass::PAYLOAD;",
+      "new": "return msg.msgid == MAVLINK_MSG_ID_HEARTBEAT;",
+      "reason": "nothing from an unsigned link goes to a payload board (F-18)"
+    }
+  ],
+  "required_tables": [],
+  "table_tests": {},
+  "skip_rows": []
+}

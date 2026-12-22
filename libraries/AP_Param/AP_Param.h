@@ -403,6 +403,11 @@ public:
     ///
     void save_sync(bool force_save, bool send_to_gcs);
 
+    // Vortex F-19: the number of saves that the save queue can take
+    // now. save() waits when the queue is full. A thread that must not wait
+    // (it holds a semaphore) asks this first
+    static uint16_t save_queue_space(void) WARN_IF_UNUSED;
+
     /// flush all pending parameter saves
     /// used on reboot
     static void flush(void);

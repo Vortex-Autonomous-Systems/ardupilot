@@ -13,6 +13,10 @@
 
 #include <string.h>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 #include <AP_ExternalControl/AP_ExternalControl.h>
 #include <AP_HAL/AP_HAL.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
@@ -55,6 +59,7 @@ public:
     bool segment_active = false;        // a NAV_GUIDED_ENABLE item of the mission in AUTO
     uint32_t segment_id = 1;            // changes at each start of a segment item
     bool script_item = false;           // a NAV_SCRIPT_TIME item of the mission in AUTO
+    bool failsafe = false;              // a failsafe of the vehicle is active
     float yaw_rad = 0.0f;
 
     // what the vehicle can do
@@ -257,6 +262,10 @@ protected:
     {
         return is_landed;
     }
+    bool failsafe_active() const override
+    {
+        return failsafe;
+    }
     // the safety modes of the fake: a land, a return and a hold
     bool companion_safety_mode(uint8_t _mode) const override
     {
@@ -436,6 +445,14 @@ protected:
         reconfigure();
     }
 
+    // the pilot sets the cut-off switch to off. The cut-off ends after
+    // 0.5 s of low values
+    void switch_cutoff_off()
+    {
+        vehicle.rc_pwm[6] = 1100;
+        advance_with_heartbeat_ms(600);
+    }
+
     Reason reason() const
     {
         return vehicle.status().reason;
@@ -576,8 +593,11 @@ TEST_F(CompanionControl, NotInControlWhileCutOff)
     // nothing was commanded: no hold
     EXPECT_EQ(vehicle.hold_calls, 0);
 
-    // the switch goes off: in control again
+    // the switch goes off: in control again after 0.5 s
     vehicle.rc_pwm[6] = 1100;
+    expect_each_setpoint(Result::CUT_OFF);
+    expect_no_setpoint_reached_the_vehicle();
+    advance_with_heartbeat_ms(500);
     expect_each_setpoint(Result::ACCEPTED);
     EXPECT_TRUE(vehicle.in_control());
 }
@@ -741,22 +761,36 @@ TEST_F(CompanionControl, StationOrPilotSelectsGuidedAgain)
 }
 
 // ---------------------------------------------------------------------------
-// S-123, S-124: the mode rule of the companion
+// owner ruling 2026-12-23: the mode rule of the companion
 // ---------------------------------------------------------------------------
 
-TEST(ModeRule, TruthTable)
+// each combination of the seven inputs. With the cut-off on, or for the
+// present mode, the answer is always no. This table gives the answer for
+// the others. The index bits from the left: armed, in control, own safety
+// mode, safety mode, GUIDED
+TEST(ModeRule, CompleteTable)
 {
-    // the RC cut-off refuses each mode
-    EXPECT_FALSE(AP_ExternalControl::companion_mode_rule(false, true, false));
-    EXPECT_FALSE(AP_ExternalControl::companion_mode_rule(false, true, true));
-    EXPECT_FALSE(AP_ExternalControl::companion_mode_rule(true, true, false));
-    EXPECT_FALSE(AP_ExternalControl::companion_mode_rule(true, true, true));
-    // on the ground each mode
-    EXPECT_TRUE(AP_ExternalControl::companion_mode_rule(false, false, false));
-    EXPECT_TRUE(AP_ExternalControl::companion_mode_rule(false, false, true));
-    // in flight only a safety mode
-    EXPECT_FALSE(AP_ExternalControl::companion_mode_rule(true, false, false));
-    EXPECT_TRUE(AP_ExternalControl::companion_mode_rule(true, false, true));
+    const char *const permitted[8] {
+        // disarmed: a safety mode or GUIDED. The control has no effect
+        "0111", "0111", "0111", "0111",
+        // armed: nothing, own safety mode, in control, the two
+        "0000", "0011", "0011", "0011",
+    };
+    uint8_t count = 0;
+    for (uint8_t bits = 0; bits < 128; bits++) {
+        AP_ExternalControl::ModeRule rule {};
+        rule.cut_off = (bits & 64) != 0;
+        rule.same_mode = (bits & 32) != 0;
+        rule.armed = (bits & 16) != 0;
+        rule.in_control = (bits & 8) != 0;
+        rule.own_safety_mode = (bits & 4) != 0;
+        rule.safety_mode = (bits & 2) != 0;
+        rule.guided = (bits & 1) != 0;
+        const bool expected = !rule.cut_off && !rule.same_mode && permitted[(bits & 31) >> 2][bits & 3] == '1';
+        EXPECT_EQ(AP_ExternalControl::companion_mode_rule(rule), expected) << "inputs " << unsigned(bits);
+        count += expected ? 1 : 0;
+    }
+    EXPECT_EQ(count, 18);
 }
 
 TEST_F(CompanionControl, CompanionSelectsOnlyASafetyModeInFlight)
@@ -774,6 +808,7 @@ TEST_F(CompanionControl, CompanionSelectsOnlyASafetyModeInFlight)
     for (const uint8_t safety_mode : { MODE_LOITER, MODE_RTL, MODE_LAND }) {
         select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
         ASSERT_TRUE(vehicle.in_control());
+        EXPECT_TRUE(vehicle.companion_mode_allowed(safety_mode));
         EXPECT_EQ(vehicle.companion_set_mode(safety_mode), Result::ACCEPTED) << "mode " << unsigned(safety_mode);
         EXPECT_EQ(vehicle.mode, safety_mode);
         EXPECT_EQ(vehicle.mode_reason, ModeReason::DDS_COMMAND);
@@ -781,35 +816,274 @@ TEST_F(CompanionControl, CompanionSelectsOnlyASafetyModeInFlight)
     }
     EXPECT_EQ(vehicle.set_mode_calls, 3);
 
-    // from a safety mode the companion cannot go back to GUIDED or AUTO
-    select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    // from its own safety mode the companion selects a different safety
+    // mode, but not GUIDED or AUTO
+    ASSERT_EQ(vehicle.mode, MODE_LAND);
     EXPECT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::DENIED);
     EXPECT_EQ(vehicle.companion_set_mode(MODE_AUTO), Result::DENIED);
-    EXPECT_EQ(vehicle.mode, MODE_LOITER);
-    EXPECT_EQ(vehicle.set_mode_calls, 3);
-
-    // the same rule for a mode number
-    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_RTL));
-    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_GUIDED));
-    EXPECT_TRUE(vehicle.companion_mode_class_allowed(true));
-    EXPECT_FALSE(vehicle.companion_mode_class_allowed(false));
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.companion_command(Command::RTL), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.mode, MODE_LAND);
 }
 
-TEST_F(CompanionControl, CompanionSelectsEachModeOnTheGround)
+// the companion never replaces a mode of the pilot, the station, a failsafe
+// or the autopilot: each reason of ModeReason but the two of the companion
+TEST_F(CompanionControl, CompanionReplacesOnlyItsOwnSafetyMode)
 {
+    for (uint8_t number = 0; number <= uint8_t(ModeReason::COMPANION_COMMAND); number++) {
+        const ModeReason why = ModeReason(number);
+        const bool own = why == ModeReason::DDS_COMMAND || why == ModeReason::COMPANION_COMMAND;
+        select_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+        select_mode(MODE_LOITER, why);
+        ASSERT_FALSE(vehicle.in_control());
+        EXPECT_EQ(vehicle.companion_mode_allowed(MODE_RTL), own) << "reason " << unsigned(number);
+        EXPECT_EQ(vehicle.companion_mode_class_allowed(true), own) << "reason " << unsigned(number);
+        EXPECT_FALSE(vehicle.companion_mode_class_allowed(false)) << "reason " << unsigned(number);
+        if (own) {
+            continue;
+        }
+        EXPECT_EQ(vehicle.companion_set_mode(MODE_RTL), Result::DENIED) << "reason " << unsigned(number);
+        EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED) << "reason " << unsigned(number);
+        EXPECT_EQ(vehicle.companion_command(Command::RTL), Result::DENIED) << "reason " << unsigned(number);
+        EXPECT_EQ(vehicle.mode, MODE_LOITER);
+        EXPECT_EQ(vehicle.mode_reason, why);
+    }
+    EXPECT_EQ(vehicle.set_mode_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+}
+
+// a failsafe can also select GUIDED (the fence action of a Plane). The
+// companion does not stop it with a mode
+TEST_F(CompanionControl, GuidedOfAFailsafeIsNotReplaced)
+{
+    select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    select_mode(MODE_GUIDED, ModeReason::FENCE_BREACHED);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED);
+    EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+
+    // GUIDED of the station: permitted
+    select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_LOITER));
+}
+
+// a failsafe continues the landing of the companion with no new reason. The
+// companion cannot stop that landing
+TEST_F(CompanionControl, ActiveFailsafeOwnsTheSafetyModeOfTheCompanion)
+{
+    ASSERT_EQ(vehicle.companion_command(Command::LAND), Result::ACCEPTED);
+    ASSERT_TRUE(vehicle.companion_mode_allowed(MODE_LOITER));
+
+    vehicle.failsafe = true;
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::RTL), Result::DENIED);
+    EXPECT_EQ(vehicle.mode, MODE_LAND);
+
+    // in GUIDED the vehicle continued with the companion: it can still land
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::ACCEPTED);
+}
+
+// the watchdog runs each 50 ms. The rule sees a mode change before that
+TEST_F(CompanionControl, ModeRuleReadsTheVehicleNow)
+{
+    ASSERT_TRUE(vehicle.in_control());
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    ASSERT_TRUE(vehicle.in_control());
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_RTL));
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_RTL), Result::DENIED);
+
+    // the MAVLink link selects a mode with no call of the front door
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    vehicle.set_mode(MODE_LOITER, ModeReason::COMPANION_COMMAND);
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_RTL));
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(reason(), Reason::COMPANION_MODE_CHANGE);
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_RTL));
+
+    // no vehicle: no mode
+    vehicle.have_vehicle = false;
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_RTL));
+    EXPECT_FALSE(vehicle.companion_mode_class_allowed(true));
+}
+
+// the companion is lost and the vehicle holds in GUIDED: no control, no mode
+TEST_F(CompanionControl, LostCompanionSelectsNoMode)
+{
+    lose_heartbeat();
+    ASSERT_EQ(vehicle.mode, MODE_GUIDED);
+    ASSERT_FALSE(vehicle.in_control());
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED);
+    beat();
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::ACCEPTED);
+}
+
+// the loss action has the reason of a failsafe: a companion that comes back
+// does not stop it
+TEST_F(CompanionControl, LossActionIsNotReplaced)
+{
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    lose_heartbeat();
+    ASSERT_EQ(vehicle.mode, MODE_RTL);
+    advance_with_heartbeat_ms(200);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED);
+    EXPECT_EQ(vehicle.mode, MODE_RTL);
+}
+
+TEST_F(CompanionControl, OnTheGroundOnlySafetyModesAndGuided)
+{
+    vehicle.set_mode(MODE_STABILIZE, ModeReason::RC_COMMAND);
     hal.util->set_soft_armed(false);
     advance_ms(50);
-    for (const uint8_t mode : { MODE_GUIDED, MODE_AUTO, MODE_LOITER, MODE_RTL, MODE_LAND, MODE_STABILIZE }) {
+    for (const uint8_t mode : { MODE_GUIDED, MODE_LOITER, MODE_RTL, MODE_LAND }) {
+        EXPECT_TRUE(vehicle.companion_mode_allowed(mode)) << "mode " << unsigned(mode);
         EXPECT_EQ(vehicle.companion_set_mode(mode), Result::ACCEPTED) << "mode " << unsigned(mode);
         EXPECT_EQ(vehicle.mode, mode);
     }
-    EXPECT_EQ(vehicle.set_mode_calls, 6);
-    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_GUIDED));
+    EXPECT_EQ(vehicle.set_mode_calls, 4);
+    for (const uint8_t mode : { MODE_AUTO, MODE_STABILIZE, uint8_t(99) }) {
+        EXPECT_FALSE(vehicle.companion_mode_allowed(mode)) << "mode " << unsigned(mode);
+        EXPECT_EQ(vehicle.companion_set_mode(mode), Result::DENIED) << "mode " << unsigned(mode);
+        EXPECT_EQ(vehicle.mode, MODE_LAND);
+    }
+    EXPECT_TRUE(vehicle.companion_mode_class_allowed(true));
+    EXPECT_FALSE(vehicle.companion_mode_class_allowed(false));
+    EXPECT_EQ(vehicle.set_mode_calls, 4);
 
     // the vehicle refuses the mode
     vehicle.mode_change_works = false;
     EXPECT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::DENIED);
-    EXPECT_EQ(vehicle.mode, MODE_STABILIZE);
+    EXPECT_EQ(vehicle.set_mode_calls, 5);
+    EXPECT_EQ(vehicle.mode, MODE_LAND);
+}
+
+// a repeat of the present mode would write the reason of the companion: the
+// mode would then have a new owner
+TEST_F(CompanionControl, PresentModeIsRefusedAndKeepsItsOwner)
+{
+    // on the ground: GUIDED of the station, LOITER of the pilot
+    hal.util->set_soft_armed(false);
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_GUIDED));
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::DENIED);
+    EXPECT_EQ(vehicle.mode_reason, ModeReason::GCS_COMMAND);
+    EXPECT_TRUE(vehicle.arm_method_allowed(AP_Arming::Method::RUDDER));
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::DENIED);
+    EXPECT_EQ(vehicle.mode_reason, ModeReason::RC_COMMAND);
+
+    // in flight: its own mode
+    hal.util->set_soft_armed(true);
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    ASSERT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::DENIED);
+    EXPECT_EQ(vehicle.set_mode_calls, 1);
+
+    // the pilot selects the same mode: the companion does not leave it
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_RTL));
+}
+
+// a safety mode that the companion selected before the arm is the mode in
+// which the pilot armed. In flight it is not the mode of the companion
+TEST_F(CompanionControl, ModeFromBeforeTheArmIsNotTheModeOfTheCompanion)
+{
+    vehicle.set_mode(MODE_STABILIZE, ModeReason::RC_COMMAND);
+    hal.util->set_soft_armed(false);
+    advance_ms(50);
+    ASSERT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+    ASSERT_EQ(vehicle.mode_reason, ModeReason::DDS_COMMAND);
+
+    // before and after the first run of the watchdog
+    hal.util->set_soft_armed(true);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_RTL));
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_RTL));
+    advance_with_heartbeat_ms(5000);
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_RTL), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+
+    // the same mode, selected in flight with control: its own mode
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    ASSERT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_RTL), Result::ACCEPTED);
+}
+
+// the switch goes off after 0.5 s. The mode rule follows it
+TEST_F(CompanionControl, ModeRuleFollowsTheCutoffFilter)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1900;
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
+    vehicle.rc_pwm[6] = 1100;
+    advance_with_heartbeat_ms(400);
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
+    advance_with_heartbeat_ms(200);
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_LOITER));
+}
+
+// ---------------------------------------------------------------------------
+// owner ruling 2026-12-23: who arms in a GUIDED that the companion selected
+// ---------------------------------------------------------------------------
+
+TEST(ArmMethodRule, CompleteTable)
+{
+    // the sticks, a switch, a button, and the arm with no person
+    const AP_Arming::Method refused[] {
+        AP_Arming::Method::RUDDER, AP_Arming::Method::AUXSWITCH,
+        AP_Arming::Method::TOYMODE, AP_Arming::Method::AUTO_ARM_ONCE,
+    };
+    for (uint8_t number = 0; number <= uint8_t(AP_Arming::Method::UNKNOWN); number++) {
+        const AP_Arming::Method method = AP_Arming::Method(number);
+        bool allowed = true;
+        for (const AP_Arming::Method m : refused) {
+            allowed &= m != method;
+        }
+        EXPECT_EQ(AP_ExternalControl::arm_method_rule(true, method), allowed) << "method " << unsigned(number);
+        EXPECT_TRUE(AP_ExternalControl::arm_method_rule(false, method)) << "method " << unsigned(number);
+    }
+    EXPECT_TRUE(AP_ExternalControl::arm_method_rule(true, AP_Arming::Method::MAVLINK));
+}
+
+TEST_F(CompanionControl, PilotDoesNotArmInGuidedOfTheCompanion)
+{
+    const AP_Arming::Method sticks = AP_Arming::Method::RUDDER;
+    const AP_Arming::Method station = AP_Arming::Method::MAVLINK;
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    hal.util->set_soft_armed(false);
+    advance_ms(50);
+    EXPECT_TRUE(vehicle.arm_method_allowed(sticks));
+
+    for (const ModeReason why : { ModeReason::DDS_COMMAND, ModeReason::COMPANION_COMMAND }) {
+        vehicle.set_mode(MODE_GUIDED, why);
+        EXPECT_FALSE(vehicle.arm_method_allowed(sticks));
+        EXPECT_FALSE(vehicle.arm_method_allowed(AP_Arming::Method::AUXSWITCH));
+        EXPECT_TRUE(vehicle.arm_method_allowed(station));
+    }
+
+    // the pilot, the station or the boot selects a mode, also GUIDED again
+    for (const ModeReason why : { ModeReason::RC_COMMAND, ModeReason::AUX_FUNCTION, ModeReason::GCS_COMMAND, ModeReason::INITIALISED }) {
+        ASSERT_EQ(vehicle.companion_set_mode(MODE_LAND), Result::ACCEPTED);
+        ASSERT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::ACCEPTED);
+        ASSERT_FALSE(vehicle.arm_method_allowed(sticks));
+        vehicle.set_mode(MODE_GUIDED, why);
+        EXPECT_TRUE(vehicle.arm_method_allowed(sticks)) << "reason " << unsigned(why);
+    }
+
+    // a safety mode of the companion does not stop the arm of the pilot
+    ASSERT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+    EXPECT_TRUE(vehicle.arm_method_allowed(sticks));
 }
 
 TEST_F(CompanionControl, CompanionModeIsCutOffWhileCutOff)
@@ -1596,8 +1870,7 @@ TEST_F(CompanionControl, CutoffHoldsOnlyWhenTheVehicleFollowsTheCompanion)
     vehicle.rc_pwm[6] = 1900;
     advance_with_heartbeat_ms(50);
     EXPECT_EQ(vehicle.hold_calls, 0);
-    vehicle.rc_pwm[6] = 1100;
-    advance_with_heartbeat_ms(50);
+    switch_cutoff_off();
     ASSERT_TRUE(vehicle.in_control());
 
     // a go-to target
@@ -1607,8 +1880,7 @@ TEST_F(CompanionControl, CutoffHoldsOnlyWhenTheVehicleFollowsTheCompanion)
     vehicle.rc_pwm[6] = 1900;
     advance_with_heartbeat_ms(50);
     EXPECT_EQ(vehicle.hold_calls, 1);
-    vehicle.rc_pwm[6] = 1100;
-    advance_with_heartbeat_ms(50);
+    switch_cutoff_off();
     ASSERT_TRUE(vehicle.in_control());
 
     // the climb of a takeoff of the companion
@@ -1616,8 +1888,7 @@ TEST_F(CompanionControl, CutoffHoldsOnlyWhenTheVehicleFollowsTheCompanion)
     vehicle.rc_pwm[6] = 1900;
     advance_with_heartbeat_ms(50);
     EXPECT_EQ(vehicle.hold_calls, 2);
-    vehicle.rc_pwm[6] = 1100;
-    advance_with_heartbeat_ms(50);
+    switch_cutoff_off();
     ASSERT_TRUE(vehicle.in_control());
 
     // the setpoint watchdog held the vehicle already: no second hold
@@ -1703,9 +1974,12 @@ TEST_F(CompanionControl, CutoffHysteresis)
     EXPECT_FALSE(vehicle.in_control());
     EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::CUT_OFF);
 
-    // at the low value it goes off. The mode is the authority: the
-    // companion is in control again
+    // at the low value it goes off after 0.5 s. The mode is the authority:
+    // the companion is in control again
     vehicle.rc_pwm[6] = 1500;
+    advance_with_heartbeat_ms(500);
+    EXPECT_TRUE(vehicle.status().rc_cutoff);
+    EXPECT_FALSE(vehicle.in_control());
     advance_with_heartbeat_ms(50);
     EXPECT_FALSE(vehicle.status().rc_cutoff);
     EXPECT_TRUE(vehicle.in_control());
@@ -1739,9 +2013,80 @@ TEST_F(CompanionControl, CutoffKeepsItsStateWithoutRcInput)
 
     // the pilot is back and the switch is low
     vehicle.rc_valid = true;
+    advance_ms(500);
+    EXPECT_TRUE(vehicle.companion_locked_out());
     advance_ms(50);
     EXPECT_FALSE(vehicle.companion_locked_out());
     EXPECT_TRUE(vehicle.in_control());
+}
+
+// a receiver that gives a low preset value for a short time at a loss of
+// the transmitter, before it reports the loss
+TEST_F(CompanionControl, ShortLowValuesDoNotEndTheCutoff)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1900;
+    advance_ms(50);
+    for (uint8_t i = 0; i < 5; i++) {
+        vehicle.rc_pwm[6] = 1000;
+        advance_ms(450);
+        EXPECT_TRUE(vehicle.companion_locked_out());
+        // the loss, then a value between low and high
+        vehicle.rc_pwm[6] = i % 2 == 0 ? 0 : 1600;
+        advance_ms(50);
+        EXPECT_TRUE(vehicle.companion_locked_out());
+    }
+    // the channel of the switch is set to 0: no cut-off, at once
+    config.rc_cutoff_channel = 0;
+    reconfigure();
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.companion_locked_out());
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+using CutoffInput = AP_ExternalControl::CutoffInput;
+using CutoffFilter = AP_ExternalControl::CutoffFilter;
+
+TEST(CutoffFilterTest, OnAtOnceOffAfterTheTime)
+{
+    CutoffFilter filter {};
+    // the state at the boot is off. Low values and no values keep it
+    EXPECT_FALSE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::NONE, 1000, 500));
+    EXPECT_FALSE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, 1001, 500));
+    EXPECT_FALSE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::NONE, 1002, 500));
+    // one high value
+    EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::HIGH, 1003, 500));
+    EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::NONE, 9000, 500));
+    // the exact limit
+    EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, 10000, 500));
+    EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, 10499, 500));
+    EXPECT_FALSE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, 10500, 500));
+    EXPECT_FALSE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::NONE, 10501, 500));
+}
+
+TEST(CutoffFilterTest, EachBreakStartsTheTimeAgain)
+{
+    for (const CutoffInput gap : { CutoffInput::NONE, CutoffInput::HIGH }) {
+        CutoffFilter filter {};
+        EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::HIGH, 0, 500));
+        EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, 100, 500));
+        EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, gap, 599, 500));
+        EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, 600, 500));
+        EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, 1099, 500));
+        EXPECT_FALSE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, 1100, 500));
+    }
+}
+
+TEST(CutoffFilterTest, MillisecondCounterWrap)
+{
+    CutoffFilter filter {};
+    const uint32_t start_ms = UINT32_MAX - 300;
+    EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::HIGH, start_ms, 500));
+    EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, start_ms, 500));
+    for (uint32_t ms = 1; ms < 500; ms++) {
+        EXPECT_TRUE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, start_ms + ms, 500)) << ms;
+    }
+    EXPECT_FALSE(AP_ExternalControl::cutoff_filter(filter, CutoffInput::LOW, start_ms + 500, 500));
 }
 
 TEST_F(CompanionControl, CutoffChannelZeroDisables)
@@ -1814,8 +2159,7 @@ TEST_F(CutoffInOneCycle, HeartbeatLoss)
 
     // the switch goes off: control again. The companion comes back, and the
     // watchdog counts from its heartbeat
-    vehicle.rc_pwm[6] = 1100;
-    advance_with_heartbeat_ms(50);
+    switch_cutoff_off();
     EXPECT_TRUE(vehicle.in_control());
     advance_ms(5000);
     EXPECT_TRUE(vehicle.in_control());
@@ -1831,8 +2175,7 @@ TEST_F(CutoffInOneCycle, LinkLoss)
     cutoff_and_update();
     expect_cutoff_won();
     // the event does not act on the next control
-    vehicle.rc_pwm[6] = 1100;
-    advance_with_heartbeat_ms(100);
+    switch_cutoff_off();
     EXPECT_TRUE(vehicle.in_control());
     EXPECT_EQ(vehicle.rtl_calls, 0);
 }
@@ -1928,8 +2271,7 @@ TEST_F(CompanionControl, NoLockOutWhenTheDdsClientDoesNotRun)
     config.companion_running = true;
     reconfigure();
     EXPECT_TRUE(vehicle.companion_locked_out());
-    vehicle.rc_pwm[6] = 1100;
-    advance_ms(50);
+    switch_cutoff_off();
     EXPECT_FALSE(vehicle.companion_locked_out());
 }
 
@@ -1992,8 +2334,7 @@ TEST_F(CompanionControl, ChangeCountFollowsEachChange)
     advance_with_heartbeat_ms(50);
     EXPECT_EQ(changes(), uint16_t(before + 1));
     before = changes();
-    vehicle.rc_pwm[6] = 1100;
-    advance_with_heartbeat_ms(50);
+    switch_cutoff_off();
     EXPECT_EQ(changes(), uint16_t(before + 1));
 
     // the control and the mode
@@ -2070,6 +2411,191 @@ TEST_F(CompanionControl, SurvivesMillisecondCounterWrap)
     lose_heartbeat();
     EXPECT_FALSE(vehicle.in_control());
     EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
+}
+
+// each time of the companion control goes through the wrap of the 32 bit
+// millisecond counter: the clock starts 300 ms before it
+class CounterWrap : public CompanionControl
+{
+protected:
+    void SetUp() override
+    {
+        now_us = (uint64_t(UINT32_MAX) - 300) * 1000ULL;
+        CompanionControl::SetUp();
+        ASSERT_TRUE(vehicle.in_control());
+    }
+};
+
+TEST_F(CounterWrap, Heartbeat)
+{
+    beat();
+    advance_ms(5000);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_EQ(vehicle.status().heartbeat_age_ms, 5000U);
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+}
+
+TEST_F(CounterWrap, Setpoint)
+{
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_with_heartbeat_ms(500);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.status().setpoint_age_ms, 500U);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(reason(), Reason::SETPOINT_TIMEOUT);
+}
+
+TEST_F(CounterWrap, Lease)
+{
+    vehicle.lock_value = 3;
+    vehicle.update();
+    advance_ms(2950);
+    EXPECT_EQ(vehicle.lock_value, 1);
+    EXPECT_TRUE(vehicle.update_lock_active());
+    EXPECT_EQ(vehicle.lock_expired_texts, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.lock_value, 0);
+    EXPECT_FALSE(vehicle.update_lock_active());
+    EXPECT_EQ(vehicle.lock_expired_texts, 1);
+}
+
+TEST_F(CounterWrap, RequestText)
+{
+    EXPECT_TRUE(vehicle.request_control());
+    EXPECT_FALSE(vehicle.request_control());
+    advance_ms(9999);
+    EXPECT_FALSE(vehicle.request_control());
+    advance_ms(1);
+    EXPECT_TRUE(vehicle.request_control());
+    EXPECT_EQ(vehicle.request_texts, 2);
+}
+
+TEST_F(CounterWrap, Cutoff)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1900;
+    advance_ms(50);
+    ASSERT_TRUE(vehicle.companion_locked_out());
+    // the first low value comes 200 ms before the wrap
+    vehicle.rc_pwm[6] = 1100;
+    advance_ms(500);
+    EXPECT_TRUE(vehicle.companion_locked_out());
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.companion_locked_out());
+}
+
+// ---------------------------------------------------------------------------
+// the thread of the companion and the main thread
+// ---------------------------------------------------------------------------
+
+// The clock of the test vehicle is not for two threads: use a clock of the system
+class ThreadVehicle : public FakeVehicle
+{
+protected:
+    uint32_t now_ms() const override
+    {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+    }
+};
+
+// One thread sends what the DDS thread sends with no scheduler semaphore:
+// heartbeats, link losses, disarm requests, and the records of setpoints.
+// The main thread runs update(). Each count and each result must agree
+TEST(CompanionThreads, CountsAndStatesAgree)
+{
+    static constexpr uint32_t REQUESTS = 300;
+    ThreadVehicle vehicle;
+    // long times: a slow test computer must not trip a watchdog
+    const AP_ExternalControl::Config config {
+        .setpoint_timeout_ms = 60000,
+        .heartbeat_timeout_ms = 60000,
+        .loss_action = LossAction::HOLD,
+        .rc_cutoff_channel = 0,
+        .companion_enabled = true,
+        .companion_running = true,
+        .no_rc_by_design = false,
+        .alt_min_m = 2.0f,
+    };
+    vehicle.set_config(config);
+    hal.util->set_soft_armed(true);
+    vehicle.update();
+
+    std::atomic<bool> done { false };
+    // only the second thread writes these until the join
+    uint32_t setpoints = 0;
+    uint32_t refusals = 0;
+    uint32_t losses = 0;
+    uint32_t disarmed = 0;
+    uint32_t queue_failures = 0;
+    uint32_t wrong_status = 0;
+    uint32_t counter = 0;
+
+    std::thread companion([&] {
+        for (uint32_t i = 0; i < REQUESTS; i++) {
+            vehicle.heartbeat(++counter);
+            vehicle.note_setpoint(Setpoint::VELOCITY, true);
+            setpoints++;
+            vehicle.note_rejected(Result::INVALID);
+            refusals++;
+            if (i % 3 == 0) {
+                vehicle.note_link_lost();
+                losses++;
+            }
+
+            // only this thread changes these numbers
+            const Status s = vehicle.status();
+            if (s.accepted_count != setpoints || s.rejected_count != refusals ||
+                s.last_result != Result::INVALID || !s.heartbeat_seen ||
+                s.setpoint_age_ms > 60000 || s.heartbeat_age_ms > 60000) {
+                wrong_status++;
+            }
+
+            // one request at a time, and each one gets its result
+            if (!vehicle.queue_arm_request(false) || vehicle.queue_arm_request(false)) {
+                queue_failures++;
+            }
+            bool result = false;
+            while (!vehicle.take_arm_result(result)) {
+                std::this_thread::yield();
+            }
+            if (result) {
+                disarmed++;
+            }
+        }
+        done = true;
+    });
+
+    while (!done) {
+        // the station arms again after each disarm
+        hal.util->set_soft_armed(true);
+        vehicle.update();
+        std::this_thread::yield();
+    }
+    companion.join();
+
+    EXPECT_EQ(wrong_status, 0U);
+    EXPECT_EQ(queue_failures, 0U);
+    EXPECT_EQ(disarmed, REQUESTS);
+    EXPECT_EQ(vehicle.disarm_calls, REQUESTS);
+    EXPECT_EQ(vehicle.arm_calls, 0);
+    // a link loss gives at most one loss action, and nothing else holds
+    EXPECT_LE(vehicle.hold_calls, losses);
+    EXPECT_EQ(vehicle.status().accepted_count, setpoints);
+    EXPECT_EQ(vehicle.status().rejected_count, refusals);
+
+    // the end state: armed in GUIDED with a new heartbeat
+    hal.util->set_soft_armed(true);
+    vehicle.update();
+    vehicle.heartbeat(++counter);
+    vehicle.update();
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_TRUE(vehicle.status().in_control);
+    hal.util->set_soft_armed(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2271,24 +2797,16 @@ TEST_F(MissionScriptItem, SetpointsAndFlightCommandsAreNotReady)
     EXPECT_EQ(vehicle.mode, MODE_AUTO);
 }
 
-TEST_F(MissionScriptItem, SafetyModesAreAccepted)
+// the companion has no control in a script item: it selects no mode
+TEST_F(MissionScriptItem, SafetyModesAreDenied)
 {
-    EXPECT_EQ(vehicle.companion_command(Command::RTL), Result::ACCEPTED);
-    EXPECT_EQ(vehicle.rtl_calls, 1);
-    EXPECT_EQ(vehicle.mode, MODE_RTL);
-
-    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
-    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::ACCEPTED);
-    EXPECT_EQ(vehicle.land_calls, 1);
-    EXPECT_EQ(vehicle.mode, MODE_LAND);
-
-    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
-    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
-    EXPECT_EQ(vehicle.mode, MODE_LOITER);
-
-    // GUIDED is not a safety mode
-    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+    EXPECT_EQ(vehicle.companion_command(Command::RTL), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::DENIED);
     EXPECT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::DENIED);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.set_mode_calls, 0);
     EXPECT_EQ(vehicle.mode, MODE_AUTO);
 }
 
@@ -2733,7 +3251,7 @@ TEST_F(FrontDoor, LandReturnAndHoldCommands)
     EXPECT_EQ(vehicle.companion_command(Command::HOLD), Result::NOT_READY);
     EXPECT_EQ(vehicle.hold_calls, 1);
 
-    // a safety mode needs no control
+    // the return is a safety mode of the companion: it can leave it
     EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::ACCEPTED);
     EXPECT_EQ(vehicle.land_calls, 1);
     EXPECT_EQ(vehicle.mode, MODE_LAND);
@@ -2849,8 +3367,18 @@ TEST_F(UpdateLock, LeaseStopsTheArm)
     reconfigure();
     EXPECT_FALSE(prearm_ok());
 
+    EXPECT_TRUE(vehicle.update_lock_active());
+
     vehicle.lock_value = 0;
     EXPECT_TRUE(prearm_ok());
+    EXPECT_FALSE(vehicle.update_lock_active());
+
+    // a value below 0 is no lease, and a build with no DDS has none
+    vehicle.lock_value = -1;
+    EXPECT_FALSE(vehicle.update_lock_active());
+    vehicle.lock_value = 30;
+    vehicle.lock_present = false;
+    EXPECT_FALSE(vehicle.update_lock_active());
 }
 
 TEST_F(UpdateLock, CountsDownOneSecondAtATimeInRam)

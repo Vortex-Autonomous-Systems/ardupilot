@@ -73,4 +73,14 @@ enum class ModeReason : uint8_t {
   AUX_FUNCTION = 53,
   FIXED_WING_AUTOLAND = 54,
   FENCE_REENABLE = 55,
+  COMPANION_COMMAND = 56, // Vortex F-18: a mode that the companion selected over MAVLink. DDS uses DDS_COMMAND
 };
+
+/*
+  Vortex F-18, F-19: true for a mode that the companion selected, over
+  MAVLink or over DDS
+ */
+constexpr bool mode_reason_is_companion(const ModeReason reason)
+{
+    return reason == ModeReason::DDS_COMMAND || reason == ModeReason::COMPANION_COMMAND;
+}

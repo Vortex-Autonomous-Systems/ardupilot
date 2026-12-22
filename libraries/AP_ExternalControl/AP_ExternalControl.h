@@ -320,17 +320,55 @@ public:
     // May be called from any thread.
     bool companion_locked_out() const WARN_IF_UNUSED;
 
-    // Vortex F-18, F-19 (owner rulings S-123, S-124): the mode rule of
-    // the companion, for MAVLink and DDS. The RC cut-off refuses each
-    // mode. On the ground (disarmed) each mode is permitted. In flight
-    // (armed) only a safety mode of the vehicle. GUIDED and AUTO are never
-    // safety modes: in flight only the station or the pilot selects them.
-    static bool companion_mode_rule(bool armed, bool cut_off, bool safety_mode) WARN_IF_UNUSED;
-    // the rule now, for a safety mode (safety_mode true) or for another
-    // mode. May be called from any thread
+    // Vortex F-18, F-19 (owner ruling 2026-12-23): the mode rule of the
+    // companion, for MAVLink and DDS.
+    // - The RC cut-off refuses each mode. The present mode is refused: a
+    //   repeat would change the owner of the mode.
+    // - On the ground (disarmed): a safety mode or GUIDED.
+    // - In flight (armed): a safety mode, and only while the companion has
+    //   control, or while the vehicle is in a safety mode that the
+    //   companion itself selected in this flight. The companion never
+    //   replaces a mode of the pilot, the station or a failsafe.
+    struct ModeRule {
+        bool armed;
+        bool cut_off;           // the RC cut-off is on
+        bool in_control;        // the companion has control now
+        bool own_safety_mode;   // the present mode is a safety mode of the companion
+        bool same_mode;         // the request is for the present mode
+        bool safety_mode;       // the request is for a safety mode
+        bool guided;            // the request is for GUIDED
+    };
+    static bool companion_mode_rule(const ModeRule &rule) WARN_IF_UNUSED;
+    // the rule now, for a command that selects a safety mode (safety_mode
+    // true) or a different mode, with no mode number. A mode that is not a
+    // safety mode is always refused. Main thread, or with the scheduler
+    // semaphore held
     bool companion_mode_class_allowed(bool safety_mode) const WARN_IF_UNUSED;
-    // the rule now, for a mode number of the vehicle. May be called from any thread
+    // the rule now, for a mode number of the vehicle. Main thread, or with
+    // the scheduler semaphore held
     bool companion_mode_allowed(uint8_t mode) const WARN_IF_UNUSED;
+
+    // Vortex F-19 (owner ruling 2026-12-23): in a GUIDED that the companion
+    // selected, the sticks, an RC switch and each aux function do not arm.
+    // The station can. A mode selection of the pilot or the station ends
+    // this. The first function is the rule, the second is the rule now
+    static bool arm_method_rule(bool companion_guided, AP_Arming::Method method) WARN_IF_UNUSED;
+    bool arm_method_allowed(AP_Arming::Method method) const WARN_IF_UNUSED;
+
+    // Vortex F-19 (EC-24): the filter of the RC cut-off switch
+    enum class CutoffInput : uint8_t {
+        NONE,   // no valid input, or a value between low and high
+        LOW,    // a valid low value
+        HIGH,   // a high value
+    };
+    struct CutoffFilter {
+        bool on;                // the cut-off
+        bool low;               // the last value was low
+        uint32_t low_start_ms;  // the first of the low values with no break
+    };
+    // one more value. HIGH sets the cut-off at once. It goes off after
+    // clear_ms of LOW with no break. Returns the cut-off
+    static bool cutoff_filter(CutoffFilter &filter, CutoffInput input, uint32_t time_ms, uint32_t clear_ms);
 
     // ------------------------------------------------------------------
     // Vortex F-19 (S-80): the front door for the companion.
@@ -353,7 +391,7 @@ public:
     // records a refusal. The caller does the value checks first
     Result companion_command_check() WARN_IF_UNUSED;
 
-    // select a flight mode: the mode rule (S-124)
+    // select a flight mode: the mode rule
     Result companion_set_mode(uint8_t mode) WARN_IF_UNUSED;
 
     // a trajectory setpoint in the earth frame. The yaw angle is not wrapped yet
@@ -425,6 +463,9 @@ public:
     // its parameters. A build with no DDS has no lease. Main thread only
     void set_update_lock_param(AP_Int16 *param);
 
+    // true while the lease is above 0. May be called from any thread
+    bool update_lock_active() const WARN_IF_UNUSED;
+
     // turn a velocity in the heading frame (x forward, y right, z down)
     // into the earth frame NED with the yaw angle only
     static Vector3f heading_frame_to_ned(const Vector3f &velocity_frd_ms, float yaw_rad);
@@ -457,6 +498,9 @@ protected:
 
     // true if the vehicle is on the ground
     virtual bool landed() const WARN_IF_UNUSED;
+
+    // true if a failsafe of the vehicle is active now
+    virtual bool failsafe_active() const WARN_IF_UNUSED;
 
     // Vortex F-18, F-19 (S-124): true for a safety mode of the vehicle,
     // which the companion can select in flight: a land, a return, a hold
@@ -531,6 +575,10 @@ private:
 
     // read the RC cut-off switch into ctrl.cutoff. Returns the new state
     bool sample_cutoff();
+
+    // the inputs of the mode rule from the state of the vehicle now. mode
+    // and reason are the present mode. The inputs of the request are false
+    ModeRule mode_rule_state(uint8_t mode, ModeReason reason) const WARN_IF_UNUSED;
 
     // return true if the RC cut-off switch is locking the companion out
     bool rc_cutoff_active() const;
@@ -627,6 +675,9 @@ private:
         bool segment;               // a companion segment ran at the last refresh
         uint32_t segment_id;        // companion_segment_id() at the last refresh
         uint8_t mode;               // the flight mode at the last refresh
+        ModeReason mode_reason;     // the reason of that flight mode
+        bool was_armed;             // the vehicle was armed at the last refresh
+        bool mode_since_arm;        // that flight mode was selected after the arm
         ControlReason reason;
         SetpointType setpoint_type;
         Result last_result;
@@ -645,7 +696,7 @@ private:
         bool link_lost_event;       // set by a different thread, update() acts on it
         bool request_text_sent;
         uint32_t request_text_ms;
-        bool cutoff;                // the RC cut-off, with hysteresis
+        CutoffFilter cutoff;        // the RC cut-off, with hysteresis and the clear time
     } ctrl {};
 
     // Vortex S-150: the lease parameter, from the DDS client

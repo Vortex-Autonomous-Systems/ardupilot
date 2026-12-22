@@ -84,6 +84,7 @@
 #include <AP_LandingGear/AP_LandingGear.h>     // Landing Gear library
 #include <AP_Follow/AP_Follow.h>
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
+#include <AP_ExternalControl/AP_ExternalControl_SegmentLimits.h>
 #if AP_EXTERNAL_CONTROL_ENABLED
 #include "AP_ExternalControl_Plane.h"
 #endif
@@ -578,7 +579,7 @@ private:
         Vector2f start_ne_m;    // the horizontal start position from the EKF origin
         uint32_t timeout_ms;    // the time limit from the mission; zero gives the default
         uint32_t told_limit_ms; // F-22: the time limit that the station knows; zero at the start
-        uint32_t no_position_ms; // F-22: the time when a limit lost its position data; zero if it has the data
+        AP_ExternalControl_SegmentLimits limit_check; // F-22: the check of the limits, with the time without position data
         float alt_min_m;        // the lowest height above the EKF origin
         float alt_max_m;        // the highest height above the EKF origin
         float horiz_max_m;      // the largest distance from the start position
@@ -1012,6 +1013,8 @@ private:
     bool verify_loiter_heading(bool init);
     void exit_mission_callback();
     bool start_command(const AP_Mission::Mission_Command& cmd);
+    void update_land_approach();
+    void handle_mission_change();
     bool verify_command(const AP_Mission::Mission_Command& cmd);
     void do_takeoff(const AP_Mission::Mission_Command& cmd);
     void do_nav_wp(const AP_Mission::Mission_Command& cmd);

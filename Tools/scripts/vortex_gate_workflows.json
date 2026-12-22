@@ -116,6 +116,21 @@
       "may_skip": false
     },
     {
+      "name": "vortex gtest sanitizers",
+      "path": ".github/workflows/vortex_sanitizers.yml",
+      "may_skip": false
+    },
+    {
+      "name": "vortex static analysis",
+      "path": ".github/workflows/vortex_static.yml",
+      "may_skip": false
+    },
+    {
+      "name": "vortex mutation check",
+      "path": ".github/workflows/vortex_mutation.yml",
+      "may_skip": false
+    },
+    {
       "name": "vortex release image",
       "path": ".github/workflows/vortex_release_image.yml",
       "may_skip": false,

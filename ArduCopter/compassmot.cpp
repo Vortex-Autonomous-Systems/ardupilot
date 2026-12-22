@@ -33,6 +33,13 @@ MAV_RESULT Copter::mavlink_compassmot(const GCS_MAVLINK &gcs_chan)
         ap.compass_mot = true;
     }
 
+    // Vortex S-150: no motor starts while the companion installs an update
+    if (AP_Arming::update_lock_active()) {
+        gcs_chan.send_text(MAV_SEVERITY_CRITICAL, "Update in progress");
+        ap.compass_mot = false;
+        return MAV_RESULT_TEMPORARILY_REJECTED;
+    }
+
     // check compass is enabled
     if (!AP::compass().available()) {
         gcs_chan.send_text(MAV_SEVERITY_CRITICAL, "Compass disabled");
@@ -132,7 +139,9 @@ MAV_RESULT Copter::mavlink_compassmot(const GCS_MAVLINK &gcs_chan)
     last_send_time_ms = millis();
 
     // main run while there is no user input and the compass is healthy
-    while (command_ack_start == command_ack_counter && compass.healthy() && motors->armed()) {
+    // Vortex S-150: an update that starts also ends it
+    while (command_ack_start == command_ack_counter && compass.healthy() && motors->armed() &&
+           !AP_Arming::update_lock_active()) {
         EXPECT_DELAY_MS(5000);
 
         // 50hz loop

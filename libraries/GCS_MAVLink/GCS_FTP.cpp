@@ -731,6 +731,7 @@ void GCS_FTP::setup_reply(const Transaction &request, Transaction &reply)
     reply.chan = request.chan;
     reply.sysid = request.sysid;
     reply.compid = request.compid;
+    reply.companion = request.companion;
 }
 
 /*
@@ -758,11 +759,12 @@ void GCS_FTP::worker(void)
         }
 
         if (request.companion &&
-            GCS_MAVLINK::companion_protected_ftp(static_cast<uint8_t>(request.opcode), request.data,
-                                                 MIN(request.size, uint8_t(sizeof(request.data))))) {
-            // Vortex F-18 (S-121, S-128): a companion source writes a
-            // parameter file or the fence file. The NAK is the answer; no
-            // session acts
+            !GCS_MAVLINK::companion_file_permitted(static_cast<uint8_t>(request.opcode), request.data,
+                                                   sizeof(request.data), hal.util->get_soft_armed())) {
+            // Vortex F-18 (R1, R5): the file tables do not permit this
+            // request of the companion. The NAK is the answer; no session
+            // acts. The check is here, at the time of the action, because
+            // the vehicle can arm while a request waits
             setup_reply(request, reply);
             error(reply, FTP_ERROR::FileProtected);
             send_reply(reply);
@@ -794,6 +796,7 @@ void GCS_FTP::worker(void)
             if (request.sysid == s.sysid &&
                 request.compid == s.compid &&
                 request.chan == s.chan &&
+                request.companion == s.companion &&
                 request.session == s.session_id) {
                 // found the session
                 session = &s;
@@ -830,10 +833,13 @@ void GCS_FTP::worker(void)
             s.sysid = request.sysid;
             s.compid = request.compid;
             s.chan = request.chan;
+            s.companion = request.companion;
         }
 
         // if it's a rerequest and we still have the last response then send it
+        // Vortex F-18: only to the source and the link of that response
         if ((request.sysid == reply.sysid) && (request.compid == reply.compid) &&
+            (request.chan == reply.chan) && (request.companion == reply.companion) &&
             (request.session == reply.session) && (request.seq_number + 1 == reply.seq_number) &&
             reply.data[0] != uint8_t(FTP_ERROR::NoSessionsAvailable)) {
             session->push_reply(reply);

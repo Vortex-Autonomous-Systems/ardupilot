@@ -53,6 +53,8 @@ public:
         Ascent,
         Done,
         Failed,     // Vortex F-21: the release failed; hold at the start altitude with the mission stopped
+        GroundCheck,    // Vortex: the release failed; is the aircraft on the ground?
+        FailedLanded,   // Vortex: the release failed on the ground; stay at ground idle with the mission stopped
     };
 
     // these are set by the Mission code:
@@ -64,11 +66,20 @@ public:
 
 private:
 
-    // Vortex F-21: the release did not complete: climb to the start altitude, then stop the mission
+    // Vortex F-21: the release did not complete: find out if the aircraft is on the ground. In the air it
+    // climbs to the start altitude, then it stops the mission
     void fail_release(const char *prefix_str, const char *reason);
 
+    // Vortex: the release failed and the aircraft is on the ground: stop the mission, no take-off
+    void stay_on_ground(const char *prefix_str);
+
+    // Vortex: run() for an aircraft that landed: ground idle in each state
+    void run_landed(const char *prefix_str);
+
     uint32_t release_start_ms = 0;  // Vortex F-21: when the release started (milliseconds)
+    uint32_t release_failed_ms = 0; // Vortex: when the release failed (milliseconds)
     bool release_failed = false;    // Vortex F-21: the climb that follows is the climb of a failed release
+    bool touchdown = false;         // Vortex: the release started because the place felt the ground
 
     uint32_t descent_established_time_ms; // milliseconds
     uint32_t place_start_time_ms; // milliseconds
@@ -683,6 +694,14 @@ private:
 
     bool check_for_mission_change();    // detect external changes to mission
 
+    // Vortex (R4): a mission can change in flight. wp_nav loads the leg to
+    // the next waypoint before the vehicle gets to the present one, and it
+    // flies this leg for the next item that starts, also if the item is a
+    // different one. These functions make wp_nav drop such a leg
+    void init_wp_nav(const Vector3p &stopping_point_ned_m);
+    void drop_next_leg_unless(const AP_Mission::Mission_Command *cmd);
+    void stop_at_wp_destination();
+
     void takeoff_run();
     void wp_run();
     void land_run();
@@ -818,6 +837,10 @@ private:
         float climb_rate_ms;    // climb rate in m/s. provided by mission command
         uint32_t start_ms;      // system time that nav attitude time command was received (used for timeout)
     } nav_attitude_time;
+
+    // Vortex (R4): the mission item of the next leg that wp_nav has loaded.
+    // The index is AP_MISSION_CMD_INDEX_NONE if it has loaded none
+    AP_Mission::Mission_Command next_leg_cmd;   // init() sets it
 
     // desired speeds
     struct {

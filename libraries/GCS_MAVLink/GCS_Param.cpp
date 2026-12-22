@@ -281,12 +281,12 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
         send_param_error(msg, packet, MAV_PARAM_ERROR_DOES_NOT_EXIST);
         return;
     }
-    // Vortex F-18 (S-121, S-128): the companion writes each parameter but
-    // the operator-only parameters. A source on an unsigned link writes
-    // none. The sender gets the permission error and the value, which did
-    // not change (GCS_Companion.cpp)
+    // Vortex F-18 (R1): the companion writes only the parameters of its
+    // table. A source on an unsigned link writes none. The sender gets
+    // the permission error and the value, which did not change
+    // (GCS_Companion.cpp)
     const SourceClass source = source_class(msg);
-    if (source == SourceClass::COMPANION && companion_protected_parameter(key)) {
+    if (source == SourceClass::COMPANION && !companion_parameter_permitted(key, hal.util->get_soft_armed())) {
         // the refusal counts in the refusal text
         restricted_refusal(msg, false);
         send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);

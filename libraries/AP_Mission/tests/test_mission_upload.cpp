@@ -1,0 +1,740 @@
+/*
+  Tests for a mission upload that is all or nothing (Vortex R4):
+  AP_Mission_ItemList (the upload in memory) and AP_Mission::replace_items()
+  (the change of the stored mission in one step).
+
+  The tests use the real AP_Mission with the storage of the SITL HAL. A fake
+  vehicle records each command that the mission starts.
+ */
+#include <AP_gtest.h>
+
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <vector>
+
+#include <AP_AHRS/AP_AHRS.h>
+#include <AP_HAL/AP_HAL.h>
+#include <AP_Mission/AP_Mission_ChangeDetector.h>
+#include <AP_Mission/AP_Mission_ItemList.h>
+#include <GCS_MAVLink/GCS_Dummy.h>
+#include <GCS_MAVLink/MissionItemProtocol.h>
+#include <StorageManager/StorageManager.h>
+
+const AP_HAL::HAL &hal = AP_HAL::get_HAL();
+
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL && AP_MISSION_ENABLED && HAL_GCS_ENABLED
+
+using Command = AP_Mission::Mission_Command;
+using Commands = std::vector<Command>;
+using Indexes = std::vector<uint16_t>;
+
+GCS_Dummy _gcs;                                     // AP_Mission sends texts
+AP_AHRS ahrs{AP_AHRS::FLAG_ALWAYS_USE_EKF};         // AP_Mission reads home
+
+class FakeVehicle
+{
+public:
+    Indexes started;            // the index of each command that the mission started
+    bool nav_done = false;      // the present navigation command is at its end
+    bool do_done = false;       // the present conditional command is at its end
+    uint16_t completed = 0;     // the number of times that the mission completed
+
+    AP_Mission mission{
+        FUNCTOR_BIND_MEMBER(&FakeVehicle::start, bool, const Command &),
+        FUNCTOR_BIND_MEMBER(&FakeVehicle::verify, bool, const Command &),
+        FUNCTOR_BIND_MEMBER(&FakeVehicle::complete, void)};
+
+private:
+    bool start(const Command &cmd)
+    {
+        started.push_back(cmd.index);
+        return true;
+    }
+    bool verify(const Command &cmd)
+    {
+        return AP_Mission::is_nav_cmd(cmd) ? nav_done : do_done;
+    }
+    void complete()
+    {
+        completed++;
+    }
+};
+
+static FakeVehicle vehicle;
+static AP_Mission &mission = vehicle.mission;
+
+// a list that gets no memory
+class NoMemoryList : public AP_Mission_ItemList
+{
+protected:
+    uint8_t *allocate(uint32_t size) override
+    {
+        return nullptr;
+    }
+};
+
+static Command waypoint(uint16_t index, int32_t lat)
+{
+    Command cmd {};
+    cmd.index = index;
+    cmd.id = MAV_CMD_NAV_WAYPOINT;
+    cmd.content.location.lat = lat;
+    cmd.content.location.lng = 1490000000 + index;
+    cmd.content.location.alt = 2000;
+    cmd.content.location.relative_alt = true;
+    return cmd;
+}
+
+static Command command(uint16_t index, uint16_t id)
+{
+    Command cmd {};
+    cmd.index = index;
+    cmd.id = id;
+    return cmd;
+}
+
+static Command jump(uint16_t index, uint16_t target, int16_t num_times)
+{
+    Command cmd = command(index, MAV_CMD_DO_JUMP);
+    cmd.content.jump.target = target;
+    cmd.content.jump.num_times = num_times;
+    return cmd;
+}
+
+static Command delay(uint16_t index)
+{
+    Command cmd = command(index, MAV_CMD_CONDITION_DELAY);
+    cmd.content.delay.seconds = 5;
+    return cmd;
+}
+
+static Command speed(uint16_t index, float speed_ms)
+{
+    Command cmd = command(index, MAV_CMD_DO_CHANGE_SPEED);
+    cmd.content.speed.speed_type = 1;
+    cmd.content.speed.target_ms = speed_ms;
+    return cmd;
+}
+
+// a mission of waypoints. The number of items includes home
+static Commands waypoints(uint16_t num_items, int32_t lat = -350000000)
+{
+    Commands cmds;
+    for (uint16_t i = 0; i < num_items; i++) {
+        cmds.push_back(waypoint(i, lat + i));
+    }
+    return cmds;
+}
+
+static void fill(AP_Mission_ItemList &list, const Commands &cmds, uint16_t first, uint16_t total)
+{
+    ASSERT_TRUE(list.begin(first, cmds.size(), total));
+    for (const Command &cmd : cmds) {
+        ASSERT_EQ(list.append(cmd), MAV_MISSION_ACCEPTED);
+    }
+}
+
+// a complete upload
+static bool upload(const Commands &cmds)
+{
+    AP_Mission_ItemList list;
+    fill(list, cmds, 0, cmds.size());
+    return mission.replace_items(list);
+}
+
+// each byte of the mission storage
+static std::vector<uint8_t> storage_bytes()
+{
+    const StorageAccess storage(StorageManager::StorageMission);
+    std::vector<uint8_t> bytes(storage.size());
+    EXPECT_TRUE(storage.read_block(bytes.data(), 0, bytes.size()));
+    return bytes;
+}
+
+static void expect_stored(const Commands &cmds)
+{
+    ASSERT_EQ(size_t(mission.num_commands()), cmds.size());
+    for (uint16_t i = 1; i < cmds.size(); i++) {
+        Command cmd;
+        ASSERT_TRUE(mission.read_cmd_from_storage(i, cmd));
+        uint8_t got[AP_MISSION_EEPROM_COMMAND_SIZE];
+        uint8_t want[AP_MISSION_EEPROM_COMMAND_SIZE];
+        AP_Mission::pack_cmd(cmd, got);
+        AP_Mission::pack_cmd(cmds[i], want);
+        EXPECT_EQ(memcmp(got, want, sizeof(got)), 0) << "item " << i;
+    }
+}
+
+class MissionUpload : public ::testing::Test
+{
+protected:
+    // the SITL HAL makes its storage file in the present directory
+    static void SetUpTestCase()
+    {
+        ASSERT_TRUE(mkdtemp(directory) != nullptr);
+        ASSERT_EQ(chdir(directory), 0);
+    }
+    static void TearDownTestCase()
+    {
+        unlink("eeprom.bin");
+        EXPECT_EQ(chdir("/"), 0);
+        rmdir(directory);
+    }
+
+    void SetUp() override
+    {
+        hal.util->set_soft_armed(false);
+        mission.stop();
+        mission.init();
+        ASSERT_TRUE(mission.clear());
+        mission.reset();
+        vehicle.started.clear();
+        vehicle.nav_done = false;
+        vehicle.do_done = false;
+        vehicle.completed = 0;
+    }
+
+    void TearDown() override
+    {
+        hal.util->set_soft_armed(false);
+    }
+
+    // fly a mission in the air
+    void fly(const Commands &cmds)
+    {
+        ASSERT_TRUE(upload(cmds));
+        hal.util->set_soft_armed(true);
+        mission.start();
+        ASSERT_EQ(mission.state(), AP_Mission::MISSION_RUNNING);
+    }
+
+    // the present navigation command gets to its end
+    void finish_nav()
+    {
+        vehicle.nav_done = true;
+        mission.update();
+        vehicle.nav_done = false;
+    }
+
+    // give the mission time to start the commands that wait
+    void run()
+    {
+        for (uint8_t i = 0; i < 10; i++) {
+            mission.update();
+        }
+    }
+
+    // finish each navigation command until the mission is complete
+    void fly_to_end()
+    {
+        for (uint8_t i = 0; i < 50 && mission.state() == AP_Mission::MISSION_RUNNING; i++) {
+            finish_nav();
+        }
+        EXPECT_EQ(mission.state(), AP_Mission::MISSION_COMPLETE);
+    }
+
+private:
+    static char directory[];
+};
+
+char MissionUpload::directory[] = "/tmp/mission_test_XXXXXX";
+
+TEST_F(MissionUpload, CompleteUploadReplacesTheMission)
+{
+    ASSERT_TRUE(upload(waypoints(10)));
+    expect_stored(waypoints(10));
+
+    // longer, shorter, different content
+    ASSERT_TRUE(upload(waypoints(25, -340000000)));
+    expect_stored(waypoints(25, -340000000));
+    ASSERT_TRUE(upload(waypoints(4)));
+    expect_stored(waypoints(4));
+    ASSERT_TRUE(upload(Commands{}));
+    EXPECT_EQ(mission.num_commands(), 0);
+}
+
+// an upload gives the same bytes in the storage as the function that adds
+// one item (the bytes 0 to 3 are the version number and the checksum)
+TEST_F(MissionUpload, SameStorageFormatAsAddCmd)
+{
+    Commands cmds = waypoints(12);
+    cmds[3] = jump(3, 1, 2);
+    cmds[5] = speed(5, 4.5f);
+    cmds[6] = delay(6);
+    cmds[7] = command(7, MAV_CMD_NAV_SCRIPT_TIME);      // an ID above 255
+    cmds[7].p1 = 321;
+    cmds[8].content.location.relative_alt = false;
+    cmds[9].type_specific_bits = 3;
+    cmds[10] = command(10, MAV_CMD_DO_SET_ROI_NONE);
+
+    ASSERT_TRUE(upload(cmds));
+    const std::vector<uint8_t> uploaded = storage_bytes();
+
+    // different content between the two writes
+    ASSERT_TRUE(upload(waypoints(12, -340000000)));
+    ASSERT_NE(memcmp(&uploaded[4], &storage_bytes()[4], uploaded.size() - 4), 0);
+
+    ASSERT_TRUE(mission.clear());
+    for (uint16_t i = 1; i < cmds.size(); i++) {
+        ASSERT_TRUE(mission.add_cmd(cmds[i]));
+    }
+    ASSERT_EQ(size_t(mission.num_commands()), cmds.size());
+    EXPECT_EQ(memcmp(&uploaded[4], &storage_bytes()[4], uploaded.size() - 4), 0);
+}
+
+// an upload that stops after any item leaves the old mission bit for bit
+TEST_F(MissionUpload, StoppedUploadChangesNothing)
+{
+    ASSERT_TRUE(upload(waypoints(20)));
+    const std::vector<uint8_t> before = storage_bytes();
+    const uint32_t change_ms = mission.last_change_time_ms();
+
+    const Commands other = waypoints(30, -340000000);
+    for (uint16_t stop = 0; stop < other.size(); stop++) {
+        AP_Mission_ItemList list;
+        ASSERT_TRUE(list.begin(0, other.size(), other.size()));
+        for (uint16_t i = 0; i < stop; i++) {
+            ASSERT_EQ(list.append(other[i]), MAV_MISSION_ACCEPTED);
+        }
+        EXPECT_FALSE(list.complete());
+        EXPECT_FALSE(mission.replace_items(list)) << "stop after " << stop;
+        EXPECT_EQ(storage_bytes(), before) << "stop after " << stop;
+    }
+    EXPECT_EQ(mission.num_commands(), 20);
+    EXPECT_EQ(mission.last_change_time_ms(), change_ms);
+
+    // positive control: the complete list changes the storage
+    ASSERT_TRUE(upload(other));
+    EXPECT_NE(storage_bytes(), before);
+}
+
+TEST_F(MissionUpload, ItemsComeInTheirOrder)
+{
+    AP_Mission_ItemList list;
+    ASSERT_TRUE(list.begin(0, 3, 3));
+    EXPECT_EQ(list.append(waypoint(1, 1)), MAV_MISSION_INVALID_SEQUENCE);
+    EXPECT_EQ(list.append(waypoint(0, 1)), MAV_MISSION_ACCEPTED);
+    EXPECT_EQ(list.append(waypoint(0, 1)), MAV_MISSION_INVALID_SEQUENCE);
+    EXPECT_EQ(list.append(waypoint(2, 1)), MAV_MISSION_INVALID_SEQUENCE);
+    EXPECT_EQ(list.append(waypoint(1, 1)), MAV_MISSION_ACCEPTED);
+    EXPECT_FALSE(list.complete());
+    EXPECT_EQ(list.append(waypoint(2, 1)), MAV_MISSION_ACCEPTED);
+    EXPECT_TRUE(list.complete());
+    // one item too many
+    EXPECT_EQ(list.append(waypoint(3, 1)), MAV_MISSION_INVALID_SEQUENCE);
+}
+
+TEST_F(MissionUpload, JumpTargetIsInTheNewMission)
+{
+    AP_Mission_ItemList list;
+    ASSERT_TRUE(list.begin(0, 5, 5));
+    ASSERT_EQ(list.append(waypoint(0, 1)), MAV_MISSION_ACCEPTED);
+    EXPECT_EQ(list.append(jump(1, 0, 1)), MAV_MISSION_ERROR);           // home
+    EXPECT_EQ(list.append(jump(1, 5, 1)), MAV_MISSION_ERROR);           // after the last item
+    EXPECT_EQ(list.append(jump(1, UINT16_MAX, 1)), MAV_MISSION_ERROR);
+    EXPECT_EQ(list.append(jump(1, 4, 1)), MAV_MISSION_ACCEPTED);        // the last item
+    EXPECT_EQ(list.append(jump(2, 1, 1)), MAV_MISSION_ACCEPTED);        // the first item
+
+    // a partial list: the target can be an item that is not in the list
+    ASSERT_TRUE(list.begin(3, 1, 10));
+    EXPECT_EQ(list.append(jump(3, 10, 1)), MAV_MISSION_ERROR);
+    EXPECT_EQ(list.append(jump(3, 9, 1)), MAV_MISSION_ACCEPTED);
+}
+
+TEST_F(MissionUpload, NoMemoryChangesNothing)
+{
+    ASSERT_TRUE(upload(waypoints(6)));
+    const std::vector<uint8_t> before = storage_bytes();
+
+    NoMemoryList list;
+    EXPECT_FALSE(list.begin(0, 8, 8));
+    EXPECT_EQ(list.append(waypoint(0, 1)), MAV_MISSION_INVALID_SEQUENCE);
+    EXPECT_FALSE(list.complete());
+    EXPECT_FALSE(mission.replace_items(list));
+
+    // a list with no begin() must not erase the mission
+    AP_Mission_ItemList unused;
+    EXPECT_FALSE(mission.replace_items(unused));
+
+    EXPECT_EQ(storage_bytes(), before);
+    EXPECT_EQ(mission.num_commands(), 6);
+}
+
+TEST_F(MissionUpload, LargestMission)
+{
+    const uint16_t max_items = mission.num_commands_max();
+    ASSERT_GT(max_items, 700);
+    const Commands cmds = waypoints(max_items);
+    ASSERT_TRUE(upload(cmds));
+    expect_stored(cmds);
+    const std::vector<uint8_t> before = storage_bytes();
+
+    EXPECT_FALSE(upload(waypoints(max_items + 1, -340000000)));
+    EXPECT_EQ(storage_bytes(), before);
+    EXPECT_EQ(mission.num_commands(), max_items);
+}
+
+TEST_F(MissionUpload, PartialList)
+{
+    Commands want = waypoints(10);
+    ASSERT_TRUE(upload(want));
+
+    // items 3 and 4
+    want[3] = waypoint(3, 1111);
+    want[4] = waypoint(4, 2222);
+    {
+        AP_Mission_ItemList list;
+        fill(list, Commands{want[3], want[4]}, 3, 10);
+        ASSERT_TRUE(mission.replace_items(list));
+    }
+    expect_stored(want);
+
+    // the last item and one more item
+    want[9] = waypoint(9, 3333);
+    want.push_back(waypoint(10, 4444));
+    {
+        AP_Mission_ItemList list;
+        fill(list, Commands{want[9], want[10]}, 9, 11);
+        ASSERT_TRUE(mission.replace_items(list));
+    }
+    expect_stored(want);
+
+    // refused: a gap before the list, a gap after the list
+    const std::vector<uint8_t> before = storage_bytes();
+    {
+        AP_Mission_ItemList list;
+        fill(list, Commands{waypoint(12, 1)}, 12, 13);
+        EXPECT_FALSE(mission.replace_items(list));
+    }
+    {
+        AP_Mission_ItemList list;
+        fill(list, Commands{waypoint(3, 1)}, 3, 12);
+        EXPECT_FALSE(mission.replace_items(list));
+    }
+    EXPECT_EQ(storage_bytes(), before);
+    expect_stored(want);
+}
+
+TEST_F(MissionUpload, EachChangeHasItsOwnTime)
+{
+    uint32_t last_ms = mission.last_change_time_ms();
+    for (uint8_t i = 0; i < 20; i++) {
+        ASSERT_TRUE(upload(waypoints(3)));
+        EXPECT_NE(mission.last_change_time_ms(), last_ms);
+        last_ms = mission.last_change_time_ms();
+    }
+}
+
+// the present item continues. Then the next index of the new mission follows
+TEST_F(MissionUpload, FlightContinuesInTheNewMission)
+{
+    fly(waypoints(5));
+    finish_nav();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2}));
+
+    Commands cmds = waypoints(7);
+    cmds[3] = waypoint(3, 1111);
+    ASSERT_TRUE(upload(cmds));
+    run();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2}));
+    EXPECT_EQ(mission.get_current_nav_index(), 2);
+
+    finish_nav();
+    EXPECT_EQ(mission.get_current_nav_cmd().content.location.lat, 1111);
+    fly_to_end();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 3, 4, 5, 6}));
+    EXPECT_EQ(vehicle.completed, 1);
+}
+
+// the new mission has no item after the present index
+TEST_F(MissionUpload, ShorterMissionCompletesAfterThePresentItem)
+{
+    for (const uint16_t num_items : {4, 2, 1, 0}) {
+        SetUp();
+        fly(waypoints(8));
+        finish_nav();
+        finish_nav();
+        ASSERT_EQ(mission.get_current_nav_index(), 3);
+
+        ASSERT_TRUE(upload(waypoints(num_items)));
+        run();
+        EXPECT_EQ(mission.state(), AP_Mission::MISSION_RUNNING) << num_items;
+        EXPECT_EQ(vehicle.completed, 0) << num_items;
+        finish_nav();
+        EXPECT_EQ(mission.state(), AP_Mission::MISSION_COMPLETE) << num_items;
+        EXPECT_EQ(vehicle.completed, 1) << num_items;
+        EXPECT_EQ(vehicle.started, (Indexes{1, 2, 3})) << num_items;
+    }
+}
+
+// on the ground an empty mission does nothing, as before
+TEST_F(MissionUpload, EmptyMissionOnTheGround)
+{
+    fly(waypoints(4));
+    hal.util->set_soft_armed(false);
+    ASSERT_TRUE(upload(Commands{}));
+    finish_nav();
+    EXPECT_EQ(vehicle.completed, 0);
+}
+
+TEST_F(MissionUpload, SelectAnItemAfterTheUpload)
+{
+    fly(waypoints(5));
+    ASSERT_TRUE(upload(waypoints(12, -340000000)));
+    ASSERT_TRUE(mission.set_current_cmd(9));
+    EXPECT_EQ(mission.get_current_nav_cmd().content.location.lat, -340000000 + 9);
+    fly_to_end();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 9, 10, 11}));
+}
+
+// a mission with a jump: 1, 2, jump to 1, 4
+static Commands jump_mission(int16_t num_times, int32_t last_lat)
+{
+    Commands cmds = waypoints(5);
+    cmds[3] = jump(3, 1, num_times);
+    cmds[4] = waypoint(4, last_lat);
+    return cmds;
+}
+
+// a jump that did not change keeps its counter
+TEST_F(MissionUpload, SameJumpKeepsItsCounter)
+{
+    fly(jump_mission(3, 1));
+    finish_nav();
+    finish_nav();       // the first of three jumps
+    ASSERT_EQ(vehicle.started, (Indexes{1, 2, 1}));
+
+    ASSERT_TRUE(upload(jump_mission(3, 2)));
+    fly_to_end();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 1, 2, 1, 2, 1, 2, 4}));
+}
+
+// a jump that changed starts to count again
+TEST_F(MissionUpload, ChangedJumpHasNoOldCounter)
+{
+    fly(jump_mission(2, 1));
+    finish_nav();
+    finish_nav();       // the first of two jumps
+    ASSERT_EQ(vehicle.started, (Indexes{1, 2, 1}));
+
+    ASSERT_TRUE(upload(jump_mission(3, 1)));
+    fly_to_end();
+    // three more jumps, and not two
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 4}));
+}
+
+// 1, delay, speed, 4, 5. The speed waits for the delay while the vehicle flies to 4
+static Commands do_mission(float speed_ms, int32_t last_lat)
+{
+    Commands cmds = waypoints(6);
+    cmds[2] = delay(2);
+    cmds[3] = speed(3, speed_ms);
+    cmds[5] = waypoint(5, last_lat);
+    return cmds;
+}
+
+TEST_F(MissionUpload, SameDoCommandStillWaits)
+{
+    fly(do_mission(5, 1));
+    finish_nav();
+    run();
+    ASSERT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+
+    ASSERT_TRUE(upload(do_mission(5, 2)));
+    run();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+    vehicle.do_done = true;
+    run();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4, 3}));
+}
+
+TEST_F(MissionUpload, ChangedDoCommandDoesNotStart)
+{
+    fly(do_mission(5, 1));
+    finish_nav();
+    run();
+    ASSERT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+
+    ASSERT_TRUE(upload(do_mission(9, 1)));
+    vehicle.do_done = true;
+    run();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+    fly_to_end();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4, 5}));
+}
+
+// the present index has a "do" command in the new mission. The search for
+// commands that wait must not go past the present index: command 5 starts one time
+TEST_F(MissionUpload, DoCommandDoesNotStartTwoTimes)
+{
+    fly(do_mission(5, 1));
+    finish_nav();
+    run();
+    ASSERT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+
+    Commands cmds = waypoints(7);
+    cmds[2] = delay(2);
+    cmds[3] = speed(3, 5);
+    cmds[4] = speed(4, 6);
+    cmds[5] = speed(5, 7);
+    ASSERT_TRUE(upload(cmds));
+    vehicle.do_done = true;
+    run();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4}));
+    fly_to_end();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4, 5, 6}));
+}
+
+// Copter and Rover restart the present item after a change of the path
+TEST_F(MissionUpload, RestartKeepsTheDoCommandThatWaits)
+{
+    fly(do_mission(5, 1));
+    finish_nav();
+    run();
+    ASSERT_TRUE(upload(do_mission(5, 2)));
+    ASSERT_TRUE(mission.restart_current_nav_cmd());
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4, 4}));
+    vehicle.do_done = true;
+    run();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 4, 4, 3}));
+}
+
+TEST_F(MissionUpload, RestartFailsWithNoItemAtThePresentIndex)
+{
+    fly(waypoints(6));
+    finish_nav();
+    finish_nav();
+    ASSERT_TRUE(upload(waypoints(3)));
+    EXPECT_FALSE(mission.restart_current_nav_cmd());
+    EXPECT_EQ(mission.state(), AP_Mission::MISSION_RUNNING);
+    EXPECT_EQ(mission.get_current_nav_index(), 3);
+}
+
+// 1, land start, 3, land, 5
+static Commands landing_mission(uint16_t land_id)
+{
+    Commands cmds = waypoints(6);
+    cmds[2] = command(2, MAV_CMD_DO_LAND_START);
+    cmds[4].id = land_id;
+    return cmds;
+}
+
+// a failsafe does not act in a landing sequence. Thus the flag must not stay
+// when the new mission has no landing there
+TEST_F(MissionUpload, LandingFlagAgreesWithTheNewMission)
+{
+    fly(landing_mission(MAV_CMD_NAV_LAND));
+    EXPECT_FALSE(mission.get_in_landing_sequence_flag());
+    ASSERT_TRUE(mission.set_current_cmd(2));
+    ASSERT_EQ(mission.get_current_nav_index(), 3);
+    ASSERT_TRUE(mission.get_in_landing_sequence_flag());
+
+    // the landing sequence stays, a point changes
+    Commands cmds = landing_mission(MAV_CMD_NAV_LAND);
+    cmds[3] = waypoint(3, 1111);
+    ASSERT_TRUE(upload(cmds));
+    EXPECT_TRUE(mission.get_in_landing_sequence_flag());
+    ASSERT_TRUE(mission.restart_current_nav_cmd());
+    EXPECT_TRUE(mission.get_in_landing_sequence_flag());
+
+    // no landing after the present item
+    ASSERT_TRUE(upload(landing_mission(MAV_CMD_NAV_WAYPOINT)));
+    EXPECT_FALSE(mission.get_in_landing_sequence_flag());
+}
+
+TEST_F(MissionUpload, ChangeDetector)
+{
+    AP_Mission_ChangeDetector detector {};
+    fly(waypoints(12));
+    IGNORE_RETURN(detector.check_for_mission_change());
+    EXPECT_FALSE(detector.check_for_mission_change());
+
+    // the same mission again, and a change far ahead
+    ASSERT_TRUE(upload(waypoints(12)));
+    EXPECT_FALSE(detector.check_for_mission_change());
+    Commands cmds = waypoints(12);
+    cmds[9] = waypoint(9, 1111);
+    ASSERT_TRUE(upload(cmds));
+    EXPECT_FALSE(detector.check_for_mission_change());
+
+    // the present item and the two items after it
+    for (uint16_t i = 1; i <= 3; i++) {
+        cmds[i] = waypoint(i, 2222);
+        ASSERT_TRUE(upload(cmds));
+        EXPECT_TRUE(detector.check_for_mission_change()) << i;
+    }
+
+    // the next item starts: no change
+    finish_nav();
+    EXPECT_FALSE(detector.check_for_mission_change());
+
+    // the next item starts with its old content, and then the content changes
+    finish_nav();
+    cmds[3] = waypoint(3, 3333);
+    ASSERT_TRUE(upload(cmds));
+    EXPECT_TRUE(detector.check_for_mission_change());
+}
+
+// a power loss while the storage writes an upload in the background
+TEST_F(MissionUpload, IncompleteStorageClearsTheMission)
+{
+    ASSERT_TRUE(upload(waypoints(10)));
+
+    // positive control: a complete mission stays
+    mission.init();
+    expect_stored(waypoints(10));
+
+    // home is not a part of the checksum
+    mission.write_home_to_storage();
+    mission.init();
+    EXPECT_EQ(mission.num_commands(), 10);
+
+    // one old byte in the last item
+    const StorageAccess storage(StorageManager::StorageMission);
+    const uint16_t position = 4 + 9 * AP_MISSION_EEPROM_COMMAND_SIZE + 8;
+    storage.write_byte(position, storage.read_byte(position) ^ 1);
+    mission.init();
+    EXPECT_EQ(mission.num_commands(), 0);
+}
+
+// a change of one item, by a script or an RC switch, keeps the mission
+TEST_F(MissionUpload, DirectChangesHaveNoChecksum)
+{
+    Commands cmds = waypoints(10);
+    ASSERT_TRUE(upload(cmds));
+    cmds[4] = waypoint(4, 1111);
+    ASSERT_TRUE(mission.replace_cmd(4, cmds[4]));
+    mission.init();
+    expect_stored(cmds);
+
+    ASSERT_TRUE(upload(cmds));
+    Command cmd = waypoint(10, 2222);
+    ASSERT_TRUE(mission.add_cmd(cmd));
+    cmds.push_back(waypoint(10, 2222));
+    mission.init();
+    expect_stored(cmds);
+
+    ASSERT_TRUE(upload(cmds));
+    mission.truncate(5);
+    cmds.resize(5);
+    mission.init();
+    expect_stored(cmds);
+}
+
+TEST(MissionUploadTimeout, AlsoWhenTheTimeGoesThroughZero)
+{
+    EXPECT_FALSE(MissionItemProtocol::upload_timed_out(1000, 1000));
+    EXPECT_FALSE(MissionItemProtocol::upload_timed_out(9000, 1000));
+    EXPECT_TRUE(MissionItemProtocol::upload_timed_out(9001, 1000));
+
+    const uint32_t last_ms = UINT32_MAX - 999;      // 1000 ms before zero
+    EXPECT_FALSE(MissionItemProtocol::upload_timed_out(UINT32_MAX, last_ms));
+    EXPECT_FALSE(MissionItemProtocol::upload_timed_out(0, last_ms));
+    EXPECT_FALSE(MissionItemProtocol::upload_timed_out(7000, last_ms));
+    EXPECT_TRUE(MissionItemProtocol::upload_timed_out(7001, last_ms));
+}
+
+#endif  // CONFIG_HAL_BOARD == HAL_BOARD_SITL && AP_MISSION_ENABLED && HAL_GCS_ENABLED
+
+AP_GTEST_MAIN()

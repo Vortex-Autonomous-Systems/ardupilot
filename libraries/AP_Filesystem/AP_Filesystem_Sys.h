@@ -50,6 +50,7 @@ private:
         bool open;
         uint32_t file_ofs;
         ExpandingString *str;
+        bool is_storage;    // Vortex: read() removes the signing key
     } file[max_open_file];
 };
 

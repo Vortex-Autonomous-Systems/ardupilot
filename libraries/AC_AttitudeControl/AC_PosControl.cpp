@@ -555,30 +555,19 @@ void AC_PosControl::NE_soften_for_landing()
 //   IMAX as a limit (10 m/s/s by default, about 45 degrees of lean).
 void AC_PosControl::NE_apply_ground_contact()
 {
-    const float alpha = is_positive(_dt_s) ? _dt_s / (_dt_s + POSCONTROL_GROUND_CONTACT_TC) : 0.0f;
-
     if (_ne_ground_contact) {
         _limit_vector_ned.xy() = _accel_target_ned_mss.xy();
-        _pid_vel_ne_m.set_integrator(_pid_vel_ne_m.get_i() * (1.0f - alpha));
-        _ne_ground_contact_scale -= _ne_ground_contact_scale * alpha;
-    } else if (_ne_ground_contact_scale < 1.0f) {
-        _ne_ground_contact_scale += (1.0f - _ne_ground_contact_scale) * alpha;
-        if (_ne_ground_contact_scale > 0.99f) {
-            _ne_ground_contact_scale = 1.0f;
-        }
+        _pid_vel_ne_m.set_integrator(_pid_vel_ne_m.get_i() * (1.0f - AC_GroundContactRelax::alpha(_dt_s)));
     }
+    _ne_ground_relax.update(_ne_ground_contact, _dt_s);
 
-    if (_ne_ground_contact_scale >= 1.0f) {
+    if (!_ne_ground_relax.active()) {
         // no relax: the demand of the upstream controller does not change
         return;
     }
-
-    const float vel_p = _pid_vel_ne_m.kP();
-    Vector2f damping_ne_mss = _vel_estimate_ned_ms.xy() * (-vel_p);
-    damping_ne_mss.limit_length(POSCONTROL_GROUND_CONTACT_DAMP_MAX_MSS);
-
-    _accel_target_ned_mss.xy() *= _ne_ground_contact_scale;
-    _accel_target_ned_mss.xy() += damping_ne_mss * (1.0f - _ne_ground_contact_scale);
+    const Vector2f accel_ne_mss = _accel_target_ned_mss.xy();
+    const Vector2f vel_ne_ms = _vel_estimate_ned_ms.xy();
+    _accel_target_ned_mss.xy() = _ne_ground_relax.demand(accel_ne_mss, vel_ne_ms, _pid_vel_ne_m.kP());
 }
 
 // Fully initializes the NE controller with current position, velocity, acceleration, and attitude.
@@ -623,7 +612,7 @@ void AC_PosControl::NE_init_controller()
 
     // Vortex F-20: the I term now holds the full output demand, so the
     // ground-contact relax starts again with no effect (no step)
-    _ne_ground_contact_scale = 1.0f;
+    _ne_ground_relax.reset();
 
     // initialise ekf xy reset handler
     NE_init_ekf_reset();

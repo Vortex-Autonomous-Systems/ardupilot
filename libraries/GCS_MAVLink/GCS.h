@@ -29,6 +29,7 @@
 #include <AP_Arming/AP_Arming_config.h>
 #include <AP_Airspeed/AP_Airspeed_config.h>
 #include <AP_Follow/AP_Follow.h>
+#include <AP_Vehicle/ModeReason.h>
 
 #include "ap_message.h"
 
@@ -503,9 +504,8 @@ public:
 
     MAV_RESULT set_message_interval(uint32_t msg_id, int32_t interval_us);
 
-    // Vortex F-18 (S-79, S-121): the class of a source. COMPANION has a
-    // short refusal list; PAYLOAD, ADSB and UNSIGNED have an allow list.
-    // See GCS_Companion.cpp.
+    // Vortex F-18 (S-79, R1): the class of a source. Each class but
+    // UNRESTRICTED has tables of permitted items. See GCS_Companion.cpp.
     enum class SourceClass : uint8_t {
         UNRESTRICTED = 0,
         COMPANION    = 1,
@@ -523,9 +523,17 @@ public:
     // class of the link, or COMPANION for an onboard-computer component
     // id (191 to 194).
     SourceClass source_class(const mavlink_message_t &msg) const;
-    // Vortex F-18: true if this channel is the ADS-B receiver's link: its
-    // port is MAV_ADSB_PORT. A payload board's link is never this link.
-    bool is_adsb_link() const;
+    static SourceClass class_of_source(SourceClass link, uint8_t compid);
+    // Vortex F-18 (S-79): the forward rules. True if the vehicle can
+    // forward msg, from a source of class source, to a link of class
+    // out_class. target_system is the target system of msg, 0 for a
+    // broadcast, -1 for a message with no target. to_station is true if
+    // that system is the station. See MAVLink_routing.cpp
+    static bool forward_allowed(SourceClass source, const mavlink_message_t &msg, int16_t target_system,
+                                bool to_station, SourceClass out_class);
+    // Vortex F-18: true if the vehicle can learn a new route from msg, on
+    // a link of class link that has num_routes routes
+    static bool route_allowed(SourceClass link, const mavlink_message_t &msg, uint8_t num_routes);
     // Vortex F-18: true if msg has the identity of the companion: this
     // vehicle's system id, and an onboard-computer (191 to 194), camera
     // or gimbal component id. Only such a frame from the companion's link
@@ -673,32 +681,60 @@ protected:
         REFUSE_SILENT,  // drop and count
         REFUSE_ANSWER,  // drop, count and send the negative answer
     };
-    // the rules of messages for each class
-    static GateResult restricted_message_gate(SourceClass source, const mavlink_message_t &msg);
-    // Vortex F-18 (S-121): the refusal list of messages of a companion source
-    static GateResult companion_message_gate(const mavlink_message_t &msg);
+    // Vortex F-18 (R1): the state that the rules of the companion use
+    struct CompanionState {
+        bool armed;                     // the vehicle is armed
+        bool cut_off;                   // the RC cut-off of the pilot is on
+        bool bootloader_permitted;      // an update lease is active, or the build has no update lock
+        bool safety_mode_permitted;     // the mode rule permits a safety mode now
+        bool (*mode_permitted)(uint32_t mode);  // the mode rule for a mode number, nullptr permits none
+    };
+    // the state now
+    static CompanionState companion_state();
+    // the message tables of each class
+    static GateResult restricted_message_gate(SourceClass source, const mavlink_message_t &msg, const CompanionState &state);
     // run the gate for a message from a restricted source, then its result
     void handle_restricted(SourceClass source, const mavlink_status_t &status, const mavlink_message_t &msg);
     // count a refusal and, if answer is true, send the negative answer of
     // the protocol of msg
     void restricted_refusal(const mavlink_message_t &msg, bool answer);
+    // Vortex F-18 (R3): answer a refused mission item with "denied", and
+    // stop the upload that it belongs to
+    void refuse_mission_item(const mavlink_message_t &msg, uint8_t mission_type, uint16_t seq);
     // send the count of the refusals, at most one text each 5 s
     void restricted_refusal_text();
     // the command gate. Returns true if the gate gave the result (the
     // command is refused). Returns false if the upstream handler must run.
     bool restricted_command_gate(const mavlink_command_int_t &packet, const mavlink_message_t &msg, MAV_RESULT &result);
-    // Vortex F-18 (S-104, S-121, S-124, S-125, S-128): true, with the
-    // result, for a command that a companion source cannot send
-    static bool companion_command_refused(const mavlink_command_int_t &packet, MAV_RESULT &result);
+    // the command tables of each class. Returns true, with the result, for
+    // a refused command
+    static bool restricted_command_refused(SourceClass source, const mavlink_command_int_t &packet,
+                                           const CompanionState &state, MAV_RESULT &result);
+    // true if a companion can write a mission item with this command
+    static bool companion_mission_item_permitted(uint16_t command);
+    // Vortex F-18: the inputs of link_class() for these values, as bits
+    static uint8_t class_inputs(bool channel_0, int16_t port, uint16_t opts, int8_t cc_port, int8_t adsb_port, uint32_t pay_ports);
+    // the class of a link from these inputs
+    static SourceClass class_from_inputs(bool channel_0, uint8_t inputs, bool no_signature);
+    // true if a link with these values checks no signature
+    static bool link_checks_no_signature(bool option_unsigned, bool key_stored, bool key_loaded);
+#if AP_MAVLINK_SIGNING_ENABLED
+    // Vortex F-18: true if the vehicle must send the text that no signing
+    // key is stored
+    static bool signing_key_warning_due(int8_t cc_port, bool station_seen, bool key_stored);
+#endif
+    // Vortex F-18 (R2): the reason of a mode that msg selects
+    ModeReason mode_reason(const mavlink_message_t &msg) const;
 public:
-    // Vortex F-18, F-19 (S-121, S-128): true for an operator-only
-    // parameter. The companion writes no such parameter, over MAVLink or
-    // DDS. Only the station and USB write it
-    static bool companion_protected_parameter(const char *name);
-    // Vortex F-18 (S-121, S-128): true for an FTP request (opcode, data,
-    // size) that writes an operator-only item through a file: a
-    // parameter file or the fence file
-    static bool companion_protected_ftp(uint8_t opcode, const uint8_t *data, uint8_t size);
+    // Vortex F-18, F-19 (R1): true for a parameter that the companion can
+    // write now, over MAVLink or DDS. name can have 16 characters and no
+    // zero
+    static bool companion_parameter_permitted(const char *name, bool armed);
+    // the length of the data field of an FTP request
+    static constexpr uint8_t FTP_DATA_LEN = 239;
+    // Vortex F-18 (R1, R5): true for an FTP request that the companion can
+    // do now. data is the complete data field, with data_len bytes
+    static bool companion_file_permitted(uint8_t opcode, const uint8_t *data, uint8_t data_len, bool armed);
 protected:
     void handle_system_time_message(const mavlink_message_t &msg);
     void handle_common_rally_message(const mavlink_message_t &msg);
@@ -811,7 +847,7 @@ protected:
     virtual MAV_RESULT handle_command_do_set_roi(const Location &roi_loc);
     MAV_RESULT handle_command_do_gripper(const mavlink_command_int_t &packet, const mavlink_message_t &msg);
     MAV_RESULT handle_command_do_sprayer(const mavlink_command_int_t &packet);
-    MAV_RESULT handle_command_do_set_mode(const mavlink_command_int_t &packet);
+    MAV_RESULT handle_command_do_set_mode(const mavlink_command_int_t &packet, const mavlink_message_t &msg);
     MAV_RESULT handle_command_get_home_position(const mavlink_command_int_t &packet);
     MAV_RESULT handle_command_do_fence_enable(const mavlink_command_int_t &packet);
     MAV_RESULT handle_command_debug_trap(const mavlink_command_int_t &packet);
@@ -917,8 +953,8 @@ private:
     bool boot_option(Option option) const {
         return (boot_options & static_cast<uint16_t>(option)) != 0;
     }
-    // Vortex F-18: the inputs of link_class() for these values, as bits
-    uint8_t class_inputs(uint16_t opts, int8_t cc_port, int8_t adsb_port, uint32_t pay_ports) const;
+    // Vortex F-18: the index of the serial or network port, -1 for none
+    int16_t port_index() const;
     // Vortex F-18: refusals since the last refusal text, and the time of
     // that text (0 for none)
     uint16_t restricted_refused_count;
@@ -953,7 +989,7 @@ private:
     };
     void log_mavlink_stats();
 
-    MAV_RESULT _set_mode_common(const uint8_t base_mode, const uint32_t custom_mode);
+    MAV_RESULT _set_mode_common(const uint8_t base_mode, const uint32_t custom_mode, const ModeReason reason);
 
     // send a (textual) message to the GCS that a received message has
     // been deprecated
@@ -1334,6 +1370,11 @@ public:
     // messages on a port that is not declared exempt (MAV_CC_PORT or
     // MAV_ADSB_PORT)
     bool signing_exemption_prearm_check(char *failure_msg, uint8_t failure_msg_len) const;
+
+    // Vortex F-18: tell the station one time after boot that no signing
+    // key is stored, on a vehicle with a companion port. It does not stop
+    // an arm
+    void signing_key_warning();
 #endif
     void send_message(enum ap_message id);
     void send_mission_item_reached_message(uint16_t mission_index);
@@ -1523,6 +1564,10 @@ private:
         int8_t adsb_port = -1;
         uint32_t pay_ports;
     } boot_ports;
+#if AP_MAVLINK_SIGNING_ENABLED
+    // Vortex F-18: signing_key_warning() did its check
+    bool signing_key_checked;
+#endif
 
     // Vortex (F-13): the last crash event, see vortex_crash_event()
     HAL_Semaphore vortex_crash_sem;

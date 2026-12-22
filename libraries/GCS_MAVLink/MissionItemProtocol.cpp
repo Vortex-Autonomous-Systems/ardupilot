@@ -67,11 +67,27 @@ bool MissionItemProtocol::cancel_upload(const GCS_MAVLINK &_link, const mavlink_
         }
         // the upload count may have changed; free resources and
         // allocate them again:
-        free_upload_resources();
-        receiving = false;
-        link = nullptr;
+        stop_upload();
     }
 
+    return true;
+}
+
+void MissionItemProtocol::stop_upload()
+{
+    receiving = false;
+    link = nullptr;
+    free_upload_resources();
+}
+
+bool MissionItemProtocol::cancel_active_upload(const GCS_MAVLINK &_link, const mavlink_message_t &msg, MAV_MISSION_RESULT result)
+{
+    if (!receiving || link != &_link || msg.sysid != dest_sysid || msg.compid != dest_compid) {
+        return false;
+    }
+    refused(_link, request_i);
+    send_mission_ack(_link, msg, result);
+    stop_upload();
     return true;
 }
 
@@ -252,7 +268,7 @@ void MissionItemProtocol::handle_mission_write_partial_list(GCS_MAVLINK &_link,
         return;
     }
 
-    MAV_MISSION_RESULT ret_alloc = allocate_update_resources();
+    MAV_MISSION_RESULT ret_alloc = allocate_update_resources(packet.start_index, packet.end_index);
     if (ret_alloc != MAV_MISSION_ACCEPTED) {
         send_mission_ack(_link, msg, ret_alloc);
         return;
@@ -297,10 +313,9 @@ void MissionItemProtocol::handle_mission_item(const mavlink_message_t &msg, cons
         result = MAV_MISSION_ERROR;
     }
     if (result != MAV_MISSION_ACCEPTED) {
+        refused(*link, cmd.seq);
         send_mission_ack(msg, result);
-        receiving = false;
-        link = nullptr;
-        free_upload_resources();
+        stop_upload();
         return;
     }
 
@@ -324,9 +339,7 @@ void MissionItemProtocol::transfer_is_complete(const GCS_MAVLINK &_link, const m
 {
     const MAV_MISSION_RESULT result = complete(_link);
     send_mission_ack(_link, msg, result);
-    free_upload_resources();
-    receiving = false;
-    link = nullptr;
+    stop_upload();
 }
 
 void MissionItemProtocol::send_mission_ack(const mavlink_message_t &msg,
@@ -388,7 +401,7 @@ void MissionItemProtocol::update()
     }
     // stop waypoint receiving if timeout
     const uint32_t tnow = AP_HAL::millis();
-    if (tnow - timelast_receive_ms > upload_timeout_ms) {
+    if (upload_timed_out(tnow, timelast_receive_ms)) {
         receiving = false;
         timeout();
         const mavlink_channel_t chan = link->get_chan();
@@ -399,8 +412,7 @@ void MissionItemProtocol::update()
                                          MAV_MISSION_OPERATION_CANCELLED,
                                          mission_type());
         }
-        link = nullptr;
-        free_upload_resources();
+        stop_upload();
         return;
     }
     // resend request if we haven't gotten one:

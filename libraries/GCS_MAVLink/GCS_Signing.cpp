@@ -178,6 +178,32 @@ bool GCS::signing_exemption_prearm_check(char *failure_msg, uint8_t failure_msg_
 }
 
 /*
+  Vortex F-18: with no signing key, each radio that knows the system id
+  can command the vehicle. A vehicle with a companion port is a fleet
+  vehicle and must have a key.
+ */
+bool GCS_MAVLINK::signing_key_warning_due(int8_t cc_port, bool station_seen, bool key_stored)
+{
+    return cc_port >= 0 && station_seen && !key_stored;
+}
+
+/*
+  The check runs one time after boot, when the first station is there: a
+  text before that reaches nobody. The text does not depend on the pre-arm
+  checks and does not stop an arm.
+ */
+void GCS::signing_key_warning()
+{
+    if (signing_key_checked || companion_port() < 0 || sysid_mygcs_last_seen_time_ms() == 0) {
+        return;
+    }
+    signing_key_checked = true;
+    if (GCS_MAVLINK::signing_key_warning_due(companion_port(), true, GCS_MAVLINK::signing_key_provisioned())) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "No MAVLink signing key: links are not protected");
+    }
+}
+
+/*
   callback to accept unsigned (or incorrectly signed) packets
  */
 extern "C" {

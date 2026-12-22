@@ -331,7 +331,8 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
     }
 
     // Check if GCS mode change is disabled via parameter
-    if ((reason == ModeReason::GCS_COMMAND) && !gcs_mode_enabled(mode)) {
+    // Vortex F-18: the block also applies to the companion on MAVLink
+    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && !gcs_mode_enabled(mode)) {
         // Mode disabled, try and grab a mode name to give a better warning.
         const Mode *new_flightmode = mode_from_mode_num(mode);
         if (new_flightmode == nullptr) {
@@ -447,7 +448,7 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
 #if AP_FENCE_ENABLED
     // Vortex F-19 (M-16): a mode change of the companion is not a manual
     // recovery by the pilot. It must not stop the fence action
-    if (fence.get_action() != AC_Fence::Action::REPORT_ONLY && reason != ModeReason::DDS_COMMAND) {
+    if (fence.get_action() != AC_Fence::Action::REPORT_ONLY && !mode_reason_is_companion(reason)) {
         // pilot requested flight mode change during a fence breach indicates pilot is attempting to manually recover
         // this flight mode change could be automatic (i.e. fence, battery, GPS or GCS failsafe)
         // but it should be harmless to disable the fence temporarily in these situations as well
@@ -486,7 +487,7 @@ bool Copter::set_mode(const uint8_t new_mode, const ModeReason reason)
 {
     static_assert(sizeof(Mode::Number) == sizeof(new_mode), "The new mode can't be mapped to the vehicles mode number");
 #ifdef DISALLOW_GCS_MODE_CHANGE_DURING_RC_FAILSAFE
-    if (reason == ModeReason::GCS_COMMAND && copter.failsafe.radio) {
+    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && copter.failsafe.radio) {
         // don't allow mode changes while in radio failsafe
         return false;
     }

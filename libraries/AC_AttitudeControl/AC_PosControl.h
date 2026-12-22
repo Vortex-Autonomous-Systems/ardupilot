@@ -14,6 +14,7 @@
 #include "AC_AttitudeControl.h"     // Attitude control library
 
 #include <AP_Logger/LogStructure.h>
+#include "AC_GroundContactRelax.h"
 
 // position controller default definitions
 #define POSCONTROL_ACCEL_NE_MSS                 1.0f    // default horizontal acceleration in m/s². This is overwritten by waypoint and loiter controllers
@@ -144,14 +145,6 @@ public:
     // false: then the controller is the upstream controller.
     // See Copter::update_land_detector().
     void NE_set_ground_contact(bool contact) { _ne_ground_contact = contact; }
-
-    // Vortex F-20: time constant (s) of the ground-contact relax
-    static constexpr float POSCONTROL_GROUND_CONTACT_TC = 0.5f;
-
-    // Vortex F-20: maximum of the velocity damping that stays in the
-    // ground-contact relax (m/s/s). It is a lean of 10 degrees, which is
-    // less than the 15 degrees that block the land detector
-    static constexpr float POSCONTROL_GROUND_CONTACT_DAMP_MAX_MSS = 1.7f;
 
     // Fully initializes the NE controller with current position, velocity, acceleration, and attitude.
     // Intended for normal startup when the full state is known.
@@ -782,7 +775,7 @@ protected:
 
     // Vortex F-20: ground-contact relax, see NE_set_ground_contact()
     bool        _ne_ground_contact = false;         // true while the vehicle is possibly on the ground
-    float       _ne_ground_contact_scale = 1.0f;    // scale of the NE acceleration demand: 1 is no relax, 0 is a full relax
+    AC_GroundContactRelax _ne_ground_relax;         // the scale of the NE acceleration demand
 
     // terrain handling variables
     float    _pos_terrain_target_d_m;   // position terrain target in m relative to the EKF origin in NED frame

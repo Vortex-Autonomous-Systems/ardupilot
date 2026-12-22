@@ -37,30 +37,36 @@ MAVLink_routing::MAVLink_routing(void) : num_routes(0) {}
 
 /*
   Vortex F-18 (S-79): the forward rules. Returns true if the vehicle can
-  forward msg, which has the source class "source", to out_link.
+  forward msg, from a source of class source, to a link of class
+  out_class.
 
-  Nothing is forwarded to the ADS-B receiver's link. A frame from an
+  The signing key is never forwarded: each vehicle gets its key on its own
+  link. Nothing is forwarded to the ADS-B receiver's link. A frame from an
   unrestricted source has no other rule here. For a restricted source,
   the message id, the identity of the sender, the target system and the
   class of the out link must all be on the list of its class. Each other
   frame stays on its link.
 
   target_system is the target system of msg, 0 for a broadcast, -1 if
-  the message has no target system.
- */
-static bool vortex_forward_allowed(GCS_MAVLINK::SourceClass source,
-                                   const mavlink_message_t &msg,
-                                   int16_t target_system,
-                                   const GCS_MAVLINK &out_link)
-{
-    typedef GCS_MAVLINK::SourceClass SourceClass;
+  the message has no target system. to_station is true if that system is
+  the station.
 
-    const SourceClass out_class = out_link.link_class();
+  The lines between VORTEX-TABLE-BEGIN and VORTEX-TABLE-END have one
+  message or command on each line. Scripts read them.
+ */
+bool GCS_MAVLINK::forward_allowed(SourceClass source,
+                                  const mavlink_message_t &msg,
+                                  int16_t target_system,
+                                  bool to_station,
+                                  SourceClass out_class)
+{
+    if (msg.msgid == MAVLINK_MSG_ID_SETUP_SIGNING) {
+        return false;
+    }
     if (out_class == SourceClass::ADSB) {
         return false;
     }
     const bool to_all = target_system <= 0;
-    const bool to_station = target_system > 0 && gcs().sysid_is_gcs(uint8_t(target_system));
 
     switch (source) {
     case SourceClass::UNRESTRICTED:
@@ -70,7 +76,7 @@ static bool vortex_forward_allowed(GCS_MAVLINK::SourceClass source,
         // only a frame with the identity of the companion goes to a
         // different link. Thus a board or a station always sees the
         // true class of the sender
-        if (!GCS_MAVLINK::companion_identity_valid(msg)) {
+        if (!companion_identity_valid(msg)) {
             return false;
         }
         switch (msg.msgid) {
@@ -78,17 +84,19 @@ static bool vortex_forward_allowed(GCS_MAVLINK::SourceClass source,
             // also to a payload board, which must know that the
             // companion operates
             return true;
+        // VORTEX-TABLE-BEGIN forward-companion-station
         case MAVLINK_MSG_ID_STATUSTEXT:
         case MAVLINK_MSG_ID_CAMERA_INFORMATION:
         case MAVLINK_MSG_ID_GIMBAL_DEVICE_INFORMATION:
         case MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS:
         case MAVLINK_MSG_ID_GIMBAL_MANAGER_INFORMATION:
         case MAVLINK_MSG_ID_GIMBAL_MANAGER_STATUS:
+        // VORTEX-TABLE-END forward-companion-station
             return out_class == SourceClass::UNRESTRICTED;
+        // VORTEX-TABLE-BEGIN forward-companion-station-target
         case MAVLINK_MSG_ID_COMMAND_ACK:
-#ifdef MAVLINK_MSG_ID_TUNNEL
         case MAVLINK_MSG_ID_TUNNEL:
-#endif
+        // VORTEX-TABLE-END forward-companion-station-target
             return out_class == SourceClass::UNRESTRICTED && (to_all || to_station);
         case MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL:
         case MAVLINK_MSG_ID_COMMAND_LONG:
@@ -105,10 +113,12 @@ static bool vortex_forward_allowed(GCS_MAVLINK::SourceClass source,
                 return true;
             }
             switch (mavlink_msg_command_long_get_command(&msg)) {
+            // VORTEX-TABLE-BEGIN forward-companion-payload-commands
             case MAV_CMD_USER_1:            // the lights request
             case MAV_CMD_USER_2:            // the status of the board
             case MAV_CMD_USER_4:            // the install of the new image
             case MAV_CMD_REQUEST_MESSAGE:   // AUTOPILOT_VERSION: the image and its key
+            // VORTEX-TABLE-END forward-companion-payload-commands
                 return true;
             default:
                 return false;
@@ -130,6 +140,7 @@ static bool vortex_forward_allowed(GCS_MAVLINK::SourceClass source,
             return false;
         }
         switch (msg.msgid) {
+        // VORTEX-TABLE-BEGIN forward-payload
         case MAVLINK_MSG_ID_HEARTBEAT:
         case MAVLINK_MSG_ID_STATUSTEXT:
         case MAVLINK_MSG_ID_COMMAND_ACK:
@@ -137,6 +148,7 @@ static bool vortex_forward_allowed(GCS_MAVLINK::SourceClass source,
         case MAVLINK_MSG_ID_PARAM_VALUE:
         case MAVLINK_MSG_ID_FILE_TRANSFER_PROTOCOL:
         case MAVLINK_MSG_ID_AUTOPILOT_VERSION:
+        // VORTEX-TABLE-END forward-payload
             return true;
         default:
             break;
@@ -306,8 +318,15 @@ bool MAVLink_routing::forward(GCS_MAVLINK &in_link,
                                             (target_component == mavlink_system.compid));
     bool process_locally = match_system && match_component;
 
+    if (msg.msgid == MAVLINK_MSG_ID_SETUP_SIGNING) {
+        // Vortex F-18: the signing key is never forwarded, and a key for
+        // a different component is not the key of this vehicle
+        return process_locally;
+    }
+
     // Vortex F-18: the class of the source selects the forward rules
     const GCS_MAVLINK::SourceClass source = in_link.source_class(msg);
+    const bool to_station = target_system > 0 && gcs().sysid_is_gcs(uint8_t(target_system));
 
     // don't ever forward data from a private channel
     // unless a Gopro camera is connected to a Solo gimbal
@@ -341,7 +360,7 @@ bool MAVLink_routing::forward(GCS_MAVLINK &in_link,
         }
         // Vortex F-18: the forward rules for a restricted source, and
         // nothing to the ADS-B receiver's link
-        if (!vortex_forward_allowed(source, msg, target_system, *out_link)) {
+        if (!GCS_MAVLINK::forward_allowed(source, msg, target_system, to_station, out_link->link_class())) {
             continue;
         }
         if (out_link->is_private() &&
@@ -572,24 +591,25 @@ bool MAVLink_routing::find_payload_component(uint8_t compid, mavlink_channel_t &
   - the ADS-B receiver's link: 1 route
   - an unsigned link: 2 routes
  */
+bool GCS_MAVLINK::route_allowed(SourceClass link, const mavlink_message_t &msg, uint8_t num_routes)
+{
+    switch (link) {
+    case SourceClass::UNRESTRICTED:
+        return true;
+    case SourceClass::COMPANION:
+        return companion_identity_valid(msg);
+    case SourceClass::PAYLOAD:
+        return num_routes < 4;
+    case SourceClass::ADSB:
+        return num_routes < 1;
+    case SourceClass::UNSIGNED:
+        return num_routes < 2;
+    }
+    return false;
+}
+
 bool MAVLink_routing::restricted_route_allowed(const GCS_MAVLINK &in_link, const mavlink_message_t &msg) const
 {
-    uint8_t max_routes = 0;
-    switch (in_link.link_class()) {
-    case GCS_MAVLINK::SourceClass::UNRESTRICTED:
-        return true;
-    case GCS_MAVLINK::SourceClass::COMPANION:
-        return GCS_MAVLINK::companion_identity_valid(msg);
-    case GCS_MAVLINK::SourceClass::PAYLOAD:
-        max_routes = 4;
-        break;
-    case GCS_MAVLINK::SourceClass::ADSB:
-        max_routes = 1;
-        break;
-    case GCS_MAVLINK::SourceClass::UNSIGNED:
-        max_routes = 2;
-        break;
-    }
     const mavlink_channel_t in_channel = in_link.get_chan();
     uint8_t count = 0;
     for (uint8_t i=0; i<num_routes; i++) {
@@ -597,7 +617,7 @@ bool MAVLink_routing::restricted_route_allowed(const GCS_MAVLINK &in_link, const
             count++;
         }
     }
-    return count < max_routes;
+    return GCS_MAVLINK::route_allowed(in_link.link_class(), msg, count);
 }
 
 /*
@@ -695,7 +715,8 @@ void MAVLink_routing::handle_heartbeat(GCS_MAVLINK &link, const mavlink_message_
             mavlink_channel_t channel = (mavlink_channel_t)(MAVLINK_COMM_0 + i);
             // Vortex F-18: the forward rules. A heartbeat has no target
             const GCS_MAVLINK *out_link = gcs().chan(channel);
-            if (out_link == nullptr || !vortex_forward_allowed(source, msg, -1, *out_link)) {
+            if (out_link == nullptr ||
+                !GCS_MAVLINK::forward_allowed(source, msg, -1, false, out_link->link_class())) {
                 continue;
             }
             if (comm_get_txspace(channel) >= ((uint16_t)msg.len) +

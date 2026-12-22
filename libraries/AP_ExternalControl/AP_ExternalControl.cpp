@@ -5,6 +5,7 @@
 #include <AC_Fence/AC_Fence.h>
 #include <AP_AHRS/AP_AHRS.h>
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Notify/AP_Notify.h>
 #include <AP_Vehicle/AP_Vehicle.h>
 #include <GCS_MAVLink/GCS.h>
 #include <RC_Channel/RC_Channel.h>
@@ -18,6 +19,11 @@ extern const AP_HAL::HAL& hal;
 static constexpr uint16_t RC_CUTOFF_PWM_HIGH = 1700;
 static constexpr uint16_t RC_CUTOFF_PWM_LOW = 1500;
 static constexpr uint16_t RC_CUTOFF_PWM_MIN = 800;
+
+// Vortex F-19: the cut-off goes off only after this time of low values
+// with no break. Some receivers give preset values for a short time at a
+// loss of the transmitter, and a preset value can be low
+static constexpr uint32_t RC_CUTOFF_CLEAR_MS = 500;
 
 // how long a thread waits for the main thread to carry out its request
 static constexpr uint32_t ARM_REQUEST_TIMEOUT_MS = 5000;
@@ -251,22 +257,49 @@ bool AP_ExternalControl::sample_cutoff()
         WITH_SEMAPHORE(sem);
         channel = config.rc_cutoff_channel;
     }
-    bool on = false;
-    // with no channel there is no cut-off
-    bool off = channel == 0;
+    CutoffInput input = CutoffInput::NONE;
     if (channel != 0) {
         const uint16_t pwm = rc_input_pwm(channel);
-        on = pwm >= RC_CUTOFF_PWM_HIGH;
-        off = pwm >= RC_CUTOFF_PWM_MIN && pwm <= RC_CUTOFF_PWM_LOW && rc_input_valid();
+        if (pwm >= RC_CUTOFF_PWM_HIGH) {
+            input = CutoffInput::HIGH;
+        } else if (pwm >= RC_CUTOFF_PWM_MIN && pwm <= RC_CUTOFF_PWM_LOW && rc_input_valid()) {
+            input = CutoffInput::LOW;
+        }
     }
 
     WITH_SEMAPHORE(sem);
-    if (on) {
-        ctrl.cutoff = true;
-    } else if (off) {
-        ctrl.cutoff = false;
+    if (channel == 0) {
+        // with no channel there is no cut-off
+        ctrl.cutoff = {};
+        return false;
     }
-    return ctrl.cutoff;
+    // the time must be sampled with the semaphore held: a different thread
+    // can write the start of the low values
+    return cutoff_filter(ctrl.cutoff, input, now_ms(), RC_CUTOFF_CLEAR_MS);
+}
+
+/*
+  Vortex F-19 (EC-24): the filter of the RC cut-off switch. A high value
+  sets it at once. It goes off only after clear_ms of low values with no
+  other value between them.
+ */
+bool AP_ExternalControl::cutoff_filter(CutoffFilter &filter, CutoffInput input, uint32_t time_ms, uint32_t clear_ms)
+{
+    if (input != CutoffInput::LOW) {
+        filter.low = false;
+        if (input == CutoffInput::HIGH) {
+            filter.on = true;
+        }
+        return filter.on;
+    }
+    if (!filter.low) {
+        filter.low = true;
+        filter.low_start_ms = time_ms;
+    }
+    if (time_ms - filter.low_start_ms >= clear_ms) {
+        filter.on = false;
+    }
+    return filter.on;
 }
 
 /*
@@ -281,7 +314,7 @@ bool AP_ExternalControl::rc_cutoff_active() const
     {
         WITH_SEMAPHORE(sem);
         channel = config.rc_cutoff_channel;
-        cutoff = ctrl.cutoff;
+        cutoff = ctrl.cutoff.on;
     }
     if (channel == 0) {
         return false;
@@ -309,25 +342,105 @@ bool AP_ExternalControl::companion_locked_out() const
 }
 
 /*
-  Vortex F-18, F-19 (owner rulings S-123, S-124): the one mode rule of the
+  Vortex F-18, F-19 (owner ruling 2026-12-23): the one mode rule of the
   companion. The MAVLink link (GCS_Companion.cpp) and DDS use it.
  */
-bool AP_ExternalControl::companion_mode_rule(bool armed, bool cut_off, bool safety_mode)
+bool AP_ExternalControl::companion_mode_rule(const ModeRule &rule)
 {
-    if (cut_off) {
+    if (rule.cut_off || rule.same_mode) {
         return false;
     }
-    return !armed || safety_mode;
+    if (!rule.armed) {
+        return rule.safety_mode || rule.guided;
+    }
+    return rule.safety_mode && (rule.in_control || rule.own_safety_mode);
+}
+
+/*
+  the state of the vehicle for the mode rule, read now. The caller sets
+  the three inputs of the request.
+ */
+AP_ExternalControl::ModeRule AP_ExternalControl::mode_rule_state(uint8_t mode, ModeReason reason) const
+{
+    ModeRule rule {};
+    rule.armed = hal.util->get_soft_armed();
+    rule.cut_off = companion_locked_out();
+    if (!rule.armed) {
+        return rule;
+    }
+
+    // a failsafe can continue the mode of the companion with no new reason
+    // (for example a landing). The mode then belongs to the failsafe
+    const bool own_mode = mode_reason_is_companion(reason) && companion_safety_mode(mode) && !failsafe_active();
+    // a failsafe can also select a guided mode or a mission
+    const bool guided_control = in_external_control_mode() && !is_failsafe_reason(reason);
+
+    WITH_SEMAPHORE(sem);
+    rule.in_control = guided_control && !ctrl.lost;
+    // a mode from before the arm belongs to the pilot or the station that
+    // armed in it. The last refresh can be older than the last mode change
+    const bool changed = mode != ctrl.mode || reason != ctrl.mode_reason;
+    rule.own_safety_mode = own_mode && ctrl.was_armed && (ctrl.mode_since_arm || changed);
+    return rule;
 }
 
 bool AP_ExternalControl::companion_mode_class_allowed(bool safety_mode) const
 {
-    return companion_mode_rule(hal.util->get_soft_armed(), companion_locked_out(), safety_mode);
+    uint8_t present_mode;
+    ModeReason reason;
+    if (!get_vehicle_mode(present_mode, reason)) {
+        return false;
+    }
+    ModeRule rule = mode_rule_state(present_mode, reason);
+    rule.safety_mode = safety_mode;
+    return companion_mode_rule(rule);
 }
 
 bool AP_ExternalControl::companion_mode_allowed(uint8_t mode) const
 {
-    return companion_mode_class_allowed(companion_safety_mode(mode));
+    uint8_t present_mode;
+    ModeReason reason;
+    if (!get_vehicle_mode(present_mode, reason)) {
+        return false;
+    }
+    ModeRule rule = mode_rule_state(present_mode, reason);
+    uint8_t guided_mode;
+    rule.same_mode = mode == present_mode;
+    rule.safety_mode = companion_safety_mode(mode);
+    rule.guided = companion_mode(guided_mode) && mode == guided_mode;
+    return companion_mode_rule(rule);
+}
+
+/*
+  Vortex F-19 (owner ruling 2026-12-23): when the companion selected
+  GUIDED, an arm gives it control. The methods of the pilot, and an arm
+  with no person, thus do not arm there. The station can.
+ */
+bool AP_ExternalControl::arm_method_rule(bool companion_guided, AP_Arming::Method method)
+{
+    if (!companion_guided) {
+        return true;
+    }
+    switch (method) {
+    case AP_Arming::Method::RUDDER:         // the sticks
+    case AP_Arming::Method::AUXSWITCH:      // an RC switch, a button and each other aux function
+    case AP_Arming::Method::TOYMODE:        // a button of the pilot (toy mode)
+    case AP_Arming::Method::AUTO_ARM_ONCE:  // the automatic arm of a Rover after the boot
+        return false;
+    default:
+        break;
+    }
+    return true;
+}
+
+bool AP_ExternalControl::arm_method_allowed(AP_Arming::Method method) const
+{
+    uint8_t mode;
+    uint8_t guided_mode;
+    ModeReason reason;
+    const bool companion_guided = get_vehicle_mode(mode, reason) && companion_mode(guided_mode) &&
+                                  mode == guided_mode && mode_reason_is_companion(reason);
+    return arm_method_rule(companion_guided, method);
 }
 
 // raw receiver input for an RC channel (numbered from 1), 0 if not available
@@ -347,6 +460,13 @@ bool AP_ExternalControl::rc_input_valid() const
 #else
     return true;
 #endif
+}
+
+// true if a failsafe of the vehicle is active now: radio, battery, station or EKF
+bool AP_ExternalControl::failsafe_active() const
+{
+    return AP_Notify::flags.failsafe_radio || AP_Notify::flags.failsafe_battery ||
+           AP_Notify::flags.failsafe_gcs || AP_Notify::flags.failsafe_ekf;
 }
 
 // current vehicle mode and the reason it was entered, false if there is no vehicle
@@ -474,7 +594,7 @@ AP_ExternalControl::ControlReason AP_ExternalControl::end_reason(bool armed, boo
     if (is_pilot_or_gcs_reason(mode_reason)) {
         return ControlReason::PILOT_MODE_CHANGE;
     }
-    if (mode_reason == ModeReason::DDS_COMMAND) {
+    if (mode_reason_is_companion(mode_reason)) {
         return ControlReason::COMPANION_MODE_CHANGE;
     }
     return ControlReason::OTHER_MODE_CHANGE;
@@ -538,6 +658,15 @@ bool AP_ExternalControl::refresh_control()
         if (was != now || ctrl.mode != mode || ctrl.segment != segment || ctrl.reported_cutoff != cutoff) {
             ctrl.change_count++;
         }
+        // the owner of the mode for the mode rule: was the present mode
+        // selected after the arm?
+        if (!armed || !ctrl.was_armed) {
+            ctrl.mode_since_arm = false;
+        } else if (ctrl.mode != mode || ctrl.mode_reason != mode_reason) {
+            ctrl.mode_since_arm = true;
+        }
+        ctrl.was_armed = armed;
+        ctrl.mode_reason = mode_reason;
         ctrl.in_control = now;
         ctrl.was_in_mode = in_mode;
         ctrl.segment = segment;
@@ -814,6 +943,12 @@ bool AP_ExternalControl::update_lock_get(int16_t &value_s) const
     }
     value_s = update_lock_param->get();
     return true;
+}
+
+bool AP_ExternalControl::update_lock_active() const
+{
+    int16_t value_s;
+    return update_lock_get(value_s) && value_s > 0;
 }
 
 void AP_ExternalControl::update_lock_set(int16_t value_s, bool save)
@@ -1314,10 +1449,9 @@ AP_ExternalControl::Result AP_ExternalControl::companion_attitude(const Attitude
 }
 
 /*
-  Vortex F-19 (owner ruling S-124): the companion selects a mode with the
-  mode rule: CUT_OFF while the RC cut-off is on; on the ground each mode;
-  in flight only a safety mode (DENIED for GUIDED, AUTO and each other
-  mode, S-123).
+  Vortex F-19 (owner ruling 2026-12-23): the companion selects a mode with
+  the mode rule: CUT_OFF while the RC cut-off is on, DENIED for each mode
+  that the rule refuses.
  */
 AP_ExternalControl::Result AP_ExternalControl::companion_set_mode(uint8_t mode)
 {
@@ -1399,8 +1533,7 @@ AP_ExternalControl::Result AP_ExternalControl::companion_command(Command command
     switch (command) {
     case Command::LAND:
     case Command::RTL:
-        // Vortex F-19 (S-124): a safety mode, with the mode rule. Only
-        // the RC cut-off refuses it
+        // Vortex F-19 (S-124): a safety mode, with the mode rule
         if (sample_cutoff()) {
             result = Result::CUT_OFF;
         } else if (!companion_mode_class_allowed(true)) {

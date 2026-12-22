@@ -258,6 +258,11 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
         if ((reason != control_mode_reason) && (reason != ModeReason::INITIALISED)) {
             AP_Notify::events.user_mode_change = 1;
         }
+        // Vortex F-19: a pilot, a station or a failsafe that selects the
+        // mode of the companion again is the new owner of the mode
+        if (mode_reason_is_companion(control_mode_reason)) {
+            control_mode_reason = reason;
+        }
         return true;
     }
 
@@ -299,7 +304,8 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
 #endif
 
     // Check if GCS mode change is disabled via parameter
-    if ((reason == ModeReason::GCS_COMMAND) && !gcs_mode_enabled(new_mode.mode_number())) {
+    // Vortex F-18: the block also applies to the companion on MAVLink
+    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && !gcs_mode_enabled(new_mode.mode_number())) {
         gcs().send_text(MAV_SEVERITY_NOTICE,"Mode change to %s denied, GCS entry disabled (FLTMODE_GCSBLOCK)", new_mode.name());
         return false;
     }

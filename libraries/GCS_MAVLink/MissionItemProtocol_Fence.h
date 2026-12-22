@@ -46,7 +46,7 @@ private:
 
     void free_upload_resources() override;
     MAV_MISSION_RESULT allocate_receive_resources(const uint16_t count) override WARN_IF_UNUSED;
-    MAV_MISSION_RESULT allocate_update_resources() override WARN_IF_UNUSED;
+    MAV_MISSION_RESULT allocate_update_resources(const uint16_t first, const uint16_t last) override WARN_IF_UNUSED;
 
     class AC_PolyFenceItem *_new_items;
     uint16_t _new_items_count;

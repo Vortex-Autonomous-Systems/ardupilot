@@ -253,11 +253,17 @@ bool Rover::set_mode(Mode &new_mode, ModeReason reason)
 {
     if (control_mode == &new_mode) {
         // don't switch modes if we are already in the correct mode.
+        // Vortex F-19: a pilot, a station or a failsafe that selects the
+        // mode of the companion again is the new owner of the mode
+        if (mode_reason_is_companion(control_mode_reason)) {
+            control_mode_reason = reason;
+        }
         return true;
     }
 
     // Check if GCS mode change is disabled via parameter
-    if ((reason == ModeReason::GCS_COMMAND) && !gcs_mode_enabled((Mode::Number)new_mode.mode_number())) {
+    // Vortex F-18: the block also applies to the companion on MAVLink
+    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && !gcs_mode_enabled((Mode::Number)new_mode.mode_number())) {
         GCS_SEND_TEXT(MAV_SEVERITY_NOTICE,"Mode change to %s denied, GCS entry disabled (FLTMODE_GCSBLOCK)", new_mode.name());
         return false;
     }
@@ -277,7 +283,11 @@ bool Rover::set_mode(Mode &new_mode, ModeReason reason)
     // pilot requested flight mode change during a fence breach indicates pilot is attempting to manually recover
     // this flight mode change could be automatic (i.e. fence, battery, GPS or GCS failsafe)
     // but it should be harmless to disable the fence temporarily in these situations as well
-    fence.manual_recovery_start();
+    // Vortex F-19 (M-16): a mode change of the companion is not a manual
+    // recovery by the pilot. It must not stop the fence action
+    if (!mode_reason_is_companion(reason)) {
+        fence.manual_recovery_start();
+    }
 #endif
 
 #if AP_CAMERA_ENABLED

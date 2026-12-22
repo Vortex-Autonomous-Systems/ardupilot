@@ -32,6 +32,7 @@
 #if AP_GRIPPER_MAVLINK_ENABLED
 
 #include "AP_Gripper_Backend.h"
+#include "AP_Gripper_Confirm.h"
 
 class AP_Gripper_MAVLink : public AP_Gripper_Backend {
 public:
@@ -95,43 +96,9 @@ private:
     // replaced the waiting one (payload-mcu-mavlink SPEC 8.1)
     void finish(uint8_t result, int32_t result_param2 = 0);
 
-    // the action sent last, and whether its answer is still expected
-    uint8_t pending_action = 0;  // GRIPPER_ACTION_RELEASE
-    bool waiting_for_answer = false;
+    // the commands sent to the board and the pairing of the answers
+    AP_Gripper_Confirm confirm;
 
-    // The commands sent to the board, oldest first, to pair each answer
-    // with its command. The board answers each addressed DO_GRIPPER at
-    // once with one COMMAND_ACK, in the order received, and the ACK does
-    // not echo the action. So the order is the only pairing: an answer
-    // to a replaced or timed-out command must not set the state of the
-    // newer command (payload-mcu-mavlink SPEC 8.1)
-    struct SentCommand {
-        uint32_t seq;       // the command's number (command_seq when sent)
-        uint32_t sent_ms;   // when it was sent
-        uint8_t action;     // GRIPPER_ACTIONS: what the command asked
-    };
-    static constexpr uint8_t SENT_MAX = 4;
-    SentCommand sent_commands[SENT_MAX] {};
-    uint8_t sent_count = 0;
-    // a number for each command sent; current_seq is the number of the
-    // command whose answer is expected (valid while waiting_for_answer)
-    uint32_t command_seq = 0;
-    uint32_t current_seq = 0;
-    // F-21 (GR-4): the entries that push_sent() dropped when the list was
-    // full. Their answers can still come, and each one must be used up
-    // first, so that it cannot pair with a newer command. skipped_ms is
-    // the send time of the newest one
-    uint8_t skipped_answers = 0;
-    uint32_t skipped_ms = 0;
-
-    // remove the entries older than GRIPPER_MAVLINK_STALE_MS from the front
-    void expire_sent(uint32_t now_ms);
-    // add an entry at the back; when the list is full, drop the oldest
-    void push_sent(uint32_t seq, uint8_t action, uint32_t now_ms);
-    // remove the front entry; false if the list is empty
-    bool pop_sent(SentCommand &entry);
-    // true if each entry in the list asked this action
-    bool all_sent_are(uint8_t action) const;
     // the MAVLink channel of the board when the command was sent
     uint8_t command_channel = 0;
     // the MAVLink requester of the command that waits for its answer

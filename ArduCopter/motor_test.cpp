@@ -23,6 +23,12 @@ void Copter::motor_test_output()
         return;
     }
 
+    // Vortex S-150: an update started. Each motor stops
+    if (AP_Arming::update_lock_active()) {
+        motor_test_stop();
+        return;
+    }
+
     EXPECT_DELAY_MS(2000);
 
     // check for test timeout
@@ -102,6 +108,12 @@ bool Copter::mavlink_motor_control_check(const GCS_MAVLINK &gcs_chan, bool check
     // check board has initialised
     if (!ap.initialised) {
         gcs_chan.send_text(MAV_SEVERITY_CRITICAL,"%s: Board initialising", mode);
+        return false;
+    }
+
+    // Vortex S-150: no motor starts while the companion installs an update
+    if (AP_Arming::update_lock_active()) {
+        gcs_chan.send_text(MAV_SEVERITY_CRITICAL,"%s: Update in progress", mode);
         return false;
     }
 

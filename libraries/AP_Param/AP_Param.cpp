@@ -1276,6 +1276,12 @@ void AP_Param::save(bool force_save)
     }
 }
 
+// Vortex F-19: the free places in the save queue
+uint16_t AP_Param::save_queue_space(void)
+{
+    return MIN(save_queue.space(), uint32_t(UINT16_MAX));
+}
+
 /*
   background function for saving parameters. This runs on the IO thread
  */

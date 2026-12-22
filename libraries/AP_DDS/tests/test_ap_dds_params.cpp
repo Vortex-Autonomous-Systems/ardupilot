@@ -1,0 +1,163 @@
+/*
+  Tests for the value of a parameter write over DDS (Vortex F-19), and for
+  the limit of the texts of a service (M-5). They do not need DDS, so this
+  test runs on every board.
+ */
+#include <AP_gtest.h>
+
+#include <AP_DDS/AP_DDS_Param_Value.h>
+#include <AP_DDS/AP_DDS_Text_Limit.h>
+#include <AP_HAL/AP_HAL.h>
+#include <GCS_MAVLink/GCS_Dummy.h>
+
+const AP_HAL::HAL &hal = AP_HAL::get_HAL();
+
+// AP_Param sends texts to the ground station
+GCS_Dummy _gcs;
+
+// the value that a write gives to a parameter of type T with the value 5
+template <typename T>
+static float written(const enum ap_var_type type, const double value)
+{
+    T param;
+    param.set(5);
+    float narrow;
+    if (AP_DDS_Param_Value::to_float(value, narrow)) {
+        AP_DDS_Param_Value::set(param, type, narrow);
+    }
+    return float(param.get());
+}
+
+// 10 to the power of exponent. A constant such as 1e300 is not possible
+// here: the compiler makes each constant a float
+static double power_of_ten(uint16_t exponent)
+{
+    double value = 1;
+    while (exponent-- > 0) {
+        value *= 10;
+    }
+    return value;
+}
+
+TEST(AP_DDS_PARAM_VALUE, narrow)
+{
+    float value = -7;
+    EXPECT_TRUE(AP_DDS_Param_Value::to_float(double(1.5f), value));
+    EXPECT_EQ(value, 1.5f);
+    EXPECT_TRUE(AP_DDS_Param_Value::to_float(double(FLT_MAX), value));
+    EXPECT_EQ(value, FLT_MAX);
+    EXPECT_TRUE(AP_DDS_Param_Value::to_float(-double(FLT_MAX), value));
+    EXPECT_EQ(value, -FLT_MAX);
+    // too small for a float: 0
+    EXPECT_TRUE(AP_DDS_Param_Value::to_float(1 / power_of_ten(300), value));
+    EXPECT_EQ(value, 0.0f);
+    // the largest 64 bit integer fits
+    EXPECT_TRUE(AP_DDS_Param_Value::to_float(double(INT64_MAX), value));
+    EXPECT_EQ(value, 9223372036854775808.0f);
+
+    // finite as a double, not finite as a float
+    value = -7;
+    for (const double bad : { power_of_ten(300), -power_of_ten(300), power_of_ten(39), -power_of_ten(39),
+                              double(INFINITY), -double(INFINITY), double(NAN) }) {
+        EXPECT_FALSE(AP_DDS_Param_Value::to_float(bad, value)) << bad;
+        EXPECT_EQ(value, -7.0f) << bad;
+    }
+}
+
+TEST(AP_DDS_PARAM_VALUE, set_int8)
+{
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, 7), 7.0f);
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, -7), -7.0f);
+    // a part of a number is cut, as in MAVLink
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, double(2.9f)), 2.0f);
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, double(-2.9f)), -2.0f);
+    // outside the type: the limit
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, 127), 127.0f);
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, 128), 127.0f);
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, 300), 127.0f);
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, -128), -128.0f);
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, -129), -128.0f);
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, power_of_ten(30)), 127.0f);
+    // refused: the value stays
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, power_of_ten(300)), 5.0f);
+    EXPECT_EQ(written<AP_Int8>(AP_PARAM_INT8, double(NAN)), 5.0f);
+}
+
+TEST(AP_DDS_PARAM_VALUE, set_int16)
+{
+    EXPECT_EQ(written<AP_Int16>(AP_PARAM_INT16, 1800), 1800.0f);
+    EXPECT_EQ(written<AP_Int16>(AP_PARAM_INT16, 32767), 32767.0f);
+    EXPECT_EQ(written<AP_Int16>(AP_PARAM_INT16, 32768), 32767.0f);
+    EXPECT_EQ(written<AP_Int16>(AP_PARAM_INT16, 65536 + 3), 32767.0f);
+    EXPECT_EQ(written<AP_Int16>(AP_PARAM_INT16, -32768), -32768.0f);
+    EXPECT_EQ(written<AP_Int16>(AP_PARAM_INT16, -32769), -32768.0f);
+    EXPECT_EQ(written<AP_Int16>(AP_PARAM_INT16, -power_of_ten(30)), -32768.0f);
+    EXPECT_EQ(written<AP_Int16>(AP_PARAM_INT16, -double(INFINITY)), 5.0f);
+}
+
+TEST(AP_DDS_PARAM_VALUE, set_int32)
+{
+    EXPECT_EQ(written<AP_Int32>(AP_PARAM_INT32, 1000000), 1000000.0f);
+    EXPECT_EQ(written<AP_Int32>(AP_PARAM_INT32, -1000000), -1000000.0f);
+    // the largest float below 2^31. Never a negative number
+    EXPECT_EQ(written<AP_Int32>(AP_PARAM_INT32, double(INT32_MAX)), 2147483520.0f);
+    EXPECT_EQ(written<AP_Int32>(AP_PARAM_INT32, double(UINT32_MAX)), 2147483520.0f);
+    EXPECT_EQ(written<AP_Int32>(AP_PARAM_INT32, double(INT64_MAX)), 2147483520.0f);
+    EXPECT_EQ(written<AP_Int32>(AP_PARAM_INT32, double(INT32_MIN)), -2147483648.0f);
+    EXPECT_EQ(written<AP_Int32>(AP_PARAM_INT32, double(INT64_MIN)), -2147483648.0f);
+    EXPECT_EQ(written<AP_Int32>(AP_PARAM_INT32, double(NAN)), 5.0f);
+}
+
+TEST(AP_DDS_PARAM_VALUE, set_float)
+{
+    EXPECT_EQ(written<AP_Float>(AP_PARAM_FLOAT, double(0.25f)), 0.25f);
+    EXPECT_EQ(written<AP_Float>(AP_PARAM_FLOAT, double(-FLT_MAX)), -FLT_MAX);
+    EXPECT_EQ(written<AP_Float>(AP_PARAM_FLOAT, power_of_ten(300)), 5.0f);
+    EXPECT_EQ(written<AP_Float>(AP_PARAM_FLOAT, double(INFINITY)), 5.0f);
+    EXPECT_EQ(written<AP_Float>(AP_PARAM_FLOAT, double(NAN)), 5.0f);
+}
+
+TEST(AP_DDS_PARAM_VALUE, types)
+{
+    EXPECT_TRUE(AP_DDS_Param_Value::type_supported(AP_PARAM_INT8));
+    EXPECT_TRUE(AP_DDS_Param_Value::type_supported(AP_PARAM_INT16));
+    EXPECT_TRUE(AP_DDS_Param_Value::type_supported(AP_PARAM_INT32));
+    EXPECT_TRUE(AP_DDS_Param_Value::type_supported(AP_PARAM_FLOAT));
+    EXPECT_FALSE(AP_DDS_Param_Value::type_supported(AP_PARAM_NONE));
+    EXPECT_FALSE(AP_DDS_Param_Value::type_supported(AP_PARAM_VECTOR3F));
+    EXPECT_FALSE(AP_DDS_Param_Value::type_supported(AP_PARAM_GROUP));
+}
+
+TEST(AP_DDS_TEXT_LIMIT, one_text_in_the_interval)
+{
+    AP_DDS_Text_Limit limit;
+    uint16_t not_sent = 99;
+    // the first text goes out at once, also at the time 0
+    EXPECT_TRUE(limit.allow(0, 5000, not_sent));
+    EXPECT_EQ(not_sent, 0);
+    for (uint32_t ms = 1; ms < 5000; ms += 100) {
+        EXPECT_FALSE(limit.allow(ms, 5000, not_sent)) << ms;
+    }
+    EXPECT_FALSE(limit.allow(4999, 5000, not_sent));
+    EXPECT_TRUE(limit.allow(5000, 5000, not_sent));
+    EXPECT_EQ(not_sent, 51);
+    // the count starts again
+    EXPECT_TRUE(limit.allow(10000, 5000, not_sent));
+    EXPECT_EQ(not_sent, 0);
+}
+
+TEST(AP_DDS_TEXT_LIMIT, counter_wrap_and_large_count)
+{
+    AP_DDS_Text_Limit limit;
+    uint16_t not_sent = 99;
+    const uint32_t start_ms = UINT32_MAX - 300;
+    EXPECT_TRUE(limit.allow(start_ms, 5000, not_sent));
+    // more texts than the count can hold
+    for (uint32_t i = 0; i < 70000; i++) {
+        EXPECT_FALSE(limit.allow(start_ms + 1 + i % 4999, 5000, not_sent));
+    }
+    EXPECT_TRUE(limit.allow(start_ms + 5000, 5000, not_sent));
+    EXPECT_EQ(not_sent, UINT16_MAX);
+}
+
+AP_GTEST_MAIN()

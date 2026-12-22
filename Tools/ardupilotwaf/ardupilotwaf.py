@@ -724,9 +724,15 @@ arducopter and upload it to my board".
 
     g.add_option('--asan',
         action='store_true',
-        help='''Build using the macOS clang Address Sanitizer. In order to run with
-Address Sanitizer support llvm-symbolizer is required to be on the PATH.
-This option is only supported on macOS versions of clang.
+        help='''Build a SITL board with the address sanitizer of gcc or clang.
+In order to get source lines with clang, llvm-symbolizer is required to be
+on the PATH.
+''')
+
+    g.add_option('--tsan',
+        action='store_true',
+        help='''Build a SITL board with the thread sanitizer of gcc or clang.
+It cannot be used together with --asan.
 ''')
 
     g.add_option('--ubsan',

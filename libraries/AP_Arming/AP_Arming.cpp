@@ -1531,6 +1531,20 @@ void AP_Arming::set_aux_auth_passed(uint8_t auth_id)
     }
 
     aux_auth_state[auth_id] = AuxAuthStates::AUTH_PASSED;
+    aux_auth_pass_ms[auth_id] = AP_HAL::millis();
+}
+
+// Vortex: see AP_Arming.h
+void AP_Arming::set_aux_auth_timeout(uint8_t auth_id, uint16_t timeout_ms)
+{
+    WITH_SEMAPHORE(aux_auth_sem);
+
+    // sanity check auth_id
+    if (auth_id >= aux_auth_count) {
+        return;
+    }
+
+    aux_auth_timeout_ms[auth_id] = timeout_ms;
 }
 
 /*
@@ -1593,6 +1607,8 @@ void AP_Arming::reset_all_aux_auths()
     // reset states for all auxiliary authorisation ids
     for (uint8_t i = 0; i < aux_auth_count_max; i++) {
         aux_auth_state[i] = AuxAuthStates::NO_RESPONSE;
+        aux_auth_timeout_ms[i] = 0;
+        aux_auth_pass_ms[i] = 0;
     }
 
     // free up the failure message buffer
@@ -1667,6 +1683,11 @@ bool AP_Arming::aux_auth_checks(bool display_failure)
     for (uint8_t i = 0; i < aux_auth_count; i++) {
         if (aux_auth_skipped_for_pilot(i)) {
             continue;
+        }
+        if (aux_auth_state[i] == AuxAuthStates::AUTH_PASSED &&
+            aux_auth_pass_expired(aux_auth_timeout_ms[i], aux_auth_pass_ms[i], AP_HAL::millis())) {
+            // Vortex: the authoriser does not answer any more
+            aux_auth_state[i] = AuxAuthStates::NO_RESPONSE;
         }
         switch (aux_auth_state[i]) {
         case AuxAuthStates::NO_RESPONSE:
@@ -1808,6 +1829,36 @@ bool AP_Arming::companion_cutoff_checks(bool display_failure)
     }
 #endif
     return true;
+}
+
+/*
+  Vortex F-19 (owner ruling 2026-12-23): when the companion selected
+  GUIDED on the ground, an arm gives the vehicle to the companion. The
+  sticks, an RC switch and each aux function do not arm there: the pilot
+  can think that he has the vehicle. The station can arm. A mode selection
+  of the pilot or the station ends this. This check needs the arm method,
+  so it is not a pre-arm check. It also applies to a forced arm.
+ */
+bool AP_Arming::companion_mode_checks(Method method) const
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr && !external_control->arm_method_allowed(method)) {
+        check_failed(true, "Companion selected GUIDED");
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool AP_Arming::update_lock_active()
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    return external_control != nullptr && external_control->update_lock_active();
+#else
+    return false;
+#endif
 }
 
 //Check for estop
@@ -2049,7 +2100,8 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
     running_arming_checks = true;  // so we show Arm: rather than Disarm: in messages
     arming_method_in_progress = method;
 
-    if ((!do_arming_checks && mandatory_checks(true)) || (pre_arm_checks(true) && arm_checks(method))) {
+    if (companion_mode_checks(method) &&
+        ((!do_arming_checks && mandatory_checks(true)) || (pre_arm_checks(true) && arm_checks(method)))) {
         armed = true;
         last_arm_time_us = AP_HAL::micros64();
         _last_arm_method = method;

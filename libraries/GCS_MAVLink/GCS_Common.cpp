@@ -240,17 +240,19 @@ bool GCS_MAVLINK::init(uint8_t instance)
     // signature is an unsigned link: bit 0 of MAVn_OPTIONS, or a stored
     // key that is not loaded on this channel (a MAVLink1 port)
     boot_options = uint16_t(options.get());
-    if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED)) {
-        unsigned_seen = true;
-    }
 #if AP_MAVLINK_SIGNING_ENABLED
     // read _channel_status and do not call signing_enabled(): gcs().chan()
     // does not give this link before init() ends, and signing_enabled()
     // then returns false for a link with a loaded key
-    if (_channel_status.signing == nullptr && signing_key_provisioned()) {
+    const bool key_loaded = _channel_status.signing != nullptr;
+    const bool key_stored = signing_key_provisioned();
+#else
+    const bool key_loaded = false;
+    const bool key_stored = false;
+#endif
+    if (link_checks_no_signature(option_enabled(Option::MAVLINK2_SIGNING_DISABLED), key_stored, key_loaded)) {
         unsigned_seen = true;
     }
-#endif
 
 #if HAL_HIGH_LATENCY2_ENABLED
     if (mavlink_protocol == AP_SerialManager::SerialProtocol_MAVLinkHL) {
@@ -1042,7 +1044,7 @@ void GCS_MAVLINK::handle_mission_item(const mavlink_message_t &msg)
         return;
     }
 
-    // Vortex F-18 (S-121): the companion uploads missions, but a companion
+    // Vortex F-18 (R3): the companion uploads missions, but a companion
     // source cannot put an item into an upload that a different link
     // started (M-19). It cannot pose as the station
     if (source_class(msg) == SourceClass::COMPANION && !prot->active_link_is(this)) {
@@ -1051,6 +1053,34 @@ void GCS_MAVLINK::handle_mission_item(const mavlink_message_t &msg)
     }
 
     prot->handle_mission_item(msg, mission_item_int);
+}
+
+/*
+  Vortex F-18 (R3): the message gate refused a mission item of the
+  companion. Answer with "denied" and stop the upload that the item
+  belongs to.
+
+  The protocol object has no function to cancel an upload. It stops an
+  upload, and releases its resources, when it gets an item that it cannot
+  convert. So it gets the sequence number of the refused item with a
+  command that does not exist. The object makes its own checks first: an
+  item from a different sender, or with a wrong sequence number, does not
+  stop the upload.
+ */
+void GCS_MAVLINK::refuse_mission_item(const mavlink_message_t &msg, uint8_t mission_type, uint16_t seq)
+{
+    const MAV_MISSION_TYPE type = (MAV_MISSION_TYPE)mission_type;
+    send_mission_ack(msg, type, MAV_MISSION_DENIED);
+
+    MissionItemProtocol *prot = gcs().get_prot_for_mission_type(type);
+    if (prot == nullptr || !prot->receiving || !prot->active_link_is(this)) {
+        return;
+    }
+    mavlink_mission_item_int_t no_item {};
+    no_item.seq = seq;
+    no_item.command = UINT16_MAX;
+    no_item.mission_type = mission_type;
+    prot->handle_mission_item(msg, no_item);
 }
 
 ap_message GCS_MAVLINK::mavlink_id_to_ap_message_id(const uint32_t mavlink_id) const
@@ -2855,6 +2885,9 @@ void GCS::update_receive(void)
     }
     // also update UART pass-thru, if enabled
     update_passthru();
+#if AP_MAVLINK_SIGNING_ENABLED
+    signing_key_warning();
+#endif
 }
 
 void GCS::send_mission_item_reached_message(uint16_t mission_index)
@@ -2943,18 +2976,28 @@ void GCS_MAVLINK::handle_set_mode(const mavlink_message_t &msg)
     const uint8_t _base_mode = (uint8_t)packet.base_mode;
     const uint32_t _custom_mode = packet.custom_mode;
 
-    _set_mode_common(_base_mode, _custom_mode);
+    _set_mode_common(_base_mode, _custom_mode, mode_reason(msg));
+}
+
+/*
+  Vortex F-18 (R2): the reason of a mode that msg selects. A mode of the
+  companion has its own reason: the mode rule must know which modes the
+  companion selected.
+ */
+ModeReason GCS_MAVLINK::mode_reason(const mavlink_message_t &msg) const
+{
+    return source_class(msg) == SourceClass::COMPANION ? ModeReason::COMPANION_COMMAND : ModeReason::GCS_COMMAND;
 }
 
 /*
   code common to both SET_MODE mavlink message and command long set_mode msg
 */
-MAV_RESULT GCS_MAVLINK::_set_mode_common(const uint8_t _base_mode, const uint32_t _custom_mode)
+MAV_RESULT GCS_MAVLINK::_set_mode_common(const uint8_t _base_mode, const uint32_t _custom_mode, const ModeReason reason)
 {
     // only accept custom modes because there is no easy mapping from Mavlink flight modes to AC flight modes
 #if AP_VEHICLE_ENABLED
     if ((_base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) != 0) {
-        if (!AP::vehicle()->set_mode(_custom_mode, ModeReason::GCS_COMMAND)) {
+        if (!AP::vehicle()->set_mode(_custom_mode, reason)) {
             // often we should be returning DENIED rather than FAILED
             // here.  Perhaps a "has_mode" callback on AP_::vehicle()
             // would do?
@@ -4486,15 +4529,16 @@ void GCS_MAVLINK::handle_message(const mavlink_message_t &msg)
         // point; this is the second test
         const SourceClass source = source_class(msg);
         if (source == SourceClass::UNRESTRICTED || source == SourceClass::COMPANION) {
-            // F-18 (S-121, S-129): the companion reads and writes files,
-            // the scripts included. GCS_FTP sends the NAK of a request
-            // that writes a parameter file or the fence file; the
-            // refusal counts here
+            // F-18 (R1, R5): the companion uses the files that the file
+            // tables permit. GCS_FTP makes the same check when it does
+            // the request, and sends the NAK; the refusal counts here
             const bool companion = source == SourceClass::COMPANION;
             if (companion) {
                 mavlink_file_transfer_protocol_t ftp_packet;
                 mavlink_msg_file_transfer_protocol_decode(&msg, &ftp_packet);
-                if (companion_protected_ftp(ftp_packet.payload[3], &ftp_packet.payload[12], ftp_packet.payload[4])) {
+                static_assert(sizeof(ftp_packet.payload) == 12 + FTP_DATA_LEN, "wrong length of the FTP data");
+                if (!companion_file_permitted(ftp_packet.payload[3], &ftp_packet.payload[12], FTP_DATA_LEN,
+                                              hal.util->get_soft_armed())) {
                     restricted_refusal(msg, false);
                 }
             }
@@ -5188,12 +5232,12 @@ MAV_RESULT GCS_MAVLINK::handle_command_request_autopilot_capabilities(const mavl
 }
 #endif
 
-MAV_RESULT GCS_MAVLINK::handle_command_do_set_mode(const mavlink_command_int_t &packet)
+MAV_RESULT GCS_MAVLINK::handle_command_do_set_mode(const mavlink_command_int_t &packet, const mavlink_message_t &msg)
 {
     const uint8_t _base_mode = (uint8_t)packet.param1;
     const uint32_t _custom_mode = (uint32_t)packet.param2;
 
-    return _set_mode_common(_base_mode, _custom_mode);
+    return _set_mode_common(_base_mode, _custom_mode, mode_reason(msg));
 }
 
 #if AP_AHRS_ENABLED
@@ -5840,7 +5884,7 @@ MAV_RESULT GCS_MAVLINK::handle_command_int_packet(const mavlink_command_int_t &p
 #endif
 
     case MAV_CMD_DO_SET_MODE:
-        return handle_command_do_set_mode(packet);
+        return handle_command_do_set_mode(packet, msg);
 
 #if HAL_SPRAYER_ENABLED
     case MAV_CMD_DO_SPRAYER:

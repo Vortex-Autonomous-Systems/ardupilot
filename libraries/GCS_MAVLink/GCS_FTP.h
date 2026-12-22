@@ -16,9 +16,9 @@
 
 class GCS_FTP {
 public:
-    // Vortex F-18 (S-121, S-128): with companion true, a request that
-    // writes a parameter file or the fence file gets a NAK with "file
-    // protected" (GCS_MAVLINK::companion_protected_ftp)
+    // Vortex F-18 (R1, R5): with companion true, a request that the file
+    // tables do not permit gets a NAK with "file protected"
+    // (GCS_MAVLINK::companion_file_permitted)
     static void handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool companion = false);
     static uint32_t get_last_send_ms(mavlink_channel_t chan);
 
@@ -69,8 +69,8 @@ private:
         uint8_t session;
         uint8_t sysid;
         uint8_t compid;
-        bool companion;  // Vortex F-18 (S-121): from a companion source
-        uint8_t data[239];
+        bool companion;  // Vortex F-18: from a companion source
+        uint8_t data[GCS_MAVLINK::FTP_DATA_LEN];
     };
 
     enum class FTP_FILE_MODE {
@@ -92,6 +92,7 @@ private:
         mavlink_channel_t chan;
         uint8_t sysid;
         uint8_t compid;
+        bool companion;  // Vortex F-18: a companion source opened this session
 
         bool check_name_len(const Transaction &request);
         int gen_dir_entry(char *dest, size_t space, const char * path, const struct dirent * entry); // FTP helper for emitting a dir response

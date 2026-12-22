@@ -145,6 +145,14 @@ void ModeAuto::update()
 void ModeAuto::navigate()
 {
     if (AP::ahrs().home_is_set()) {
+        // Vortex (R4): see if an upload changed the mission
+        const uint32_t change_ms = plane.mission.last_change_time_ms();
+        if (change_ms != mission_change_ms) {
+            mission_change_ms = change_ms;
+            if (plane.mission.state() == AP_Mission::MISSION_RUNNING) {
+                plane.handle_mission_change();
+            }
+        }
         plane.mission.update();
     }
 }

@@ -23,6 +23,12 @@ void Rover::motor_test_output()
         return;
     }
 
+    // Vortex S-150: an update started. Each motor stops
+    if (AP_Arming::update_lock_active()) {
+        motor_test_stop();
+        return;
+    }
+
     // check for test timeout
     if ((AP_HAL::millis() - motor_test_start_ms) >= motor_test_timeout_ms) {
         // stop motor test

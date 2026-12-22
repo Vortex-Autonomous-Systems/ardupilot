@@ -556,14 +556,14 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_command_int_packet(const mavlink_command_i
         return MAV_RESULT_ACCEPTED;
 
     case MAV_CMD_NAV_RETURN_TO_LAUNCH:
-        if (!copter.set_mode(Mode::Number::RTL, ModeReason::GCS_COMMAND)) {
+        if (!copter.set_mode(Mode::Number::RTL, mode_reason(msg))) {
             return MAV_RESULT_FAILED;
         }
         return MAV_RESULT_ACCEPTED;
 
     case MAV_CMD_NAV_VTOL_LAND:
     case MAV_CMD_NAV_LAND:
-        if (!copter.set_mode(Mode::Number::LAND, ModeReason::GCS_COMMAND)) {
+        if (!copter.set_mode(Mode::Number::LAND, mode_reason(msg))) {
             return MAV_RESULT_FAILED;
         }
         return MAV_RESULT_ACCEPTED;
