@@ -15050,8 +15050,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.vortex_fault_hold(3, "LAND")
             self.wait_landed_and_disarmed(timeout=180)
         finally:
-            self.set_rc(3, 1000)
+            # the RC input first: with SIM_RC_FAIL 1 a stick value does not reach the vehicle
             self.set_parameters(clear)
+            self.set_rc(3, 1000)
             self.disarm_vehicle(force=True)
             self.context_pop()
             self.reboot_sitl()
@@ -15314,7 +15315,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         """F-24: high vibration (an accelerometer bias on all IMUs) in LOITER at 60 m.
 
         Expected result: the vibration compensation starts. The vehicle does not fall to the ground and does not fly
-        away: its true altitude stays from 20 m to 100 m above the take-off point for 45 s. The test prints the true
+        away: its true altitude stays from 50 m to 85 m above the take-off point for 45 s. The test prints the true
         altitude and the estimate each second. The test does not check the mode: the bias raises the velocity
         variance, and the EKF failsafe (ALT_HOLD) can act.
         Expected simulated time: about 130 s.
@@ -15325,9 +15326,12 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         then uses the climb rate from the position change (AC_PosControl::update_estimates). The bias is the bias of
         VibrationFailsafe (SIM_ACC1_BIAS_Z, 2 m/s2).
 
-        Limits: 20 m is a clear distance from the ground. 100 m is the default of FENCE_ALT_MAX. The first CI run of
-        this test had a limit of 5 m from a calculation with a detection after 1.1 s. That calculation was wrong, and
-        that run measured the estimate, which the fault makes wrong.
+        Limits, from the bias and the trace of CI run 51092327550. The compensation starts after 2.8 s, and the bias
+        of 2 m/s2 can move the vehicle 7.8 m in that time (0.5 x 2 x 2.8 x 2.8). With the brake distance the first
+        step was 9.5 m. The compensation then stops and starts again: each cycle takes 14 s and adds approximately
+        3 m, so three cycles add 9 m. The sum is 78.5 m, and the highest value in that run was 73.9 m. 85 m is that
+        sum and 6.5 m for the detection time (3.8 s in place of 2.8 s). The vehicle did not go below its start of
+        60 m. 50 m permits one step in the other direction.
 
         LIMIT: the bias is a constant. The test does not prove the vibration at the frequencies of the aircraft."""
         self.context_push()
@@ -15357,7 +15361,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 if not trace or now - trace[-1][0] >= 1:
                     alt = self.vortex_fault_true_alt() - ground
                     trace.append((now, alt, self.get_altitude(relative=True)))
-                    if alt < 20 or alt > 100:
+                    if alt < 50 or alt > 85:
                         break
             self.progress("Time (s), true altitude (m), estimate (m): %s" %
                           " ".join("%.1f,%.1f,%.1f" % row for row in trace))
@@ -15366,8 +15370,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             if detected is None:
                 raise NotAchievedException("The vibration compensation did not start")
             (now, alt, _) = trace[-1]
-            if alt < 20 or alt > 100:
-                raise NotAchievedException("The true altitude is %.1f m after %.1f s, want 20 m to 100 m" % (alt, now))
+            if alt < 50 or alt > 85:
+                raise NotAchievedException("The true altitude is %.1f m after %.1f s, want 50 m to 85 m" % (alt, now))
         finally:
             self.set_rc(3, 1000)
             self.set_parameters(clear)
@@ -15924,24 +15928,33 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         """the time in s for each flight mode number, in the current onboard
         log, in which all the VORTEX_LDET_CONTACT_SIGNS were set while
         CTUN.Alt was above min_alt_m. LDET is logged on a change, so its
-        last value stays valid until the next LDET"""
+        last value stays valid until the next LDET. Returns the total time
+        and the longest period with no interruption, for each mode"""
         dfreader = self.dfreader_for_current_onboard_log()
         flags = 0
         mode = None
         last_us = None
         seconds = {}
+        longest = {}
+        period_s = 0
         while True:
             m = dfreader.recv_match(type=["CTUN", "LDET", "MODE"])
             if m is None:
-                return seconds
+                return (seconds, longest)
             if m.get_type() == "LDET":
                 flags = m.Flags
             elif m.get_type() == "MODE":
                 mode = m.ModeNum
+                period_s = 0
             else:
                 signs = (flags & self.VORTEX_LDET_CONTACT_SIGNS) == self.VORTEX_LDET_CONTACT_SIGNS
                 if last_us is not None and signs and m.Alt > min_alt_m:
-                    seconds[mode] = seconds.get(mode, 0) + (m.TimeUS - last_us) * 1.0e-6
+                    dt = (m.TimeUS - last_us) * 1.0e-6
+                    seconds[mode] = seconds.get(mode, 0) + dt
+                    period_s += dt
+                    longest[mode] = max(longest.get(mode, 0), period_s)
+                else:
+                    period_s = 0
                 last_us = m.TimeUS
 
     def vortex_send_guided_velocity(self, north_ms, east_ms, down_ms):
@@ -16140,7 +16153,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.delay_sim_time(3, reason="the descent stops")
                 start = self.mav.location()
                 self.set_parameter("SIM_WIND_SPD", wind_ms)
-                self.vortex_assert_in_air_for(10, what)
+                # the throttle must first come down to the lower limit. In two CI runs a hold of 10 s gave the signs
+                # for 2.6 s to 6.5 s, so 10 s is too short for the 3 s that this test needs
+                self.vortex_assert_in_air_for(20, what)
                 drift_m = self.get_distance(start, self.mav.location())
                 self.set_parameter("SIM_WIND_SPD", 0)
                 self.progress("%s: horizontal drift %.2f m" % (what, drift_m))
@@ -16196,7 +16211,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             found = self.vortex_ground_contact_in_flight(2.0)
             if found:
                 raise NotAchievedException("GROUND_CONTACT_MAYBE in flight above 2 m: %s" % found[:5])
-            seconds = self.vortex_contact_signs_in_flight(2.0)
+            (seconds, longest) = self.vortex_contact_signs_in_flight(2.0)
+            self.progress("longest period with the ground-contact signs, for each mode number: %s" % longest)
             self.progress("time with the ground-contact signs in flight, for each mode number: %s" % seconds)
             # 5 is LOITER, 4 is GUIDED, 9 is LAND
             for mode, want_s in (5, 3), (4, 3), (9, 0.5):

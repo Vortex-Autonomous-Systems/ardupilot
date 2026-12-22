@@ -19517,8 +19517,11 @@ switch value'''
             def accept_first_refuse_second(number, action):
                 return ACCEPTED if number == 1 else DENIED
             start_mission()
-            # in the descent of the place, well above the ground
-            wait_board("the descent did not start", 100, st, accept_first_refuse_second,
+            # in the descent of the place, well above the ground. The text comes first: on the ground before the
+            # takeoff the altitude is also low
+            wait_board("the place item did not start", 100, st, accept_first_refuse_second,
+                       lambda: seen("Mission: %u PayloadPlace" % PLACE_ITEM))
+            wait_board("the descent did not start", 30, st, accept_first_refuse_second,
                        lambda: rel_alt() is not None and rel_alt() < START_ALT - 2)
             self.rc_queue.put({RC_GRIPPER_CHANNEL: 1000})
             wait_board("the second release did not reach the board", 20, st, accept_first_refuse_second,
@@ -19538,6 +19541,8 @@ switch value'''
             if board is not None:
                 board.close()
             self.set_rc(RC_GRIPPER_CHANNEL, 1500)
+            # a failure in flight leaves the vehicle armed, and the reboot of context_pop would hide the failure
+            self.disarm_vehicle(force=True)
             self.context_pop()
             self.reboot_sitl()
 
