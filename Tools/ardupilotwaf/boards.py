@@ -896,6 +896,12 @@ class SITLBoard(Board):
             env.CFLAGS += flags
             env.CXXFLAGS += flags
             env.LINKFLAGS += ['-fsanitize=%s' % sanitizer]
+            if 'clang' in cfg.env.COMPILER_CXX:
+                # the static runtime library of clang has its own operator
+                # new, and AP_Common/c++.cpp also. The shared library has no
+                # such conflict. gcc uses the shared library by default
+                runtime_dir = cfg.cmd_and_log(cfg.env.CXX + ['-print-file-name=lib/linux'], quiet=Context.BOTH).strip()
+                env.LINKFLAGS += ['-shared-libsan', '-Wl,-rpath,' + runtime_dir]
             cfg.msg("Sanitizer", sanitizer)
 
         env.LIB += [

@@ -22,10 +22,9 @@ SENTINEL and RANGER airframes. The battery voltages have the scale 0.5 of
 the aircraft values, because a SITL battery has 12.6 V at most (S-77).
 Source of each value: `drone-setup/autopilot-setup/params/ranger-cube.parm`.
 
-The dead-reckoning action (`FS_DR_ENABLE`) is not tested here. The EKF
-declares dead reckoning only with wind or drag fusion, and this flight
-does not set `EK3_DRAG_BCOEF_X`. Thus a loss of the GPS in this flight
-goes to the EKF failsafe.
+The action of `FS_DR_ENABLE` is not tested here: the autotest
+`VortexFaultDeadReckoning` has it. A loss of the GPS in this flight goes to
+the EKF failsafe.
 
 The scenarios are not independent: each one ends in flight in GUIDED with
 the companion in control, but the last one. The last scenario lands the

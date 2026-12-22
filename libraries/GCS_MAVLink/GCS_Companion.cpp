@@ -685,8 +685,9 @@ bool GCS_MAVLINK::restricted_command_refused(SourceClass source, const mavlink_c
         return state.cut_off;
 
     case CommandRule::DISARM:
-        // a disarm has the upstream checks. param2 is the force value
-        return !is_zero(packet.param1) || !is_zero(packet.param2);
+        // a disarm has the upstream checks. param2 is the force value. The
+        // cut-off refuses it, as on DDS
+        return state.cut_off || !is_zero(packet.param1) || !is_zero(packet.param2);
 
     case CommandRule::MODE:
         if (!isfinite(packet.param1) || !isfinite(packet.param2) ||

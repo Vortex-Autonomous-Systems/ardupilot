@@ -541,7 +541,22 @@
       "reason": "nothing from an unsigned link goes to a payload board (F-18)"
     }
   ],
-  "required_tables": [],
+  "required_tables": [
+    "adsb-messages",
+    "companion-commands",
+    "companion-file-paths",
+    "companion-file-requests",
+    "companion-messages",
+    "companion-mission-items",
+    "companion-parameters",
+    "forward-companion-payload-commands",
+    "forward-companion-station",
+    "forward-companion-station-target",
+    "forward-payload",
+    "payload-messages",
+    "unsigned-commands",
+    "unsigned-messages"
+  ],
   "table_tests": {},
   "skip_rows": []
 }

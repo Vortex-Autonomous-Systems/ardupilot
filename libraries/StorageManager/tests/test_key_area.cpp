@@ -129,8 +129,9 @@ TEST(StorageKeyArea, NoOverflow)
 
 TEST(StorageKeyArea, TheLayoutOfThisBuild)
 {
-    // SITL has 32768 bytes of storage
-    ASSERT_EQ(18, STORAGE_NUM_AREAS);
+    // SITL has 18 areas and Linux has 15. Each layout from 10 areas has the
+    // key area at the same place
+    ASSERT_GE(STORAGE_NUM_AREAS, 10);
     std::vector<uint8_t> copy(HAL_STORAGE_SIZE, 0xA5);
     StorageManager::zero_key_area(0, copy.data(), copy.size());
     for (uint32_t i = 0; i < copy.size(); i++) {

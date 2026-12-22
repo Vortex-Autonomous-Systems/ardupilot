@@ -333,7 +333,7 @@ enum class CommandRule : uint8_t {
     NOT_CUT_OFF,    // not with the RC cut-off on
     MISSION_SELECT, // the same, and not while a failsafe flies the mission (R3)
     GRIPPER,        // not with the RC cut-off on: TEMPORARILY_REJECTED (S-101)
-    DISARM,         // only a disarm, and never a forced one (S-125)
+    DISARM,         // only a disarm, never a forced one, and not with the cut-off on (S-125)
     MODE,           // the mode rule for the number of a mode (R2)
     SAFETY_MODE,    // the mode rule for a safety mode (R2)
     REBOOT,         // only while disarmed, and no other value than the reboot

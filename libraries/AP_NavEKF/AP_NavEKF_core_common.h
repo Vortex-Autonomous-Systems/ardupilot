@@ -54,8 +54,9 @@ protected:
     }
 };
 
-#if HAL_WITH_EKF_DOUBLE && !defined(__clang__)
+#if HAL_WITH_EKF_DOUBLE && !defined(__clang__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 // stack frames are larger with double EKF
+// Vortex: and larger again in a build with a sanitizer of gcc
 #if MATH_CHECK_INDEXES
 #pragma GCC diagnostic error "-Wframe-larger-than=4000"
 #else

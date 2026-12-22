@@ -142,7 +142,11 @@ private:
     void remove_front(uint8_t n)
     {
         for (uint8_t i = n; i < sent_count; i++) {
-            sent_commands[i - n] = sent_commands[i];
+            // each member: gcc gives a false warning about the unused bytes
+            // of the structure if it copies the complete entry
+            sent_commands[i - n].seq = sent_commands[i].seq;
+            sent_commands[i - n].sent_ms = sent_commands[i].sent_ms;
+            sent_commands[i - n].action = sent_commands[i].action;
         }
         sent_count -= n;
     }

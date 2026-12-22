@@ -214,7 +214,7 @@ static const AccessRow access_model[] = {
     CMD(NAV_RETURN_TO_LAUNCH,           "Y-Y-", '-',    '-',    '-'),
     CMD(NAV_LAND,                       "Y-Y-", '-',    '-',    '-'),
     CMD(NAV_VTOL_LAND,                  "Y-Y-", '-',    '-',    '-'),
-    CMD(COMPONENT_ARM_DISARM,           "YYYY", '-',    '-',    '-'),
+    CMD(COMPONENT_ARM_DISARM,           "Y-Y-", '-',    '-',    '-'),
     CMD(DO_SET_MISSION_CURRENT,         "Y-Y-", '-',    '-',    '-'),
     CMD(DO_JUMP_TAG,                    "Y-Y-", '-',    '-',    '-'),
     CMD(PREFLIGHT_REBOOT_SHUTDOWN,      "YY--", '-',    '-',    '-'),
@@ -676,51 +676,6 @@ TEST(AccessModel, EachMissionItemOfTheCompanion)
     }
 }
 
-// R2, R3: while a failsafe flies the mission, the companion cannot change it
-// and cannot select an item. Each other item has the same result as before
-TEST(AccessModel, NoMissionChangeWhileAFailsafeFliesTheMission)
-{
-    State open = make_state(2);     // armed
-    ASSERT_TRUE(open.mission_permitted);
-    State failsafe = open;
-    failsafe.mission_permitted = false;
-
-    const std::set<uint32_t> mission_messages {
-        MAVLINK_MSG_ID_MISSION_COUNT,
-        MAVLINK_MSG_ID_MISSION_CLEAR_ALL,
-        MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST,
-        MAVLINK_MSG_ID_MISSION_ITEM,
-        MAVLINK_MSG_ID_MISSION_ITEM_INT,
-        MAVLINK_MSG_ID_MISSION_SET_CURRENT,
-    };
-    for (uint32_t msgid = 0; msgid < MSGID_SWEEP_END; msgid++) {
-        const mavlink_message_t msg = correct_message(msgid);
-        const char before = message_cell(Source::COMPANION, msg, open);
-        const char now = message_cell(Source::COMPANION, msg, failsafe);
-        if (mission_messages.count(msgid) == 0) {
-            ASSERT_EQ(now, before) << msgid;
-            continue;
-        }
-        EXPECT_EQ(before, 'Y') << msgid;
-        EXPECT_EQ(now, msgid == MAVLINK_MSG_ID_MISSION_SET_CURRENT ? '-' : 'a') << msgid;
-    }
-
-    for (uint32_t command = 0; command <= UINT16_MAX; command++) {
-        const mavlink_command_int_t packet = correct_command(command);
-        const char before = command_cell(Source::COMPANION, packet, open);
-        const char now = command_cell(Source::COMPANION, packet, failsafe);
-        if (command == MAV_CMD_DO_SET_MISSION_CURRENT || command == MAV_CMD_DO_JUMP_TAG) {
-            EXPECT_EQ(before, 'Y') << command;
-            EXPECT_EQ(now, '-') << command;
-        } else {
-            ASSERT_EQ(now, before) << command;
-        }
-    }
-
-    // the rally points are not the mission
-    EXPECT_EQ(message_cell(Source::COMPANION, mission_item_int(MAV_CMD_NAV_RALLY_POINT, MAV_MISSION_TYPE_RALLY), failsafe), 'Y');
-}
-
 TEST(AccessModel, SetModeMessage)
 {
     for (uint8_t i = 0; i < NUM_STATES; i++) {
@@ -790,6 +745,51 @@ static char command_cell(Source source, const mavlink_command_int_t &packet, con
         break;
     }
     return '?';
+}
+
+// R2, R3: while a failsafe flies the mission, the companion cannot change it
+// and cannot select an item. Each other item has the same result as before
+TEST(AccessModel, NoMissionChangeWhileAFailsafeFliesTheMission)
+{
+    State open = make_state(2);     // armed
+    ASSERT_TRUE(open.mission_permitted);
+    State failsafe = open;
+    failsafe.mission_permitted = false;
+
+    const std::set<uint32_t> mission_messages {
+        MAVLINK_MSG_ID_MISSION_COUNT,
+        MAVLINK_MSG_ID_MISSION_CLEAR_ALL,
+        MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST,
+        MAVLINK_MSG_ID_MISSION_ITEM,
+        MAVLINK_MSG_ID_MISSION_ITEM_INT,
+        MAVLINK_MSG_ID_MISSION_SET_CURRENT,
+    };
+    for (uint32_t msgid = 0; msgid < MSGID_SWEEP_END; msgid++) {
+        const mavlink_message_t msg = correct_message(msgid);
+        const char before = message_cell(Source::COMPANION, msg, open);
+        const char now = message_cell(Source::COMPANION, msg, failsafe);
+        if (mission_messages.count(msgid) == 0) {
+            ASSERT_EQ(now, before) << msgid;
+            continue;
+        }
+        EXPECT_EQ(before, 'Y') << msgid;
+        EXPECT_EQ(now, msgid == MAVLINK_MSG_ID_MISSION_SET_CURRENT ? '-' : 'a') << msgid;
+    }
+
+    for (uint32_t command = 0; command <= UINT16_MAX; command++) {
+        const mavlink_command_int_t packet = correct_command(command);
+        const char before = command_cell(Source::COMPANION, packet, open);
+        const char now = command_cell(Source::COMPANION, packet, failsafe);
+        if (command == MAV_CMD_DO_SET_MISSION_CURRENT || command == MAV_CMD_DO_JUMP_TAG) {
+            EXPECT_EQ(before, 'Y') << command;
+            EXPECT_EQ(now, '-') << command;
+        } else {
+            ASSERT_EQ(now, before) << command;
+        }
+    }
+
+    // the rally points are not the mission
+    EXPECT_EQ(message_cell(Source::COMPANION, mission_item_int(MAV_CMD_NAV_RALLY_POINT, MAV_MISSION_TYPE_RALLY), failsafe), 'Y');
 }
 
 TEST(AccessModel, EachCommandForEachSource)
@@ -884,7 +884,7 @@ TEST(AccessModel, OnlyADisarmThatIsNotForced)
     for (uint8_t i = 0; i < NUM_STATES; i++) {
         const State state = make_state(i);
         mavlink_command_int_t packet = correct_command(MAV_CMD_COMPONENT_ARM_DISARM);
-        EXPECT_EQ(command_cell(Source::COMPANION, packet, state), 'Y');
+        EXPECT_EQ(command_cell(Source::COMPANION, packet, state), state.cut_off ? '-' : 'Y');
         for (const float force : { 21196.0f, 2989.0f, 1.0f, -1.0f, NAN, INFINITY }) {
             packet.param1 = 0;
             packet.param2 = force;
