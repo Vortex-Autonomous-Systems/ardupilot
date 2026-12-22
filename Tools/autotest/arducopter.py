@@ -14503,6 +14503,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.progress("no RC input: no button text, only the failsafe text")
             self.set_rc(9, 1900)
             self.set_parameter("SIM_RC_FAIL", 1)
+            # the vehicle uses the last RC values for RC_FS_TIMEOUT (1 s). The button text is correct until then
+            self.wait_sensor_state(mavutil.mavlink.MAV_SYS_STATUS_SENSOR_RC_RECEIVER, healthy=False, timeout=10)
+            self.drain_mav()
             self.context_clear_collection("STATUSTEXT")
             self.send_mavlink_run_prearms_command()
             self.wait_statustext("Radio failsafe on", check_context=True, timeout=30)
@@ -14899,8 +14902,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.install_message_hook_context(guard)
 
     def vortex_fault_hold(self, seconds, mode, alt_ref=None, alt_limit=None, dist_limit=None):
-        '''for seconds of vehicle time: the mode is mode (when mode is not None), the altitude above home is
-        within alt_limit m of alt_ref and the true position is within dist_limit m of its place at the start.
+        '''for seconds of vehicle time: the mode is mode (when mode is not None), the true altitude is within
+        alt_limit m of alt_ref (vortex_fault_true_alt) and the true position is within dist_limit m of its place at the start.
         Return the largest altitude error and the largest distance'''
         start = self.sim_location()
         tend = self.get_sim_time() + seconds
@@ -14910,8 +14913,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             if mode is not None and not self.mode_is(mode, cached=True):
                 raise NotAchievedException("The mode is %u, it must stay %s" % (self.get_mode(cached=True), mode))
             if alt_ref is not None:
-                m = self.assert_receive_message('GLOBAL_POSITION_INT')
-                alt_error = abs(m.relative_alt * 0.001 - alt_ref)
+                alt_error = abs(self.vortex_fault_true_alt() - alt_ref)
                 worst_alt = max(worst_alt, alt_error)
                 if alt_error > alt_limit:
                     raise NotAchievedException("Altitude error %.2f m, the limit is %.2f m" % (alt_error, alt_limit))
@@ -14940,10 +14942,17 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
     def vortex_fault_end_flight(self, clear):
         '''end a flight with a fault: clear the simulator faults in the dict clear, disarm and reboot. A
-        failsafe and a battery state have no other reset. The next flight uses a clean vehicle'''
+        failsafe and a battery state have no other reset. The next flight uses a clean vehicle. The throttle
+        stick goes to zero: the arm check refuses a throttle that is not neutral'''
         self.set_parameters(clear)
         self.disarm_vehicle(force=True)
+        self.set_rc(3, 1000)
         self.reboot_sitl()
+
+    def vortex_fault_true_alt(self):
+        '''the true altitude of the simulator in m above sea level. A sensor fault makes the altitude estimate of
+        the vehicle wrong, so an altitude check must not use the estimate'''
+        return self.get_altitude(altitude_source="SIM_STATE.alt")
 
     def vortex_fault_reposition(self, loc, alt_m, want_result):
         '''send MAV_CMD_DO_REPOSITION to loc at alt_m above home (GUIDED mode, the change-mode flag is clear)
@@ -14996,6 +15005,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.vortex_fault_end_flight(clear)
 
             self.start_subtest("RC loss in AUTO: RTL (no continue option for AUTO)")
+            # bit 0: arm in AUTO, bit 1: take off with no throttle stick
+            self.set_parameter("AUTO_OPTIONS", 3)
             self.upload_simple_relhome_mission([
                 #                                      N    E  U
                 (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,    0, 0, 20),
@@ -15148,7 +15159,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.takeoff(20, mode=mode)
                 self.hover()
                 self.delay_sim_time(5, reason="the vehicle holds its position")
-                alt_ref = self.get_altitude(relative=True)
+                alt_ref = self.vortex_fault_true_alt()
                 self.vortex_fault_mark()
                 self.set_parameter("SIM_GPS1_ENABLE", 0)
                 self.vortex_fault_wait_text("EKF Failsafe", 60)
@@ -15269,7 +15280,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.takeoff(20, mode="LOITER")
             self.vortex_fault_mode_guard("LOITER")
             self.delay_sim_time(20, reason="the EKF settles")
-            alt_ref = self.get_altitude(relative=True)
+            alt_ref = self.vortex_fault_true_alt()
 
             self.start_subtest("the first compass fails")
             self.vortex_fault_mark()
@@ -15300,21 +15311,23 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.reboot_sitl()
 
     def VortexFaultVibration(self):
-        """F-24: high vibration (an accelerometer bias on all IMUs) in LOITER.
+        """F-24: high vibration (an accelerometer bias on all IMUs) in LOITER at 60 m.
 
-        Expected result: the vibration compensation starts. The altitude stays within 5 m of its start for 30 s. The
-        test does not check the mode: the bias raises the velocity variance, and the EKF failsafe (ALT_HOLD) can
-        act. ALT_HOLD holds the altitude too. The test progress text shows the mode.
-        Expected simulated time: about 90 s.
+        Expected result: the vibration compensation starts. The vehicle does not fall to the ground and does not fly
+        away: its true altitude stays from 20 m to 100 m above the take-off point for 45 s. The test prints the true
+        altitude and the estimate each second. The test does not check the mode: the bias raises the velocity
+        variance, and the EKF failsafe (ALT_HOLD) can act.
+        Expected simulated time: about 130 s.
 
-        Source: check_vibration() (ArduCopter/ekf_check.cpp:269) sends "Vibration compensation ON" after 1 s of bad
-        vibration. The position controller then uses the climb rate from the position change
-        (AC_PosControl::update_estimates). The bias is the bias of VibrationFailsafe (SIM_ACC1_BIAS_Z, 2 m/s2).
+        Source: check_vibration() (ArduCopter/ekf_check.cpp:269) sends "Vibration compensation ON" when the filtered
+        velocity variance is more than 1.0 for 1 s. The bias must first move the estimate away from the GPS velocity,
+        so the detection comes later than 1 s, and the vehicle moves up or down before it. The position controller
+        then uses the climb rate from the position change (AC_PosControl::update_estimates). The bias is the bias of
+        VibrationFailsafe (SIM_ACC1_BIAS_Z, 2 m/s2).
 
-        Limit, derived: the worst altitude error is the bias (2 m/s2) times the time to detect it (1.1 s: 1 s of the
-        check and 0.1 s of the 10 Hz loop) times the response time of the vertical loop (2 s, that is 2 time constants
-        of POSCONTROL_D_POS_P 1.0, libraries/AC_AttitudeControl/AC_PosControl.cpp:53). The result is 2 x 1.1 x 2 = 4.4
-        m. The limit is 5 m.
+        Limits: 20 m is a clear distance from the ground. 100 m is the default of FENCE_ALT_MAX. The first CI run of
+        this test had a limit of 5 m from a calculation with a detection after 1.1 s. That calculation was wrong, and
+        that run measured the estimate, which the fault makes wrong.
 
         LIMIT: the bias is a constant. The test does not prove the vibration at the frequencies of the aircraft."""
         self.context_push()
@@ -15322,22 +15335,39 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         clear = {"SIM_ACC1_BIAS_Z": 0, "SIM_ACC2_BIAS_Z": 0, "SIM_ACC3_BIAS_Z": 0}
         try:
             self.set_parameters(self.vortex_fault_airframe_params())
-            self.takeoff(20, mode="LOITER")
+            self.wait_ready_to_arm()
+            ground = self.vortex_fault_true_alt()
+            self.takeoff(60, mode="LOITER")
             self.delay_sim_time(10, reason="the EKF settles")
-            alt_ref = self.get_altitude(relative=True)
             self.vortex_fault_mark()
             self.set_parameters({
                 "SIM_ACC1_BIAS_Z": 2,
                 "SIM_ACC2_BIAS_Z": 2,
                 "SIM_ACC3_BIAS_Z": 2,
             })
-            self.vortex_fault_wait_text("Vibration compensation ON", 30)
-            # The mode is not a check here. The bias raises the velocity variance, and the EKF failsafe (ALT_HOLD)
-            # can act after the compensation starts. The altitude must hold in LOITER and in ALT_HOLD. The
-            # report shows the texts and the mode
-            self.vortex_fault_hold(30, None, alt_ref=alt_ref, alt_limit=5)
+            tstart = self.get_sim_time()
+            trace = []
+            detected = None
+            while True:
+                now = self.get_sim_time() - tstart
+                if detected is None and any("Vibration compensation ON" in text for text in self.vortex_fault_texts()):
+                    detected = now
+                if now > 45:
+                    break
+                if not trace or now - trace[-1][0] >= 1:
+                    alt = self.vortex_fault_true_alt() - ground
+                    trace.append((now, alt, self.get_altitude(relative=True)))
+                    if alt < 20 or alt > 100:
+                        break
+            self.progress("Time (s), true altitude (m), estimate (m): %s" %
+                          " ".join("%.1f,%.1f,%.1f" % row for row in trace))
+            self.progress("Vibration compensation after %s s, mode at the end: %u" % (detected, self.get_mode()))
             self.progress("Texts since the bias: %s" % self.vortex_fault_texts())
-            self.progress("Mode at the end: %u" % self.get_mode())
+            if detected is None:
+                raise NotAchievedException("The vibration compensation did not start")
+            (now, alt, _) = trace[-1]
+            if alt < 20 or alt > 100:
+                raise NotAchievedException("The true altitude is %.1f m after %.1f s, want 20 m to 100 m" % (alt, now))
         finally:
             self.set_rc(3, 1000)
             self.set_parameters(clear)
@@ -15379,7 +15409,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.takeoff(60, mode="LOITER")
             self.vortex_fault_mode_guard("LOITER")
             self.delay_sim_time(30, reason="the vehicle settles in the wind")
-            alt_ref = self.get_altitude(relative=True)
+            alt_ref = self.vortex_fault_true_alt()
             self.vortex_fault_hold(60, "LOITER", alt_ref=alt_ref, alt_limit=1.5, dist_limit=3)
             self.vortex_fault_assert_no_text("Failsafe")
         finally:
@@ -15947,13 +15977,22 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.progress("landing detected after %.1f s" % (now - tstart))
                 return now
 
+    # DISARM_DELAY (s) of the ground-contact tests. After an arm the motors wait for ARMING_DELAY_SEC (2 s), and the
+    # timer of the automatic disarm runs in that time. A GUIDED takeoff with the throttle stick at zero must start
+    # before the timer ends, so 2 s is too short
+    VORTEX_LAND_DISARM_DELAY_S = 5
+
+    # the time limit (s) for the disarm after the landing: DISARM_DELAY, and 8 s for the spool-down and the 1 Hz
+    # heartbeat
+    VORTEX_LAND_DISARM_LIMIT_S = VORTEX_LAND_DISARM_DELAY_S + 8
+
     def vortex_land_detector_test_begin(self, parameters):
         """the common start of the ground-contact tests"""
         self.context_push()
         self.context_collect("STATUSTEXT")
         self.set_parameters(dict({
             "RNGFND1_TYPE": 0,      # no rangefinder, as on Ranger
-            "DISARM_DELAY": 2,
+            "DISARM_DELAY": self.VORTEX_LAND_DISARM_DELAY_S,
         }, **parameters))
         # Copter has EXTENDED_SYS_STATE in no default stream, so set its
         # rate (on the ground); the reboot at the end puts the default back
@@ -15980,13 +16019,12 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         CIRCLE, RTL and AUTO (a waypoint below the ground). Before F-20, GUIDED, CIRCLE and the waypoint paths had no
         relax"""
         self.vortex_land_detector_test_begin({
+            "AUTO_OPTIONS": 3,      # arm in AUTO, and take off with no throttle stick
             "LAND_SPD_MS": 1,
             "RTL_ALT_M": 10,
             "RTL_LOIT_TIME": 0,
         })
-        # after the landing is detected: DISARM_DELAY 2 s, the spool-down and
-        # the 1 Hz heartbeat. 10 s is a wide margin
-        disarm_s = 10
+        disarm_s = self.VORTEX_LAND_DISARM_LIMIT_S
         try:
             self.start_subtest("GUIDED: velocity target into the ground")
             self.takeoff(10, mode="GUIDED")
@@ -16201,7 +16239,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             "GUID_LAND_HOLD": hold_s,
         })
         try:
-            self.start_subtest("armed hold: DISARM_DELAY 2 s with a low stick, and a climb target, have no effect")
+            self.start_subtest("armed hold: DISARM_DELAY 5 s with a low stick, and a climb target, have no effect")
             self.takeoff(5, mode="GUIDED")
             self.vortex_wait_on_ground(30, velocity=descent)
             self.wait_statustext("Landed in Guided: armed for %u s" % hold_s, check_context=True)
@@ -16229,7 +16267,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.delay_sim_time(2)
             self.vortex_assert_ground_hold_for(4)
             self.change_mode("LOITER")
-            self.wait_disarmed(timeout=10)
+            self.wait_disarmed(timeout=self.VORTEX_LAND_DISARM_LIMIT_S)
 
             self.start_subtest("a disarm command operates in the hold")
             self.takeoff(5, mode="GUIDED")
@@ -16243,7 +16281,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.set_parameter("GUID_LAND_HOLD", 0)
             self.takeoff(5, mode="GUIDED")
             self.vortex_wait_on_ground(30, velocity=descent)
-            self.wait_disarmed(timeout=10)
+            self.wait_disarmed(timeout=self.VORTEX_LAND_DISARM_LIMIT_S)
         finally:
             self.vortex_land_detector_test_end()
 

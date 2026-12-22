@@ -19356,6 +19356,24 @@ switch value'''
             self.vortex_payload_setup(gripper=True)
             board = self.vortex_payload_board()
             texts = self.vortex_collect_timed_texts()
+            beat = {}
+            sysid = self.sysid_thismav()
+
+            def heartbeat_hook(conn, m):
+                # the vehicle forwards the HEARTBEAT of the board to this link, with the same system id. So
+                # armed(cached=True) and mode_is(cached=True) can read the HEARTBEAT of the board
+                if m.get_type() == "HEARTBEAT" and m.get_srcSystem() == sysid and m.get_srcComponent() == 1:
+                    beat["m"] = m
+            self.install_message_hook_context(heartbeat_hook)
+
+            def vehicle_armed():
+                return "m" not in beat or (beat["m"].base_mode & mav.MAV_MODE_FLAG_SAFETY_ARMED) != 0
+
+            def vehicle_in_auto():
+                return "m" in beat and beat["m"].custom_mode == self.get_mode_from_mode_mapping("AUTO")
+
+            def accept(number, action):
+                return ACCEPTED
 
             def rel_alt():
                 m = self.mav.messages.get("GLOBAL_POSITION_INT")
@@ -19375,7 +19393,18 @@ switch value'''
                 if not run_board(timeout, st, policy, until):
                     raise NotAchievedException("%s (not seen in %u s)" % (what, timeout))
 
-            def start_flight(st, policy):
+            def start_mission():
+                """the pilot closes the gripper, then the mission starts. A place that starts with a released
+                gripper ends at once with "Abort: Gripper Open" and does not descend (upstream)"""
+                del texts[:]
+                grab = self.vortex_new_board_state()
+                run_board(2, grab, accept)      # the vehicle needs a HEARTBEAT of the board
+                self.rc_queue.put({RC_GRIPPER_CHANNEL: 2000})
+                wait_board("the board did not confirm the grab", 20, grab, accept, lambda: seen("Gripper load grabbed"))
+                self.rc_queue.put({RC_GRIPPER_CHANNEL: 1500})
+                run_board(1, grab, accept)
+                if [a for (_, a, _) in grab["commands"]] != [mav.GRIPPER_ACTION_GRAB]:
+                    raise NotAchievedException("want one grab at the board, got %s" % grab["commands"])
                 del texts[:]
                 self.start_flying_simple_relhome_mission([
                     (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, START_ALT),
@@ -19383,11 +19412,14 @@ switch value'''
                     (mav.MAV_CMD_NAV_WAYPOINT, 20, 0, START_ALT),
                     (mav.MAV_CMD_NAV_LAND, 0, 0, 0),
                 ])
+
+            def start_flight(st, policy):
+                start_mission()
                 wait_board("the place did not release", 150, st, policy, lambda: seen("Releasing the gripper"))
 
             def end_flight(st, policy):
                 self.change_mode("LAND")
-                wait_board("the aircraft did not disarm", 150, st, policy, lambda: not self.armed(cached=True))
+                wait_board("the aircraft did not disarm", 150, st, policy, lambda: not vehicle_armed())
 
             def check_failed(st, policy, what, max_released=0):
                 """the place failed: the warning 5 s after the release started, a climb to the start altitude, the
@@ -19410,7 +19442,7 @@ switch value'''
                 run_board(10, st, policy)
                 alt_b = rel_alt()
                 self.progress("%s: hold, altitude %.1f m then %.1f m" % (what, alt_a, alt_b))
-                if not self.mode_is("AUTO", cached=True):
+                if not vehicle_in_auto():
                     raise NotAchievedException("%s: the mode is not AUTO in the hold" % what)
                 seq, state = current()
                 if seq != PLACE_ITEM or state == self.VORTEX_MISSION_STATE_ACTIVE:
@@ -19428,9 +19460,6 @@ switch value'''
 
             self.progress("(1) a confirmed release: the mission goes on to the next item")
             st = self.vortex_new_board_state()
-
-            def accept(number, action):
-                return ACCEPTED
             start_flight(st, accept)
             wait_board("the mission did not go to the next item", 120, st, accept,
                        lambda: current() is not None and current()[0] == NEXT_ITEM)
@@ -19452,7 +19481,7 @@ switch value'''
             self.progress("(2) the pilot changes the mode: the hold ends")
             self.change_mode("LOITER")
             run_board(2, st, refuse)
-            if self.mode_is("AUTO", cached=True):
+            if vehicle_in_auto():
                 raise NotAchievedException("the mode did not change from the hold")
             self.progress("(2) a return to AUTO: the mission runs again at the place item")
             self.change_mode("AUTO")
@@ -19487,13 +19516,7 @@ switch value'''
 
             def accept_first_refuse_second(number, action):
                 return ACCEPTED if number == 1 else DENIED
-            del texts[:]
-            self.start_flying_simple_relhome_mission([
-                (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, START_ALT),
-                (mav.MAV_CMD_NAV_PAYLOAD_PLACE, 0, 0, 0),
-                (mav.MAV_CMD_NAV_WAYPOINT, 20, 0, START_ALT),
-                (mav.MAV_CMD_NAV_LAND, 0, 0, 0),
-            ])
+            start_mission()
             # in the descent of the place, well above the ground
             wait_board("the descent did not start", 100, st, accept_first_refuse_second,
                        lambda: rel_alt() is not None and rel_alt() < START_ALT - 2)
