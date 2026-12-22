@@ -56,6 +56,8 @@ private:
     struct rfile {
         bool open;
         ExpandingString *writebuf;
+        uint32_t written_end;       // Vortex (R4): the end of the data that the client wrote
+        uint32_t mission_change_ms; // Vortex (R4): AP_Mission::last_change_time_ms() at open()
         uint32_t file_ofs;
         uint32_t num_items;
         enum MAV_MISSION_TYPE mtype;

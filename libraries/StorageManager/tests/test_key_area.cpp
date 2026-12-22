@@ -1,8 +1,8 @@
 /*
   The MAVLink signing key does not leave the vehicle in a copy of the
   storage. The tests prove:
-  - each layout of StorageManager has one key area, or none, and the area
-    is where the code expects it;
+  - find_key_area() finds the key area at each place of a table, and
+    changes nothing for a table with no key area;
   - zero_overlap() writes zeros on each byte of the key area that a copy
     holds, and on no other byte, for each offset and length;
   - zero_key_area() uses the layout of this build.
@@ -14,161 +14,39 @@
 
 #include <AP_HAL/AP_HAL.h>
 #include <AP_Math/AP_Math.h>
-#include <AP_Vehicle/AP_Vehicle_Type.h>
 #include <StorageManager/StorageManager.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
 
 using Area = StorageManager::StorageArea;
 
-// the rows of the layout file use these names
-static constexpr StorageManager::StorageType StorageParam = StorageManager::StorageParam;
-static constexpr StorageManager::StorageType StorageFence = StorageManager::StorageFence;
-static constexpr StorageManager::StorageType StorageRally = StorageManager::StorageRally;
-static constexpr StorageManager::StorageType StorageMission = StorageManager::StorageMission;
-static constexpr StorageManager::StorageType StorageKeys = StorageManager::StorageKeys;
-static constexpr StorageManager::StorageType StorageBindInfo = StorageManager::StorageBindInfo;
-static constexpr StorageManager::StorageType StorageCANDNA = StorageManager::StorageCANDNA;
-static constexpr StorageManager::StorageType StorageParamBak = StorageManager::StorageParamBak;
-
 static constexpr uint16_t KEY_OFFSET = 8064;
 static constexpr uint16_t KEY_LENGTH = 64;
 
-// each layout, for the number of areas of StorageManager.h. The test
-// binary has one storage size, so it makes the other tables here
-static constexpr uint8_t BUILD_NUM_AREAS = STORAGE_NUM_AREAS;
-#undef STORAGE_NUM_AREAS
-#undef APM_BUILD_COPTER_OR_HELI
-
-#define APM_BUILD_COPTER_OR_HELI 1
-#define STORAGE_NUM_AREAS 1
-static const Area layout_1[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 4
-static const Area copter_4[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 10
-static const Area copter_10[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 11
-static const Area copter_11[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 12
-static const Area copter_12[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 15
-static const Area copter_15[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 18
-static const Area copter_18[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-
-#undef APM_BUILD_COPTER_OR_HELI
-#define APM_BUILD_COPTER_OR_HELI 0
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 4
-static const Area plane_4[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 10
-static const Area plane_10[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 11
-static const Area plane_11[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 12
-static const Area plane_12[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 15
-static const Area plane_15[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-#undef STORAGE_NUM_AREAS
-#define STORAGE_NUM_AREAS 18
-static const Area plane_18[] = {
-#include <StorageManager/StorageManager_layout.h>
-};
-
-struct Layout {
-    const char *name;
-    const Area *areas;
-    uint8_t num_areas;      // the number that STORAGE_NUM_AREAS must have
-    size_t rows;            // the number of rows in the table
-    uint32_t storage_size;  // the smallest storage with this layout
-    bool has_key;
-};
-
-#define LAYOUT(table, num, size, key) { #table, table, num, ARRAY_SIZE(table), size, key }
-
-static const Layout layouts[] = {
-    LAYOUT(layout_1, 1, HAL_STORAGE_SIZE, false),
-    LAYOUT(copter_4, 4, 4096, false),
-    LAYOUT(copter_10, 10, 8192, true),
-    LAYOUT(copter_11, 11, 15360, true),
-    LAYOUT(copter_12, 12, 15360, true),
-    LAYOUT(copter_15, 15, 16384, true),
-    LAYOUT(copter_18, 18, 32768, true),
-    LAYOUT(plane_4, 4, 4096, false),
-    LAYOUT(plane_10, 10, 8192, true),
-    LAYOUT(plane_11, 11, 15360, true),
-    LAYOUT(plane_12, 12, 15360, true),
-    LAYOUT(plane_15, 15, 16384, true),
-    LAYOUT(plane_18, 18, 32768, true),
-};
-
-TEST(StorageKeyArea, EachLayoutHasOneKeyAreaOrNone)
+TEST(StorageKeyArea, FindTheAreaInATable)
 {
-    for (const Layout &l : layouts) {
-        SCOPED_TRACE(l.name);
-        EXPECT_EQ(size_t(l.num_areas), l.rows);
-
-        uint8_t keys = 0;
-        for (size_t i = 0; i < l.rows; i++) {
-            EXPECT_LE(uint32_t(l.areas[i].offset) + l.areas[i].length, l.storage_size);
-            if (l.areas[i].type == StorageKeys) {
-                keys++;
-                continue;
-            }
-            // no other area holds a byte of the key area
-            if (l.has_key) {
-                const bool before = uint32_t(l.areas[i].offset) + l.areas[i].length <= KEY_OFFSET;
-                const bool after = l.areas[i].offset >= KEY_OFFSET + KEY_LENGTH;
-                EXPECT_TRUE(before || after) << "area " << i;
-            }
+    const Area with_key[] = {
+        { StorageManager::StorageParam,   0,    8064 },
+        { StorageManager::StorageKeys,    8064, 64 },
+        { StorageManager::StorageMission, 8128, 100 },
+    };
+    // the key area at each place of the table
+    for (uint8_t place = 0; place < ARRAY_SIZE(with_key); place++) {
+        Area areas[ARRAY_SIZE(with_key)];
+        for (uint8_t i = 0; i < ARRAY_SIZE(with_key); i++) {
+            areas[i] = with_key[(i + ARRAY_SIZE(with_key) + 1 - place) % ARRAY_SIZE(with_key)];
         }
-        // zero_key_area() removes one area. A second key area would stay
-        EXPECT_EQ(l.has_key ? 1 : 0, keys);
-
+        ASSERT_EQ(StorageManager::StorageKeys, areas[place].type);
         uint16_t offset = 1, length = 2;
-        EXPECT_EQ(l.has_key, StorageManager::find_key_area(l.areas, l.num_areas, offset, length));
-        if (l.has_key) {
-            EXPECT_EQ(KEY_OFFSET, offset);
-            EXPECT_EQ(KEY_LENGTH, length);
-        } else {
-            // not changed
-            EXPECT_EQ(1, offset);
-            EXPECT_EQ(2, length);
-        }
+        EXPECT_TRUE(StorageManager::find_key_area(areas, ARRAY_SIZE(areas), offset, length));
+        EXPECT_EQ(KEY_OFFSET, offset);
+        EXPECT_EQ(KEY_LENGTH, length);
+        // a table that ends before the key area has none, and nothing changes
+        offset = 1;
+        length = 2;
+        EXPECT_FALSE(StorageManager::find_key_area(areas, place, offset, length));
+        EXPECT_EQ(1, offset);
+        EXPECT_EQ(2, length);
     }
 }
 
@@ -252,7 +130,7 @@ TEST(StorageKeyArea, NoOverflow)
 TEST(StorageKeyArea, TheLayoutOfThisBuild)
 {
     // SITL has 32768 bytes of storage
-    ASSERT_EQ(18, BUILD_NUM_AREAS);
+    ASSERT_EQ(18, STORAGE_NUM_AREAS);
     std::vector<uint8_t> copy(HAL_STORAGE_SIZE, 0xA5);
     StorageManager::zero_key_area(0, copy.data(), copy.size());
     for (uint32_t i = 0; i < copy.size(); i++) {

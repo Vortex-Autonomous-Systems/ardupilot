@@ -170,6 +170,31 @@ bool AP_ExternalControl_Plane::in_script_control() const
            plane.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
 }
 
+// Vortex F-18: AUTO, and an RTL that goes to AUTO with the landing sequence
+// or the return path of the mission (RTL_AUTOLAND)
+bool AP_ExternalControl_Plane::flies_mission(bool &landing_sequence) const
+{
+    if (plane.control_mode == &plane.mode_auto) {
+        landing_sequence = plane.failsafe_in_landing_sequence() ||
+                           plane.mission.get_in_return_path_flag();
+        return true;
+    }
+    if (plane.control_mode != &plane.mode_rtl || plane.auto_state.checked_for_autoland) {
+        return false;
+    }
+    switch (RtlAutoland(plane.g.rtl_autoland.get())) {
+    case RtlAutoland::RTL_THEN_DO_LAND_START:
+    case RtlAutoland::RTL_IMMEDIATE_DO_LAND_START:
+    case RtlAutoland::DO_RETURN_PATH_START:
+        landing_sequence = true;
+        return true;
+    case RtlAutoland::RTL_DISABLE:
+    case RtlAutoland::NO_RTL_GO_AROUND:
+        break;
+    }
+    return false;
+}
+
 // the guided mode, where the companion takes off
 bool AP_ExternalControl_Plane::companion_mode(uint8_t &mode) const
 {

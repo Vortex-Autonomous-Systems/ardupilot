@@ -63,7 +63,9 @@ static bool within(const double x, const double y, const double z, const double 
 }
 
 /*
-  Vortex F-19 (S-122): the mode reasons of a failsafe action of the vehicle
+  Vortex F-19 (S-122): the mode reasons of a failsafe action of the vehicle.
+  This is the one list. The control status, the mode rule and the mission
+  rule use it.
  */
 static bool is_failsafe_reason(const ModeReason reason)
 {
@@ -83,11 +85,39 @@ static bool is_failsafe_reason(const ModeReason reason)
     case ModeReason::FAILSAFE:
     case ModeReason::DEADRECKON_FAILSAFE:
     case ModeReason::MODE_TAKEOFF_FAILSAFE:
+    case ModeReason::LEAK_FAILSAFE:
+    case ModeReason::BAD_DEPTH:
         return true;
     default:
         break;
     }
     return false;
+}
+
+/*
+  Vortex F-18, F-19 (owner ruling R2 of 2026-12-23): the mode reasons of a
+  mode that the companion must not replace or change: each failsafe, and
+  the two reasons that the autopilot gives when it continues its action.
+ */
+static bool is_safety_reason(const ModeReason reason)
+{
+    return is_failsafe_reason(reason) ||
+           // a return that continues with the landing sequence of the
+           // mission. The reason of the return is not known here
+           reason == ModeReason::RTL_COMPLETE_SWITCHING_TO_FIXEDWING_AUTOLAND ||
+           // the mode of a fence action after the fence was set to off
+           reason == ModeReason::FENCE_REENABLE;
+}
+
+/*
+  the mode reasons of a mode that the autopilot selects again after an
+  action. The new reason hides who selected that mode before
+ */
+static bool is_restored_reason(const ModeReason reason)
+{
+    return reason == ModeReason::AVOIDANCE_RECOVERY ||
+           reason == ModeReason::RADIO_FAILSAFE_RECOVERY ||
+           reason == ModeReason::FENCE_RETURN_PREVIOUS_MODE;
 }
 
 /*
@@ -372,8 +402,10 @@ AP_ExternalControl::ModeRule AP_ExternalControl::mode_rule_state(uint8_t mode, M
     // a failsafe can continue the mode of the companion with no new reason
     // (for example a landing). The mode then belongs to the failsafe
     const bool own_mode = mode_reason_is_companion(reason) && companion_safety_mode(mode) && !failsafe_active();
-    // a failsafe can also select a guided mode or a mission
-    const bool guided_control = in_external_control_mode() && !is_failsafe_reason(reason);
+    // a failsafe can also select a guided mode or a mission, and it can
+    // continue the mission with no new reason
+    const bool guided_control = in_external_control_mode() && !is_safety_reason(reason) &&
+                                companion_mission_rule(mission_rule_state(reason));
 
     WITH_SEMAPHORE(sem);
     rule.in_control = guided_control && !ctrl.lost;
@@ -409,6 +441,52 @@ bool AP_ExternalControl::companion_mode_allowed(uint8_t mode) const
     rule.safety_mode = companion_safety_mode(mode);
     rule.guided = companion_mode(guided_mode) && mode == guided_mode;
     return companion_mode_rule(rule);
+}
+
+/*
+  Vortex F-18 (owner rulings R2 and R3 of 2026-12-23): the mission rule of
+  the companion.
+ */
+bool AP_ExternalControl::companion_mission_rule(const MissionRule &rule)
+{
+    if (rule.cut_off) {
+        return false;
+    }
+    if (!rule.armed || !rule.flies_mission) {
+        return true;
+    }
+    if (rule.safety_reason) {
+        return false;
+    }
+    // A failsafe can continue a landing sequence with no new reason, and a
+    // restored mode can be the mode of a failsafe. One of these signs alone
+    // is a mission of the pilot or the station. Two of them are not
+    if (rule.landing_sequence) {
+        return !rule.failsafe && !rule.restored;
+    }
+    return !(rule.failsafe && rule.restored);
+}
+
+AP_ExternalControl::MissionRule AP_ExternalControl::mission_rule_state(ModeReason reason) const
+{
+    MissionRule rule {};
+    rule.cut_off = companion_locked_out();
+    rule.armed = hal.util->get_soft_armed();
+    rule.flies_mission = flies_mission(rule.landing_sequence);
+    rule.safety_reason = is_safety_reason(reason);
+    rule.failsafe = failsafe_active();
+    rule.restored = is_restored_reason(reason);
+    return rule;
+}
+
+bool AP_ExternalControl::companion_mission_change_allowed() const
+{
+    uint8_t mode;
+    ModeReason reason;
+    if (!get_vehicle_mode(mode, reason)) {
+        return false;
+    }
+    return companion_mission_rule(mission_rule_state(reason));
 }
 
 /*

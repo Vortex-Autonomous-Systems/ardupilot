@@ -801,6 +801,10 @@ void GCS_MAVLINK::handle_mission_count(const mavlink_message_t &msg)
     mavlink_mission_count_t packet;
     mavlink_msg_mission_count_decode(&msg, &packet);
 
+    if (companion_upload_refused(msg, (MAV_MISSION_TYPE)packet.mission_type)) {
+        return;
+    }
+
     MissionItemProtocol *prot = gcs().get_prot_for_mission_type((MAV_MISSION_TYPE)packet.mission_type);
     if (prot == nullptr) {
         mavlink_msg_mission_ack_send(chan,
@@ -824,6 +828,9 @@ void GCS_MAVLINK::handle_mission_clear_all(const mavlink_message_t &msg)
     mavlink_msg_mission_clear_all_decode(&msg, &packet);
 
     const MAV_MISSION_TYPE mission_type = (MAV_MISSION_TYPE)packet.mission_type;
+    if (companion_upload_refused(msg, mission_type)) {
+        return;
+    }
     MissionItemProtocol *prot = gcs().get_prot_for_mission_type(mission_type);
     if (prot == nullptr) {
         send_mission_ack(msg, mission_type, MAV_MISSION_UNSUPPORTED);
@@ -1057,30 +1064,34 @@ void GCS_MAVLINK::handle_mission_item(const mavlink_message_t &msg)
 
 /*
   Vortex F-18 (R3): the message gate refused a mission item of the
-  companion. Answer with "denied" and stop the upload that the item
-  belongs to.
-
-  The protocol object has no function to cancel an upload. It stops an
-  upload, and releases its resources, when it gets an item that it cannot
-  convert. So it gets the sequence number of the refused item with a
-  command that does not exist. The object makes its own checks first: an
-  item from a different sender, or with a wrong sequence number, does not
-  stop the upload.
+  companion. Answer with "denied", one time, and stop the upload that the
+  item belongs to. An upload of a different link or sender continues.
  */
-void GCS_MAVLINK::refuse_mission_item(const mavlink_message_t &msg, uint8_t mission_type, uint16_t seq)
+void GCS_MAVLINK::refuse_mission_item(const mavlink_message_t &msg, uint8_t mission_type)
 {
     const MAV_MISSION_TYPE type = (MAV_MISSION_TYPE)mission_type;
-    send_mission_ack(msg, type, MAV_MISSION_DENIED);
-
     MissionItemProtocol *prot = gcs().get_prot_for_mission_type(type);
-    if (prot == nullptr || !prot->receiving || !prot->active_link_is(this)) {
-        return;
+    if (prot == nullptr || !prot->cancel_active_upload(*this, msg, MAV_MISSION_DENIED)) {
+        send_mission_ack(msg, type, MAV_MISSION_DENIED);
     }
-    mavlink_mission_item_int_t no_item {};
-    no_item.seq = seq;
-    no_item.command = UINT16_MAX;
-    no_item.mission_type = mission_type;
-    prot->handle_mission_item(msg, no_item);
+}
+
+/*
+  Vortex F-18 (M-19): the upload protocol knows a sender only by its ids.
+  A companion source with the ids of the station must not stop or restart
+  the upload of the station on a different link.
+ */
+bool GCS_MAVLINK::companion_upload_refused(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type)
+{
+    if (source_class(msg) != SourceClass::COMPANION) {
+        return false;
+    }
+    const MissionItemProtocol *prot = gcs().get_prot_for_mission_type(mission_type);
+    if (prot == nullptr || !prot->receiving || prot->active_link_is(this)) {
+        return false;
+    }
+    restricted_refusal(msg, true);
+    return true;
 }
 
 ap_message GCS_MAVLINK::mavlink_id_to_ap_message_id(const uint32_t mavlink_id) const

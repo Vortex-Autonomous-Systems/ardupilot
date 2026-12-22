@@ -8,17 +8,21 @@
  */
 #include <AP_gtest.h>
 
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <vector>
 
 #include <AP_AHRS/AP_AHRS.h>
+#include <AP_Filesystem/AP_Filesystem.h>
+#include <AP_Filesystem/AP_Filesystem_Mission.h>
 #include <AP_HAL/AP_HAL.h>
 #include <AP_Mission/AP_Mission_ChangeDetector.h>
 #include <AP_Mission/AP_Mission_ItemList.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
 #include <GCS_MAVLink/MissionItemProtocol.h>
+#include <AP_Scheduler/AP_Scheduler.h>
 #include <StorageManager/StorageManager.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
@@ -31,6 +35,7 @@ using Indexes = std::vector<uint16_t>;
 
 GCS_Dummy _gcs;                                     // AP_Mission sends texts
 AP_AHRS ahrs{AP_AHRS::FLAG_ALWAYS_USE_EKF};         // AP_Mission reads home
+static AP_Scheduler main_loop;                      // a mission file takes its semaphore
 
 class FakeVehicle
 {
@@ -255,7 +260,7 @@ TEST_F(MissionUpload, CompleteUploadReplacesTheMission)
 }
 
 // an upload gives the same bytes in the storage as the function that adds
-// one item (the bytes 0 to 3 are the version number and the checksum)
+// one item
 TEST_F(MissionUpload, SameStorageFormatAsAddCmd)
 {
     Commands cmds = waypoints(12);
@@ -273,14 +278,14 @@ TEST_F(MissionUpload, SameStorageFormatAsAddCmd)
 
     // different content between the two writes
     ASSERT_TRUE(upload(waypoints(12, -340000000)));
-    ASSERT_NE(memcmp(&uploaded[4], &storage_bytes()[4], uploaded.size() - 4), 0);
+    ASSERT_NE(storage_bytes(), uploaded);
 
     ASSERT_TRUE(mission.clear());
     for (uint16_t i = 1; i < cmds.size(); i++) {
         ASSERT_TRUE(mission.add_cmd(cmds[i]));
     }
     ASSERT_EQ(size_t(mission.num_commands()), cmds.size());
-    EXPECT_EQ(memcmp(&uploaded[4], &storage_bytes()[4], uploaded.size() - 4), 0);
+    EXPECT_EQ(storage_bytes(), uploaded);
 }
 
 // an upload that stops after any item leaves the old mission bit for bit
@@ -676,51 +681,244 @@ TEST_F(MissionUpload, ChangeDetector)
     EXPECT_TRUE(detector.check_for_mission_change());
 }
 
-// a power loss while the storage writes an upload in the background
-TEST_F(MissionUpload, IncompleteStorageClearsTheMission)
+/*
+  Copter loads the leg to the next waypoint in advance. The leg is correct
+  only if its item is the item that then starts (ModeAuto::drop_next_leg_unless())
+ */
+TEST_F(MissionUpload, LoadedLegIsForTheItemThatStarts)
 {
-    ASSERT_TRUE(upload(waypoints(10)));
+    // positive control: with no change it is always the same item, also
+    // with jumps. If not, the vehicle stops at each waypoint
+    fly(jump_mission(3, 1));
+    uint8_t legs = 0;
+    while (true) {
+        Command loaded;
+        const bool have_leg = mission.get_next_nav_cmd(mission.get_current_nav_index() + 1, loaded);
+        finish_nav();
+        if (mission.state() != AP_Mission::MISSION_RUNNING) {
+            EXPECT_FALSE(have_leg);
+            break;
+        }
+        ASSERT_TRUE(have_leg);
+        EXPECT_TRUE(mission.get_current_nav_cmd().is_same_item(loaded)) << unsigned(legs);
+        legs++;
+        ASSERT_LT(legs, 20);
+    }
+    EXPECT_EQ(legs, 8);
 
-    // positive control: a complete mission stays
-    mission.init();
-    expect_stored(waypoints(10));
+    // an upload between the load of the leg and the start of the item
+    SetUp();
+    fly(waypoints(6));
+    Command loaded;
+    ASSERT_TRUE(mission.get_next_nav_cmd(2, loaded));
+    Commands cmds = waypoints(6);
+    cmds[2].content.location.alt += 100;
+    ASSERT_TRUE(upload(cmds));
+    finish_nav();
+    ASSERT_EQ(mission.get_current_nav_index(), 2);
+    EXPECT_FALSE(mission.get_current_nav_cmd().is_same_item(loaded));
 
-    // home is not a part of the checksum
-    mission.write_home_to_storage();
-    mission.init();
-    EXPECT_EQ(mission.num_commands(), 10);
-
-    // one old byte in the last item
-    const StorageAccess storage(StorageManager::StorageMission);
-    const uint16_t position = 4 + 9 * AP_MISSION_EEPROM_COMMAND_SIZE + 8;
-    storage.write_byte(position, storage.read_byte(position) ^ 1);
-    mission.init();
-    EXPECT_EQ(mission.num_commands(), 0);
+    // the selection of an item
+    ASSERT_TRUE(mission.get_next_nav_cmd(3, loaded));
+    ASSERT_TRUE(mission.set_current_cmd(5));
+    EXPECT_FALSE(mission.get_current_nav_cmd().is_same_item(loaded));
 }
 
-// a change of one item, by a script or an RC switch, keeps the mission
-TEST_F(MissionUpload, DirectChangesHaveNoChecksum)
+TEST_F(MissionUpload, SameItemComparesEachField)
 {
-    Commands cmds = waypoints(10);
-    ASSERT_TRUE(upload(cmds));
-    cmds[4] = waypoint(4, 1111);
-    ASSERT_TRUE(mission.replace_cmd(4, cmds[4]));
-    mission.init();
-    expect_stored(cmds);
+    const Command a = waypoint(3, 1111);
+    EXPECT_TRUE(a.is_same_item(waypoint(3, 1111)));
+    Command b = a;
+    b.index++;
+    EXPECT_FALSE(a.is_same_item(b));
+    b = a;
+    b.id = MAV_CMD_NAV_SPLINE_WAYPOINT;
+    EXPECT_FALSE(a.is_same_item(b));
+    b = a;
+    b.p1++;
+    EXPECT_FALSE(a.is_same_item(b));
+    b = a;
+    b.type_specific_bits ^= 1;
+    EXPECT_FALSE(a.is_same_item(b));
+    b = a;
+    b.content.location.lat++;
+    EXPECT_FALSE(a.is_same_item(b));
+    b = a;
+    b.content.location.lng++;
+    EXPECT_FALSE(a.is_same_item(b));
+    b = a;
+    b.content.location.alt++;
+    EXPECT_FALSE(a.is_same_item(b));
+    b = a;
+    b.content.location.relative_alt = false;
+    EXPECT_FALSE(a.is_same_item(b));
+    b = a;
+    b.content.location.loiter_ccw = true;
+    EXPECT_FALSE(a.is_same_item(b));
+}
 
-    ASSERT_TRUE(upload(cmds));
-    Command cmd = waypoint(10, 2222);
-    ASSERT_TRUE(mission.add_cmd(cmd));
-    cmds.push_back(waypoint(10, 2222));
-    mission.init();
-    expect_stored(cmds);
+#if AP_FILESYSTEM_MISSION_ENABLED
+/*
+  @MISSION/mission.dat: a client writes a file, and close() replaces the
+  mission
+ */
+static AP_Filesystem_Mission mission_files;
 
-    ASSERT_TRUE(upload(cmds));
-    mission.truncate(5);
-    cmds.resize(5);
-    mission.init();
+using Bytes = std::vector<uint8_t>;
+
+static constexpr uint16_t NO_CLEAR = 1;     // the option for a part of the mission
+
+static Bytes file_bytes(const Commands &cmds, uint16_t options = 0, uint16_t start = 0)
+{
+    const uint16_t header[5] { 0x763d, MAV_MISSION_TYPE_MISSION, options, start, uint16_t(cmds.size()) };
+    Bytes bytes(sizeof(header) + cmds.size() * MAVLINK_MSG_ID_MISSION_ITEM_INT_LEN);
+    memcpy(bytes.data(), header, sizeof(header));
+    for (size_t i = 0; i < cmds.size(); i++) {
+        mavlink_mission_item_int_t item;
+        EXPECT_TRUE(AP_Mission::mission_cmd_to_mavlink_int(cmds[i], item));
+        memcpy(&bytes[sizeof(header) + i * MAVLINK_MSG_ID_MISSION_ITEM_INT_LEN], &item, MAVLINK_MSG_ID_MISSION_ITEM_INT_LEN);
+    }
+    return bytes;
+}
+
+static int open_mission_file()
+{
+    const int fd = mission_files.open("mission.dat", O_WRONLY | O_CREAT);
+    EXPECT_GE(fd, 0);
+    return fd;
+}
+
+// write the first length bytes in blocks, as the FTP worker does
+static void write_bytes(int fd, const Bytes &bytes, uint32_t length)
+{
+    for (uint32_t ofs = 0; ofs < length; ofs += 239) {
+        const uint32_t n = MIN(length - ofs, uint32_t(239));
+        ASSERT_EQ(mission_files.lseek(fd, ofs, SEEK_SET), int32_t(ofs));
+        ASSERT_EQ(mission_files.write(fd, &bytes[ofs], n), int32_t(n));
+    }
+}
+
+static bool upload_file(const Bytes &bytes, uint32_t length)
+{
+    const int fd = open_mission_file();
+    write_bytes(fd, bytes, length);
+    return mission_files.close(fd) == 0;
+}
+
+static bool upload_file(const Bytes &bytes)
+{
+    return upload_file(bytes, bytes.size());
+}
+
+TEST_F(MissionUpload, FileReplacesTheMissionInFlight)
+{
+    fly(waypoints(20));
+    finish_nav();
+    // a shorter mission: no item of the old mission stays
+    ASSERT_TRUE(upload_file(file_bytes(waypoints(5, -340000000))));
+    expect_stored(waypoints(5, -340000000));
+    EXPECT_EQ(mission.get_current_nav_index(), 2);
+    fly_to_end();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 3, 4}));
+}
+
+// a mission that does not run starts at its first item after a new file
+TEST_F(MissionUpload, FileResetsAStoppedMission)
+{
+    fly(waypoints(8));
+    finish_nav();
+    finish_nav();
+    mission.stop();
+    ASSERT_TRUE(upload_file(file_bytes(waypoints(8, -340000000))));
+    mission.resume();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 3, 1}));
+}
+
+TEST_F(MissionUpload, FileWithAWrongItemChangesNothing)
+{
+    fly(waypoints(8));
+    const Bytes before = storage_bytes();
+    const Commands other = waypoints(10, -340000000);
+
+    for (size_t wrong = 0; wrong < other.size(); wrong++) {
+        // a command that does not exist
+        Bytes bytes = file_bytes(other);
+        const size_t command_position = 10 + wrong * MAVLINK_MSG_ID_MISSION_ITEM_INT_LEN + 30;
+        bytes[command_position] = 0xFF;
+        bytes[command_position + 1] = 0xFF;
+        EXPECT_FALSE(upload_file(bytes)) << wrong;
+        EXPECT_EQ(storage_bytes(), before) << wrong;
+    }
+
+    Commands cmds = other;
+    cmds[5] = jump(5, 10, 1);
+    EXPECT_FALSE(upload_file(file_bytes(cmds)));
+    EXPECT_EQ(storage_bytes(), before);
+    EXPECT_EQ(mission.num_commands(), 8);
+
+    // positive control
+    cmds[5] = jump(5, 9, 1);
+    EXPECT_TRUE(upload_file(file_bytes(cmds)));
     expect_stored(cmds);
 }
+
+// the client stops after any number of bytes, also inside the last item
+TEST_F(MissionUpload, ShortFileChangesNothing)
+{
+    ASSERT_TRUE(upload(waypoints(8)));
+    const Bytes before = storage_bytes();
+    const Bytes bytes = file_bytes(waypoints(5, -340000000));
+    for (uint32_t length = 0; length < bytes.size(); length++) {
+        EXPECT_FALSE(upload_file(bytes, length)) << length;
+        EXPECT_EQ(storage_bytes(), before) << length;
+    }
+    EXPECT_EQ(mission.num_commands(), 8);
+
+    // positive control
+    EXPECT_TRUE(upload_file(bytes));
+    expect_stored(waypoints(5, -340000000));
+}
+
+TEST_F(MissionUpload, FileWithAPartOfTheMission)
+{
+    Commands want = waypoints(8);
+    ASSERT_TRUE(upload(want));
+
+    // two items in the middle, one with a jump to an item that is not in the file
+    want[3] = waypoint(3, 1111);
+    want[4] = jump(4, 7, 1);
+    ASSERT_TRUE(upload_file(file_bytes(Commands{want[3], want[4]}, NO_CLEAR, 3)));
+    expect_stored(want);
+
+    // one item after the end
+    want.push_back(waypoint(8, 2222));
+    ASSERT_TRUE(upload_file(file_bytes(Commands{want[8]}, NO_CLEAR, 8)));
+    expect_stored(want);
+
+    // refused: a gap, a bad item after a good one, too many items, and a
+    // start index in a complete mission
+    const Bytes before = storage_bytes();
+    EXPECT_FALSE(upload_file(file_bytes(Commands{waypoint(10, 1)}, NO_CLEAR, 10)));
+    EXPECT_FALSE(upload_file(file_bytes(Commands{waypoint(3, 1), jump(4, 9, 1)}, NO_CLEAR, 3)));
+    EXPECT_FALSE(upload_file(file_bytes(Commands{waypoint(3, 1)}, NO_CLEAR, UINT16_MAX)));
+    EXPECT_FALSE(upload_file(file_bytes(Commands{waypoint(3, 1)}, 0, 3)));
+    EXPECT_EQ(storage_bytes(), before);
+
+    // refused: the mission changed after the client opened the file
+    const Bytes part = file_bytes(Commands{waypoint(3, 3333)}, NO_CLEAR, 3);
+    const int fd = open_mission_file();
+    write_bytes(fd, part, part.size());
+    want[6] = waypoint(6, 4444);
+    ASSERT_TRUE(upload(want));
+    EXPECT_NE(mission_files.close(fd), 0);
+    expect_stored(want);
+
+    // positive control: the same part with no change
+    want[3] = waypoint(3, 3333);
+    EXPECT_TRUE(upload_file(part));
+    expect_stored(want);
+}
+#endif  // AP_FILESYSTEM_MISSION_ENABLED
 
 TEST(MissionUploadTimeout, AlsoWhenTheTimeGoesThroughZero)
 {

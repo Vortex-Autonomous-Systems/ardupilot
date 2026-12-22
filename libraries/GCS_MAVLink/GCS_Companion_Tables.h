@@ -39,9 +39,9 @@ enum class MessageRule : uint8_t {
     FORWARD,            // no local process: the forward rules decide (MAVLink_routing.cpp)
     NEGATIVE_ANSWER,    // refused, with the negative answer of the protocol
     MODE,               // process a mode that the mode rule permits (R2)
-    MISSION_WRITE,      // process for the mission and the rally points, not with the cut-off on (R3)
+    MISSION_WRITE,      // process for the mission and the rally points: not with the cut-off on, and no mission while a failsafe flies it (R3)
     MISSION_ITEM,       // the same, and only an item of the mission item table
-    MISSION_SELECT,     // process, not with the cut-off on (R3)
+    MISSION_SELECT,     // process, not with the cut-off on, and not while a failsafe flies the mission (R3)
     MISSION_READ,       // process for the mission and the fence
     INTERVAL_REQUEST,   // drop a stream request with no refusal, refuse each other command
 };
@@ -331,6 +331,7 @@ static const FilePathRow companion_file_paths[] = {
 enum class CommandRule : uint8_t {
     ALWAYS,         // no condition
     NOT_CUT_OFF,    // not with the RC cut-off on
+    MISSION_SELECT, // the same, and not while a failsafe flies the mission (R3)
     GRIPPER,        // not with the RC cut-off on: TEMPORARILY_REJECTED (S-101)
     DISARM,         // only a disarm, and never a forced one (S-125)
     MODE,           // the mode rule for the number of a mode (R2)
@@ -358,8 +359,8 @@ static const CommandRow companion_commands[] = {
     { MAV_CMD_NAV_LAND, CommandRule::SAFETY_MODE }, // R2
     { MAV_CMD_NAV_VTOL_LAND, CommandRule::SAFETY_MODE }, // R2
     { MAV_CMD_COMPONENT_ARM_DISARM, CommandRule::DISARM }, // S-125
-    { MAV_CMD_DO_SET_MISSION_CURRENT, CommandRule::NOT_CUT_OFF }, // R3
-    { MAV_CMD_DO_JUMP_TAG, CommandRule::NOT_CUT_OFF }, // R3
+    { MAV_CMD_DO_SET_MISSION_CURRENT, CommandRule::MISSION_SELECT }, // R3
+    { MAV_CMD_DO_JUMP_TAG, CommandRule::MISSION_SELECT }, // R3
     { MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, CommandRule::REBOOT }, // the firmware update
     { MAV_CMD_DO_DIGICAM_CONFIGURE, CommandRule::ALWAYS }, // the camera
     { MAV_CMD_DO_DIGICAM_CONTROL, CommandRule::ALWAYS }, // the camera

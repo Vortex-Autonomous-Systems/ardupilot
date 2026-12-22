@@ -68,6 +68,8 @@ protected:
     bool in_script_control() const override WARN_IF_UNUSED;
     // Vortex F-19: the identity of the companion segment that runs now
     uint32_t companion_segment_id() const override WARN_IF_UNUSED;
+    // Vortex F-18: AUTO, and each return that uses the mission
+    bool flies_mission(bool &landing_sequence) const override WARN_IF_UNUSED;
 
 private:
     /*

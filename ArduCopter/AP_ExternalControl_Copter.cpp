@@ -260,6 +260,22 @@ bool AP_ExternalControl_Copter::in_script_control() const
 #endif
 }
 
+// Vortex F-18: AUTO, also as AUTO RTL. The other returns do not use the mission
+bool AP_ExternalControl_Copter::flies_mission(bool &landing_sequence) const
+{
+#if MODE_AUTO_ENABLED
+    if (copter.flightmode != static_cast<const Mode *>(&copter.mode_auto)) {
+        return false;
+    }
+    landing_sequence = copter.flightmode->mode_number() == Mode::Number::AUTO_RTL ||
+                       copter.mode_auto.mission.get_in_landing_sequence_flag() ||
+                       copter.mode_auto.mission.get_in_return_path_flag();
+    return true;
+#else
+    return false;
+#endif
+}
+
 // Guided itself, or a companion segment of an Auto mission (NAV_GUIDED_ENABLE)
 bool AP_ExternalControl_Copter::in_position_control_mode() const
 {

@@ -687,6 +687,7 @@ protected:
         bool cut_off;                   // the RC cut-off of the pilot is on
         bool bootloader_permitted;      // an update lease is active, or the build has no update lock
         bool safety_mode_permitted;     // the mode rule permits a safety mode now
+        bool mission_permitted;         // no failsafe flies the mission now
         bool (*mode_permitted)(uint32_t mode);  // the mode rule for a mode number, nullptr permits none
     };
     // the state now
@@ -700,7 +701,10 @@ protected:
     void restricted_refusal(const mavlink_message_t &msg, bool answer);
     // Vortex F-18 (R3): answer a refused mission item with "denied", and
     // stop the upload that it belongs to
-    void refuse_mission_item(const mavlink_message_t &msg, uint8_t mission_type, uint16_t seq);
+    void refuse_mission_item(const mavlink_message_t &msg, uint8_t mission_type);
+    // Vortex F-18 (M-19): true, with the answer "denied", if a companion
+    // source starts an upload or a clear while a different link uploads
+    bool companion_upload_refused(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type);
     // send the count of the refusals, at most one text each 5 s
     void restricted_refusal_text();
     // the command gate. Returns true if the gate gave the result (the

@@ -334,14 +334,15 @@ GCS_MAVLINK::CompanionState GCS_MAVLINK::companion_state()
     if (external_control != nullptr) {
         state.cut_off = external_control->companion_locked_out();
         state.safety_mode_permitted = external_control->companion_mode_class_allowed(true);
+        state.mission_permitted = external_control->companion_mission_change_allowed();
         state.mode_permitted = companion_mode_permitted;
 #if GCS_COMPANION_UPDATE_LOCK_ENABLED
         state.bootloader_permitted = external_control->update_lock_active();
 #endif
     }
 #endif
-    // a vehicle with no companion control has no list of safety modes:
-    // the companion selects no mode
+    // a vehicle with no companion control has no list of safety modes and
+    // no mission rule: the companion selects no mode and changes no mission
     return state;
 }
 
@@ -426,6 +427,9 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
     const uint8_t mission_type = message_mission_type(msg);
     // the fence is operator-only (D-97)
     const bool mission_or_rally = mission_type == MAV_MISSION_TYPE_MISSION || mission_type == MAV_MISSION_TYPE_RALLY;
+    // R3: the pilot's cut-off stops each write. While a failsafe flies the
+    // mission, a new mission would change its path (R2)
+    const bool write_permitted = !state.cut_off && (mission_type == MAV_MISSION_TYPE_RALLY || state.mission_permitted);
 
     switch (row->rule) {
     case MessageRule::PROCESS:
@@ -450,7 +454,7 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
     }
 
     case MessageRule::MISSION_WRITE:
-        return mission_or_rally && !state.cut_off ? GateResult::ALLOW : GateResult::REFUSE_ANSWER;
+        return mission_or_rally && write_permitted ? GateResult::ALLOW : GateResult::REFUSE_ANSWER;
 
     case MessageRule::MISSION_ITEM: {
         const bool is_int = msg.msgid == MAVLINK_MSG_ID_MISSION_ITEM_INT;
@@ -462,7 +466,7 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
             return GateResult::REFUSE_SILENT;
         }
         // the rally protocol accepts only a rally point
-        if (state.cut_off ||
+        if (!write_permitted ||
             (mission_type == MAV_MISSION_TYPE_MISSION && !companion_mission_item_permitted(command))) {
             return GateResult::REFUSE_ANSWER;
         }
@@ -470,7 +474,7 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
     }
 
     case MessageRule::MISSION_SELECT:
-        return state.cut_off ? GateResult::REFUSE_SILENT : GateResult::ALLOW;
+        return state.cut_off || !state.mission_permitted ? GateResult::REFUSE_SILENT : GateResult::ALLOW;
 
     case MessageRule::MISSION_READ:
         return mission_type == MAV_MISSION_TYPE_MISSION || mission_type == MAV_MISSION_TYPE_FENCE ?
@@ -670,6 +674,9 @@ bool GCS_MAVLINK::restricted_command_refused(SourceClass source, const mavlink_c
     case CommandRule::NOT_CUT_OFF:
         return state.cut_off;
 
+    case CommandRule::MISSION_SELECT:
+        return state.cut_off || !state.mission_permitted;
+
     case CommandRule::GRIPPER:
         // S-101: the pilot's RC switch and the station can always release
         if (state.cut_off) {
@@ -797,10 +804,10 @@ void GCS_MAVLINK::restricted_refusal(const mavlink_message_t &msg, bool answer)
         send_mission_ack(msg, (MAV_MISSION_TYPE)message_mission_type(msg), MAV_MISSION_DENIED);
         break;
     case MAVLINK_MSG_ID_MISSION_ITEM:
-        refuse_mission_item(msg, message_mission_type(msg), mavlink_msg_mission_item_get_seq(&msg));
+        refuse_mission_item(msg, message_mission_type(msg));
         break;
     case MAVLINK_MSG_ID_MISSION_ITEM_INT:
-        refuse_mission_item(msg, message_mission_type(msg), mavlink_msg_mission_item_int_get_seq(&msg));
+        refuse_mission_item(msg, message_mission_type(msg));
         break;
     default:
         break;

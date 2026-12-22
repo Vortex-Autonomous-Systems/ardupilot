@@ -67,6 +67,8 @@ protected:
     uint32_t companion_segment_id() const override WARN_IF_UNUSED;
     // Vortex F-19: a Lua script flies a NAV_SCRIPT_TIME item of a mission
     bool in_script_control() const override WARN_IF_UNUSED;
+    // Vortex F-18: AUTO, and each return that uses the mission
+    bool flies_mission(bool &landing_sequence) const override WARN_IF_UNUSED;
 };
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

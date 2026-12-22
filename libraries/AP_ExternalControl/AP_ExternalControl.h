@@ -348,6 +348,24 @@ public:
     // the scheduler semaphore held
     bool companion_mode_allowed(uint8_t mode) const WARN_IF_UNUSED;
 
+    // Vortex F-18 (owner rulings R2 and R3 of 2026-12-23): the companion
+    // changes missions, also in flight. It does not change a mission that a
+    // failsafe flies: that would change the path of the failsafe action.
+    // The RC cut-off refuses each change.
+    struct MissionRule {
+        bool cut_off;           // the RC cut-off is on
+        bool armed;
+        bool flies_mission;     // the vehicle flies the mission, or its return continues with the mission
+        bool safety_reason;     // a failsafe, the fence or an automatic return selected the mode
+        bool landing_sequence;  // in the landing sequence or on the return path of the mission
+        bool failsafe;          // a failsafe is active now
+        bool restored;          // the autopilot selected the mode of before again: its owner is not known
+    };
+    static bool companion_mission_rule(const MissionRule &rule) WARN_IF_UNUSED;
+    // the rule now, for a mission write, a clear, an item selection and a
+    // jump tag. Main thread, or with the scheduler semaphore held
+    bool companion_mission_change_allowed() const WARN_IF_UNUSED;
+
     // Vortex F-19 (owner ruling 2026-12-23): in a GUIDED that the companion
     // selected, the sticks, an RC switch and each aux function do not arm.
     // The station can. A mode selection of the pilot or the station ends
@@ -509,6 +527,14 @@ protected:
         return false;
     }
 
+    // Vortex F-18: true if the vehicle flies its mission, or if its return
+    // can continue with the mission. landing_sequence is then true in the
+    // landing sequence or on the return path. The caller gives false for it
+    virtual bool flies_mission(bool &landing_sequence) const WARN_IF_UNUSED
+    {
+        return false;
+    }
+
     // select a flight mode for the companion
     virtual bool set_vehicle_mode(uint8_t mode) WARN_IF_UNUSED;
 
@@ -579,6 +605,10 @@ private:
     // the inputs of the mode rule from the state of the vehicle now. mode
     // and reason are the present mode. The inputs of the request are false
     ModeRule mode_rule_state(uint8_t mode, ModeReason reason) const WARN_IF_UNUSED;
+
+    // the inputs of the mission rule from the state of the vehicle now.
+    // reason is the reason of the present mode
+    MissionRule mission_rule_state(ModeReason reason) const WARN_IF_UNUSED;
 
     // return true if the RC cut-off switch is locking the companion out
     bool rc_cutoff_active() const;

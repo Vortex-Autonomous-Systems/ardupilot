@@ -482,16 +482,7 @@ void ModeAuto::init_wp_nav(const Vector3p &stopping_point_ned_m)
 void ModeAuto::drop_next_leg_unless(const AP_Mission::Mission_Command *cmd)
 {
     const bool loaded = next_leg_cmd.index != AP_MISSION_CMD_INDEX_NONE;
-    const bool same = cmd != nullptr &&
-                      cmd->index == next_leg_cmd.index &&
-                      cmd->id == next_leg_cmd.id &&
-                      cmd->p1 == next_leg_cmd.p1 &&
-                      cmd->type_specific_bits == next_leg_cmd.type_specific_bits &&
-                      cmd->content.location.lat == next_leg_cmd.content.location.lat &&
-                      cmd->content.location.lng == next_leg_cmd.content.location.lng &&
-                      cmd->content.location.alt == next_leg_cmd.content.location.alt &&
-                      cmd->content.location.get_alt_frame() == next_leg_cmd.content.location.get_alt_frame() &&
-                      cmd->content.location.loiter_ccw == next_leg_cmd.content.location.loiter_ccw;
+    const bool same = cmd != nullptr && cmd->is_same_item(next_leg_cmd);
     next_leg_cmd.index = AP_MISSION_CMD_INDEX_NONE;
 
     // if the vehicle is not at its destination, wp_nav itself starts again from the stopping point

@@ -420,6 +420,9 @@ public:
         // return a human-readable interpretation of the ID stored in this command
         const char *type() const;
 
+        // Vortex (R4): true if the two commands are the same item with the same target. For a command with a location
+        bool is_same_item(const Mission_Command &b) const;
+
         // comparison operator (relies on all bytes in the structure even if they may not be used)
         bool operator ==(const Mission_Command &b) const { return (memcmp(this, &b, sizeof(Mission_Command)) == 0); }
         bool operator !=(const Mission_Command &b) const { return !operator==(b); }
@@ -846,14 +849,6 @@ private:
     void drop_state_of_changed_items(const AP_Mission_ItemList &list);
     // true if the present item is between an item with this ID and a landing
     bool is_in_sequence(uint16_t start_id) const;
-
-    // Vortex (R4): the storage writes a mission in the background. A power loss in this time leaves a mix of the old
-    // and the new mission. The upper half of the version number in storage holds a checksum of the mission that
-    // replace_items() wrote (0: no checksum), and init() clears a mission that does not agree with it.
-    // calculate the checksum of the stored items (never 0)
-    uint16_t storage_checksum() const;
-    // each different change of the storage removes the checksum
-    void remove_storage_checksum();
 
     /// complete - mission is marked complete and clean-up performed including calling the mission_complete_fn
     void complete();

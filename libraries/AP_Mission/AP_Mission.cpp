@@ -301,7 +301,6 @@ bool AP_Mission::clear()
 void AP_Mission::truncate(uint16_t index)
 {
     if ((unsigned)_cmd_total > index) {
-        remove_storage_checksum();
         _cmd_total.set_and_save(index);
         _last_change_time_ms = AP_HAL::millis();
     }
@@ -575,7 +574,6 @@ bool AP_Mission::replace_items(const AP_Mission_ItemList &list)
     if (old_total == 0 && new_total > 0) {
         write_home_to_storage();
     }
-    _storage.write_uint32(0, AP_MISSION_EEPROM_VERSION | (uint32_t(storage_checksum()) << 16));
 
     // a landing state that does not agree with the new mission must not stop a failsafe
     if (_flags.in_landing_sequence && !is_in_sequence(MAV_CMD_DO_LAND_START)) {
@@ -1144,11 +1142,6 @@ bool AP_Mission::write_cmd_to_storage(uint16_t index, const Mission_Command& cmd
     // range check cmd's index
     if (index >= num_commands_max()) {
         return false;
-    }
-
-    if (index != 0) {
-        // home is not a part of the checksum
-        remove_storage_checksum();
     }
 
     uint8_t packed[AP_MISSION_EEPROM_COMMAND_SIZE];
@@ -2635,46 +2628,13 @@ void AP_Mission::increment_jump_times_run(Mission_Command& cmd, bool send_gcs_ms
 // command list will be cleared if they do not match
 void AP_Mission::check_eeprom_version()
 {
-    const uint32_t header = _storage.read_uint32(0);
-    const uint32_t eeprom_version = header & 0xFFFFU;
-    const uint16_t checksum = header >> 16;
+    uint32_t eeprom_version = _storage.read_uint32(0);
 
     // if eeprom version does not match, clear the command list and update the eeprom version
     if (eeprom_version != AP_MISSION_EEPROM_VERSION) {
         if (clear()) {
             _storage.write_uint32(0, AP_MISSION_EEPROM_VERSION);
         }
-        return;
-    }
-
-    // Vortex (R4): a power loss interrupted the write of the last upload
-    if (checksum != 0 && _cmd_total > 0 && checksum != storage_checksum()) {
-        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Mission storage not complete, mission cleared");
-        clear();
-    }
-}
-
-// calculate the checksum of the stored items (never 0)
-uint16_t AP_Mission::storage_checksum() const
-{
-    const uint16_t total = num_commands();
-    uint16_t crc = crc16_ccitt((const uint8_t *)&total, sizeof(total), 0);
-
-    uint8_t block[8 * AP_MISSION_EEPROM_COMMAND_SIZE];
-    const uint16_t items_per_block = sizeof(block) / AP_MISSION_EEPROM_COMMAND_SIZE;
-    for (uint16_t i = AP_MISSION_FIRST_REAL_COMMAND; i < total; i += items_per_block) {
-        const uint16_t size = MIN(uint16_t(total - i), items_per_block) * AP_MISSION_EEPROM_COMMAND_SIZE;
-        _storage.read_block(block, storage_position(i), size);
-        crc = crc16_ccitt(block, size, crc);
-    }
-    return (crc == 0) ? 1 : crc;
-}
-
-// each different change of the storage removes the checksum
-void AP_Mission::remove_storage_checksum()
-{
-    if (_storage.read_uint32(0) >> 16 != 0) {
-        _storage.write_uint32(0, AP_MISSION_EEPROM_VERSION);
     }
 }
 
@@ -3047,6 +3007,23 @@ bool AP_Mission::is_takeoff_type_cmd(uint16_t id) const
     default:
         return false;
     }
+}
+
+// Vortex (R4): true if the two commands are the same item with the same target.
+// This compares each field: operator== also compares the bytes between the fields
+bool AP_Mission::Mission_Command::is_same_item(const Mission_Command &b) const
+{
+    const Location &loc = content.location;
+    const Location &loc_b = b.content.location;
+    return index == b.index &&
+           id == b.id &&
+           p1 == b.p1 &&
+           type_specific_bits == b.type_specific_bits &&
+           loc.lat == loc_b.lat &&
+           loc.lng == loc_b.lng &&
+           loc.alt == loc_b.alt &&
+           loc.get_alt_frame() == loc_b.get_alt_frame() &&
+           loc.loiter_ccw == loc_b.loiter_ccw;
 }
 
 const char *AP_Mission::Mission_Command::type() const

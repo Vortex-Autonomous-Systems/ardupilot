@@ -347,7 +347,13 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
     if (mode == Mode::Number::AUTO_RTL) {
         // Special case for AUTO RTL, not a true mode, just AUTO in disguise
         // Attempt to join return path, fallback to do-land-start
-        return mode_auto.return_path_or_jump_to_landing_sequence_auto_RTL(reason);
+        if (!mode_auto.return_path_or_jump_to_landing_sequence_auto_RTL(reason)) {
+            return false;
+        }
+        // Vortex F-18: from AUTO this is not a mode change, and the reason
+        // of AUTO stays. The owner of the mode is now this reason
+        control_mode_reason = reason;
+        return true;
     }
 #endif
 

@@ -60,6 +60,8 @@ public:
     uint32_t segment_id = 1;            // changes at each start of a segment item
     bool script_item = false;           // a NAV_SCRIPT_TIME item of the mission in AUTO
     bool failsafe = false;              // a failsafe of the vehicle is active
+    bool landing_sequence = false;      // the mission is in its landing sequence
+    bool rtl_uses_mission = false;      // RTL continues with the mission (RTL_AUTOLAND of Plane)
     float yaw_rad = 0.0f;
 
     // what the vehicle can do
@@ -265,6 +267,15 @@ protected:
     bool failsafe_active() const override
     {
         return failsafe;
+    }
+    bool flies_mission(bool &_landing_sequence) const override
+    {
+        if (mode == MODE_AUTO) {
+            _landing_sequence = landing_sequence;
+            return true;
+        }
+        _landing_sequence = rtl_uses_mission && mode == MODE_RTL;
+        return _landing_sequence;
     }
     // the safety modes of the fake: a land, a return and a hold
     bool companion_safety_mode(uint8_t _mode) const override
@@ -1031,6 +1042,129 @@ TEST_F(CompanionControl, ModeRuleFollowsTheCutoffFilter)
     EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
     advance_with_heartbeat_ms(200);
     EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_LOITER));
+}
+
+// ---------------------------------------------------------------------------
+// owner rulings R2, R3 of 2026-12-23: when the companion changes the mission
+// ---------------------------------------------------------------------------
+
+// each combination of the seven inputs
+TEST(MissionRule, CompleteTable)
+{
+    // armed, in the mission, no safety reason. The index bits from the left:
+    // landing sequence, failsafe, restored
+    const char *const in_mission = "11101000";
+    uint8_t count = 0;
+    for (uint8_t bits = 0; bits < 128; bits++) {
+        AP_ExternalControl::MissionRule rule {};
+        rule.cut_off = (bits & 64) != 0;
+        rule.armed = (bits & 32) != 0;
+        rule.flies_mission = (bits & 16) != 0;
+        rule.safety_reason = (bits & 8) != 0;
+        rule.landing_sequence = (bits & 4) != 0;
+        rule.failsafe = (bits & 2) != 0;
+        rule.restored = (bits & 1) != 0;
+        bool expected = !rule.cut_off;
+        if (rule.armed && rule.flies_mission) {
+            expected = expected && !rule.safety_reason && in_mission[bits & 7] == '1';
+        }
+        EXPECT_EQ(AP_ExternalControl::companion_mission_rule(rule), expected) << "inputs " << unsigned(bits);
+        count += expected ? 1 : 0;
+    }
+    EXPECT_EQ(count, 52);
+}
+
+// each reason of ModeReason, in AUTO and in a return
+TEST_F(CompanionControl, MissionOfAFailsafeIsNotChanged)
+{
+    const ModeReason safety[] {
+        ModeReason::RADIO_FAILSAFE, ModeReason::BATTERY_FAILSAFE, ModeReason::GCS_FAILSAFE,
+        ModeReason::EKF_FAILSAFE, ModeReason::GPS_GLITCH, ModeReason::FENCE_BREACHED,
+        ModeReason::TERRAIN_FAILSAFE, ModeReason::AVOIDANCE, ModeReason::TERMINATE,
+        ModeReason::CRASH_FAILSAFE, ModeReason::VTOL_FAILED_TRANSITION, ModeReason::VTOL_FAILED_TAKEOFF,
+        ModeReason::FAILSAFE, ModeReason::BAD_DEPTH, ModeReason::LEAK_FAILSAFE,
+        ModeReason::RTL_COMPLETE_SWITCHING_TO_FIXEDWING_AUTOLAND, ModeReason::DEADRECKON_FAILSAFE,
+        ModeReason::MODE_TAKEOFF_FAILSAFE, ModeReason::FENCE_REENABLE,
+    };
+    for (uint8_t number = 0; number <= uint8_t(ModeReason::COMPANION_COMMAND); number++) {
+        const ModeReason why = ModeReason(number);
+        bool allowed = true;
+        for (const ModeReason s : safety) {
+            allowed &= s != why;
+        }
+        vehicle.set_mode(MODE_AUTO, why);
+        EXPECT_EQ(vehicle.companion_mission_change_allowed(), allowed) << "reason " << unsigned(number);
+        // a return that does not use the mission, and one that does
+        vehicle.set_mode(MODE_RTL, why);
+        EXPECT_TRUE(vehicle.companion_mission_change_allowed()) << "reason " << unsigned(number);
+        vehicle.rtl_uses_mission = true;
+        const bool restored = why == ModeReason::AVOIDANCE_RECOVERY || why == ModeReason::RADIO_FAILSAFE_RECOVERY ||
+                              why == ModeReason::FENCE_RETURN_PREVIOUS_MODE;
+        EXPECT_EQ(vehicle.companion_mission_change_allowed(), allowed && !restored) << "reason " << unsigned(number);
+        vehicle.rtl_uses_mission = false;
+        // on the ground
+        vehicle.set_mode(MODE_AUTO, why);
+        hal.util->set_soft_armed(false);
+        EXPECT_TRUE(vehicle.companion_mission_change_allowed()) << "reason " << unsigned(number);
+        hal.util->set_soft_armed(true);
+
+        // the mode rule uses the same list: a segment of that mission
+        vehicle.segment_active = true;
+        EXPECT_EQ(vehicle.companion_mode_allowed(MODE_LOITER), allowed) << "reason " << unsigned(number);
+        vehicle.segment_active = false;
+    }
+}
+
+// a failsafe that lets the mission of the pilot continue. In the landing
+// sequence that is the action of the failsafe
+TEST_F(CompanionControl, MissionThatAFailsafeContinues)
+{
+    vehicle.segment_active = true;
+    select_mode(MODE_AUTO, ModeReason::RC_COMMAND);
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+    vehicle.failsafe = true;
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_LOITER));
+    vehicle.landing_sequence = true;
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+    EXPECT_FALSE(vehicle.companion_mode_allowed(MODE_LOITER));
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED);
+    vehicle.failsafe = false;
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_LOITER));
+
+    // AUTO again after an avoidance: refused with one more sign
+    vehicle.landing_sequence = false;
+    select_mode(MODE_AUTO, ModeReason::AVOIDANCE_RECOVERY);
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+    vehicle.failsafe = true;
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+    // the pilot selects AUTO
+    select_mode(MODE_AUTO, ModeReason::RC_COMMAND);
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+}
+
+TEST_F(CompanionControl, CutoffRefusesEachMissionChange)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1900;
+    // at once, before the watchdog runs, in each mode
+    for (const uint8_t mode : { MODE_GUIDED, MODE_AUTO, MODE_RTL }) {
+        vehicle.set_mode(mode, ModeReason::GCS_COMMAND);
+        EXPECT_FALSE(vehicle.companion_mission_change_allowed()) << "mode " << unsigned(mode);
+    }
+    hal.util->set_soft_armed(false);
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+    advance_with_heartbeat_ms(50);
+    vehicle.rc_pwm[6] = 1100;
+    advance_with_heartbeat_ms(400);
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+    advance_with_heartbeat_ms(200);
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+
+    // no vehicle: no mission change
+    vehicle.have_vehicle = false;
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
 }
 
 // ---------------------------------------------------------------------------

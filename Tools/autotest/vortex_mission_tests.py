@@ -10,6 +10,8 @@ AP_FLAKE8_CLEAN
 
 from __future__ import annotations
 
+import struct
+
 from pymavlink import mavutil
 
 from vehicle_test_suite import NotAchievedException
@@ -290,6 +292,69 @@ class VortexMissionTests:
         self.vortex_mission_assert_auto()
         self.vortex_mission_end_copter()
 
+    def vortex_mission_send_file(self, items, options=0, start=0, length=None):
+        '''write items (with home) to @MISSION/mission.dat over MAVLink FTP;
+        return True if the vehicle took the file. With length, the file
+        stops after this number of bytes'''
+        mav = mavutil.mavlink
+        data = struct.pack("<HHHHH", 0x763d, MISSION, options, start, len(items))
+        for m in items:
+            data += struct.pack("<ffffiifHHBBBBBB",
+                                m.param1, m.param2, m.param3, m.param4, m.x, m.y, m.z, m.seq, m.command,
+                                m.target_system, m.target_component, m.frame, m.current, m.autocontinue, MISSION)
+        data = data[:length]
+        (op, _) = self.vortex_ftp(self.mav, mav.MAV_FTP_OPCODE_OPENFILEWO, b"@MISSION/mission.dat", timeout=5)
+        if op != mav.MAV_FTP_OPCODE_ACK:
+            raise NotAchievedException("The vehicle did not open the mission file (%s)" % op)
+        for offset in range(0, len(data), 200):
+            (op, _) = self.vortex_ftp(self.mav, mav.MAV_FTP_OPCODE_WRITEFILE, data[offset:offset + 200],
+                                      offset=offset, timeout=5)
+            if op != mav.MAV_FTP_OPCODE_ACK:
+                raise NotAchievedException("The vehicle did not take the data (%s)" % op)
+        (op, _) = self.vortex_ftp(self.mav, mav.MAV_FTP_OPCODE_TERMINATESESSION, timeout=5)
+        if op not in (mav.MAV_FTP_OPCODE_ACK, mav.MAV_FTP_OPCODE_NAK):
+            raise NotAchievedException("No answer to the end of the mission file (%s)" % op)
+        return op == mav.MAV_FTP_OPCODE_ACK
+
+    def VortexMissionUploadFile(self):
+        '''R4: a mission file over FTP in flight is all or nothing'''
+        self.vortex_mission_start_copter([(700, 0), (700, 300), (0, 300), (0, 0)])
+        before = self.vortex_mission_read()
+        # shorter than the old mission: no old item must stay at the end
+        new = self.vortex_mission_items([(700, 0), (700, -300), (0, -300)])
+        bad = self.vortex_mission_items([(700, 0), (700, -300), (0, -300)])
+        bad[3] = self.create_MISSION_ITEM_INT(mavutil.mavlink.MAV_CMD_DO_JUMP, seq=3, p1=len(bad), p2=1)
+
+        for (name, items, length) in (
+                ("a bad item in the middle", bad, None),
+                ("a file that stops in the middle", new, 10 + 38 * 2 + 20),
+                ("a file that stops in the last item", new, 10 + 38 * len(new) - 4),
+        ):
+            self.start_subtest("Refused: %s" % name)
+            self.context_clear_collection('STATUSTEXT')
+            if self.vortex_mission_send_file(items, length=length):
+                raise NotAchievedException("The vehicle took %s" % name)
+            self.wait_statustext("Mission file refused, mission not changed", check_context=True)
+            self.vortex_mission_assert_stored(before, "after %s" % name)
+            self.vortex_mission_assert_auto()
+
+        self.start_subtest("A complete file replaces the mission")
+        if not self.vortex_mission_send_file(new):
+            raise NotAchievedException("The vehicle refused a correct file")
+        self.vortex_mission_assert_stored(self.vortex_mission_content(new), "after the file")
+
+        self.start_subtest("A part of the mission (option 1: the other items stay)")
+        part = self.vortex_mission_items([(700, 0), (700, -300), (0, -200)])
+        if not self.vortex_mission_send_file(part[4:5], options=1, start=4):
+            raise NotAchievedException("The vehicle refused a correct part")
+        self.vortex_mission_assert_stored(self.vortex_mission_content(part), "after the part")
+
+        self.start_subtest("The vehicle flies the new mission")
+        self.vortex_mission_wait_near(700, -300, accuracy=30, timeout=200)
+        self.vortex_mission_wait_near(0, -200, accuracy=5, minimum_duration=15)
+        self.vortex_mission_assert_auto()
+        self.vortex_mission_end_copter()
+
     def VortexMissionUploadLarge(self):
         '''R4: an upload of 250 items in flight does not make a long loop'''
         # the time in SITL is the time of the simulation. Thus this test
@@ -378,6 +443,7 @@ class VortexMissionTests:
             Test(self.VortexMissionUploadNewPath, speedup=8),
             Test(self.VortexMissionAppendCutJoin, speedup=8),
             Test(self.VortexMissionUploadBadItem, speedup=8),
+            Test(self.VortexMissionUploadFile, speedup=8),
             Test(self.VortexMissionUploadLarge, speedup=8),
         ]
 

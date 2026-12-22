@@ -102,6 +102,7 @@ static State make_state(uint8_t index)
     state.cut_off = (index % 2) == 1;
     state.bootloader_permitted = true;
     state.safety_mode_permitted = !state.cut_off;
+    state.mission_permitted = !state.cut_off;
     if (state.cut_off) {
         state.mode_permitted = mode_none;
     } else {
@@ -675,6 +676,51 @@ TEST(AccessModel, EachMissionItemOfTheCompanion)
     }
 }
 
+// R2, R3: while a failsafe flies the mission, the companion cannot change it
+// and cannot select an item. Each other item has the same result as before
+TEST(AccessModel, NoMissionChangeWhileAFailsafeFliesTheMission)
+{
+    State open = make_state(2);     // armed
+    ASSERT_TRUE(open.mission_permitted);
+    State failsafe = open;
+    failsafe.mission_permitted = false;
+
+    const std::set<uint32_t> mission_messages {
+        MAVLINK_MSG_ID_MISSION_COUNT,
+        MAVLINK_MSG_ID_MISSION_CLEAR_ALL,
+        MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST,
+        MAVLINK_MSG_ID_MISSION_ITEM,
+        MAVLINK_MSG_ID_MISSION_ITEM_INT,
+        MAVLINK_MSG_ID_MISSION_SET_CURRENT,
+    };
+    for (uint32_t msgid = 0; msgid < MSGID_SWEEP_END; msgid++) {
+        const mavlink_message_t msg = correct_message(msgid);
+        const char before = message_cell(Source::COMPANION, msg, open);
+        const char now = message_cell(Source::COMPANION, msg, failsafe);
+        if (mission_messages.count(msgid) == 0) {
+            ASSERT_EQ(now, before) << msgid;
+            continue;
+        }
+        EXPECT_EQ(before, 'Y') << msgid;
+        EXPECT_EQ(now, msgid == MAVLINK_MSG_ID_MISSION_SET_CURRENT ? '-' : 'a') << msgid;
+    }
+
+    for (uint32_t command = 0; command <= UINT16_MAX; command++) {
+        const mavlink_command_int_t packet = correct_command(command);
+        const char before = command_cell(Source::COMPANION, packet, open);
+        const char now = command_cell(Source::COMPANION, packet, failsafe);
+        if (command == MAV_CMD_DO_SET_MISSION_CURRENT || command == MAV_CMD_DO_JUMP_TAG) {
+            EXPECT_EQ(before, 'Y') << command;
+            EXPECT_EQ(now, '-') << command;
+        } else {
+            ASSERT_EQ(now, before) << command;
+        }
+    }
+
+    // the rally points are not the mission
+    EXPECT_EQ(message_cell(Source::COMPANION, mission_item_int(MAV_CMD_NAV_RALLY_POINT, MAV_MISSION_TYPE_RALLY), failsafe), 'Y');
+}
+
 TEST(AccessModel, SetModeMessage)
 {
     for (uint8_t i = 0; i < NUM_STATES; i++) {
@@ -922,6 +968,7 @@ TEST(AccessModel, LiveStateWithNoVehicle)
     State state = Access::companion_state();
     EXPECT_FALSE(state.armed);
     EXPECT_FALSE(state.safety_mode_permitted);
+    EXPECT_FALSE(state.mission_permitted);
     EXPECT_TRUE(state.mode_permitted == nullptr || !state.mode_permitted(5));
     hal.util->set_soft_armed(true);
     state = Access::companion_state();

@@ -152,6 +152,17 @@ bool AP_ExternalControl_Rover::in_script_control() const
            rover.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
 }
 
+// Vortex F-18: AUTO. The returns do not use the mission
+bool AP_ExternalControl_Rover::flies_mission(bool &landing_sequence) const
+{
+    if (rover.control_mode != &rover.mode_auto) {
+        return false;
+    }
+    landing_sequence = rover.mode_auto.mission.get_in_landing_sequence_flag() ||
+                       rover.mode_auto.mission.get_in_return_path_flag();
+    return true;
+}
+
 /*
   Vortex F-19 (EC-14): the speed limit of a companion setpoint is the
   speed of the vehicle's own guided navigation. A rover target is on the
