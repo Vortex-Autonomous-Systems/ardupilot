@@ -71,6 +71,13 @@ public:
     }
 
     bool active_link_is(const GCS_MAVLINK *_link) const { return _link == link; };
+    // the link and the component id of the source of the active upload. The
+    // link is null if there is no upload
+    const GCS_MAVLINK *active_link() const { return link; }
+    uint8_t active_compid() const { return dest_compid; }
+
+    // Vortex F-18: stop the active upload, and tell its source
+    void cancel_for_station();
 
     virtual MAV_MISSION_TYPE mission_type() const = 0;
 
@@ -163,6 +170,7 @@ private:
 
     // the upload ends: free its resources
     void stop_upload();
+    void send_upload_cancelled() const;
 
     bool mavlink2_requirement_met(const GCS_MAVLINK &_link, const mavlink_message_t &msg) const;
 };

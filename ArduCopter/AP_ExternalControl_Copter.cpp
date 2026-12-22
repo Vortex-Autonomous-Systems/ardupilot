@@ -159,6 +159,12 @@ bool AP_ExternalControl_Copter::start_takeoff(float alt_m)
     return copter.flightmode->do_user_takeoff_U_m(alt_m, must_navigate);
 }
 
+bool AP_ExternalControl_Copter::takeoff_target(float alt_m, Location &loc) const
+{
+    // no takeoff with no position
+    return get_current_location(loc) && copter.mode_guided.get_takeoff_target(alt_m, loc);
+}
+
 bool AP_ExternalControl_Copter::hold()
 {
     if (!in_external_control_mode()) {

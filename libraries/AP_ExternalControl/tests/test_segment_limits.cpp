@@ -159,4 +159,40 @@ TEST(SegmentLimits, ANewSegmentStartsAgain)
     EXPECT_EQ(Trip::POSITION_LOST, s.check(all_limits, no_data, 10000, 12000));
 }
 
+using SegmentRun = AP_ExternalControl_SegmentRun;
+
+TEST(SegmentRun, SameItemContinuesUntilTheEnd)
+{
+    const SegmentRun::Item item { 4, 1, 1000 };
+    SegmentRun run;
+    // no segment started
+    EXPECT_FALSE(run.continues(item, true));
+    EXPECT_FALSE(run.continues(SegmentRun::Item {}, true));
+
+    run.start(item);
+    EXPECT_TRUE(run.continues(item, true));
+    // a second resume
+    run.start(item);
+    EXPECT_TRUE(run.continues(item, true));
+
+    // a limit tripped, or a different item started: the next start of the
+    // same item is a new segment (a DO_JUMP)
+    run.end();
+    EXPECT_FALSE(run.continues(item, true));
+    run.start(item);
+    EXPECT_TRUE(run.continues(item, true));
+}
+
+TEST(SegmentRun, DifferentItemOrFlightIsANewSegment)
+{
+    const SegmentRun::Item item { 4, 1, 1000 };
+    SegmentRun run;
+    run.start(item);
+    EXPECT_FALSE(run.continues(SegmentRun::Item { 5, 1, 1000 }, true));
+    EXPECT_FALSE(run.continues(SegmentRun::Item { 4, 2, 1000 }, true));
+    EXPECT_FALSE(run.continues(SegmentRun::Item { 4, 1, 1001 }, true));
+    EXPECT_FALSE(run.continues(item, false));
+    EXPECT_TRUE(run.continues(item, true));
+}
+
 AP_GTEST_MAIN()

@@ -494,7 +494,7 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
     return GateResult::REFUSE_SILENT;
 }
 
-bool GCS_MAVLINK::companion_parameter_permitted(const char *name_in, bool armed)
+bool GCS_MAVLINK::companion_parameter_permitted(const char *name_in, float value, bool armed)
 {
     // AP_Param::find() ignores the case of the letters. This test also
     // does: it uses the name in capital letters. A name of 16 characters
@@ -512,7 +512,8 @@ bool GCS_MAVLINK::companion_parameter_permitted(const char *name_in, bool armed)
         if ((name[len] == '\0') != (row.match == ParameterMatch::NAME)) {
             continue;
         }
-        return !armed || row.time == ParameterTime::ANY_TIME;
+        // a value that is not a number is not zero
+        return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));
     }
     return false;
 }

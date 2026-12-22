@@ -47,11 +47,14 @@ public:
       - maybe_landed: the land detector has the first signs of a landing.
         They end after about one second: with a landing, or in the air.
       - touchdown: the place started the release because it felt the ground
-        (less thrust, or the land detector). It did not start it because
-        the pilot opened the gripper in the descent.
+        (less thrust, or the land detector), or because the pilot opened
+        the gripper in the descent. The vehicle can be on the ground in the
+        two cases.
 
-      The release holds the altitude, and while a vehicle holds its
-      altitude the land detector cannot detect a landing. So after a
+      The release holds the altitude, and in a payload place the land
+      detector does not complete a landing in that hold
+      (Copter::update_throttle_mix()): a good release continues with the
+      climb. So a failed release does not know if it landed. After a
       touchdown the vehicle first descends slowly for GROUND_CHECK_MS. On
       the ground the thrust then goes to its lower limit and the land
       detector decides. A vehicle that possibly landed does not climb.

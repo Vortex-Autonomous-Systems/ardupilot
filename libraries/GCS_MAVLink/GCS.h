@@ -705,6 +705,10 @@ protected:
     // Vortex F-18 (M-19): true, with the answer "denied", if a companion
     // source starts an upload or a clear while a different link uploads
     bool companion_upload_refused(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type);
+    // Vortex F-18: an upload of the companion stops if the station starts an
+    // upload or a clear. upload_gives_way() is the rule
+    void station_takes_upload(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type);
+    static bool upload_gives_way(SourceClass active, SourceClass source);
     // send the count of the refusals, at most one text each 5 s
     void restricted_refusal_text();
     // the command gate. Returns true if the gate gave the result (the
@@ -730,10 +734,10 @@ protected:
     // Vortex F-18 (R2): the reason of a mode that msg selects
     ModeReason mode_reason(const mavlink_message_t &msg) const;
 public:
-    // Vortex F-18, F-19 (R1): true for a parameter that the companion can
-    // write now, over MAVLink or DDS. name can have 16 characters and no
-    // zero
-    static bool companion_parameter_permitted(const char *name, bool armed);
+    // Vortex F-18, F-19 (R1): true if the companion can write this value to
+    // the parameter now, over MAVLink or DDS. name can have 16 characters
+    // and no zero
+    static bool companion_parameter_permitted(const char *name, float value, bool armed);
     // the length of the data field of an FTP request
     static constexpr uint8_t FTP_DATA_LEN = 239;
     // Vortex F-18 (R1, R5): true for an FTP request that the companion can

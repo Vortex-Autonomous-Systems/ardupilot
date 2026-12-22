@@ -11,8 +11,8 @@ control.
 
 Owner rulings R1 and R2 (2026-12-23): the companion writes only the
 parameters of the permitted list, and only while the vehicle is disarmed
-(but the update lease at each time). In flight it selects a safety mode only
-while it is in control, or from a safety mode that it selected itself. On
+(but the value 0 of the update lease at each time). In flight it selects a
+safety mode only while it is in control, or from a safety mode that it selected itself. On
 the ground it selects a safety mode or GUIDED. A selection of the present
 mode is refused.
 """

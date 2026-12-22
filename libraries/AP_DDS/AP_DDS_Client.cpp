@@ -1173,7 +1173,8 @@ bool AP_DDS_Client::set_parameter(const rcl_interfaces_msg_Parameter &request, c
         WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
 #if HAL_GCS_ENABLED
-        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(param_key, hal.util->get_soft_armed());
+        // a value that has no valid conversion is 0 here. It is refused below
+        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(param_key, value, hal.util->get_soft_armed());
 #else
         // the list is in GCS_MAVLink. With no list nothing is permitted
         const bool permitted = false;

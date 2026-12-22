@@ -459,7 +459,7 @@ for t in $CI_BUILD_TARGET; do
         # Vortex S-150, U-19: DDS_UPD_LOCK and the DDS controls exist only
         # in a build with DDS. The copter suites skip these tests for that
         # build reason; they run here, in the image with microxrceddsgen
-        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessCutOff,VortexFaultCutOffInReturn,VortexFaultCompanionAndRCLoss"
+        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessLeaseInFlight,VortexAccessLeaseWatchdog,VortexAccessCutOff,VortexFaultCutOffInReturn,VortexFaultSegmentFailsafe,VortexFaultCompanionAndRCLoss"
         # R5: with a wrong script pin the lock in ROMFS runs. This needs a
         # build with the lock in ROMFS
         run_autotest "CopterLock" "build.Copter" "test.Copter.VortexAccessScriptPinLock"

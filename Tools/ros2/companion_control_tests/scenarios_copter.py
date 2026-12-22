@@ -1177,6 +1177,43 @@ def station_guided_targets_do_not_end_control(flight):
     _wait_stopped(flight)
 
 
+def station_target_stays_when_the_stream_ends(flight):
+    """The companion streams a velocity and stops its stream, and the station sends a "go to" (DO_REPOSITION). The
+    vehicle flies to the target of the station: the watchdog of the stream does not stop it.
+
+    The watchdog holds the vehicle `DDS_SP_TIMEOUT` (0.5 s) after the last
+    setpoint. Before the correction that hold also replaced a target that
+    the station sent in this time. The stream stops first, because the next
+    setpoint of the companion wins (S-122,
+    `station_guided_targets_do_not_end_control`)."""
+    companion = flight.companion
+    _ensure_control(flight)
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
+    wait_until(lambda: flight.gcs.local().vy > 1.5, 10, "vehicle under companion control")
+    timeout = flight.gcs.param_get("DDS_SP_TIMEOUT") * 0.001
+    since = time.monotonic()
+    companion.stop_stream()
+    # a setpoint that is on its way arrives before the target
+    time.sleep(0.15)
+    start = flight.gcs.local().x
+    flight.gcs.send_reposition(north_m=30)
+    sent = time.monotonic() - since
+    check(sent < timeout, f"test error: the target went out {sent:.2f}s after the stream, the watchdog has {timeout}s")
+    wait_until(lambda: flight.gcs.local().x - start > 27, 40, "the vehicle to reach the target of the station")
+    took = time.monotonic() - since
+    check(took > timeout + 2, f"the flight took only {took:.2f}s: it does not show the end of the watchdog")
+    check(not flight.gcs.saw_text(HOLD_TEXT, since), "the watchdog of the stream held the vehicle")
+    _wait_stopped(flight)
+    check(_status(flight).in_control, f"the target of the station ended the control; {companion.describe()}")
+
+    # positive control: the watchdog still operates for the next stream
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -2, 0)))
+    wait_until(lambda: flight.gcs.local().vy < -1.5, 10, "vehicle under companion control again")
+    stop_and_hold(flight)
+    _wait_stopped(flight)
+    return f"30 m to the target of the station in {took:.2f}s"
+
+
 def rc_cutoff_switch_locks_the_companion_out(flight):
     """The pilot's cut-off switch ends the control and refuses every command while it is on (RESULT_CUT_OFF).
 
@@ -1685,6 +1722,7 @@ SCENARIOS = [
     station_guided_gives_control,
     station_guided_again_keeps_control,
     station_guided_targets_do_not_end_control,
+    station_target_stays_when_the_stream_ends,
     rc_cutoff_switch_locks_the_companion_out,
     losing_control_stops_a_position_target,
     hold_stops_a_commanded_turn,

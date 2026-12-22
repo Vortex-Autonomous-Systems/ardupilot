@@ -286,7 +286,7 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
     // the permission error and the value, which did not change
     // (GCS_Companion.cpp)
     const SourceClass source = source_class(msg);
-    if (source == SourceClass::COMPANION && !companion_parameter_permitted(key, hal.util->get_soft_armed())) {
+    if (source == SourceClass::COMPANION && !companion_parameter_permitted(key, packet.param_value, hal.util->get_soft_armed())) {
         // the refusal counts in the refusal text
         restricted_refusal(msg, false);
         send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);

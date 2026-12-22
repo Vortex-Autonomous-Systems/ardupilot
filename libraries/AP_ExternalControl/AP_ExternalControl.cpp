@@ -402,10 +402,7 @@ AP_ExternalControl::ModeRule AP_ExternalControl::mode_rule_state(uint8_t mode, M
     // a failsafe can continue the mode of the companion with no new reason
     // (for example a landing). The mode then belongs to the failsafe
     const bool own_mode = mode_reason_is_companion(reason) && companion_safety_mode(mode) && !failsafe_active();
-    // a failsafe can also select a guided mode or a mission, and it can
-    // continue the mission with no new reason
-    const bool guided_control = in_external_control_mode() && !is_safety_reason(reason) &&
-                                companion_mission_rule(mission_rule_state(reason));
+    const bool guided_control = in_external_control_mode() && mode_permits_control(reason);
 
     WITH_SEMAPHORE(sem);
     rule.in_control = guided_control && !ctrl.lost;
@@ -477,6 +474,32 @@ AP_ExternalControl::MissionRule AP_ExternalControl::mission_rule_state(ModeReaso
     rule.failsafe = failsafe_active();
     rule.restored = is_restored_reason(reason);
     return rule;
+}
+
+/*
+  Vortex F-19 (owner ruling R2): a failsafe can also select a guided mode
+  (the fence action of a Plane) or a mission, and it can continue the
+  mission with no new reason. The companion has no control there.
+ */
+bool AP_ExternalControl::mode_permits_control(ModeReason reason) const
+{
+    MissionRule rule = mission_rule_state(reason);
+    // the callers have the cut-off as a different input
+    rule.cut_off = false;
+    return !rule.safety_reason && companion_mission_rule(rule);
+}
+
+bool AP_ExternalControl::companion_segment_refused() const
+{
+    {
+        WITH_SEMAPHORE(sem);
+        if (!config.companion_enabled) {
+            return false;
+        }
+    }
+    uint8_t mode;
+    ModeReason reason;
+    return get_vehicle_mode(mode, reason) && in_companion_segment() && !mode_permits_control(reason);
 }
 
 bool AP_ExternalControl::companion_mission_change_allowed() const
@@ -598,6 +621,15 @@ bool AP_ExternalControl::start_takeoff(float alt_m)
     return vehicle->start_takeoff(alt_m);
 }
 
+bool AP_ExternalControl::takeoff_target(float alt_m, Location &loc) const
+{
+    if (!get_current_location(loc)) {
+        return false;
+    }
+    loc.set_alt_m(alt_m, Location::AltFrame::ABOVE_HOME);
+    return true;
+}
+
 bool AP_ExternalControl::get_yaw_rad(float &yaw_rad) const
 {
     yaw_rad = AP::ahrs().get_yaw_rad();
@@ -655,7 +687,7 @@ void AP_ExternalControl::set_reason_locked(ControlReason reason)
   come first. A segment that ended in the same mode (AUTO continues) is
   the end of the segment. Else the reason of the new mode gives it.
  */
-AP_ExternalControl::ControlReason AP_ExternalControl::end_reason(bool armed, bool cutoff, bool segment_ended, ModeReason mode_reason) const
+AP_ExternalControl::ControlReason AP_ExternalControl::end_reason(bool armed, bool cutoff, bool segment_ended, bool safety_mode, ModeReason mode_reason) const
 {
     if (!armed) {
         return ControlReason::DISARMED;
@@ -666,7 +698,7 @@ AP_ExternalControl::ControlReason AP_ExternalControl::end_reason(bool armed, boo
     if (segment_ended) {
         return ControlReason::SEGMENT_END;
     }
-    if (is_failsafe_reason(mode_reason)) {
+    if (safety_mode || is_failsafe_reason(mode_reason)) {
         return ControlReason::FAILSAFE;
     }
     if (is_pilot_or_gcs_reason(mode_reason)) {
@@ -681,7 +713,8 @@ AP_ExternalControl::ControlReason AP_ExternalControl::end_reason(bool armed, boo
 /*
   Vortex F-19 (owner ruling S-122): the mode is the authority. The
   companion is in control while the vehicle is armed, in GUIDED or in a
-  companion segment, the RC cut-off is off and the companion was not lost.
+  companion segment that no safety reason selected (R2), the RC cut-off is
+  off and the companion was not lost.
   This function sees the start and the end of control:
   - at the start (also at the start of a new segment) the watchdogs start
     from now and forget the stream of an earlier control;
@@ -697,7 +730,9 @@ bool AP_ExternalControl::refresh_control()
     const bool have_vehicle = get_vehicle_mode(mode, mode_reason);
     const bool cutoff = sample_cutoff();
     const bool armed = hal.util->get_soft_armed();
-    const bool in_mode = have_vehicle && in_external_control_mode();
+    const bool guided = have_vehicle && in_external_control_mode();
+    const bool in_mode = guided && mode_permits_control(mode_reason);
+    const bool safety_mode = guided && !in_mode;
     const bool segment = in_mode && in_companion_segment();
     const uint32_t segment_id = segment ? companion_segment_id() : 0;
     const uint32_t time_ms = now_ms();
@@ -716,8 +751,8 @@ bool AP_ExternalControl::refresh_control()
         if (was && !now) {
             // the loss action gave its own reason
             if (!ctrl.lost) {
-                const bool segment_ended = ctrl.segment && !segment && mode == ctrl.mode;
-                set_reason_locked(end_reason(armed, cutoff, segment_ended, mode_reason));
+                const bool segment_ended = ctrl.segment && !segment && !safety_mode && mode == ctrl.mode;
+                set_reason_locked(end_reason(armed, cutoff, segment_ended, safety_mode, mode_reason));
             }
             hold_now = cutoff && ctrl.following && armed && in_mode;
             ctrl.streaming = false;
@@ -845,6 +880,13 @@ void AP_ExternalControl::note_setpoint(SetpointType type, bool streaming)
     ctrl.accepted_count++;
 }
 
+void AP_ExternalControl::note_guided_target()
+{
+    WITH_SEMAPHORE(sem);
+    ctrl.streaming = false;
+    ctrl.following = false;
+}
+
 void AP_ExternalControl::note_rejected(Result why)
 {
     WITH_SEMAPHORE(sem);
@@ -885,7 +927,8 @@ void AP_ExternalControl::do_loss_action(LossAction action)
   - the DDS link or the companion heartbeat stops: the loss action, one
     time. The companion is then "lost" and not in control
   - a streaming setpoint goes stale: the vehicle holds. The companion
-    stays in control and can send setpoints again
+    stays in control and can send setpoints again. The vehicle does not
+    hold when a newer target of a different source replaced the stream
   In GUIDED a companion that did not show itself in this control cannot be
   lost: the station or the pilot flies the vehicle there, and the loss
   action must not stop its target. In a segment only the companion flies,
@@ -1012,6 +1055,26 @@ bool AP_ExternalControl::prearm_check(char *failure_msg, uint8_t failure_msg_len
 void AP_ExternalControl::set_update_lock_param(AP_Int16 *param)
 {
     update_lock_param = param;
+    update_lock_boot();
+}
+
+bool AP_ExternalControl::restart_in_flight() const
+{
+    return hal.util->was_watchdog_armed();
+}
+
+/*
+  Vortex S-150: after a watchdog reset in flight the motors stay stopped
+  until the station arms the vehicle again. A lease from before the reset
+  must not refuse that arm, and no install can run in flight. It is
+  cleared one time for each boot: a later lease operates as usual.
+ */
+void AP_ExternalControl::update_lock_boot()
+{
+    if (update_lock_active() && restart_in_flight()) {
+        update_lock_set(0, true);
+        send_update_lock_text(false);
+    }
 }
 
 bool AP_ExternalControl::update_lock_get(int16_t &value_s) const
@@ -1553,8 +1616,9 @@ AP_ExternalControl::Result AP_ExternalControl::companion_set_mode(uint8_t mode)
 /*
   Vortex F-19 (EC-02): the takeoff command. The vehicle must be armed, on
   the ground and in the guided mode itself (the station armed it there).
-  The caller made the control check. The point at the takeoff height must
-  be inside the fence.
+  The caller made the control check. The end point of the takeoff must be
+  inside the fence. The vehicle gives that point: the takeoff height can be
+  above home, above the ground or above the vehicle.
  */
 AP_ExternalControl::Result AP_ExternalControl::takeoff_command(float alt_m)
 {
@@ -1568,10 +1632,9 @@ AP_ExternalControl::Result AP_ExternalControl::takeoff_command(float alt_m)
         return Result::DENIED;
     }
     Location loc;
-    if (!get_current_location(loc)) {
+    if (!takeoff_target(alt_m, loc)) {
         return Result::DENIED;
     }
-    loc.set_alt_m(alt_m, Location::AltFrame::ABOVE_HOME);
     if (!inside_fence(loc)) {
         return Result::DENIED;
     }

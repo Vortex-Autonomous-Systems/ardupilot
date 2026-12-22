@@ -804,6 +804,7 @@ void GCS_MAVLINK::handle_mission_count(const mavlink_message_t &msg)
     if (companion_upload_refused(msg, (MAV_MISSION_TYPE)packet.mission_type)) {
         return;
     }
+    station_takes_upload(msg, (MAV_MISSION_TYPE)packet.mission_type);
 
     MissionItemProtocol *prot = gcs().get_prot_for_mission_type((MAV_MISSION_TYPE)packet.mission_type);
     if (prot == nullptr) {
@@ -831,6 +832,7 @@ void GCS_MAVLINK::handle_mission_clear_all(const mavlink_message_t &msg)
     if (companion_upload_refused(msg, mission_type)) {
         return;
     }
+    station_takes_upload(msg, mission_type);
     MissionItemProtocol *prot = gcs().get_prot_for_mission_type(mission_type);
     if (prot == nullptr) {
         send_mission_ack(msg, mission_type, MAV_MISSION_UNSUPPORTED);
@@ -861,6 +863,7 @@ void GCS_MAVLINK::handle_mission_write_partial_list(const mavlink_message_t &msg
         send_mission_ack(msg, (MAV_MISSION_TYPE)packet.mission_type, MAV_MISSION_UNSUPPORTED);
         return;
     }
+    station_takes_upload(msg, (MAV_MISSION_TYPE)packet.mission_type);
     use_prot->handle_mission_write_partial_list(*this, msg, packet);
 }
 
@@ -1092,6 +1095,28 @@ bool GCS_MAVLINK::companion_upload_refused(const mavlink_message_t &msg, MAV_MIS
     }
     restricted_refusal(msg, true);
     return true;
+}
+
+/*
+  Vortex F-18: the station has a higher rank than the companion. A companion
+  that starts an upload again and again, and never completes it, must not
+  keep the station from the mission.
+ */
+bool GCS_MAVLINK::upload_gives_way(SourceClass active, SourceClass source)
+{
+    return active == SourceClass::COMPANION && source == SourceClass::UNRESTRICTED;
+}
+
+void GCS_MAVLINK::station_takes_upload(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type)
+{
+    MissionItemProtocol *prot = gcs().get_prot_for_mission_type(mission_type);
+    if (prot == nullptr || !prot->receiving || prot->active_link() == nullptr) {
+        return;
+    }
+    const SourceClass active = class_of_source(prot->active_link()->link_class(), prot->active_compid());
+    if (upload_gives_way(active, source_class(msg))) {
+        prot->cancel_for_station();
+    }
 }
 
 ap_message GCS_MAVLINK::mavlink_id_to_ap_message_id(const uint32_t mavlink_id) const
@@ -5186,7 +5211,10 @@ MAV_RESULT GCS_MAVLINK::handle_command_do_set_mission_current(const mavlink_comm
     if (!mission->set_current_cmd(seq)) {
         return MAV_RESULT_FAILED;
     }
-    if (reset_and_restart) {
+    // Vortex F-18 (R2): start the item only in a mode that flies the mission.
+    // In each other mode the start would change the target of that mode, for
+    // example of a return. The mission stays "paused" at the item
+    if (reset_and_restart && AP::vehicle()->current_mode_requires_mission()) {
         mission->resume();
     }
 

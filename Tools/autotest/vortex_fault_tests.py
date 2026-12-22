@@ -40,6 +40,11 @@ def late(number, action):
     return (4.0, ACCEPTED)
 
 
+def accept_after_2_s(number, action):
+    # AP_Gripper_Confirm waits 3 s for the answer
+    return (2.0, ACCEPTED)
+
+
 def accept_first_refuse_second(number, action):
     return ACCEPTED if number == 1 else DENIED
 
@@ -187,9 +192,10 @@ class PlaceFlight:
             raise NotAchievedException("%s: want the place item %u stopped, got item %u and state %u" %
                                        (what, self.PLACE_ITEM, seq, state))
 
-    def check_stays_on_ground(self, what, policy):
+    def check_stays_on_ground(self, what, policy, released=0):
         '''R6: the release failed after a touchdown. A person can be near the aircraft. It does not take off: the
-        mission stops, the motors go to ground idle, and the normal disarm acts. Call this after the warning'''
+        mission stops, the motors go to ground idle, and the normal disarm acts. Call this after the warning.
+        released: how many releases the board confirmed before'''
         suite = self.suite
         highest = [self.rel_alt()]
         outputs = [0]
@@ -226,7 +232,7 @@ class PlaceFlight:
             raise NotAchievedException("%s: the aircraft climbed to %.2f m after a failed release" % (what, highest[0]))
         if self.seen("mission stopped, holding"):
             raise NotAchievedException("%s: the aircraft climbed to its hold" % what)
-        if self.seen("Gripper load released"):
+        if len(self.seen("Gripper load released")) != released:
             raise NotAchievedException("%s: the failed release gave a released state" % what)
         if len(self.st["commands"]) != commands:
             raise NotAchievedException("%s: the vehicle sent a gripper command after the failure" % what)
@@ -425,6 +431,257 @@ class VortexFaultTests:
         finally:
             self.set_parameters(clear)
             self.vortex_fault_place_end(place)
+
+    def VortexFaultPlaceDelay(self):
+        '''F-21: a good release that ends some seconds after the touchdown: with PLDP_DELAY 3, and with a payload board that
+        answers 2 s after the command. The aircraft stays on the ground until the board confirms the release. Then it
+        climbs to the start altitude, flies the next waypoint, lands there and disarms
+
+        In this time the land detector can detect the landing. The place then ran only its state for a landed
+        aircraft, which had no way back to the climb: the aircraft stayed on the ground, and the mission stopped'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        place = None
+        try:
+            for (what, delay, policy) in (("a delay of 3 s", 3, accept), ("an answer after 2 s", 0, accept_after_2_s)):
+                self.start_subtest(what)
+                place = PlaceFlight(self, {"PLDP_DELAY": delay})
+                place.connect_board()
+                place.start_flight(policy)
+                highest = [0]
+
+                def released():
+                    # the climb can start with the confirmation: only the
+                    # altitude before the text counts
+                    if place.seen("Gripper load released"):
+                        return True
+                    highest[0] = max(highest[0], place.rel_alt())
+                    return False
+                place.wait("%s: the release was not confirmed" % what, 10, policy, released)
+                if highest[0] > 1.5:
+                    raise NotAchievedException("%s: the aircraft climbed to %.1f m before the release" % (what, highest[0]))
+                place.wait("%s: no climb after the release" % what, 60, policy,
+                           lambda: place.rel_alt() >= place.START_ALT - place.ALT_TOLERANCE)
+                place.wait("%s: the mission did not go to the next item" % what, 30, policy,
+                           lambda: place.current()[0] >= place.NEXT_ITEM)
+                place.wait("%s: the mission did not go to the landing" % what, 60, policy,
+                           lambda: place.current()[0] >= place.NEXT_ITEM + 1)
+                place.wait("%s: the aircraft did not land and disarm" % what, 120, policy, lambda: not place.armed())
+                # the waypoint before the landing is 20 m from home
+                distance = self.distance_to_home()
+                if abs(distance - 20) > 5:
+                    raise NotAchievedException("%s: the aircraft landed %.1f m from home, want 20 m" % (what, distance))
+                if place.seen("release failed") or place.seen("mission stopped"):
+                    raise NotAchievedException("%s: a good release gave a failure" % what)
+                if place.actions() != [RELEASE]:
+                    raise NotAchievedException("%s: want one release at the board, got %s" % (what, place.st["commands"]))
+                self.change_mode("STABILIZE")
+                place.close()
+                place = None
+        finally:
+            self.vortex_fault_place_end(place)
+
+    def VortexFaultPlaceManualRelease(self):
+        '''R6: the aircraft touches the ground, and a manual release opens the gripper before the place detects the
+        touchdown. The place then sends its own release, and the board refuses it. The aircraft is on the ground: it stays
+        there. The climb of a failed release is only for an aircraft in the air (VortexPayloadPlaceRelease (5))
+
+        The place kept "no touchdown" from the manual release, and held its altitude. The land detector does not detect a
+        landing in that time, so 5 s later the aircraft climbed to the start altitude with a person near it.
+
+        The time between the contact and the detection is about 1 s. So the test has a low speedup, and it uses
+        DO_GRIPPER of the station: an RC switch has a debounce time of 0.2 s more. If the release comes too late, the
+        test flies again'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        place = None
+        policy = accept_first_refuse_second
+        what = "manual release on the ground"
+        try:
+            # 0.5 is the lowest value: the detection by the thrust takes longer
+            place = PlaceFlight(self, {"PLDP_THRESH": 0.5})
+            place.connect_board()
+            for attempt in (1, 2, 3):
+                self.progress("attempt %u" % attempt)
+                place.start_mission()
+                place.wait("the aircraft did not touch the ground", 150, policy, lambda: place.seen("SIM Hit ground"))
+                self.mav.mav.command_long_send(place.sysid, 1, mavutil.mavlink.MAV_CMD_DO_GRIPPER, 0,
+                                               1, RELEASE, 0, 0, 0, 0, 0)
+                place.wait("no second release at the board", 15, policy, lambda: len(place.st["commands"]) >= 2)
+                if place.seen("Manual release"):
+                    break
+                place.end_flight(policy)
+            else:
+                raise NotAchievedException("test error: in 3 flights the place detected the touchdown before the release")
+            if place.rel_alt() > 1:
+                raise NotAchievedException("test error: the release was at %.1f m" % place.rel_alt())
+            place.wait_failure(what, policy)
+            place.check_stays_on_ground(what, policy, released=1)
+        finally:
+            self.vortex_fault_place_end(place)
+
+    # ---- a companion segment ----
+
+    def VortexFaultSegmentResume(self):
+        '''F-22: the limits of a companion segment (DO_GUIDED_LIMITS, NAV_GUIDED_ENABLE) stay when the pilot selects LOITER
+        and then AUTO. The time limit counts from the first start of the segment, and the distance limit is from the
+        first start position. The pilot uses the mode switch
+
+        ModeAuto::init() cleared the limits, and the mission starts only the NAV item again, not the DO item with the
+        limits. So after a LOITER the segment had no end'''
+        mav = mavutil.mavlink
+        TIME_S = 30
+        DISTANCE_M = 40
+        SPEED = 2
+        (TIME_SEGMENT, DISTANCE_SEGMENT, LAST) = (3, 6, 7)
+        VELOCITY_ONLY = 0b110111000111      # ignore the position, the acceleration, the yaw and the yaw rate
+
+        def limits(timeout, distance):
+            return self.create_MISSION_ITEM_INT(mav.MAV_CMD_DO_GUIDED_LIMITS, p1=timeout, p4=distance)
+        enable = (mav.MAV_CMD_NAV_GUIDED_ENABLE, 0, 0, 20, {"p1": 1})
+        self.context_push()
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_rc(5, 1800)
+            self.start_flying_simple_relhome_mission([
+                (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
+                limits(TIME_S, 0),
+                enable,
+                # a DO item runs together with the NAV item before it: with
+                # no NAV item here the second limits replace the first ones
+                (mav.MAV_CMD_NAV_LOITER_TIME, 0, 0, 20, {"p1": 1}),
+                limits(300, DISTANCE_M),
+                enable,
+                (mav.MAV_CMD_NAV_LOITER_UNLIM, 0, 0, 20),
+            ])
+
+            def loiter_and_auto(segment):
+                self.set_rc(5, 1650)        # FLTMODE5 is LOITER
+                self.wait_mode("LOITER", timeout=5)
+                self.delay_sim_time(6)
+                self.set_rc(5, 1550)        # FLTMODE4 is AUTO
+                self.wait_mode("AUTO", timeout=5)
+                self.wait_current_waypoint(segment, timeout=5)
+
+            self.start_subtest("the time limit counts from the first start")
+            self.wait_current_waypoint(TIME_SEGMENT, timeout=60)
+            start = self.get_sim_time()
+            self.set_rc(3, 1500)        # LOITER holds the altitude
+            self.delay_sim_time(10)
+            loiter_and_auto(TIME_SEGMENT)
+            # with a new start at the AUTO the end is 16 s later than this
+            while self.current_waypoint() == TIME_SEGMENT:
+                if self.get_sim_time() - start > TIME_S + 3:
+                    raise NotAchievedException("the segment continues after its time limit of %u s" % TIME_S)
+            took = self.get_sim_time() - start
+            self.progress("the segment ended %.1f s after its first start" % took)
+            if took < TIME_S - 2:
+                raise NotAchievedException("the segment ended %.1f s after its first start, the limit is %u s" %
+                                           (took, TIME_S))
+            self.wait_current_waypoint(DISTANCE_SEGMENT, timeout=20)
+
+            self.start_subtest("the distance limit is from the first start position")
+            origin = self.sim_location()
+            last_send = [0.0]
+
+            def distance():
+                """fly north, and return the distance from the start of the segment"""
+                now = self.get_sim_time()
+                # GUID_TIMEOUT is 3 s: send the velocity each second
+                if now - last_send[0] > 1:
+                    last_send[0] = now
+                    self.mav.mav.set_position_target_local_ned_send(
+                        0, 1, 1, mav.MAV_FRAME_LOCAL_NED, VELOCITY_ONLY, 0, 0, 0, SPEED, 0, 0, 0, 0, 0, 0, 0)
+                return self.get_distance(self.sim_location(), origin)
+
+            def fly(what, until):
+                tstart = self.get_sim_time()
+                while not until():
+                    if self.get_sim_time_cached() - tstart > 60:
+                        raise NotAchievedException("%s: not in 60 s" % what)
+            fly("15 m from the start", lambda: distance() > 15)
+            loiter_and_auto(DISTANCE_SEGMENT)
+
+            def ended():
+                flown = distance()
+                if flown > DISTANCE_M + 4:
+                    raise NotAchievedException("the segment continues %.1f m from its start, the limit is %u m" %
+                                               (flown, DISTANCE_M))
+                return self.current_waypoint() == LAST
+            fly("the end of the segment", ended)
+            flown = self.get_distance(self.sim_location(), origin)
+            self.progress("the segment ended %.1f m from its first start" % flown)
+            if flown < DISTANCE_M - 2:
+                raise NotAchievedException("the segment ended %.1f m from its start, the limit is %u m" % (flown, DISTANCE_M))
+            self.assert_mode_is("AUTO")
+        finally:
+            self.set_rc(5, 1800)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(mission=True)
+
+    def VortexFaultSegmentFailsafe(self):
+        '''R2: an RC loss flies the landing part of the mission (FS_THR_ENABLE 6, DO_LAND_START), and that part has a
+        companion segment. The companion has no control in a mission that a failsafe flies, thus nothing flies the
+        segment. The vehicle ends the segment at once, continues with the next item, lands and disarms. In AUTO with no
+        failsafe the same segment stays active (positive control)
+
+        Source: ModeAuto::verify_nav_guided_enable() and AP_ExternalControl::companion_segment_refused(), which is false
+        while the control of the companion is off. This test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        mav = mavutil.mavlink
+        (FAR, SEGMENT, NEXT) = (2, 5, 6)
+        ENDED = "Guided segment: ended, failsafe"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_RC_FAIL": 0}
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update({
+                "AUTO_OPTIONS": 3,
+                "FS_THR_ENABLE": 6,
+                # no companion sends a heartbeat here: a loss action
+                # (hold in AUTO) must not come in the control
+                "DDS_LOSS_ACT": 0,
+                "DDS_HB_TIMEOUT": 30000,
+            })
+            self.set_parameters(parameters)
+            self.vortex_set_dds_cutoff_channel()
+            self.reboot_sitl()
+            self.start_flying_simple_relhome_mission([
+                (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
+                (mav.MAV_CMD_NAV_WAYPOINT, 800, 0, 20),
+                (mav.MAV_CMD_DO_LAND_START, 0, 0, 20),
+                (mav.MAV_CMD_NAV_WAYPOINT, 100, 0, 20),
+                (mav.MAV_CMD_NAV_GUIDED_ENABLE, 0, 0, 20, {"p1": 1}),
+                (mav.MAV_CMD_NAV_WAYPOINT, 30, 0, 20),
+                (mav.MAV_CMD_NAV_LAND, 30, 0, 0),
+            ])
+
+            self.start_subtest("positive control: with no failsafe the segment stays active")
+            self.wait_current_waypoint(FAR, timeout=60)
+            self.vortex_fault_mark()
+            self.set_current_waypoint(SEGMENT)
+            self.delay_sim_time(10)
+            self.assert_current_waypoint(SEGMENT)
+            self.vortex_fault_assert_no_text(ENDED)
+            self.set_current_waypoint(FAR)
+
+            self.start_subtest("in the mission of the failsafe the segment ends at once")
+            self.wait_distance_to_home(300, 500, timeout=120)
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.wait_mode("AUTO_RTL", timeout=10)
+            # 400 m at 10 m/s to the item before the segment
+            self.vortex_fault_wait_text(ENDED, 90)
+            self.wait_current_waypoint(NEXT, timeout=5)
+            self.wait_disarmed(timeout=120)
+            distance = self.distance_to_home()
+            if abs(distance - 30) > 5:
+                raise NotAchievedException("the vehicle landed %.1f m from home, want 30 m" % distance)
+        finally:
+            self.set_parameters(clear)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(mission=True)
 
     # ---- two faults at the same time ----
 
@@ -754,6 +1011,7 @@ class VortexFaultTests:
 
     # the reasons of the skips. A run of a test by its name ignores them
     VORTEX_FAULT_DISABLED = {
+        "VortexFaultSegmentFailsafe": "runs in test dds (needs --enable-DDS)",
         "VortexFaultCutOffInReturn": "runs in test dds (needs --enable-DDS)",
         "VortexFaultCompanionAndRCLoss": "runs in test dds (needs --enable-DDS)",
     }
@@ -764,6 +1022,10 @@ class VortexFaultTests:
             self.VortexPayloadPlaceRelease,
             self.VortexFaultPlaceLink,
             self.VortexFaultPlaceHold,
+            self.VortexFaultPlaceDelay,
+            Test(self.VortexFaultPlaceManualRelease, speedup=2),
+            Test(self.VortexFaultSegmentResume, speedup=10),
+            Test(self.VortexFaultSegmentFailsafe, speedup=20),
             self.VortexFaultGPSLossAndBattery,
             Test(self.VortexFaultFenceInSegment, speedup=20),
             Test(self.VortexFaultFenceRecovery, speedup=10),

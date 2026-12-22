@@ -20,7 +20,7 @@ import time
 
 import scenarios_quadplane as quadplane
 from harness import check, stays_true, wait_until
-from helpers import ensure_control, station_gives_control, status
+from helpers import ensure_control, expect_refused, station_gives_control, status
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -142,6 +142,86 @@ def hold_in_forward_flight_circles(flight):
     check(flight.gcs.mode() == GUIDED, "mode changed")
 
 
+def _fence_returns_the_aircraft(flight):
+    """A breach of the circle fence with `FENCE_ACTION` 6 (GUIDED): the aircraft flies to its return point (home).
+    The mode stays GUIDED, but it belongs to the fence now (R2). The companion has no control: a hold and a
+    position target are refused with NOT_READY, and the aircraft returns.
+
+    The companion flies more than 450 m from home. The operator then sets a
+    circle of 200 m and enables the fence. A hold that the vehicle accepts
+    would keep the aircraft there, outside the fence. Source:
+    `Plane::fence_check()` and `AP_ExternalControl::mode_permits_control()`."""
+    companion = flight.companion
+    radius = 200.0
+    ensure_control(flight, GUIDED)
+
+    def distance():
+        local = flight.gcs.local()
+        return math.hypot(local.x, local.y)
+
+    far = companion.trajectory(NED, position=(600.0, 0.0, -60.0))
+    for _ in range(3):
+        companion.pub_traj.publish(far)
+        time.sleep(0.05)
+    wait_until(lambda: distance() > 450, 120, "the aircraft 450 m from home")
+    check(flight.gcs.ground_speed() > 8.0, "aircraft is not in forward flight")
+    old = {name: flight.gcs.param_get(name) for name in ("FENCE_TYPE", "FENCE_RADIUS", "FENCE_ACTION")}
+    try:
+        flight.gcs.param_set("FENCE_TYPE", 2)
+        flight.gcs.param_set("FENCE_RADIUS", radius)
+        flight.gcs.param_set("FENCE_ACTION", 6)
+        since = time.monotonic()
+        flight.gcs.fence_enable(True)
+        flight.gcs.wait_text("fence breached", since, "no text for the breach", timeout=5)
+        companion.wait_control(False, 3, ControlStatus.REASON_FAILSAFE)
+        # a target inside the fence, away from the return point: only the control rule can refuse it
+        near = companion.trajectory(NED, position=(0.0, 150.0, -60.0))
+        asked = 0
+
+        def back_inside():
+            nonlocal asked
+            if time.monotonic() - since > 3 * asked:
+                asked += 1
+                response = companion.command(VehicleCommand.Request.CMD_HOLD)
+                check(
+                    not response.accepted and response.result == ControlStatus.RESULT_NOT_READY,
+                    f"hold in the return of the fence gave result {response.result}, expected NOT_READY",
+                )
+                expect_refused(
+                    flight,
+                    lambda: companion.pub_traj.publish(near),
+                    ControlStatus.RESULT_NOT_READY,
+                    "a target in the return of the fence",
+                )
+                check(flight.gcs.mode() == GUIDED, f"the mode is {flight.gcs.mode()} in the return of the fence")
+            return distance() < radius - 50
+
+        # 300 m or more at 15 m/s, and a turn
+        took = wait_until(back_inside, 90, "the return of the aircraft into the fence")
+        stays_true(lambda: not status(flight).in_control, 2, "the companion gets no control inside the fence")
+        # with the fence off the aircraft goes back to the mode before GUIDED: the companion still has no control
+        flight.gcs.fence_enable(False)
+        wait_until(lambda: flight.gcs.mode() != GUIDED, 5, "the end of the fence action")
+        check(not status(flight).in_control, f"the end of the fence action gave control; {companion.describe()}")
+    finally:
+        flight.gcs.fence_enable(False)
+        for name, value in old.items():
+            flight.gcs.param_set(name, value)
+    station_gives_control(flight, GUIDED)
+    return f"back inside the fence {took:.0f}s after the breach; {asked} holds and targets refused"
+
+
+def fence_return_wins_over_the_guided_of_the_companion(flight):
+    """The fence action GUIDED takes the aircraft when the companion selected GUIDED (on the ground)."""
+    return _fence_returns_the_aircraft(flight)
+
+
+def fence_return_wins_over_the_guided_of_the_station(flight):
+    """The fence action GUIDED takes the aircraft when the station selected GUIDED in flight. The station did it in
+    the scenario before (R2)."""
+    return _fence_returns_the_aircraft(flight)
+
+
 def lost_companion_in_forward_flight_returns(flight):
     """With the loss action set to RTL an aircraft in forward flight returns as a fixed wing."""
     companion = flight.companion
@@ -209,8 +289,10 @@ SCENARIOS = [
     lost_companion_leaves_the_aircraft_hovering,
     position_target_takes_the_aircraft_into_forward_flight,
     hold_in_forward_flight_circles,
+    fence_return_wins_over_the_guided_of_the_companion,
     lost_companion_in_forward_flight_returns,
     companion_stays_locked_out_in_forward_flight,
+    fence_return_wins_over_the_guided_of_the_station,
     companion_lands_from_forward_flight,
 ]
 

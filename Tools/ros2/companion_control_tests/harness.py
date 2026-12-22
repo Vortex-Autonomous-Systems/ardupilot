@@ -814,6 +814,26 @@ class GroundStation(threading.Thread):
             position.relative_alt / 1000.0,
         )
 
+    def send_reposition(self, north_m):
+        """Operator uses "go to" (DO_REPOSITION) north_m metres north of the vehicle, at its present altitude."""
+        position = self.get("GLOBAL_POSITION_INT")
+        check(position is not None, "no global position from the vehicle")
+        self.mav.mav.command_int_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            mavutil.mavlink.MAV_CMD_DO_REPOSITION,
+            0,
+            0,
+            -1,  # the default speed
+            0,  # no mode change
+            0,
+            0,
+            position.lat + round(north_m * 1e7 / 111319.5),
+            position.lon,
+            position.relative_alt / 1000.0,
+        )
+
     def send_condition_yaw(self, heading_deg):
         """Operator turns the vehicle to a heading in guided mode."""
         self.mav.mav.command_long_send(
@@ -828,6 +848,27 @@ class GroundStation(threading.Thread):
             0,
             0,
             0,
+        )
+
+    def set_home_below(self, down_m):
+        """Operator sets the home position down_m metres below the vehicle (DO_SET_HOME). The home stays there: an arm
+        does not move it."""
+        position = self.get("GLOBAL_POSITION_INT")
+        check(position is not None, "no global position from the vehicle")
+        self.mav.mav.command_int_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_FRAME_GLOBAL,
+            mavutil.mavlink.MAV_CMD_DO_SET_HOME,
+            0,
+            0,
+            0,  # not the present position
+            0,
+            0,
+            0,
+            position.lat,
+            position.lon,
+            position.alt / 1000.0 - down_m,
         )
 
     def fence_enable(self, enable):

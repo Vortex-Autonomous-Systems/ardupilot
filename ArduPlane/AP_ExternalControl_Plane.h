@@ -59,6 +59,8 @@ protected:
     // Vortex F-19: the vehicle interface of the front door
     bool companion_mode(uint8_t &mode) const override WARN_IF_UNUSED;
     bool landed() const override WARN_IF_UNUSED;
+    // Vortex F-19 (EC-02): the takeoff height of a QuadPlane is above the vehicle
+    bool takeoff_target(float alt_m, Location &loc) const override WARN_IF_UNUSED;
     // Vortex F-18, F-19 (S-124): QLAND, QRTL, RTL, LOITER, QLOITER
     bool companion_safety_mode(uint8_t mode) const override WARN_IF_UNUSED;
     // Vortex F-19 (S-112 with S-106): a companion segment of a mission runs

@@ -53,8 +53,8 @@ bool ModeAuto::init(bool ignore_checks)
         // initialise mission change check (ignore results)
         IGNORE_RETURN(mis_change_detector.check_for_mission_change());
 
-        // clear guided limits
-        copter.mode_guided.limit_clear();
+        // clear guided limits. Vortex: a companion segment that the mission resumes keeps them
+        copter.mode_guided.limit_interrupt();
 
         // reset flag indicating if pilot has applied roll or pitch inputs during landing
         copter.ap.land_repo_active = false;
@@ -649,7 +649,7 @@ void ModeAuto::circle_start()
 
 #if AC_NAV_GUIDED
 // auto_nav_guided_start - hand over control to external navigation controller in AUTO mode
-void ModeAuto::nav_guided_start()
+void ModeAuto::nav_guided_start(bool continues)
 {
     // call regular guided flight mode initialisation
     if (!copter.mode_guided.init(true)) {
@@ -659,7 +659,7 @@ void ModeAuto::nav_guided_start()
     }
 
     // initialise guided start time and position as reference for limit checking
-    copter.mode_guided.limit_init_time_and_pos();
+    copter.mode_guided.limit_start(continues);
 
     // set submode
     set_submode(SubMode::NAVGUIDED);
@@ -677,6 +677,16 @@ bool ModeAuto::is_landing() const
         return false;
     }
     return false;
+}
+
+// Vortex: _mode keeps its value after AUTO ends, so the flight mode is also necessary
+bool ModeAuto::in_payload_release() const
+{
+#if AP_MISSION_NAV_PAYLOAD_PLACE_ENABLED && AC_PAYLOAD_PLACE_ENABLED
+    return copter.flightmode == this && _mode == SubMode::NAV_PAYLOAD_PLACE && payload_place.holds_for_release();
+#else
+    return false;
+#endif
 }
 
 bool ModeAuto::is_taking_off() const
@@ -761,6 +771,9 @@ bool ModeAuto::start_command(const AP_Mission::Mission_Command& cmd)
     // Vortex (R4): the item can be a different one than the one of the leg that wp_nav has loaded
     if (AP_Mission::is_nav_cmd(cmd)) {
         drop_next_leg_unless(&cmd);
+        if (cmd.id != MAV_CMD_NAV_GUIDED_ENABLE) {
+            nav_guided_segment.end();
+        }
     }
 
     switch(cmd.id) {
@@ -1380,6 +1393,30 @@ void PayloadPlace::run_landed(const char *prefix_str)
     }
 }
 
+// Vortex: a hold on the ground can look like a landing. A landing in these states stops the mission
+// after a good release. The descent and the ground check of a failed release are not in the list: the
+// land detector must see a landing there
+bool PayloadPlace::holds_for_release() const
+{
+    switch (state) {
+    case State::Release:
+    case State::Releasing:
+    case State::Delay:
+    case State::Ascent_Start:
+    case State::Ascent:
+        return true;
+    case State::FlyToLocation:
+    case State::Descent_Start:
+    case State::Descent:
+    case State::Done:
+    case State::Failed:
+    case State::GroundCheck:
+    case State::FailedLanded:
+        break;
+    }
+    return false;
+}
+
 // auto_payload_place_run - places an object in auto mode
 //      called by auto_run at 100hz or more
 void PayloadPlace::run()
@@ -1460,6 +1497,9 @@ void PayloadPlace::run()
             break;
         case State::Descent:
             gcs().send_text(MAV_SEVERITY_INFO, "%s Manual release", prefix_str);
+            // Vortex: the aircraft can be on the ground already. If the release then fails, it must
+            // look for the ground before it climbs
+            touchdown = true;
             state = State::Release;
             break;
         case State::Release:
@@ -2068,10 +2108,16 @@ void ModeAuto::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
     // Vortex F-19 (segment fault): each start of the item is a new segment,
     // also the start of the same item again
     _nav_guided_starts++;
-    if (cmd.p1 > 0) {
-        // start guided within auto
-        nav_guided_start();
+    if (cmd.p1 == 0) {
+        nav_guided_segment.end();
+        return;
     }
+
+    // start guided within auto. Vortex: the start of the same item continues its segment
+    const AP_ExternalControl_SegmentRun::Item item { cmd.index, cmd.p1, hal.util->get_last_armed_change() };
+    const bool continues = nav_guided_segment.continues(item, motors->armed());
+    nav_guided_segment.start(item);
+    nav_guided_start(continues);
 }
 
 // do_guided_limits - pass guided limits to guided controller
@@ -2551,8 +2597,21 @@ bool ModeAuto::verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
         return true;
     }
 
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex F-19 (R2): the companion has no control in a mission that a failsafe flies
+    if (copter.external_control.companion_segment_refused()) {
+        gcs().send_text(MAV_SEVERITY_WARNING, "Guided segment: ended, failsafe");
+        nav_guided_segment.end();
+        return true;
+    }
+#endif
+
     // check time and position limits
-    return copter.mode_guided.limit_check();
+    if (copter.mode_guided.limit_check()) {
+        nav_guided_segment.end();
+        return true;
+    }
+    return false;
 }
 #endif  // AC_NAV_GUIDED
 

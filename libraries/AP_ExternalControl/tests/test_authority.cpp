@@ -56,6 +56,10 @@ public:
     bool floor_applies = true;
     bool is_landed = true;
     bool fence_ok = true;
+    float fence_alt_max_m = 100000.0f;  // the fence ceiling, m above home
+    bool takeoff_above_ground = false;  // the takeoff height is above the ground (a rangefinder)
+    float ground_m = 0.0f;              // the ground, m above home
+    bool takeoff_target_known = true;
     bool segment_active = false;        // a NAV_GUIDED_ENABLE item of the mission in AUTO
     uint32_t segment_id = 1;            // changes at each start of a segment item
     bool script_item = false;           // a NAV_SCRIPT_TIME item of the mission in AUTO
@@ -101,6 +105,12 @@ public:
     uint16_t lock_saves = 0;            // the saves of the vehicle
     uint16_t lock_expired_texts = 0;    // "Update lock expired"
     uint16_t lock_cleared_texts = 0;    // "Update lock cleared"
+    bool watchdog_in_flight = false;    // this boot is a watchdog reset of an armed vehicle
+    // the boot gives the lease parameter to the vehicle
+    void boot()
+    {
+        update_lock_boot();
+    }
     ModeReason last_action_reason = ModeReason::UNKNOWN;
     bool last_rtl_smart = false;
     AP_Arming::Method last_disarm_method = AP_Arming::Method::UNKNOWN;
@@ -113,9 +123,13 @@ public:
     // stopped and stepped (on Linux only in Replay builds)
     uint64_t time_us = 0;
 
+    // as on each vehicle, a new target tells the companion control
     bool hold() override
     {
         hold_calls++;
+        if (hold_works) {
+            note_guided_target();
+        }
         return hold_works;
     }
     // the companion never arms (S-125): this must never be called
@@ -147,24 +161,24 @@ public:
     {
         velocity_calls++;
         last_velocity = linear_velocity_ned_ms;
-        return setpoint_works;
+        return setpoint_result();
     }
     bool set_trajectory(const TrajectorySetpoint &sp) override
     {
         trajectory_calls++;
         last_trajectory = sp;
-        return setpoint_works;
+        return setpoint_result();
     }
     bool set_attitude(const AttitudeSetpoint &sp) override
     {
         attitude_calls++;
         last_attitude = sp;
-        return setpoint_works;
+        return setpoint_result();
     }
     bool set_global_position(const Location &loc) override
     {
         position_calls++;
-        return setpoint_works;
+        return setpoint_result();
     }
     bool set_airspeed(const float airspeed) override
     {
@@ -175,6 +189,14 @@ public:
     {
         end_segment_calls++;
         return segment_active;
+    }
+    // a setpoint that the vehicle accepts is a new target
+    bool setpoint_result()
+    {
+        if (setpoint_works) {
+            note_guided_target();
+        }
+        return setpoint_works;
     }
     // a real vehicle changes its flight mode when it lands or returns
     bool land(ModeReason reason) override
@@ -318,7 +340,14 @@ protected:
     }
     bool inside_fence(const Location &loc) const override
     {
-        return fence_ok;
+        return fence_ok && loc.alt * 0.01f <= fence_alt_max_m;
+    }
+    bool takeoff_target(float alt_m, Location &loc) const override
+    {
+        if (!takeoff_target_known) {
+            return false;
+        }
+        return AP_ExternalControl::takeoff_target(takeoff_above_ground ? ground_m + alt_m : alt_m, loc);
     }
     void send_control_request_text() override
     {
@@ -351,6 +380,10 @@ protected:
             lock_saved = value_s;
             lock_saves++;
         }
+    }
+    bool restart_in_flight() const override
+    {
+        return watchdog_in_flight;
     }
     void send_update_lock_text(bool expired) override
     {
@@ -880,6 +913,67 @@ TEST_F(CompanionControl, GuidedOfAFailsafeIsNotReplaced)
     select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
     select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
     EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_LOITER));
+}
+
+// R2: the companion gets no control in a GUIDED that a safety reason
+// selected: a setpoint does not change its target, and the end of the
+// companion does not stop it
+TEST_F(CompanionControl, NoControlInGuidedOfASafetyReason)
+{
+    const ModeReason safety[] {
+        ModeReason::RADIO_FAILSAFE, ModeReason::BATTERY_FAILSAFE, ModeReason::GCS_FAILSAFE,
+        ModeReason::EKF_FAILSAFE, ModeReason::GPS_GLITCH, ModeReason::FENCE_BREACHED,
+        ModeReason::TERRAIN_FAILSAFE, ModeReason::AVOIDANCE, ModeReason::TERMINATE,
+        ModeReason::CRASH_FAILSAFE, ModeReason::VTOL_FAILED_TRANSITION, ModeReason::VTOL_FAILED_TAKEOFF,
+        ModeReason::FAILSAFE, ModeReason::BAD_DEPTH, ModeReason::LEAK_FAILSAFE,
+        ModeReason::RTL_COMPLETE_SWITCHING_TO_FIXEDWING_AUTOLAND, ModeReason::DEADRECKON_FAILSAFE,
+        ModeReason::MODE_TAKEOFF_FAILSAFE, ModeReason::FENCE_REENABLE,
+    };
+    for (uint8_t number = 0; number <= uint8_t(ModeReason::COMPANION_COMMAND); number++) {
+        const ModeReason why = ModeReason(number);
+        bool control = true;
+        for (const ModeReason s : safety) {
+            control &= s != why;
+        }
+        select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+        select_mode(MODE_GUIDED, why);
+        EXPECT_EQ(vehicle.in_control(), control) << "reason " << unsigned(number);
+        EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN),
+                  control ? Result::ACCEPTED : Result::NOT_READY) << "reason " << unsigned(number);
+    }
+}
+
+TEST_F(CompanionControl, FenceTakesGuidedFromTheCompanion)
+{
+    use_cutoff_channel();
+    beat();
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    const uint16_t velocity_calls = vehicle.velocity_calls;
+
+    // the vehicle is in GUIDED already: only the reason changes
+    vehicle.set_mode(MODE_GUIDED, ModeReason::FENCE_BREACHED);
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NOT_READY);
+    expect_each_setpoint(Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_command(Command::HOLD), Result::NOT_READY);
+    EXPECT_EQ(vehicle.velocity_calls, velocity_calls);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::FAILSAFE);
+
+    // the stream, the heartbeat, the link and the cut-off do not stop the
+    // target of the fence
+    advance_ms(6000);
+    vehicle.note_link_lost();
+    advance_ms(100);
+    vehicle.rc_pwm[6] = 1900;
+    advance_ms(100);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+    switch_cutoff_off();
+
+    // the station selects GUIDED again
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
 }
 
 // a failsafe continues the landing of the companion with no new reason. The
@@ -1595,6 +1689,56 @@ TEST_F(CompanionControl, GoToTargetAfterAStreamStopsTheWatchdog)
     vehicle.note_setpoint(Setpoint::GLOBAL_POSITION, false);
     advance_with_heartbeat_ms(5000);
     EXPECT_EQ(vehicle.hold_calls, 0);
+}
+
+// the station has the higher rank: its newer target stays when the stream of
+// the companion stops
+TEST_F(CompanionControl, NewerTargetOfTheStationStays)
+{
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_with_heartbeat_ms(300);
+    vehicle.note_guided_target();
+    advance_with_heartbeat_ms(3000);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_NE(reason(), Reason::SETPOINT_TIMEOUT);
+
+    // the companion takes the target again, and the watchdog sees its stream
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_with_heartbeat_ms(500);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    advance_with_heartbeat_ms(100);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(reason(), Reason::SETPOINT_TIMEOUT);
+}
+
+TEST_F(CompanionControl, CutoffDoesNotStopTheTargetOfTheStation)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1100;
+    for (const bool stream : {false, true}) {
+        const auto sp = stream ? velocity(1, 0, 0) : position(0, 0, -10);
+        ASSERT_EQ(vehicle.companion_trajectory(sp), Result::ACCEPTED);
+        vehicle.note_guided_target();
+        vehicle.rc_pwm[6] = 1900;
+        advance_with_heartbeat_ms(100);
+        EXPECT_EQ(vehicle.hold_calls, 0);
+        EXPECT_FALSE(vehicle.in_control());
+        switch_cutoff_off();
+        ASSERT_TRUE(vehicle.in_control());
+    }
+}
+
+// a lost companion: the loss action comes, also with a target of the station
+TEST_F(CompanionControl, LossActionAlsoWithATargetOfTheStation)
+{
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    beat();
+    vehicle.note_guided_target();
+    advance_ms(5100);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
 }
 
 TEST_F(CompanionControl, SetpointWatchdogDisabled)
@@ -2845,6 +2989,63 @@ TEST_F(MissionSegment, SegmentEndGivesSegmentEnd)
     EXPECT_TRUE(vehicle.in_control());
 }
 
+// R2: a failsafe flies the mission. The companion has no control in its
+// segment, and the vehicle ends the segment
+TEST_F(MissionSegment, SegmentOfAFailsafeIsRefused)
+{
+    EXPECT_FALSE(vehicle.companion_segment_refused());
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+
+    // a different reason in the same mode is not the end of the segment
+    select_mode(MODE_AUTO, ModeReason::BATTERY_FAILSAFE);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_FALSE(vehicle.status().segment);
+    EXPECT_EQ(reason(), Reason::FAILSAFE);
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::NOT_READY);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_TRUE(vehicle.companion_segment_refused());
+
+    // no segment, or no companion control: the vehicle ends nothing
+    vehicle.segment_active = false;
+    EXPECT_FALSE(vehicle.companion_segment_refused());
+    vehicle.segment_active = true;
+    config.companion_enabled = false;
+    reconfigure();
+    EXPECT_FALSE(vehicle.companion_segment_refused());
+    config.companion_enabled = true;
+    reconfigure();
+
+    // the RC cut-off alone does not end the segment
+    select_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+    EXPECT_TRUE(vehicle.in_control());
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1900;
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_FALSE(vehicle.companion_segment_refused());
+}
+
+// a failsafe that is active, in the mission of the pilot: only the landing
+// sequence belongs to the failsafe
+TEST_F(MissionSegment, SegmentInTheLandingOfAFailsafe)
+{
+    vehicle.failsafe = true;
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_FALSE(vehicle.companion_segment_refused());
+
+    vehicle.landing_sequence = true;
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_TRUE(vehicle.companion_segment_refused());
+    EXPECT_EQ(reason(), Reason::FAILSAFE);
+
+    vehicle.failsafe = false;
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
 TEST_F(MissionSegment, NewSegmentRestartsTheWatchdog)
 {
     // a stream in the first segment item
@@ -3428,6 +3629,37 @@ TEST_F(FrontDoor, TakeoffNeedsArmedLandedGuided)
     EXPECT_EQ(vehicle.status().setpoint_type, Setpoint::NONE);
 }
 
+// EC-02: the fence check uses the end point that the takeoff really has
+TEST_F(FrontDoor, TakeoffChecksItsRealEndPoint)
+{
+    vehicle.is_landed = true;
+    vehicle.fence_alt_max_m = 30.0f;
+
+    // above home
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 31), Result::DENIED);
+    EXPECT_EQ(vehicle.takeoff_calls, 0);
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 29), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.takeoff_calls, 1);
+
+    // above the ground, which is higher than home
+    vehicle.takeoff_above_ground = true;
+    vehicle.ground_m = 25.0f;
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 10), Result::DENIED);
+    EXPECT_EQ(vehicle.takeoff_calls, 1);
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 4), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.takeoff_calls, 2);
+
+    // and lower than home
+    vehicle.ground_m = -20.0f;
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 40), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.takeoff_calls, 3);
+
+    // the end point is not known
+    vehicle.takeoff_target_known = false;
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 10), Result::DENIED);
+    EXPECT_EQ(vehicle.takeoff_calls, 3);
+}
+
 TEST_F(FrontDoor, LandReturnAndHoldCommands)
 {
     // decision C-4: the hold of the companion is the hold of the vehicle
@@ -3685,6 +3917,43 @@ TEST_F(UpdateLock, LeaseHoldsAfterAReboot)
     rebooted.update();
     EXPECT_EQ(rebooted.lock_value, 29);
     EXPECT_FALSE(rebooted.prearm_check(text, sizeof(text)));
+}
+
+// a restart in flight does not depend on the lease. A restart on the ground
+// keeps it
+TEST_F(UpdateLock, WatchdogResetInFlightClearsTheLease)
+{
+    for (const bool in_flight : {false, true}) {
+        FakeVehicle rebooted;
+        rebooted.time_us = now_us;
+        rebooted.watchdog_in_flight = in_flight;
+        rebooted.lock_value = 1800;
+        rebooted.lock_saved = 1800;
+        config.no_rc_by_design = true;
+        rebooted.set_config(config);
+        rebooted.boot();
+
+        // the arm is possible before the first run of the count
+        char text[50] {};
+        EXPECT_EQ(rebooted.prearm_check(text, sizeof(text)), in_flight);
+        EXPECT_EQ(rebooted.update_lock_active(), !in_flight);
+        EXPECT_EQ(rebooted.lock_saved, in_flight ? 0 : 1800);
+        EXPECT_EQ(rebooted.lock_cleared_texts, in_flight ? 1 : 0);
+
+        // a lease after the landing, with no new boot, stops the arm
+        rebooted.update();
+        rebooted.lock_value = 600;
+        rebooted.update();
+        EXPECT_FALSE(rebooted.prearm_check(text, sizeof(text)));
+        EXPECT_EQ(rebooted.lock_value, 600);
+    }
+
+    // no lease: no save and no text
+    FakeVehicle rebooted;
+    rebooted.watchdog_in_flight = true;
+    rebooted.boot();
+    EXPECT_EQ(rebooted.lock_saves, 0);
+    EXPECT_EQ(rebooted.lock_cleared_texts, 0);
 }
 
 TEST_F(UpdateLock, LeaseHasALimit)

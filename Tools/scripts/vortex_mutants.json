@@ -388,8 +388,14 @@
     {
       "id": "lease-end-save",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
-      "old": "update_lock_set(0, true);",
-      "new": "update_lock_set(0, false);",
+      "old": [
+        "    // the lease expired: the next boot has no lock",
+        "    update_lock_set(0, true);"
+      ],
+      "new": [
+        "    // the lease expired: the next boot has no lock",
+        "    update_lock_set(0, false);"
+      ],
       "reason": "the end of the lease is saved"
     },
     {
@@ -667,37 +673,22 @@
     {
       "id": "mode-state-control-mode",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
-      "old": [
-        "in_external_control_mode() && !is_safety_reason(reason) &&",
-        "                                companion_mission_rule(mission_rule_state(reason));"
-      ],
-      "new": [
-        "!is_safety_reason(reason) &&",
-        "                                companion_mission_rule(mission_rule_state(reason));"
-      ],
+      "old": "const bool guided_control = in_external_control_mode() && mode_permits_control(reason);",
+      "new": "const bool guided_control = mode_permits_control(reason);",
       "reason": "control needs GUIDED or a companion segment"
     },
     {
       "id": "mode-state-control-reason",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
-      "old": [
-        "in_external_control_mode() && !is_safety_reason(reason) &&",
-        "                                companion_mission_rule(mission_rule_state(reason));"
-      ],
-      "new": [
-        "in_external_control_mode() &&",
-        "                                companion_mission_rule(mission_rule_state(reason));"
-      ],
+      "old": "return !rule.safety_reason && companion_mission_rule(rule);",
+      "new": "return companion_mission_rule(rule);",
       "reason": "GUIDED of a failsafe gives the companion no mode"
     },
     {
       "id": "mode-state-control-mission",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
-      "old": [
-        "in_external_control_mode() && !is_safety_reason(reason) &&",
-        "                                companion_mission_rule(mission_rule_state(reason));"
-      ],
-      "new": "in_external_control_mode() && !is_safety_reason(reason);",
+      "old": "return !rule.safety_reason && companion_mission_rule(rule);",
+      "new": "return !rule.safety_reason;",
       "reason": "a segment of a mission that a failsafe flies gives the companion no mode"
     },
     {
@@ -1364,6 +1355,154 @@
       "reason": "a value of 0 is no lease"
     },
     {
+      "id": "control-safety-reason",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "const bool in_mode = guided && mode_permits_control(mode_reason);",
+      "new": "const bool in_mode = guided;",
+      "reason": "the companion has no control in GUIDED or a segment of a safety reason"
+    },
+    {
+      "id": "control-safety-cutoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    // the callers have the cut-off as a different input",
+        "    rule.cut_off = false;"
+      ],
+      "new": "    // the callers have the cut-off as a different input",
+      "reason": "the cut-off ends control with its own reason and with the hold"
+    },
+    {
+      "id": "control-safety-end",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (safety_mode || is_failsafe_reason(mode_reason)) {",
+      "new": "if (is_failsafe_reason(mode_reason)) {",
+      "reason": "the status tells that a failsafe took the segment"
+    },
+    {
+      "id": "control-safety-segment-end",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "ctrl.segment && !segment && !safety_mode && mode == ctrl.mode",
+      "new": "ctrl.segment && !segment && mode == ctrl.mode",
+      "reason": "a failsafe that takes the segment is not the end of the segment"
+    },
+    {
+      "id": "segment-refused-enabled",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "        if (!config.companion_enabled) {",
+        "            return false;",
+        "        }",
+        "    }",
+        "    uint8_t mode;"
+      ],
+      "new": [
+        "        if (!config.companion_enabled) {",
+        "        }",
+        "    }",
+        "    uint8_t mode;"
+      ],
+      "reason": "without companion control a segment of the station does not end"
+    },
+    {
+      "id": "segment-refused-segment",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "get_vehicle_mode(mode, reason) && in_companion_segment() && !mode",
+      "new": "get_vehicle_mode(mode, reason) && !mode",
+      "reason": "only a companion segment ends"
+    },
+    {
+      "id": "segment-refused-reason",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "in_companion_segment() && !mode_permits_control(reason);",
+      "new": "in_companion_segment();",
+      "reason": "a segment of the pilot or the station continues"
+    },
+    {
+      "id": "other-target-stream",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "void AP_ExternalControl::note_guided_target()",
+        "{",
+        "    WITH_SEMAPHORE(sem);",
+        "    ctrl.streaming = false;"
+      ],
+      "new": [
+        "void AP_ExternalControl::note_guided_target()",
+        "{",
+        "    WITH_SEMAPHORE(sem);"
+      ],
+      "reason": "the end of the stream does not stop a newer target of the station"
+    },
+    {
+      "id": "other-target-following",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "void AP_ExternalControl::note_guided_target()",
+        "{",
+        "    WITH_SEMAPHORE(sem);",
+        "    ctrl.streaming = false;",
+        "    ctrl.following = false;"
+      ],
+      "new": [
+        "void AP_ExternalControl::note_guided_target()",
+        "{",
+        "    WITH_SEMAPHORE(sem);",
+        "    ctrl.streaming = false;"
+      ],
+      "reason": "the RC cut-off does not stop a newer target of the station"
+    },
+    {
+      "id": "takeoff-real-target",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (!takeoff_target(alt_m, loc)) {",
+      "new": "if (!AP_ExternalControl::takeoff_target(alt_m, loc)) {",
+      "reason": "the fence check uses the end point of the vehicle, for example above the ground"
+    },
+    {
+      "id": "takeoff-height",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    loc.set_alt_m(alt_m, Location::AltFrame::ABOVE_HOME);",
+        "    return true;"
+      ],
+      "new": "    return true;",
+      "reason": "the fence check uses the takeoff height"
+    },
+    {
+      "id": "lock-watchdog-clear",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (update_lock_active() && restart_in_flight()) {",
+      "new": "if (false) {",
+      "reason": "after a watchdog reset in flight the lease does not refuse the arm"
+    },
+    {
+      "id": "lock-watchdog-ground",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (update_lock_active() && restart_in_flight()) {",
+      "new": "if (update_lock_active()) {",
+      "reason": "a boot on the ground keeps the lease"
+    },
+    {
+      "id": "lock-watchdog-no-lease",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "if (update_lock_active() && restart_in_flight()) {",
+      "new": "if (restart_in_flight()) {",
+      "reason": "no text and no save without a lease"
+    },
+    {
+      "id": "lock-watchdog-save",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": [
+        "    if (update_lock_active() && restart_in_flight()) {",
+        "        update_lock_set(0, true);"
+      ],
+      "new": [
+        "    if (update_lock_active() && restart_in_flight()) {",
+        "        update_lock_set(0, false);"
+      ],
+      "reason": "a second reset in flight also has no lease"
+    },
+    {
       "id": "segment-default-time",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
       "old": "DEFAULT_TIMEOUT_MS = 60000",
@@ -1519,6 +1658,61 @@
       "old": "now_ms - no_position_ms >= NO_POSITION_MS",
       "new": "now_ms - no_position_ms > NO_POSITION_MS",
       "reason": "the limit trips at the exact time",
+      "in_test": true
+    },
+    {
+      "id": "segment-run-ended",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "return running && armed &&",
+      "new": "return armed &&",
+      "reason": "a segment that ended does not continue: a DO_JUMP starts a new one",
+      "in_test": true
+    },
+    {
+      "id": "segment-run-armed",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "return running && armed &&",
+      "new": "return running &&",
+      "reason": "a segment does not continue on the ground",
+      "in_test": true
+    },
+    {
+      "id": "segment-run-index",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": "item.index == last.index && ",
+      "new": "",
+      "reason": "a different item is a new segment",
+      "in_test": true
+    },
+    {
+      "id": "segment-run-item",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": " && item.p1 == last.p1",
+      "new": "",
+      "reason": "a mission change of the item starts a new segment",
+      "in_test": true
+    },
+    {
+      "id": "segment-run-flight",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": " && item.arm_ms == last.arm_ms",
+      "new": "",
+      "reason": "a segment does not continue in the next flight",
+      "in_test": true
+    },
+    {
+      "id": "segment-run-end",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h",
+      "old": [
+        "    void end()",
+        "    {",
+        "        running = false;"
+      ],
+      "new": [
+        "    void end()",
+        "    {"
+      ],
+      "reason": "a limit or a different item ends the segment",
       "in_test": true
     },
     {
@@ -2023,15 +2217,15 @@
     {
       "id": "parameter-armed",
       "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "return !armed || row.time == ParameterTime::ANY_TIME;",
+      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
       "new": "return true;",
       "reason": "in flight the companion writes no tuning parameter"
     },
     {
       "id": "parameter-disarmed",
       "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "return !armed || row.time == ParameterTime::ANY_TIME;",
-      "new": "return row.time == ParameterTime::ANY_TIME;",
+      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
+      "new": "return row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value);",
       "reason": "on the ground the companion writes a tuning parameter"
     },
     {
@@ -2655,6 +2849,27 @@
       "old": "return to_bootloader && !state.bootloader_permitted;",
       "new": "return !state.bootloader_permitted;",
       "reason": "a normal reboot needs no lease"
+    },
+    {
+      "id": "parameter-lease-value",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
+      "new": "return !armed || row.time == ParameterTime::ZERO_WHILE_ARMED;",
+      "reason": "in flight the companion does not start an update lease"
+    },
+    {
+      "id": "parameter-lease-end",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
+      "new": "return !armed;",
+      "reason": "in flight the companion can end the update lease"
+    },
+    {
+      "id": "parameter-zero-each",
+      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
+      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
+      "new": "return !armed || is_zero(value);",
+      "reason": "the value 0 is not permitted for a tuning parameter in flight"
     },
     {
       "id": "forward-signing-key",
@@ -3780,6 +3995,20 @@
       "old": "if (_cmd_total == 0 && !hal.util->get_soft_armed()) {",
       "new": "if (false) {",
       "reason": "on the ground an empty mission does nothing"
+    },
+    {
+      "id": "upload-gives-way-active",
+      "file": "libraries/GCS_MAVLink/GCS_Common.cpp",
+      "old": "return active == SourceClass::COMPANION && source == SourceClass::UNRESTRICTED;",
+      "new": "return active != SourceClass::ADSB && source == SourceClass::UNRESTRICTED;",
+      "reason": "a second station does not stop the upload of the first station"
+    },
+    {
+      "id": "upload-gives-way-source",
+      "file": "libraries/GCS_MAVLink/GCS_Common.cpp",
+      "old": "return active == SourceClass::COMPANION && source == SourceClass::UNRESTRICTED;",
+      "new": "return active == SourceClass::COMPANION && source != SourceClass::ADSB;",
+      "reason": "only the station takes an upload of the companion"
     },
     {
       "id": "equal-item-index",

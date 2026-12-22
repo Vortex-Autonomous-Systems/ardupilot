@@ -208,6 +208,18 @@ bool AP_ExternalControl_Plane::landed() const
     return !plane.is_flying();
 }
 
+// Vortex F-19 (EC-02): the end point of QuadPlane::do_user_takeoff()
+bool AP_ExternalControl_Plane::takeoff_target(float alt_m, Location &loc) const
+{
+    // no takeoff with no position
+    if (!get_current_location(loc)) {
+        return false;
+    }
+    loc = plane.current_loc;
+    loc.offset_up_m(alt_m);
+    return true;
+}
+
 // Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can
 // select in flight
 bool AP_ExternalControl_Plane::companion_safety_mode(uint8_t mode) const

@@ -104,3 +104,45 @@ private:
     bool no_position = false;       // a limit has no position data
     uint32_t no_position_ms = 0;    // since this time
 };
+
+/*
+  Vortex: the companion segment of Copter and Rover that did not end. When
+  the mission starts the same item again (AUTO after a different mode, or a
+  selection of the same item), the segment continues: it keeps its limits,
+  its start time and its start position. A resume must not give the
+  companion more time. Plane has the same rule in ModeAuto::_enter() and
+  Plane::do_nav_guided_enable().
+ */
+class AP_ExternalControl_SegmentRun
+{
+public:
+    // the identity of a segment
+    struct Item {
+        uint16_t index;     // the mission index
+        uint16_t p1;        // the parameter of the item. A mission change can change it
+        uint32_t arm_ms;    // the time of the arm: a segment does not continue in the next flight
+    };
+
+    // true if the start of this item continues the segment
+    bool continues(const Item &item, bool armed) const
+    {
+        return running && armed &&
+               item.index == last.index && item.p1 == last.p1 && item.arm_ms == last.arm_ms;
+    }
+
+    void start(const Item &item)
+    {
+        last = item;
+        running = true;
+    }
+
+    // a limit tripped, or a different navigation item started
+    void end()
+    {
+        running = false;
+    }
+
+private:
+    bool running = false;
+    Item last {};
+};

@@ -31,6 +31,10 @@ struct Guided_Limit {
     Vector3p start_pos_ned_m;   // start position as an offset from home in m. used for checking horiz_max limit
 } static guided_limit;
 
+// Vortex: the limits of a companion segment that a mode change interrupted
+static Guided_Limit guided_limit_interrupted;
+static bool guided_limit_is_interrupted;
+
 bool ModeGuided::takeoff_complete;      // true once takeoff has completed (used to trigger retracting of landing gear)
 
 // init - initialise guided controller
@@ -48,6 +52,15 @@ bool ModeGuided::init(bool ignore_checks)
     return true;
 }
 
+// Vortex F-19: each function that sets a guided target calls this. A target of the station, a script or
+// the companion replaces the one of before (AP_ExternalControl::note_guided_target())
+void ModeGuided::note_new_target()
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    copter.external_control.note_guided_target();
+#endif
+}
+
 // hold_position - bring vehicle to a stop and hold current position
 // using velocity/acceleration control with zero velocity and acceleration targets
 void ModeGuided::hold_position()
@@ -58,6 +71,7 @@ void ModeGuided::hold_position()
     }
     guided_vel_target_ned_ms.zero();
     guided_accel_target_ned_mss.zero();
+    note_new_target();
 }
 
 // run - runs the guided controller
@@ -156,6 +170,34 @@ bool ModeGuided::move_vehicle_on_ekf_reset() const
     return true;
 }
 
+// true if a takeoff to this height uses the height above the ground from the rangefinder
+bool ModeGuided::takeoff_uses_rangefinder(float takeoff_alt_m) const
+{
+#if AP_RANGEFINDER_ENABLED
+    return wp_nav->rangefinder_used_and_healthy() &&
+           wp_nav->get_terrain_source() == AC_WPNav::TerrainSource::TERRAIN_FROM_RANGEFINDER &&
+           takeoff_alt_m < copter.rangefinder.max_distance_orient(ROTATION_PITCH_270);
+#else
+    return false;
+#endif
+}
+
+// Vortex F-19 (EC-02): the end point of the takeoff that do_user_takeoff_start_m() does for this height
+bool ModeGuided::get_takeoff_target(float takeoff_alt_m, Location &target_loc) const
+{
+    target_loc = copter.current_loc;
+    if (!takeoff_uses_rangefinder(takeoff_alt_m)) {
+        target_loc.set_alt_m(takeoff_alt_m, Location::AltFrame::ABOVE_HOME);
+        return true;
+    }
+    float terrain_u_m;
+    if (!wp_nav->get_terrain_U_m(terrain_u_m)) {
+        return false;
+    }
+    target_loc.set_alt_m(terrain_u_m + takeoff_alt_m, Location::AltFrame::ABOVE_ORIGIN);
+    return true;
+}
+
 // initialises position controller to implement take-off
 // takeoff_alt_m is interpreted as alt-above-home (in m) or alt-above-terrain if a rangefinder is available
 bool ModeGuided::do_user_takeoff_start_m(float takeoff_alt_m)
@@ -164,9 +206,7 @@ bool ModeGuided::do_user_takeoff_start_m(float takeoff_alt_m)
     float alt_target_m;
     bool alt_target_terrain = false;
 #if AP_RANGEFINDER_ENABLED
-    if (wp_nav->rangefinder_used_and_healthy() &&
-        wp_nav->get_terrain_source() == AC_WPNav::TerrainSource::TERRAIN_FROM_RANGEFINDER &&
-        takeoff_alt_m < copter.rangefinder.max_distance_orient(ROTATION_PITCH_270)) {
+    if (takeoff_uses_rangefinder(takeoff_alt_m)) {
         // can't takeoff downwards
         if (takeoff_alt_m <= copter.rangefinder_state.alt_m) {
             return false;
@@ -205,6 +245,7 @@ bool ModeGuided::do_user_takeoff_start_m(float takeoff_alt_m)
     // record takeoff has not completed
     takeoff_complete = false;
 
+    note_new_target();
     return true;
 }
 
@@ -398,6 +439,7 @@ bool ModeGuided::set_pos_NED_m(const Vector3p& pos_ned_m, bool use_yaw, float ya
         copter.Log_Write_Guided_Position_Target(guided_mode, pos_ned_m, is_terrain_alt, Vector3f(), Vector3f());
 #endif
         send_notification = true;
+        note_new_target();
         return true;
     }
 
@@ -442,6 +484,7 @@ bool ModeGuided::set_pos_NED_m(const Vector3p& pos_ned_m, bool use_yaw, float ya
 
     send_notification = true;
 
+    note_new_target();
     return true;
 }
 
@@ -501,6 +544,7 @@ bool ModeGuided::set_destination(const Location& dest_loc, bool use_yaw, float y
 #endif
 
         send_notification = true;
+        note_new_target();
         return true;
     }
 
@@ -551,6 +595,7 @@ bool ModeGuided::set_destination(const Location& dest_loc, bool use_yaw, float y
 
     send_notification = true;
 
+    note_new_target();
     return true;
 }
 
@@ -578,6 +623,8 @@ void ModeGuided::set_accel_NED_mss(const Vector3f& accel_ned_mss, bool use_yaw, 
         copter.Log_Write_Guided_Position_Target(guided_mode, guided_pos_target_ned_m, guided_is_terrain_alt, guided_vel_target_ned_ms, guided_accel_target_ned_mss);
     }
 #endif
+
+    note_new_target();
 }
 
 // set_vel_NED_ms - sets guided mode's target velocity
@@ -610,6 +657,8 @@ void ModeGuided::set_vel_accel_NED_m(const Vector3f& vel_ned_ms, const Vector3f&
         copter.Log_Write_Guided_Position_Target(guided_mode, guided_pos_target_ned_m, guided_is_terrain_alt, guided_vel_target_ned_ms, guided_accel_target_ned_mss);
     }
 #endif
+
+    note_new_target();
 }
 
 // set guided mode position and velocity target
@@ -649,6 +698,8 @@ bool ModeGuided::set_pos_vel_accel_NED_m(const Vector3p& pos_ned_m, const Vector
     // log target
     copter.Log_Write_Guided_Position_Target(guided_mode, guided_pos_target_ned_m, guided_is_terrain_alt, guided_vel_target_ned_ms, guided_accel_target_ned_mss);
 #endif
+
+    note_new_target();
     return true;
 }
 
@@ -716,6 +767,8 @@ void ModeGuided::set_angle(const Quaternion &attitude_quat, const Vector3f &ang_
     // log target
     copter.Log_Write_Guided_Attitude_Target(guided_mode, roll_rad, pitch_rad, yaw_rad, ang_vel_body, guided_angle_state.thrust_norm, guided_angle_state.climb_rate_ms);
 #endif
+
+    note_new_target();
 }
 
 // takeoff_run - takeoff in guided mode
@@ -1083,6 +1136,29 @@ void ModeGuided::limit_clear()
     guided_limit.horiz_max_m = 0.0f;
 }
 
+// Vortex: AUTO starts: keep the limits of the segment, then clear them. A second start of AUTO before
+// the mission runs keeps the first copy
+void ModeGuided::limit_interrupt()
+{
+    if (!guided_limit_is_interrupted) {
+        guided_limit_interrupted = guided_limit;
+        guided_limit_is_interrupted = true;
+    }
+    limit_clear();
+}
+
+// Vortex: a companion segment starts. A segment that continues keeps its limits, its start time and
+// its start position
+void ModeGuided::limit_start(bool continues)
+{
+    if (!continues) {
+        limit_init_time_and_pos();
+    } else if (guided_limit_is_interrupted) {
+        guided_limit = guided_limit_interrupted;
+    }
+    guided_limit_is_interrupted = false;
+}
+
 // limit_set - set guided timeout and movement limits
 void ModeGuided::limit_set(uint32_t timeout_ms, float alt_min_m, float alt_max_m, float horiz_max_m)
 {
@@ -1093,7 +1169,7 @@ void ModeGuided::limit_set(uint32_t timeout_ms, float alt_min_m, float alt_max_m
 }
 
 // limit_init_time_and_pos - initialise guided start time and position as reference for limit checking
-//  only called from AUTO mode's auto_nav_guided_start function
+//  only called from limit_start()
 void ModeGuided::limit_init_time_and_pos()
 {
     // initialise start time

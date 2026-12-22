@@ -194,9 +194,10 @@ static const MissionItemRow companion_mission_items[] = {
 
 /*
   Vortex F-18, F-19 (R1): the parameters that a companion can write, over
-  MAVLink and over DDS. It writes them only while the vehicle is disarmed,
-  but the update lease also while it is armed. The companion reads each
-  parameter.
+  MAVLink and over DDS. It writes them only while the vehicle is disarmed.
+  While the vehicle is armed it can only end the update lease (the value
+  0): no install runs in flight, and a lease that is saved in flight would
+  be active after a restart in flight. The companion reads each parameter.
  */
 enum class ParameterMatch : uint8_t {
     NAME,       // the complete name
@@ -204,8 +205,8 @@ enum class ParameterMatch : uint8_t {
 };
 
 enum class ParameterTime : uint8_t {
-    DISARMED,   // only while the vehicle is disarmed
-    ANY_TIME,
+    DISARMED,           // only while the vehicle is disarmed
+    ZERO_WHILE_ARMED,   // the same, and the value 0 also while it is armed
 };
 
 struct ParameterRow {
@@ -244,7 +245,7 @@ static const ParameterRow companion_parameters[] = {
     { "MOT_THST_HOVER", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: thrust
     { "MOT_THST_EXPO", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: thrust
     { "MOT_HOVER_LEARN", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: thrust
-    { "DDS_UPD_LOCK", ParameterMatch::NAME, ParameterTime::ANY_TIME }, // the update lease (S-150): it only stops an arm
+    { "DDS_UPD_LOCK", ParameterMatch::NAME, ParameterTime::ZERO_WHILE_ARMED }, // the update lease (S-150): it only stops an arm
     // VORTEX-TABLE-END companion-parameters
 };
 

@@ -293,7 +293,8 @@ public:
     bool request_control() WARN_IF_UNUSED;
 
     // true if the companion flies the vehicle now: armed, in GUIDED or in
-    // its segment, the RC cut-off is off, and the companion was not lost.
+    // its segment, no safety reason selected that mode, the RC cut-off is
+    // off, and the companion was not lost.
     // The value of the last watchdog run. May be called from any thread.
     bool in_control() const WARN_IF_UNUSED;
 
@@ -301,6 +302,14 @@ public:
     // for setpoints which have to be refreshed (velocity, acceleration,
     // attitude, rates) and false for "go to" targets.
     void note_setpoint(SetpointType type, bool streaming);
+
+    // Vortex F-19: the vehicle calls this for each new guided target, from
+    // each source: the station, a script, the fence or the companion. The
+    // vehicle then does not follow the last setpoint of the companion any
+    // more, and the end of that stream must not stop the new target. For a
+    // target of the companion, note_setpoint() comes after it. May be
+    // called from any thread.
+    void note_guided_target();
 
     // record a refused command or setpoint. May be called from any thread.
     void note_rejected(Result why);
@@ -365,6 +374,13 @@ public:
     // the rule now, for a mission write, a clear, an item selection and a
     // jump tag. Main thread, or with the scheduler semaphore held
     bool companion_mission_change_allowed() const WARN_IF_UNUSED;
+
+    // Vortex F-19 (owner ruling R2): true if the companion segment that
+    // runs belongs to a mission that a safety reason flies. The companion
+    // gets no control there and nothing flies the segment, so the vehicle
+    // ends it and the mission continues. False while companion control is
+    // off. Main thread
+    bool companion_segment_refused() const WARN_IF_UNUSED;
 
     // Vortex F-19 (owner ruling 2026-12-23): in a GUIDED that the companion
     // selected, the sticks, an RC switch and each aux function do not arm.
@@ -472,6 +488,8 @@ public:
     //   thus stops the arm from the boot.
     // - At 0 by time, the vehicle saves 0 and sends "Update lock expired".
     //   A write of 0 sends "Update lock cleared".
+    // - A watchdog reset in flight clears the lease at the boot. The
+    //   station must be able to arm the vehicle again in the air.
     // ------------------------------------------------------------------
 
     // the longest lease, s
@@ -541,6 +559,11 @@ protected:
     // start a takeoff to a height in m
     virtual bool start_takeoff(float alt_m) WARN_IF_UNUSED;
 
+    // Vortex F-19 (EC-02): the end point of the takeoff that
+    // start_takeoff() does for this height. The default is a height above
+    // home. A vehicle with a different takeoff height overrides it
+    virtual bool takeoff_target(float alt_m, Location &loc) const WARN_IF_UNUSED;
+
     // the yaw angle of the vehicle
     virtual bool get_yaw_rad(float &yaw_rad) const WARN_IF_UNUSED;
 
@@ -592,6 +615,12 @@ protected:
     // is true
     virtual void update_lock_set(int16_t value_s, bool save);
 
+    // Vortex S-150: true if this boot is a watchdog reset of an armed vehicle
+    virtual bool restart_in_flight() const WARN_IF_UNUSED;
+
+    // Vortex S-150: the lease at the boot, before an arm is possible
+    void update_lock_boot();
+
     // Vortex S-150: tell the stations that the lease ended: "Update lock
     // expired" (by time) or "Update lock cleared" (a write of 0)
     virtual void send_update_lock_text(bool expired);
@@ -610,6 +639,11 @@ private:
     // reason is the reason of the present mode
     MissionRule mission_rule_state(ModeReason reason) const WARN_IF_UNUSED;
 
+    // Vortex F-19 (R2): false if a safety reason selected the present mode
+    // or flies the mission. reason is the reason of the present mode. The
+    // RC cut-off is not a part of it
+    bool mode_permits_control(ModeReason reason) const WARN_IF_UNUSED;
+
     // return true if the RC cut-off switch is locking the companion out
     bool rc_cutoff_active() const;
 
@@ -619,7 +653,9 @@ private:
     bool refresh_control();
 
     // the reason of an end of control
-    ControlReason end_reason(bool armed, bool cutoff, bool segment_ended, ModeReason mode_reason) const;
+    // safety_mode: the vehicle stays in GUIDED or in the segment, but it
+    // belongs to a safety reason now
+    ControlReason end_reason(bool armed, bool cutoff, bool segment_ended, bool safety_mode, ModeReason mode_reason) const;
 
     // set the reason of the status. Must be called with the semaphore held
     void set_reason_locked(ControlReason reason);
@@ -701,7 +737,7 @@ private:
         bool in_control;            // the companion was in control at the last refresh
         bool lost;                  // the loss action ran. It ends at the next heartbeat, at a disarm, or when the vehicle enters GUIDED or a segment again
         bool reported_cutoff;       // the RC cut-off at the last refresh
-        bool was_in_mode;           // in_external_control_mode() at the last refresh
+        bool was_in_mode;           // the last refresh saw a mode where the companion can have control
         bool segment;               // a companion segment ran at the last refresh
         uint32_t segment_id;        // companion_segment_id() at the last refresh
         uint8_t mode;               // the flight mode at the last refresh

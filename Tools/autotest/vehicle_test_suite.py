@@ -16247,7 +16247,9 @@ switch value'''
         r"DDS_UPD_LOCK",
     )
     # the one name of the list that the companion writes while the vehicle
-    # is armed: the update lease only stops an arm
+    # is armed, and only with the value 0: the end of the update lease. The
+    # test writes the present value, which is 0. VortexAccessLeaseInFlight
+    # has the other values
     VORTEX_COMPANION_PARAMETERS_ARMED = (
         r"DDS_UPD_LOCK",
     )
@@ -16255,8 +16257,8 @@ switch value'''
     def VortexOperatorOnlyList(self):
         """CR-0003 (R1): the parameters that the companion can write are exactly the permitted list. The companion
         writes each parameter of the vehicle with the value that it has. While the vehicle is disarmed the vehicle
-        must accept exactly the names of the list. While it is armed it must accept only the update lease (a build
-        with DDS), and nothing in a build with no DDS. A parameter that is read only for each source is not a
+        must accept exactly the names of the list. While it is armed it must accept only the value 0 of the update
+        lease (a build with DDS), and nothing in a build with no DDS. A parameter that is read only for each source is not a
         difference"""
         PERMISSION_DENIED = mavutil.mavlink.MAV_PARAM_ERROR_PERMISSION_DENIED
         REAL32 = mavutil.mavlink.MAV_PARAM_TYPE_REAL32
@@ -16335,7 +16337,9 @@ switch value'''
                     ("DDS_UPD_LOCK" in unused and "DDS_ENABLE" in parameters):
                 raise NotAchievedException("each row of the list must have a parameter, none for %s" % unused)
 
-            self.progress("the vehicle is armed: only the update lease")
+            self.progress("the vehicle is armed: only the value 0 of the update lease")
+            if parameters.get("DDS_UPD_LOCK", 0) != 0:
+                raise NotAchievedException("test error: the update lease is %s, want 0" % parameters["DDS_UPD_LOCK"])
             self.wait_ready_to_arm()
             self.arm_vehicle()
             assert_accepted_names(self.VORTEX_COMPANION_PARAMETERS_ARMED, "armed")

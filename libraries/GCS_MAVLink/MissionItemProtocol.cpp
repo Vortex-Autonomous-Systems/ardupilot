@@ -91,6 +91,28 @@ bool MissionItemProtocol::cancel_active_upload(const GCS_MAVLINK &_link, const m
     return true;
 }
 
+// tell the source of the active upload that the upload stopped
+void MissionItemProtocol::send_upload_cancelled() const
+{
+    const mavlink_channel_t chan = link->get_chan();
+    if (HAVE_PAYLOAD_SPACE(chan, MISSION_ACK)) {
+        mavlink_msg_mission_ack_send(chan,
+                                     dest_sysid,
+                                     dest_compid,
+                                     MAV_MISSION_OPERATION_CANCELLED,
+                                     mission_type());
+    }
+}
+
+void MissionItemProtocol::cancel_for_station()
+{
+    if (!receiving || link == nullptr) {
+        return;
+    }
+    send_upload_cancelled();
+    stop_upload();
+}
+
 void MissionItemProtocol::handle_mission_count(
     GCS_MAVLINK &_link,
     const mavlink_mission_count_t &packet,
@@ -402,16 +424,8 @@ void MissionItemProtocol::update()
     // stop waypoint receiving if timeout
     const uint32_t tnow = AP_HAL::millis();
     if (upload_timed_out(tnow, timelast_receive_ms)) {
-        receiving = false;
         timeout();
-        const mavlink_channel_t chan = link->get_chan();
-        if (HAVE_PAYLOAD_SPACE(chan, MISSION_ACK)) {
-            mavlink_msg_mission_ack_send(chan,
-                                         dest_sysid,
-                                         dest_compid,
-                                         MAV_MISSION_OPERATION_CANCELLED,
-                                         mission_type());
-        }
+        send_upload_cancelled();
         stop_upload();
         return;
     }

@@ -3,6 +3,7 @@
 #include "Copter.h"
 #include <AP_Math/chirp.h>
 #include <AP_ExternalControl/AP_ExternalControl_config.h> // TODO why is this needed if Copter.h includes this
+#include <AP_ExternalControl/AP_ExternalControl_SegmentLimits.h>
 #include <AP_HAL/Semaphores.h>
 
 #if AP_COPTER_ADVANCED_FAILSAFE_ENABLED
@@ -63,6 +64,10 @@ public:
 
     // Vortex F-21: the Mission code calls this when the place item starts
     void reset_release_failure() { release_failed = false; }
+
+    // Vortex: true from the start of the release to the end of the climb. The place holds or climbs
+    // there, so the land detector must not complete a landing (Copter::update_throttle_mix())
+    bool holds_for_release() const;
 
 private:
 
@@ -562,6 +567,9 @@ public:
     void exit() override;
     void run() override;
 
+    // Vortex: true while a payload place of the mission releases its load, or climbs after it
+    bool in_payload_release() const;
+
     bool requires_position() const override;
     bool has_manual_throttle() const override { return false; }
     bool allows_arming(AP_Arming::Method method) const override;
@@ -613,7 +621,8 @@ public:
     void land_start();
     void circle_movetoedge_start(const Location &circle_center, float radius_m, bool ccw_turn);
     void circle_start();
-    void nav_guided_start();
+    // continues: the segment that was interrupted continues with its limits
+    void nav_guided_start(bool continues);
 
     // Vortex F-19 (segment fault): the count of the starts of a
     // NAV_GUIDED_ENABLE item. The authority of the companion for a segment
@@ -720,6 +729,9 @@ private:
 
     // Vortex F-19 (segment fault): see nav_guided_starts()
     uint32_t _nav_guided_starts = 0;
+
+    // Vortex: the companion segment that did not end
+    AP_ExternalControl_SegmentRun nav_guided_segment;
 
     // subtract position controller offsets from target location
     // should be used when the location will be used as a target for the position controller
@@ -1184,7 +1196,18 @@ public:
     bool stabilizing_vel_NE() const;
     bool use_wpnav_for_position_control() const;
 
+    // Vortex F-19 (EC-02): the end point of a takeoff to this height. It can be a height above home or,
+    // with a rangefinder, above the ground
+    bool get_takeoff_target(float takeoff_alt_m, Location &target_loc) const;
+
     void limit_clear();
+    // Vortex F-19: tell the companion control that there is a new target
+    void note_new_target();
+
+    // Vortex: AUTO starts with no limits. The limits of an interrupted
+    // segment come back if the mission continues it (limit_start())
+    void limit_interrupt();
+    void limit_start(bool continues);
     void limit_init_time_and_pos();
     void limit_set(uint32_t timeout_ms, float alt_min_m, float alt_max_m, float horiz_max_m);
     bool limit_check();
@@ -1213,6 +1236,9 @@ public:
 
     void angle_control_start();
     void angle_control_run();
+
+    // Vortex F-19 (EC-02): true if a takeoff to this height uses the height above the ground
+    bool takeoff_uses_rangefinder(float takeoff_alt_m) const;
 
     // return guided mode timeout in milliseconds. Only used for velocity, acceleration, angle control, and angular rate control
     uint32_t get_timeout_ms() const;

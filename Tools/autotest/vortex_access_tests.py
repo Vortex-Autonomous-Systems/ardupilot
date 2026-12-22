@@ -15,6 +15,7 @@ AP_FLAKE8_CLEAN
 from __future__ import annotations
 
 import os
+import signal
 import struct
 import time
 
@@ -1045,6 +1046,230 @@ class VortexAccessTests:
             self.set_parameter("SIM_RC_FAIL", 0)
             self.vortex_access_close(companion, mission=True)
 
+    def vortex_access_watch_return(self, what, requests):
+        '''the vehicle is in RTL. At each distance from home of requests, (distance, function), call the function. The
+        vehicle must come nearer to home all the time, land at home and disarm'''
+        self.poll_home_position()
+        nearest = self.distance_to_home(use_cached_home=True)
+        self.progress("%s: the return starts %.0f m from home" % (what, nearest))
+        requests = list(requests)
+        tstart = self.get_sim_time()
+        while self.armed(cached=True):
+            distance = self.distance_to_home(use_cached_home=True)
+            # the target of the refused start is far on the other side. A
+            # vehicle that returns does not go back: 5 m is the noise
+            if distance > nearest + 5:
+                raise NotAchievedException("%s: the vehicle left its path to home: %.0f m, then %.0f m from home" %
+                                           (what, nearest, distance))
+            nearest = min(nearest, distance)
+            if not self.mode_is("RTL", cached=True):
+                raise NotAchievedException("%s: the mode is not RTL but %u" % (what, self.get_mode(cached=True)))
+            if requests and distance < requests[0][0]:
+                (_, request) = requests.pop(0)
+                request()
+            if self.get_sim_time_cached() - tstart > 240:
+                raise NotAchievedException("%s: the vehicle did not land" % what)
+        if requests:
+            raise NotAchievedException("test error: %u requests were not sent" % len(requests))
+        distance = self.distance_to_home(use_cached_home=True)
+        if distance > 5:
+            raise NotAchievedException("%s: the vehicle landed %.1f m from home" % (what, distance))
+
+    def VortexAccessMissionRestart(self):
+        '''F-18 (R2): DO_SET_MISSION_CURRENT with "reset mission" (param2 1) changes no flight that is not a mission. In
+        the RTL of an RC loss the companion sends it, and in the RTL of the pilot the station sends it, as COMMAND_LONG
+        and COMMAND_INT. The item is 500 m away on the other side. The vehicle continues to home, lands there and
+        disarms: the test measures the path, because the mode also stays RTL when the target changes. In AUTO, after
+        the mission completed, the same command starts the mission again (positive control)
+
+        Source: handle_command_do_set_mission_current() (GCS_Common.cpp). The item started in each mode before, and an
+        item that starts writes the target of the waypoint controller, which RTL uses also'''
+        mav = mavutil.mavlink
+        COMPLETE = 5    # MISSION_STATE_COMPLETE
+        FAR_ITEM = 2
+        self.context_push()
+        companion = None
+        try:
+            companion = self.vortex_access_open({
+                "AUTO_OPTIONS": 3,
+                "FS_THR_ENABLE": 1,
+                "FS_OPTIONS": 0,
+            })
+            self.set_rc(5, 1800)
+            self.wait_ready_to_arm()
+            self.upload_simple_relhome_mission([
+                (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
+                (mav.MAV_CMD_NAV_WAYPOINT, 500, 0, 20),
+                (mav.MAV_CMD_NAV_WAYPOINT, 500, 100, 20),
+            ])
+
+            def restart(conn, form, item):
+                values = (item, 1, 0, 0, 0, 0, 0)
+                result = self.vortex_access_results(conn, form, [(mav.MAV_CMD_DO_SET_MISSION_CURRENT, values, False)])[0]
+                # the item is selected, so the command did its work
+                if result != mav.MAV_RESULT_ACCEPTED:
+                    raise NotAchievedException("DO_SET_MISSION_CURRENT %u with a reset, as COMMAND_%s, gave %s" %
+                                               (item, form, result))
+                self.wait_current_waypoint(item, timeout=5)
+
+            def requests(conn):
+                return ((150, lambda: restart(conn, "LONG", FAR_ITEM)), (90, lambda: restart(conn, "INT", FAR_ITEM)))
+
+            self.start_subtest("the companion, in the RTL of an RC loss")
+            self.vortex_fault_fly_away(20, 200)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.wait_mode("RTL", timeout=10)
+            self.vortex_access_watch_return("the companion", requests(companion))
+            self.set_parameter("SIM_RC_FAIL", 0)
+
+            self.start_subtest("the station, in the RTL of the pilot")
+            self.vortex_fault_fly_away(20, 200)
+            self.set_rc(5, 1425)        # FLTMODE3 is RTL
+            self.wait_mode("RTL", timeout=10)
+            self.vortex_access_watch_return("the station", requests(self.mav))
+            self.set_rc(5, 1800)
+
+            self.start_subtest("positive control: in AUTO, after the end of the mission, the command starts it again")
+            self.set_rc(3, 1000)
+            self.start_flying_simple_relhome_mission([
+                (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
+                (mav.MAV_CMD_NAV_WAYPOINT, 60, 0, 20),
+                (mav.MAV_CMD_NAV_WAYPOINT, 60, 60, 20),
+            ])
+
+            def wait_complete():
+                tstart = self.get_sim_time()
+                while self.assert_receive_message("MISSION_CURRENT", timeout=5).mission_state != COMPLETE:
+                    if self.get_sim_time() - tstart > 120:
+                        raise NotAchievedException("the mission did not complete")
+            wait_complete()
+            first = self.offset_location_ne(self.home_position_as_mav_location(), 60, 0)
+            if self.get_distance(self.mav.location(), first) < 50:
+                raise NotAchievedException("test error: the vehicle is not at the last item")
+            restart(companion, "LONG", 2)
+            tstart = self.get_sim_time()
+            while self.get_distance(self.mav.location(), first) > 5:
+                if self.get_sim_time() - tstart > 60:
+                    raise NotAchievedException("the vehicle did not fly to the item again")
+            wait_complete()
+            self.assert_mode_is("AUTO")
+        finally:
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.set_rc(5, 1800)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion, mission=True)
+
+    def VortexAccessUploadStation(self):
+        '''F-18 (R3, R4): the station has the higher rank for a mission upload. The companion starts an upload and sends no
+        item. The station then uploads or clears at once: ACCEPTED, the companion gets MISSION_ACK "operation cancelled",
+        and the vehicle has the mission of the station. The other way, a companion that starts an upload or a clear
+        while the station uploads gets DENIED, also with the ids of the station (M-19), and the upload of the
+        station completes
+
+        Source: station_takes_upload() and companion_upload_refused() (GCS_Common.cpp). An upload with no item ends by
+        itself after 8 s, so each check has a limit of 6 s of vehicle time'''
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        CANCELLED = mav.MAV_MISSION_OPERATION_CANCELLED
+        DENIED = mav.MAV_MISSION_DENIED
+        self.context_push()
+        companion = None
+        acks = []
+
+        def hook(conn, m):
+            if m.get_type() == "MISSION_ACK":
+                acks.append(m.type)
+        try:
+            companion = self.vortex_access_open()
+            self.wait_ready_to_arm()
+            companion.message_hooks.append(hook)
+
+            def wait_acks(want, what):
+                tstart = self.get_sim_time()
+                while acks != want:
+                    if self.get_sim_time() - tstart > 5:
+                        raise NotAchievedException("%s: the companion got the acknowledgements %s, want %s" %
+                                                   (what, acks, want))
+                    self.vortex_drain(companion)
+
+            def path(north):
+                return self.vortex_mission_items([(north, 0), (north, 100), (0, 100)])
+
+            def companion_starts():
+                self.vortex_drain(companion)
+                del acks[:]
+                companion.mav.mission_count_send(target, 1, 5, MISSION)
+                if self.vortex_wait_on(companion, ["MISSION_REQUEST", "MISSION_REQUEST_INT"], 5) is None:
+                    raise NotAchievedException("the vehicle did not ask the companion for an item")
+                return self.get_sim_time()
+
+            def assert_no_timeout(start):
+                took = self.get_sim_time() - start
+                if took > 6:
+                    raise NotAchievedException("test error: %.1f s after the start, the upload can have ended by itself" %
+                                               took)
+
+            self.start_subtest("the station uploads while the companion holds an upload open")
+            of_station = path(200)
+            start = companion_starts()
+            result = self.vortex_mission_send(of_station)
+            if result != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("the upload of the station gave %s, want ACCEPTED" % result)
+            assert_no_timeout(start)
+            wait_acks([CANCELLED], "after the upload of the station")
+            self.vortex_mission_assert_stored(self.vortex_mission_content(of_station), "after the upload of the station")
+
+            self.progress("an item of the cancelled upload changes nothing")
+            del acks[:]
+            (frame, command, p1, p2, p3, p4, x, y, z) = self.vortex_access_items([(mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 33)])[1]
+            companion.mav.mission_item_int_send(target, 1, 0, frame, command, 0, 1, p1, p2, p3, p4, x, y, z, MISSION)
+            wait_acks([mav.MAV_MISSION_ERROR], "after a late item")
+            self.vortex_mission_assert_stored(self.vortex_mission_content(of_station), "after a late item")
+
+            self.start_subtest("the station clears the mission while the companion holds an upload open")
+            start = companion_starts()
+            self.drain_mav()
+            self.mav.mav.mission_clear_all_send(target, 1, MISSION)
+            m = self.assert_receive_message("MISSION_ACK", timeout=5)
+            if m.type != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("the clear of the station gave %s, want ACCEPTED" % m)
+            assert_no_timeout(start)
+            wait_acks([CANCELLED], "after the clear of the station")
+            count = self.vortex_download_count(self.mav, MISSION)
+            # some versions keep home as the item 0
+            if count is None or count > 1:
+                raise NotAchievedException("the mission has %s items after the clear" % count)
+
+            self.start_subtest("the companion does not stop an upload of the station")
+            of_station = path(-200)
+            if self.vortex_mission_send(of_station, stop_at=2) is not None:
+                raise NotAchievedException("test error: the upload of the station ended")
+            own_ids = (companion.mav.srcSystem, companion.mav.srcComponent)
+            try:
+                for ids in (own_ids, (self.mav.mav.srcSystem, self.mav.mav.srcComponent)):
+                    (companion.mav.srcSystem, companion.mav.srcComponent) = ids
+                    del acks[:]
+                    companion.mav.mission_count_send(target, 1, 3, MISSION)
+                    wait_acks([DENIED], "a count of the companion with the ids %s" % str(ids))
+                    companion.mav.mission_clear_all_send(target, 1, MISSION)
+                    wait_acks([DENIED, DENIED], "a clear of the companion with the ids %s" % str(ids))
+            finally:
+                (companion.mav.srcSystem, companion.mav.srcComponent) = own_ids
+            result = self.vortex_mission_send(of_station, start=False)
+            if result != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("the upload of the station gave %s, want ACCEPTED" % result)
+            self.vortex_mission_assert_stored(self.vortex_mission_content(of_station), "after the two attempts")
+
+            self.start_subtest("positive control: with no other upload the companion uploads")
+            result = self.vortex_access_upload(companion, self.vortex_access_items([
+                (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
+                (mav.MAV_CMD_NAV_WAYPOINT, 50, 0, 20),
+            ]))
+            if result != mav.MAV_MISSION_ACCEPTED:
+                raise NotAchievedException("the upload of the companion gave %s, want ACCEPTED" % result)
+        finally:
+            self.vortex_access_close(companion, mission=True)
+
     # ---- modes ----
 
     def vortex_access_assert_ground_modes(self, companion, accepted, last_mode):
@@ -1286,8 +1511,8 @@ class VortexAccessTests:
         '''S-150: while the update lease is above 0 no source starts a motor: the station, a forced arm, the sticks, an RC
         switch, an aux function, a Lua script, the motor test, the turtle mode, the motor compass calibration, and an
         ESC calibration that was requested before a reboot. After the lease each source of an arm, the motor test, the
-        turtle mode and the motor compass calibration operate (positive control). A lease that starts in the motor
-        compass calibration ends it. This test needs a build with DDS'''
+        turtle mode and the motor compass calibration operate (positive control). A lease of the station that starts
+        in the motor compass calibration ends it. This test needs a build with DDS'''
         mav = mavutil.mavlink
         self.vortex_access_need_dds()
         ARM_CHANNEL = 10
@@ -1410,7 +1635,9 @@ return update, 1000
             # it sends this message only while it operates
             self.assert_receive_message("COMPASSMOT_STATUS", timeout=5)
             try:
-                self.vortex_write_update_lock(companion, 1800)
+                # the vehicle is armed in this calibration, thus only the
+                # station can write a lease above 0 (VortexAccessLeaseInFlight)
+                self.vortex_write_update_lock(self.mav, 1800)
                 # the throttle stayed at zero: the calibration has no result
                 self.wait_statustext("Failed", timeout=5, check_context=True)
             except Exception:
@@ -1454,6 +1681,189 @@ return update, 1000
             self.set_parameter("DDS_UPD_LOCK", 0)
             self.set_parameter("ESC_CALIBRATION", 0)
             self.vortex_access_close(companion)
+
+    def vortex_access_station_lease(self, seconds):
+        '''the station writes an update lease. The wait ends when the lease counts down: the vehicle then saw the write
+        and asked for its save (AP_ExternalControl::update_lock_update())'''
+        self.vortex_write_update_lock(self.mav, seconds)
+        tstart = self.get_sim_time()
+        while not 0 < self.get_parameter("DDS_UPD_LOCK", verbose=False) < seconds:
+            if self.get_sim_time() - tstart > 10:
+                raise NotAchievedException("the lease of %u s does not count down" % seconds)
+
+    def VortexAccessLeaseInFlight(self):
+        '''S-150, R1: the companion starts an update lease only while the vehicle is disarmed. In flight each value that is
+        not 0 is refused over MAVLink: PARAM_ERROR, and the lease stays 0. In flight the companion ends a lease of the
+        station with the value 0. After the landing the vehicle arms again. While it is disarmed the companion starts a
+        lease, and that lease stops the arm (positive control). This test needs a build with DDS'''
+        mav = mavutil.mavlink
+        self.vortex_access_need_dds()
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        try:
+            companion = self.vortex_access_open({
+                "DDS_UPD_LOCK": 0,
+            })
+            self.takeoff(10, mode="LOITER")
+
+            self.start_subtest("in flight: each lease of the companion is refused")
+            errors = []
+
+            def hook(conn, m):
+                if m.get_type() == "PARAM_ERROR" and m.param_id == "DDS_UPD_LOCK":
+                    errors.append(m.error)
+            companion.message_hooks.append(hook)
+            try:
+                # a value below 0 is not a request to end the lease
+                for value in (600, 1, 0.5, -5):
+                    del errors[:]
+                    self.vortex_assert_param_write_refused(companion, "DDS_UPD_LOCK", value, "a lease in flight")
+                    # the vehicle sends PARAM_ERROR before the PARAM_VALUE of a refused write
+                    if errors != [mav.MAV_PARAM_ERROR_PERMISSION_DENIED]:
+                        raise NotAchievedException("the lease %s in flight gave the errors %s, want PERMISSION_DENIED" %
+                                                   (value, errors))
+            finally:
+                companion.message_hooks.remove(hook)
+
+            self.start_subtest("in flight: the value 0 of the companion ends a lease")
+            # the station can write a lease at all times
+            self.vortex_access_station_lease(600)
+            self.context_clear_collection("STATUSTEXT")
+            self.vortex_write_update_lock(companion, 0)
+            self.wait_statustext("Update lock cleared", timeout=5, check_context=True)
+            self.assert_parameter_value("DDS_UPD_LOCK", 0)
+            if not self.armed():
+                raise NotAchievedException("a write of the lease disarmed the vehicle in flight")
+
+            self.start_subtest("after the landing the vehicle arms again")
+            self.land_and_disarm()
+            self.zero_throttle()
+            self.change_mode("STABILIZE")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+
+            self.start_subtest("positive control: the companion starts a lease while the vehicle is disarmed")
+            self.vortex_write_update_lock(companion, 600)
+            self.vortex_assert_arm_refused("the station in the lease",
+                                           lambda: self.send_cmd(mav.MAV_CMD_COMPONENT_ARM_DISARM, p1=1),
+                                           "Update in progress")
+            self.vortex_write_update_lock(companion, 0)
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+        finally:
+            self.set_parameter("DDS_UPD_LOCK", 0)
+            self.vortex_access_close(companion)
+
+    def VortexAccessLeaseWatchdog(self):
+        '''S-150: a watchdog reset of an armed vehicle clears a saved update lease at the boot: the text "Update lock
+        cleared" comes, the lease is 0, and the forced arm of the station starts the motors. A watchdog reset of a
+        disarmed vehicle keeps the lease, and the same forced arm is refused (control). This test needs a build with DDS
+
+        SITL makes a watchdog reset with SIGALRM: the process starts again and reads the persistent data, which has the
+        armed state. The physics also starts again, with the vehicle on the ground at its start position. Thus this test
+        does not show an arm of a vehicle that falls. The normal arm is not possible on a Copter: the watchdog reset is an
+        internal error, and only Plane has a bypass of the pre-arm checks (AP_Arming_Plane.cpp). The test shows that the
+        lease is not a cause of that refusal'''
+        mav = mavutil.mavlink
+        self.vortex_access_need_dds()
+        if self.gdb or self.valgrind or self.callgrind:
+            # the process of the autotest is not the process of the vehicle
+            raise NotAchievedException("this test cannot run under a debugger")
+        LEASE = 1800
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.set_parameters({
+                "BRD_OPTIONS": 1,       # bit 0: the watchdog
+                # the lock operates with no DDS (AP_DDS_Client::start())
+                "DDS_ENABLE": 0,
+                "DDS_UPD_LOCK": 0,
+                "DISARM_DELAY": 0,
+            })
+            # the end of the process does not wait for the storage thread
+            self.delay_sim_time(1)
+
+            def arm_command(force):
+                return lambda: self.send_cmd(mav.MAV_CMD_COMPONENT_ARM_DISARM, p1=1, p2=force)
+
+            for in_flight in (False, True):
+                what = "a watchdog reset in flight" if in_flight else "a watchdog reset of a disarmed vehicle"
+                self.start_subtest(what)
+                # a new process each time: a process that had a watchdog
+                # reset keeps the mark of it, and does not save the armed
+                # state again (AP_HAL::Util::set_soft_armed())
+                self.customise_SITL_commandline([])
+                self.zero_throttle()
+                self.change_mode("STABILIZE")
+                self.wait_ready_to_arm()
+                idle = self.vortex_access_largest_output(range(1, 5), 1)
+                if in_flight:
+                    self.takeoff(10, mode="LOITER")
+                self.vortex_access_station_lease(LEASE)
+                # SITL saves the persistent data each 0.1 s of vehicle time,
+                # and the storage thread writes a parameter in that time
+                self.delay_sim_time(1)
+                if self.armed() != in_flight:
+                    raise NotAchievedException("test error: the armed state before the reset is %s" % self.armed())
+                old_bootcount = self.get_parameter("STAT_BOOTCNT")
+                self.context_clear_collection("STATUSTEXT")
+                os.kill(self.sitl.pid, signal.SIGALRM)
+                self.detect_and_handle_reboot(old_bootcount)
+                # the reset was a watchdog reset: the vehicle sends this text
+                # each 10 s
+                self.wait_statustext("WDG:", timeout=30, check_context=True)
+                if self.armed():
+                    raise NotAchievedException("%s: the vehicle is armed after the boot" % what)
+                self.zero_throttle()
+                self.wait_mode("STABILIZE")
+                # the mandatory checks of a forced arm need the EKF
+                self.wait_ekf_happy()
+
+                lease = self.get_parameter("DDS_UPD_LOCK")
+                if not in_flight:
+                    # the control: the lease was saved, and it stops the
+                    # forced arm
+                    if not 0 < lease <= LEASE:
+                        raise NotAchievedException("%s: the lease is %s, want 1 to %u" % (what, lease, LEASE))
+                    self.vortex_assert_arm_refused("the forced arm after " + what, arm_command(FORCE_ARM),
+                                                   "Update in progress")
+                    if self.statustext_in_collections("Update lock cleared"):
+                        raise NotAchievedException("%s cleared the lease" % what)
+                    self.set_parameter("DDS_UPD_LOCK", 0)
+                    self.wait_statustext("Update lock cleared", timeout=5, check_context=True)
+                    self.delay_sim_time(1)
+                    continue
+
+                if lease != 0:
+                    raise NotAchievedException("%s: the lease is %s, want 0" % (what, lease))
+                self.wait_statustext("Update lock cleared", timeout=5, check_context=True)
+                self.context_clear_collection("STATUSTEXT")
+                self.progress("the normal arm: the lease is not a cause of a refusal")
+                result = self.vortex_command_result(self.mav, mav.MAV_CMD_COMPONENT_ARM_DISARM, 1)
+                if result == mav.MAV_RESULT_ACCEPTED:
+                    self.wait_armed()
+                    self.disarm_vehicle(force=True)
+                else:
+                    # the text of the periodic check starts with "PreArm: "
+                    self.wait_statustext("Arm: ", timeout=5, check_context=True, regex=True)
+                self.progress("the forced arm starts the motors")
+                self.arm_vehicle(force=True)
+                largest = self.vortex_access_largest_output(range(1, 5), 3)
+                if largest <= idle:
+                    raise NotAchievedException("%s: the largest output after the forced arm is %u (idle %u)" %
+                                               (what, largest, idle))
+                if self.statustext_in_collections("Update in progress"):
+                    raise NotAchievedException("%s: the lease is a cause of a refusal" % what)
+                self.disarm_vehicle(force=True)
+        finally:
+            # each boot of a process that had a watchdog reset has the
+            # internal error: only a new process removes it
+            self.customise_SITL_commandline([])
+            self.set_parameter("DDS_UPD_LOCK", 0)
+            self.vortex_access_close()
 
     def vortex_access_saved_int8(self, value):
         '''the places in the storage file of SITL that have a parameter with value, of the type INT8 and not in a
@@ -2206,6 +2616,8 @@ return update, 1000
     # the reasons of the skips. A run of a test by its name ignores them
     VORTEX_ACCESS_DISABLED = {
         "VortexAccessUpdateLockSources": "runs in test dds (needs --enable-DDS)",
+        "VortexAccessLeaseInFlight": "runs in test dds (needs --enable-DDS)",
+        "VortexAccessLeaseWatchdog": "runs in test dds (needs --enable-DDS)",
         "VortexAccessCutOff": "runs in test dds (needs --enable-DDS)",
         "VortexAccessScriptPinLock": "needs a build with --embed-vortex_cloud_arm_auth",
     }
@@ -2235,6 +2647,8 @@ return update, 1000
             self.VortexAccessMissionItems,
             Test(self.VortexAccessMissionFlight, speedup=10),
             Test(self.VortexAccessMissionFailsafe, speedup=20),
+            Test(self.VortexAccessMissionRestart, speedup=20),
+            Test(self.VortexAccessUploadStation, speedup=5),
             self.VortexAccessModesGround,
             Test(self.VortexAccessModesFlight, speedup=20),
             Test(self.VortexAccessModesFailsafe, speedup=20),
@@ -2244,6 +2658,8 @@ return update, 1000
             self.VortexAccessScriptPinLock,
             self.VortexAccessLockStopped,
             self.VortexAccessUpdateLockSources,
+            Test(self.VortexAccessLeaseInFlight, speedup=20),
+            Test(self.VortexAccessLeaseWatchdog, speedup=10),
             Test(self.VortexAccessCutOff, speedup=20),
             # the last one: it erases the logs of the tests before it
             self.VortexAccessMessageEffects,

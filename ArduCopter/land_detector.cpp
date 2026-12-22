@@ -397,10 +397,19 @@ void Copter::update_throttle_mix()
         // Vortex F-20: on suspected ground contact, a lean demand and the end
         // of the descent demand do not select the maximum mix. The land
         // detector needs the minimum mix, and the motors are at the lower
-        // limit. The other conditions stay
+        // limit. The other conditions stay.
+        // A payload place that releases its load is different: it holds its
+        // altitude on the ground and then climbs. A landing there stops the
+        // mission after a good release
         if (ground_contact_maybe) {
             large_angle_request = false;
+#if MODE_AUTO_ENABLED
+            if (!mode_auto.in_payload_release()) {
+                descent_not_demanded = false;
+            }
+#else
             descent_not_demanded = false;
+#endif
         }
 
         if (((large_angle_request || get_force_flying()) && !landing) || large_angle_error || accel_moving || descent_not_demanded) {

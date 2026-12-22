@@ -17,6 +17,7 @@
 #include <AP_gtest.h>
 
 #include <ctype.h>
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -51,6 +52,7 @@ public:
     using GCS_MAVLINK::companion_state;
     using GCS_MAVLINK::restricted_message_gate;
     using GCS_MAVLINK::restricted_command_refused;
+    using GCS_MAVLINK::upload_gives_way;
     using GCS_MAVLINK::companion_mission_item_permitted;
     using GCS_MAVLINK::class_inputs;
     using GCS_MAVLINK::class_from_inputs;
@@ -125,6 +127,7 @@ static State make_state(uint8_t index)
 //   a  refused, with the negative answer of the protocol
 //   t  refused, TEMPORARILY_REJECTED
 //   -  refused (a command: DENIED)
+//   Z  a parameter: only the value 0 is permitted
 //
 // The station can use each item: it is in no column. An item that is not
 // in the table is "-" for each restricted source.
@@ -300,7 +303,7 @@ static const AccessRow access_model[] = {
     PARAM("MOT_THST_HOVER",     "YY--"),
     PARAM("MOT_THST_EXPO",      "YY--"),
     PARAM("MOT_HOVER_LEARN",    "YY--"),
-    PARAM("DDS_UPD_LOCK",       "YYYY"),
+    PARAM("DDS_UPD_LOCK",       "YYZZ"),
     PREFIX("ATC_RAT_RLL_",      "YY--"),
     PREFIX("ATC_RAT_PIT_",      "YY--"),
     PREFIX("ATC_RAT_YAW_",      "YY--"),
@@ -1006,7 +1009,20 @@ TEST(AccessModel, LiveStateWithNoVehicle)
 
 static char parameter_cell(const std::string &name, bool armed)
 {
-    return GCS_MAVLINK::companion_parameter_permitted(name.c_str(), armed) ? 'Y' : '-';
+    const bool zero = GCS_MAVLINK::companion_parameter_permitted(name.c_str(), 0.0f, armed);
+    // values that become 0, 1 or a limit in an integer parameter
+    bool each = true;
+    bool one_value = false;
+    for (const float value : { 1.0f, 1800.0f, 0.4f, -1.0f, -1800.0f, 1.0e9f, FLT_MAX, NAN, INFINITY }) {
+        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(name.c_str(), value, armed);
+        each &= permitted;
+        one_value |= permitted;
+    }
+    if (each != one_value || (each && !zero)) {
+        // a rule that is not in the model
+        return '?';
+    }
+    return each ? 'Y' : (zero ? 'Z' : '-');
 }
 
 // the row for a name in capital letters, nullptr for no row. This is a
@@ -1040,12 +1056,12 @@ TEST(AccessModel, ParameterTableIsComplete)
         EXPECT_LE(strlen(row.name), size_t(AP_MAX_NAME_SIZE)) << row.name;
         EXPECT_TRUE(firmware.insert(std::make_tuple(std::string(row.name),
                                                     row.match == ParameterMatch::PREFIX,
-                                                    row.time == ParameterTime::ANY_TIME)).second) << "two rows for " << row.name;
+                                                    row.time == ParameterTime::ZERO_WHILE_ARMED)).second) << "two rows for " << row.name;
     }
     std::set<std::tuple<std::string, bool, bool>> model;
     for (const AccessRow &row : access_model) {
         if (row.kind == Kind::PARAMETER || row.kind == Kind::PARAMETER_PREFIX) {
-            model.insert(std::make_tuple(std::string(row.name), row.kind == Kind::PARAMETER_PREFIX, row.companion[2] == 'Y'));
+            model.insert(std::make_tuple(std::string(row.name), row.kind == Kind::PARAMETER_PREFIX, row.companion[2] == 'Z'));
         }
     }
     std::string permitted;
@@ -1109,8 +1125,8 @@ TEST(AccessModel, ParameterNameWithNoZero)
             char field[2 * AP_MAX_NAME_SIZE];
             memset(field, after, sizeof(field));
             memcpy(field, n.name, AP_MAX_NAME_SIZE);
-            EXPECT_EQ(GCS_MAVLINK::companion_parameter_permitted(field, false), n.permitted) << n.name;
-            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, true)) << n.name;
+            EXPECT_EQ(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, false), n.permitted) << n.name;
+            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 0.0f, true)) << n.name;
         }
     }
 }
@@ -1532,6 +1548,18 @@ TEST(AccessModel, ChangedPortSettingsChangeTheInputs)
     const uint8_t usb = Access::class_inputs(true, 0, 0, -1, -1, 0);
     EXPECT_EQ(Access::class_inputs(true, 0, 0xBFFF, 0, 0, 0xFFFFFFFFUL), usb);
     EXPECT_NE(Access::class_inputs(true, 0, 0x4000, -1, -1, 0), usb);
+}
+
+// the station has a higher rank than the companion: only an upload of the
+// companion gives way, and only to the station or USB
+TEST(AccessModel, OnlyTheStationTakesAnUploadOfTheCompanion)
+{
+    for (const Source active : { Source::UNRESTRICTED, Source::COMPANION, Source::PAYLOAD, Source::ADSB, Source::UNSIGNED }) {
+        for (const Source source : { Source::UNRESTRICTED, Source::COMPANION, Source::PAYLOAD, Source::ADSB, Source::UNSIGNED }) {
+            const bool expected = active == Source::COMPANION && source == Source::UNRESTRICTED;
+            EXPECT_EQ(Access::upload_gives_way(active, source), expected) << int(active) << " " << int(source);
+        }
+    }
 }
 
 TEST(AccessModel, SourceClassOfEachComponent)
@@ -2015,9 +2043,11 @@ TEST(AccessModelFuzz, ParameterNames)
         }
         const AccessRow *row = parameter_row(upper);
         const bool armed = random.one_in(2);
-        const bool expected = row != nullptr && row->companion[armed ? 2 : 0] == 'Y';
-        ASSERT_EQ(GCS_MAVLINK::companion_parameter_permitted(field, armed), expected)
-            << "seed " << FUZZ_SEED << ", run " << run << ", armed " << armed << ", name " << hex(field, AP_MAX_NAME_SIZE);
+        const float value = random.one_in(2) ? 0.0f : 30.0f;
+        const char cell = row != nullptr ? row->companion[armed ? 2 : 0] : '-';
+        const bool expected = cell == 'Y' || (cell == 'Z' && is_zero(value));
+        ASSERT_EQ(GCS_MAVLINK::companion_parameter_permitted(field, value, armed), expected)
+            << "seed " << FUZZ_SEED << ", run " << run << ", armed " << armed << ", value " << value << ", name " << hex(field, AP_MAX_NAME_SIZE);
     }
 }
 

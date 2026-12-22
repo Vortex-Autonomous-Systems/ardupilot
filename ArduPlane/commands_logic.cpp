@@ -1522,6 +1522,15 @@ bool Plane::verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
         nav_guided.started = false;
         return true;
     }
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex F-19 (R2): the companion has no control in a mission that a
+    // failsafe flies
+    if (external_control.companion_segment_refused()) {
+        gcs().send_text(MAV_SEVERITY_WARNING, "Guided segment: ended, failsafe");
+        nav_guided.started = false;
+        return true;
+    }
+#endif
     if (nav_guided_limit_tripped()) {
         nav_guided.started = false;
         return true;
