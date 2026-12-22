@@ -16043,6 +16043,59 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    def VortexParamErrorLink(self):
+        """F-18: the PARAM_ERROR for a parameter that does not exist goes to the link that asked, and to no other
+        link. All links share one reply queue, and the first link that runs empties it. Before the correction the
+        error went to that link, so a request on SERIAL2 got no answer and the station got the error"""
+        does_not_exist = mavutil.mavlink.MAV_PARAM_ERROR_DOES_NOT_EXIST
+        target = self.sysid_thismav()
+        on_main = []
+        on_second = []
+        second = None
+        self.context_push()
+        try:
+            def main_hook(mav, m):
+                if m.get_type() == "PARAM_ERROR":
+                    on_main.append((m.param_id, m.error, m.target_system, m.target_component))
+            self.install_message_hook_context(main_hook)
+
+            # SERIAL2 (TCP 5763), with the identity of the companion
+            second = self.vortex_link(5763)
+            second.wait_heartbeat(timeout=10)
+            self.vortex_assert_answers(second, "the link on SERIAL2 at the start")
+
+            def second_has(name):
+                def condition(m):
+                    on_second.append((m.param_id, m.error, m.target_system, m.target_component))
+                    return m.param_id == name
+                return condition
+
+            want_main = []
+            want_second = []
+            for i in range(5):
+                name = "NONE_LINK2_%u" % i
+                second.mav.param_request_read_send(target, 1, name.encode("ascii"), -1)
+                want_second.append((name, does_not_exist, target, 191))
+                if self.vortex_wait_on(second, "PARAM_ERROR", 5, second_has(name)) is None:
+                    raise NotAchievedException("SERIAL2 asked for %s and got no PARAM_ERROR; the station link got %s" %
+                                               (name, on_main))
+
+                name = "NONE_LINK0_%u" % i
+                self.mav.mav.param_request_read_send(target, 1, name.encode("ascii"), -1)
+                want_main.append((name, does_not_exist, self.mav.mav.srcSystem, self.mav.mav.srcComponent))
+                if self.vortex_wait_on(self.mav, "PARAM_ERROR", 5, lambda m, name=name: m.param_id == name) is None:
+                    raise NotAchievedException("the station link asked for %s and got no PARAM_ERROR" % name)
+
+            self.progress("no link gets an error of the other link")
+            self.vortex_wait_on(second, "PARAM_ERROR", 2, second_has(None))
+            if on_second != want_second or on_main != want_main:
+                raise NotAchievedException("PARAM_ERROR on SERIAL2: %s, want %s; on the station link: %s, want %s" %
+                                           (on_second, want_second, on_main, want_main))
+        finally:
+            if second is not None:
+                second.close()
+            self.context_pop()
+
     def vortex_write_update_lock(self, conn, value):
         """the companion's link conn writes the update lease DDS_UPD_LOCK
         (S-150). The vehicle must answer with the value. The vehicle saves a

@@ -468,13 +468,16 @@ void GCS_MAVLINK::send_param_error(const mavlink_message_t &msg, const mavlink_p
  */
 void GCS_MAVLINK::send_param_error(const GCS_MAVLINK::pending_param_reply &reply, MAV_PARAM_ERROR error)
 {
-    if (!HAVE_PAYLOAD_SPACE(chan, PARAM_ERROR)) {
-        return;
-    }
+    // Vortex: all links share the reply queue, and the link that empties it
+    // can be a different link. The error goes to the link of the request, as
+    // the PARAM_VALUE does. If that link has no space, the send layer drops
+    // the message (comm_send_lock()) and the requester asks again. A reply
+    // must not wait for that link here: it would block the replies of all
+    // links
     char param_id[MAVLINK_MSG_PARAM_ERROR_FIELD_PARAM_ID_LEN] {};
     strncpy_noterm(param_id, reply.param_name, ARRAY_SIZE(param_id));
     mavlink_msg_param_error_send(
-        chan,
+        reply.chan,
         reply.src_system_id,
         reply.src_component_id,
         param_id,

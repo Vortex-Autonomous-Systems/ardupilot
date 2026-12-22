@@ -16104,35 +16104,47 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.vortex_land_detector_test_end()
 
     def vortex_measure_updraft_climb(self, speed_ms):
-        """hold the altitude in an updraft of speed_ms for 8 s. Return the
+        """hold the altitude in an updraft of speed_ms for 12 s. Return the
         mean climb rate if the throttle is zero, or None. Then the wind goes
-        back to zero"""
+        back to zero, and the vehicle comes back to its altitude"""
         self.set_parameter("SIM_WIND_SPD", speed_ms)
-        self.delay_sim_time(8, reason="the updraft moves the vehicle")
+        self.delay_sim_time(12, reason="the updraft moves the vehicle")
         samples = [self.assert_receive_message("VFR_HUD", timeout=5) for _ in range(5)]
         self.set_parameter("SIM_WIND_SPD", 0)
         climb_ms = sum([m.climb for m in samples]) / len(samples)
-        self.progress("updraft %.1f m/s: climb %.2f m/s, throttle %s" %
+        self.progress("updraft %.2f m/s: climb %.2f m/s, throttle %s" %
                       (speed_ms, climb_ms, [m.throttle for m in samples]))
+        # the throttle mix ratio also recovers (AC_PosControl, 0.05 per s)
+        self.delay_sim_time(20, reason="the vehicle recovers from the updraft")
         if any([m.throttle != 0 for m in samples]) or climb_ms < 0.3:
             return None
         return climb_ms
 
     def vortex_find_motor_limit_updraft(self):
-        """find the updraft (m/s) that lifts the vehicle at approximately
-        0.5 m/s with the motors at the lower limit. The air drag of the SITL
-        quad (libraries/SITL/SIM_Frame.cpp) equals its weight at
-        approximately 17 m/s. A weaker updraft does not put the motors at
-        the lower limit. A stronger updraft gives a vertical speed over the
-        1 m/s of the land detector"""
-        for speed_ms in 18, 19, 20:
-            climb_ms = self.vortex_measure_updraft_climb(speed_ms)
-            # the vehicle comes back to its altitude, and the throttle mix
-            # ratio recovers (AC_PosControl, 0.05 per s)
-            self.delay_sim_time(20, reason="the vehicle recovers from the updraft")
+        """find the updraft (m/s) that lifts the vehicle at 0.4 m/s to
+        0.8 m/s with a zero throttle, while the vehicle holds its altitude.
+        The motors are then at the lower limit. A weaker updraft does not
+        put them there. A stronger updraft gives a vertical speed over the
+        1 m/s of the land detector. A calculation from one measurement is
+        not sufficient: in four CI runs a difference of 0.06 m/s changed the
+        time with the signs from 6 s to 0.3 s. So the result is measured"""
+        speed_ms = None
+        for first_ms in 18, 19, 20:
+            climb_ms = self.vortex_measure_updraft_climb(first_ms)
             if climb_ms is not None:
-                return speed_ms - climb_ms + 0.5
-        raise NotAchievedException("no updraft puts the motors at the lower limit")
+                speed_ms = first_ms - climb_ms + 0.5
+                break
+        if speed_ms is None:
+            raise NotAchievedException("no updraft puts the motors at the lower limit")
+        for _ in range(12):
+            climb_ms = self.vortex_measure_updraft_climb(speed_ms)
+            if climb_ms is None or climb_ms < 0.4:
+                speed_ms += 0.2
+            elif climb_ms > 0.8:
+                speed_ms -= 0.1
+            else:
+                return speed_ms
+        raise NotAchievedException("no updraft gives a climb of 0.4 m/s to 0.8 m/s with a zero throttle")
 
     def VortexLandDetectorUpdraftHold(self):
         """Vortex F-20: in an updraft that puts the motors at the lower limit, a vehicle that holds its altitude has all
@@ -16168,8 +16180,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.set_parameter("SIM_WIND_SPD", wind_ms)
                 self.vortex_assert_in_air_for(20, what)
                 drift_m = self.get_distance(start, self.mav.location())
+                m = self.assert_receive_message("VFR_HUD", timeout=5)
                 self.set_parameter("SIM_WIND_SPD", 0)
-                self.progress("%s: horizontal drift %.2f m" % (what, drift_m))
+                self.progress("%s: horizontal drift %.2f m, climb %.2f m/s, throttle %u" %
+                              (what, drift_m, m.climb, m.throttle))
                 # the wind has no horizontal part, and nothing relaxes the
                 # horizontal controller
                 if drift_m > 5:
@@ -16200,7 +16214,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.set_rc(3, 1500)
             self.delay_sim_time(3)
             self.set_parameter("SIM_WIND_SPD", wind_ms)
-            self.delay_sim_time(5)
+            self.delay_sim_time(12, reason="the motors come to the lower limit, as in the measurement")
             # LAND holds for 4 s of sim time (LAND_WITH_DELAY_MS), so give the
             # commands of the test a small part of that time
             speedup = self.get_parameter("SIM_SPEEDUP")
@@ -19316,7 +19330,7 @@ return update, 1000
             self.VortexSimImuSaturation,
             self.VortexSimGpsFixType,
             self.VortexLandDetectorGroundWindup,
-            # speedup 8: the two tests read LDET records, which the logger drops at a high speedup
+            # speedup 8: the two tests read LDET records, which the logger can drop at a high speedup
             Test(self.VortexLandDetectorNoFalseGroundContact, speedup=8),
             self.VortexLandDetectorAllPositionModes,
             Test(self.VortexLandDetectorUpdraftHold, speedup=8),
@@ -19325,6 +19339,7 @@ return update, 1000
             self.VortexCompanionLinkRestricted,
             self.VortexCompanionProtectedParameters,
             self.VortexOperatorOnlyList,
+            self.VortexParamErrorLink,
             self.VortexUpdateLock,
             self.VortexCompanionPortWithoutBit14,
             self.VortexRestrictedMessages,
