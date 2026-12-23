@@ -2319,6 +2319,18 @@ return update, 1000
 
     # ---- scripts ----
 
+    def vortex_access_assert_sd_refused(self, found, pin, marker):
+        '''after a reboot: the vehicle refuses the scripts of the SD card, and no script sends the marker in the 10 s after
+        that. A script sends its text each second. The texts from before the refusal do not count: the approved script
+        runs until the reboot, also after the test cleared the texts'''
+        refused = "Lua: SD scripts refused: %u want %u" % (found, pin)
+        self.wait_statustext(refused, timeout=30, check_context=True)
+        self.delay_sim_time(10)
+        texts = [m.text for m in self.context_collection("STATUSTEXT")]
+        after = texts[texts.index(refused):]
+        if any(marker in text for text in after):
+            raise NotAchievedException("a script of a refused set runs: %s" % after)
+
     def VortexAccessScriptPin(self):
         '''R5: with the pin SCR_LD_CHECKSUM, a script of the SD card that somebody changed does not run, and the vehicle
         does not arm. The companion cannot write the pin or another SCR_ parameter. When the station writes the new
@@ -2369,12 +2381,7 @@ return update, 1000
                 raise NotAchievedException("test error: the two scripts have the same checksum")
             self.context_clear_collection("STATUSTEXT")
             self.reboot_sitl()
-            self.wait_statustext("Lua: SD scripts refused: %u want %u" % (pin_b, pin_a), timeout=30, check_context=True)
-            # a script that runs sends its text each second
-            self.delay_sim_time(10)
-            for m in self.context_collection("STATUSTEXT"):
-                if "vx pin marker" in m.text:
-                    raise NotAchievedException("the refused script runs: %s" % m.text)
+            self.vortex_access_assert_sd_refused(pin_b, pin_a, "vx pin marker")
             # the text has more than 50 characters with "PreArm: ", so it
             # comes in two parts. The vehicle writes the number with capitals
             texts = self.vortex_collect_timed_texts()
@@ -2414,11 +2421,7 @@ return update, 1000
             found = self.vortex_script_checksum([path, self.installed_script_path(EXTRA)])
             self.context_clear_collection("STATUSTEXT")
             self.reboot_sitl()
-            self.wait_statustext("Lua: SD scripts refused: %u want %u" % (found, pin_b), timeout=30, check_context=True)
-            self.delay_sim_time(10)
-            for m in self.context_collection("STATUSTEXT"):
-                if "vx pin marker" in m.text:
-                    raise NotAchievedException("a script of a refused set runs: %s" % m.text)
+            self.vortex_access_assert_sd_refused(found, pin_b, "vx pin marker")
             self.try_arm(result=False, expect_msg="loaded CRC incorrect")
         finally:
             self.vortex_access_close(companion)
@@ -2466,12 +2469,7 @@ return update, 1000
             wrong = self.vortex_script_checksum([applet, self.installed_script_path(SD_NAME)])
             self.context_clear_collection("STATUSTEXT")
             self.reboot_sitl()
-            self.wait_statustext("Lua: SD scripts refused: %u want %u" % (wrong, pin), timeout=30, check_context=True)
-            # a script that runs sends its text each second
-            self.delay_sim_time(10)
-            for m in self.context_collection("STATUSTEXT"):
-                if "vx sd marker" in m.text:
-                    raise NotAchievedException("the refused script of the SD card runs")
+            self.vortex_access_assert_sd_refused(wrong, pin, "vx sd marker")
             if not self.vortex_parameter_exists(APPLET_PARAMETER):
                 raise NotAchievedException("with a wrong pin the script of ROMFS does not run")
             self.try_arm(result=False, expect_msg="loaded CRC incorrect")
