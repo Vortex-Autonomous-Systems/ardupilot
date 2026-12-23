@@ -8,6 +8,7 @@
 #include <Filter/DerivativeFilter.h>
 #include <AP_MSP/msp.h>
 #include <AP_ExternalAHRS/AP_ExternalAHRS.h>
+#include "AP_Baro_LateCal.h"
 
 // maximum number of sensor instances
 #ifndef BARO_MAX_INSTANCES
@@ -303,7 +304,7 @@ private:
         bool healthy;                   // true if sensor is healthy
         bool alt_ok;                    // true if calculated altitude is ok
         bool calibrated;                // true if calculated calibrated successfully
-        uint32_t late_cal_start_ms;     // start of healthy data of a sensor not calibrated at boot (0: none)
+        AP_Baro_LateCal late_cal;       // window of samples of a sensor not calibrated at boot (BARO-1)
         AP_Int32 bus_id;
 #if HAL_BARO_WIND_COMP_ENABLED
         WindCoeff wind_coeff;

@@ -81,8 +81,8 @@ stayed on both remotes:
 - `vortex/f11-no-companion-fence` (F-11).
 
 The topic branches of step 1 came later: `vortex/f17-blimp-flymanual`,
-`vortex/f23-gate-tools` and `vortex/f26-airframe-test`. The step 1
-candidate contains their heads and the F-11 head
+`vortex/f23-gate-tools` and `vortex/f26-airframe-test`. Step 1
+(`abf4282edf`) contains their heads and the F-11 head
 ([section 8.1](08-open-work.md#81-summary)).
 
 The other merged topic branches were deleted on both remotes. Before the
@@ -184,8 +184,9 @@ and compares the two builds byte for byte:
 - the build uses no cache;
 - the image carries the real commit hash, and its dirty flag is 0;
 - the image has no failure-creation code ([chapter 3.2](03-2-mavlink-rules.md));
-- each build keeps the `.apj`, `.abin` and `.bin` with a `SHA256SUMS` file
-  and a `BUILD_INFO.txt` file for 90 days. The artifacts are
+- each build keeps the `.apj`, `.abin` and `.bin` with the FC part
+  descriptor `firmware-part.json` (OTA update system, 2026-12-21), a
+  `SHA256SUMS` file and a `BUILD_INFO.txt` file for 90 days. The artifacts are
   `vortex-cube-orange-plus-release-a` and
   `vortex-cube-orange-plus-release-b`.
 
@@ -237,12 +238,12 @@ Owner ruling S-78 (2026-12-18): the target of the current work is a gated
 head, not a release. S-74 and S-27a stay the release rules. A gate record
 always has `"not_released": true`.
 
-Fleet is not released, and the step 1 candidate is not released:
+No head of the fleet branch is released:
 
 - The gate of the fleet code head `9e8e22ea3a` was not met: a first attempt
   of `test blimp` on that commit failed ([chapter 8](08-open-work.md)).
-- The gate of the step 1 candidate did not run before this text was
-  written.
+- The gate record of step 1 (`abf4282edf`, 2026-12-21) is GREEN. A GREEN
+  record is not a release. The gate record of step 2 is not in this book.
 - A green merge gate is CI and simulation evidence only. The SITL flight
   results are evidence for a generic quad only (S-77). No frame model
   exists.

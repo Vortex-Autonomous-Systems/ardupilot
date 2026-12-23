@@ -13,7 +13,7 @@ version. A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the
 date of this book, no release tag exists. Owner decisions S-74 and S-27a:
 the firmware is released only as a part of a signed system version with
 every gate green, and aircraft fly only a signed system version. The gate
-of this build did not run before this text was written. The HIL, bench and
+record of this build is not in this book. The HIL, bench and
 flight gates do not exist yet. Do not load this build on a real aircraft
 without the approval of the owner.
 
@@ -25,7 +25,7 @@ without the approval of the owner.
 | [2. Versions and build identity](02-versions-and-build-identity.md) | Branches, tags, where the images come from, the boot message, `@SYS/build.json` and the `VBLD` log message |
 | [3. From build to aircraft](03-from-build-to-aircraft.md) | Admission in the staff console, firmware load, the aircraft setup files, SENTINEL and Ranger |
 | [4. Arming](04-arming.md) | Each Vortex pre-arm and arming check, its message and the remedy |
-| [5. Companion computer control](05-companion-control.md) | What the companion can and cannot do, authority, the watchdog, how the pilot gets control again |
+| [5. Companion computer control](05-companion-control.md) | When the companion flies, what it can and cannot do, the watchdog, how the pilot gets control again |
 | [6. Payload, gripper and Plane guided segments](06-payload-and-plane-guided.md) | Payload boards, the MAVLink gripper, companion segments in AUTO for Plane and QuadPlane |
 | [7. Safety and operating rules](07-safety-and-operating-rules.md) | Emergency stop, stick disarm, the land detector after a fast touchdown, the fence floor rule, failsafes |
 | [8. Logs and troubleshooting](08-logs-and-troubleshooting.md) | Where the logs are, Vortex log messages, a table of Vortex messages and remedies |
@@ -34,23 +34,30 @@ without the approval of the owner.
 
 ## Scope of this book
 
-- Firmware: the step 1 candidate of the branch `vortex/fleet-4.7`. This is
-  fleet commit 810072ac39 plus four merged topics: F-17 (head 9c6f2106b5),
-  F-23 (head 296394c934), the test part of F-26 (head 9a923eea1d) and F-11
-  (head 26000a6071).
+- Firmware: step 3 of the branch `vortex/fleet-4.7`. This is the items F-20,
+  F-21, F-26 and the fault tests of F-24 (with the companion failsafe
+  flight), on step 2 (the items F-18, F-19 and F-22).
+- Step 1 (fleet commit abf4282edf) is fleet commit 810072ac39 plus F-17 (head
+  9c6f2106b5), F-23 (head 296394c934), the test part of F-26 (head
+  9a923eea1d), F-11 (head 26000a6071), F-29 and F-30.
 - Fleet commit 810072ac39 is ArduPilot `Copter-4.7.3` plus approximately
   180 Vortex commits. It contains the items F-8, F-9, F-9b, F-10, F-12,
   F-13, F-14 and F-16, test fixes and these books.
-- In this book, "this build" is the step 1 candidate. A book cannot name
-  the commit that contains it. The gate record of the candidate names that
-  commit. Refer to [chapter 10](10-limits-and-pending-changes.md).
-- Of the four topics, only F-11 changes the flight code. The others change
-  tests, tools and CI workflows.
+- In this book, "this build" is step 3. This tree is step 3 on step 2. The
+  fleet branch takes it only after its gate record is GREEN and the owner
+  approves. Step 2 goes into the fleet branch first.
+- A book cannot name the commit that contains it. The gate record of the
+  candidate names that commit. Refer to
+  [chapter 10](10-limits-and-pending-changes.md).
+- Of the step 1 items, only F-11 changes the flight code. The others change
+  tests, tools, the SITL model and CI workflows.
+- The items F-18 to F-22 and F-26 change the flight code. F-24 changes only
+  tests.
 - Aircraft: SENTINEL and Ranger. Both have a Cube Orange+ flight controller
   with a microSD card for the logs.
 - Vehicle: Copter. The Plane and QuadPlane parts apply only to a later Plane
   airframe. At the date of this book, the fleet has no Plane airframe.
-- Date: 2026-12-19.
+- Date: 2026-12-22.
 
 Stock ArduPilot behaviour is not in this book. For it, refer to the
 [Copter documentation](https://ardupilot.org/copter/) and to the

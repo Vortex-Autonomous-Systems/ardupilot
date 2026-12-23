@@ -51,6 +51,16 @@ public:
     // type-specific periodic updates:
     virtual void update_gripper() { };
 
+    // Vortex F-21 (GR-5): false if GRIP_AUTOCLOSE must have no effect
+    // for this type. A backend that acts only on a request, and never by
+    // itself, returns false
+    virtual bool autoclose_allowed() const { return true; }
+
+    // Vortex F-21 (GR-1): true if a release is complete only when a
+    // board confirms it, so that a release can fail (a refusal, or no
+    // answer). The other types have no such failure
+    virtual bool release_needs_confirmation() const { return false; }
+
 #if AP_GRIPPER_MAVLINK_ENABLED
     // Vortex F-9: a COMMAND_ACK that this vehicle received on a MAVLink
     // channel

@@ -331,7 +331,8 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
     }
 
     // Check if GCS mode change is disabled via parameter
-    if ((reason == ModeReason::GCS_COMMAND) && !gcs_mode_enabled(mode)) {
+    // Vortex F-18: the block also applies to the companion on MAVLink
+    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && !gcs_mode_enabled(mode)) {
         // Mode disabled, try and grab a mode name to give a better warning.
         const Mode *new_flightmode = mode_from_mode_num(mode);
         if (new_flightmode == nullptr) {
@@ -346,7 +347,13 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
     if (mode == Mode::Number::AUTO_RTL) {
         // Special case for AUTO RTL, not a true mode, just AUTO in disguise
         // Attempt to join return path, fallback to do-land-start
-        return mode_auto.return_path_or_jump_to_landing_sequence_auto_RTL(reason);
+        if (!mode_auto.return_path_or_jump_to_landing_sequence_auto_RTL(reason)) {
+            return false;
+        }
+        // Vortex F-18: from AUTO this is not a mode change, and the reason
+        // of AUTO stays. The owner of the mode is now this reason
+        control_mode_reason = reason;
+        return true;
     }
 #endif
 
@@ -445,7 +452,9 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
 #endif
 
 #if AP_FENCE_ENABLED
-    if (fence.get_action() != AC_Fence::Action::REPORT_ONLY) {
+    // Vortex F-19 (M-16): a mode change of the companion is not a manual
+    // recovery by the pilot. It must not stop the fence action
+    if (fence.get_action() != AC_Fence::Action::REPORT_ONLY && !mode_reason_is_companion(reason)) {
         // pilot requested flight mode change during a fence breach indicates pilot is attempting to manually recover
         // this flight mode change could be automatic (i.e. fence, battery, GPS or GCS failsafe)
         // but it should be harmless to disable the fence temporarily in these situations as well
@@ -484,7 +493,7 @@ bool Copter::set_mode(const uint8_t new_mode, const ModeReason reason)
 {
     static_assert(sizeof(Mode::Number) == sizeof(new_mode), "The new mode can't be mapped to the vehicles mode number");
 #ifdef DISALLOW_GCS_MODE_CHANGE_DURING_RC_FAILSAFE
-    if (reason == ModeReason::GCS_COMMAND && copter.failsafe.radio) {
+    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && copter.failsafe.radio) {
         // don't allow mode changes while in radio failsafe
         return false;
     }
@@ -785,10 +794,6 @@ void Mode::land_run_horizontal_control()
     // relax loiter target if we might be landed
     if (copter.ap.land_complete_maybe) {
         pos_control->NE_soften_for_landing();
-    } else if (copter.ground_contact_maybe) {
-        // Vortex: on the ground the lean demand can wind up and block the
-        // land detector (see Copter::update_land_detector())
-        pos_control->NE_relax_for_ground_contact();
     }
 
     // process pilot inputs

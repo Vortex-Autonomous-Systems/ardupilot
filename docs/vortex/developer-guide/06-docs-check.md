@@ -13,8 +13,9 @@ The check starts the parameter documentation generator three times, so it
 takes some time.
 
 Since F-23 the workflow has a second job, "gate tool self test". It runs
-`Tools/scripts/vortex_fleet_gate.py --self-test` and a syntax check of the
-fw-e2e verdict script. It does not change the docs check
+`Tools/scripts/vortex_fleet_gate.py --self-test`, a syntax check of the
+fw-e2e verdict script and the self test of the report of the companion
+flights. It does not change the docs check
 ([chapter 5](05-change-workflow.md)).
 
 ## 6.1 Which documents it reads

@@ -52,15 +52,34 @@ public:
     void handle_mission_clear_all(const GCS_MAVLINK &link,
                                   const mavlink_message_t &msg);
 
+    // Vortex (R4): stop the active upload because the caller refuses an
+    // item of it. This sends a MISSION_ACK with the result to the source.
+    // The stored mission and the stored fence stay as before the upload
+    // (a rally point goes into the storage when it arrives).
+    // Returns false and does nothing if this message (link, system id and
+    // component id) is not from the source of the active upload. The
+    // caller must then send its own answer
+    bool cancel_active_upload(const GCS_MAVLINK &_link, const mavlink_message_t &msg, MAV_MISSION_RESULT result);
+
     void queued_request_send();
     void update();
 
+    // true if the source of an upload sent no item for too long. The
+    // difference is also correct when the time goes through zero
+    static bool upload_timed_out(uint32_t now_ms, uint32_t last_receive_ms) {
+        return now_ms - last_receive_ms > upload_timeout_ms;
+    }
+
     bool active_link_is(const GCS_MAVLINK *_link) const { return _link == link; };
+    // the link and the component id of the source of the active upload. The
+    // link is null if there is no upload
+    const GCS_MAVLINK *active_link() const { return link; }
+    uint8_t active_compid() const { return dest_compid; }
+
+    // Vortex F-18: stop the active upload, and tell its source
+    void cancel_for_station();
 
     virtual MAV_MISSION_TYPE mission_type() const = 0;
-
-    // Vortex (F-7): refuse a fence change from a restricted message
-    bool restricted_fence_change(const GCS_MAVLINK &_link, const mavlink_message_t &msg) const;
 
     bool receiving; // currently sending requests and expecting items
 
@@ -95,7 +114,7 @@ private:
     uint8_t         dest_compid; // "
     uint32_t        timelast_receive_ms;
     uint32_t        timelast_request_ms;
-    const uint16_t  upload_timeout_ms = 8000;
+    static constexpr uint32_t upload_timeout_ms = 8000;
 
     // if a transfer is made with MISSION_REQUEST rather than
     // MISSION_REQUEST we issue a warning - once per transfer.
@@ -115,7 +134,8 @@ private:
     virtual MAV_MISSION_RESULT allocate_receive_resources(const uint16_t count) WARN_IF_UNUSED {
         return MAV_MISSION_ACCEPTED;
     }
-    virtual MAV_MISSION_RESULT allocate_update_resources() WARN_IF_UNUSED {
+    // the update replaces the items first to last (first is not after last)
+    virtual MAV_MISSION_RESULT allocate_update_resources(const uint16_t first, const uint16_t last) WARN_IF_UNUSED {
         return MAV_MISSION_ACCEPTED;
     }
     virtual void free_upload_resources() { }
@@ -143,6 +163,14 @@ private:
     // in a transfer.  Backends are expected to tidy themselves up in
     // this routine
     virtual void timeout() {};
+
+    // refused - called if an item is refused, before the resources of the
+    // upload are freed. seq is the index of the item
+    virtual void refused(const GCS_MAVLINK &_link, uint16_t seq) {};
+
+    // the upload ends: free its resources
+    void stop_upload();
+    void send_upload_cancelled() const;
 
     bool mavlink2_requirement_met(const GCS_MAVLINK &_link, const mavlink_message_t &msg) const;
 };

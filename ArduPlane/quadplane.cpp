@@ -1251,6 +1251,15 @@ bool QuadPlane::is_flying_vtol(void) const
     if (plane.control_mode == &plane.mode_guided && guided_takeoff) {
         return true;
     }
+    // Vortex F-19 (S-125, EC-02): armed in GUIDED on the ground, the motors
+    // idle until the take-off command. The check of the landing detector
+    // below must not make that a flight after 5 s
+    if (AP_ExternalControl_VtolGround::idle_in_guided(plane.control_mode == &plane.mode_guided,
+                                                      guided_takeoff,
+                                                      motors->get_spool_state() == AP_Motors::SpoolState::GROUND_IDLE,
+                                                      motors->get_throttle())) {
+        return false;
+    }
     if (plane.control_mode->is_vtol_man_mode()) {
         // in manual flight modes only consider aircraft landed when pilot demanded throttle is zero
         return is_positive(get_throttle_input());

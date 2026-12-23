@@ -117,6 +117,9 @@ GitHub CI runs on the push to `origin`.
 - A flaky result is a failure (rule S-32).
 - Do not run a job again to obtain a pass. A rerun does not repair an
   attempt 1 that is not green.
+- A step that only installs a build tool can try a download again. The
+  installation of Micro-XRCE-DDS-Gen has 3 tries, because a server fault
+  (502) made a job red with no test. A step with a test has one try.
 - One red or cancelled attempt 1 blocks its commit for ever. After a fix,
   the gate runs on the new commit.
 
@@ -160,7 +163,7 @@ A candidate head moves into fleet only when all five parts are true:
 
 | Part | Requirement |
 |---|---|
-| 1. GitHub CI | Each of the 23 expected workflows has a run on the candidate commit. Attempt 1 of every run on that commit is green (section 5.6) |
+| 1. GitHub CI | Each of the 27 expected workflows has a run on the candidate commit. Attempt 1 of every run on that commit is green (section 5.6) |
 | 2. fw-e2e | One run of the full fw-e2e job on the vortex-sim AWS account, on the candidate commit, is green ([chapter 4](04-tests.md)) |
 | 3. Item tests | The tests that the item gates name are green |
 | 4. Gate record | The gate record of the candidate commit has the verdict GREEN |
@@ -276,8 +279,8 @@ ABSENT (no AWS record) or NOT_EVALUATED (`--github-only`).
 
 | Exit status | Overall verdict | When |
 |---|---|---|
-| 0 | GREEN | The GitHub part and the AWS part are GREEN |
-| 1 | RED | An attempt 1 is not green, or an expected workflow has no run on the commit, or the AWS part is RED or ABSENT |
+| 0 | GREEN | The GitHub part and the AWS part are GREEN, and the record has the SHA-256 of each release image file |
+| 1 | RED | An attempt 1 is not green, or an expected workflow has no run on the commit, or the AWS part is RED or ABSENT, or a SHA-256 of the release image is absent or different |
 | 2 | INCOMPLETE | `--github-only`, and the GitHub part is GREEN |
 | 3 | PENDING | A run is not completed, and nothing is RED |
 | 4 | None | A usage error, an API error, a workflow file in neither list, or an AWS record with an absent key |
@@ -288,17 +291,19 @@ start it with workflow_dispatch".
 The record has the verdict, the reasons, the warnings, each run with the
 result of its attempt 1, and the AWS record with its SHA-256. For a green
 run of "vortex release image", it names the run and its artifacts. The
-tool does not download an artifact. The record always has
+workflow downloads the artifact, and the tool calculates the SHA-256 of each
+image file (`--release-image-dir`). With no artifact, the AWS record must give
+the values (`release_image_sha256`). The record always has
 `"not_released": true`, with the reasons (S-74, S-27a, S-1, S-78).
 
 #### The self test
 
-`--self-test` runs the rules on 29 fixture cases and examines the workflow
+`--self-test` runs the rules on 35 fixture cases and examines the workflow
 lists against the workflow files of the checkout. It ends with this line
 when all cases agree:
 
 ```text
-self test: 29 cases, 0 difference(s)
+self test: 35 cases, 0 difference(s)
 ```
 
 The workflow "vortex docs check" runs the self test on each push
@@ -313,7 +318,8 @@ starts only with workflow_dispatch. Its inputs are `sha`, `aws_record` (the
 JSON text of the AWS record), `previous_gate_sha` and `github_only`. It
 does these steps:
 
-1. It examines the inputs.
+1. It refuses a branch that is not a fleet branch, and it examines the
+   inputs.
 2. It runs the self test of the gate record tool. A failure stops the job.
 3. It runs the tool and keeps the record as the artifact
    `vortex-gate-record-<sha10>` for 90 days.
@@ -335,8 +341,12 @@ with the code. It has one file for each gated commit and a README. It has
 no workflow file, and its name does not start with "vortex/". Thus a new
 record starts no CI workflow.
 
-Start the workflow on the default branch. The tool comes from the branch
-that you select, not from the gated commit:
+Start the workflow on a fleet branch (`vortex/fleet-4.7`, or a name that
+ends with `-rc`). The job refuses each other branch, because the tool comes
+from the branch that you select, not from the gated commit.
+
+CAUTION: The refusal stops a mistake, not an attack. The branch rules and
+the status source of the GitHub settings are necessary for more.
 
 ```bash
 gh workflow run vortex_gate.yml -R Vortex-Autonomous-Systems/ardupilot \
@@ -344,10 +354,9 @@ gh workflow run vortex_gate.yml -R Vortex-Autonomous-Systems/ardupilot \
 ```
 
 GitHub can start a workflow_dispatch workflow only when its file is on the
-default branch. Before step 1 is in fleet, the file is not there. Thus the
-gate record of the step 1 candidate is made with the tool by hand. Owner
-ruling S-83 makes `vortex fleet gate` a required status check on
-`vortex/fleet-4.7`. That setting is made after step 1 is in fleet.
+default branch. Step 1 put the file there. Owner ruling S-83 makes
+`vortex fleet gate` a required status check on `vortex/fleet-4.7`. The owner
+planned that setting after step 1. This book does not give its state.
 
 ### How to make the gate of a candidate
 

@@ -69,14 +69,27 @@ public:
         return last_io_failed;
     }
 
-private:
-    static bool last_io_failed;
-
     struct StorageArea {
         StorageType type;
         uint16_t    offset;
         uint16_t    length;
     };
+
+    // Vortex: remove the MAVLink signing key from a copy of the storage.
+    // buf holds the len bytes that start at offset in the storage. The
+    // bytes that are in the StorageKeys area become zero. Each reader that
+    // gives a copy of the storage to a file, a log or a link must call it.
+    // A key area of zeros is not a valid key (GCS_Signing.cpp needs its
+    // magic number), so a copy can be restored
+    static void zero_key_area(uint32_t offset, uint8_t *buf, uint32_t len);
+
+    // the two parts of zero_key_area(). They use only their arguments.
+    // find_key_area() returns false if the table has no key area
+    static bool find_key_area(const StorageArea *areas, uint8_t num_areas, uint16_t &offset, uint16_t &length);
+    static void zero_overlap(uint16_t area_offset, uint16_t area_length, uint32_t offset, uint8_t *buf, uint32_t len);
+
+private:
+    static bool last_io_failed;
 
     // available layouts
     static const StorageArea layout[STORAGE_NUM_AREAS];

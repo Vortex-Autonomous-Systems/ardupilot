@@ -14,6 +14,13 @@ vehicle is wired:
 The companion commands the vehicle over DDS only.  The ground station is
 used to watch what the vehicle really does, so the checks do not depend on
 the interface being tested.
+
+Vortex F-19 (owner rulings S-122 to S-129, R1, R2): the flight mode is the
+authority. The companion is in control while the vehicle is armed, in
+GUIDED (or in a companion segment of a mission), the RC cut-off is off and
+the companion was not lost. The ground station arms the vehicle and
+selects GUIDED: that gives the control to the companion. A mode change of
+the pilot or the station takes the control back.
 """
 
 import csv
@@ -45,24 +52,25 @@ from sensor_msgs.msg import Joy
 
 NAN = float("nan")
 
-# ControlStatus constants, by name, for readable failures
-AUTHORITY = {0: "RELEASED", 1: "ACTIVE", 2: "HOLD"}
+# ControlStatus constants, by name, for readable failures (owner ruling S-122)
 REASON = {
     0: "NONE",
-    1: "GRANTED",
-    2: "RELEASED_BY_COMPANION",
-    3: "PILOT_MODE_CHANGE",
-    4: "GCS_MODE_CHANGE",
-    5: "FAILSAFE_MODE_CHANGE",
-    6: "RC_CUTOFF",
-    7: "GCS_OVERRIDE",
-    8: "SETPOINT_TIMEOUT",
-    9: "SETPOINT_RESUMED",
-    10: "HEARTBEAT_TIMEOUT",
-    11: "PILOT_DISARM",
-    12: "GCS_DISARM",
+    1: "PILOT_MODE_CHANGE",
+    2: "CUT_OFF",
+    3: "LINK_LOST",
+    4: "HEARTBEAT_LOST",
+    5: "SETPOINT_TIMEOUT",
+    6: "DISARMED",
+    7: "FAILSAFE",
+    8: "COMPANION_MODE_CHANGE",
+    9: "SEGMENT_END",
+    10: "OTHER_MODE_CHANGE",
 }
-RESULT = {0: "ACCEPTED", 1: "NO_AUTHORITY", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
+RESULT = {0: "ACCEPTED", 1: "CUT_OFF", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
+# the results of the control request (ControlAuthority.srv, owner ruling S-126)
+REQUEST = {0: "ACCEPTED", 1: "TEMPORARILY_REJECTED"}
+# the text that a control request sends to the stations, at most one time in 10 s (S-126)
+REQUEST_TEXT = "Companion requests control"
 
 
 # Vortex F-23: the name of the result that each flight gets from its stall
@@ -564,8 +572,12 @@ class GroundStation(threading.Thread):
         return None if hb is None else hb.custom_mode
 
     def armed(self):
+        """True if the vehicle is armed. Fails the scenario if the vehicle has sent no HEARTBEAT for 5 s: with no
+        data the state is not known, and "not armed" would let a check pass that proved nothing."""
         hb = self.get("HEARTBEAT", max_age=5.0)
-        return False if hb is None else bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        if hb is None:
+            raise CheckFailed("no HEARTBEAT from the vehicle for 5 s: the armed state is not known")
+        return bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
 
     def local(self):
         """Latest local position and velocity (north, east, down).
@@ -582,12 +594,14 @@ class GroundStation(threading.Thread):
         return pos
 
     def speed(self):
-        pos = self.get("LOCAL_POSITION_NED")
-        return None if pos is None else math.sqrt(pos.vx ** 2 + pos.vy ** 2 + pos.vz ** 2)
+        """Speed in m/s. Fails the scenario if the vehicle has sent no position for 2 s, as local() does."""
+        pos = self.local()
+        return math.sqrt(pos.vx ** 2 + pos.vy ** 2 + pos.vz ** 2)
 
     def ground_speed(self):
-        pos = self.get("LOCAL_POSITION_NED")
-        return None if pos is None else math.hypot(pos.vx, pos.vy)
+        """Horizontal speed in m/s. Fails the scenario if the vehicle has sent no position for 2 s."""
+        pos = self.local()
+        return math.hypot(pos.vx, pos.vy)
 
     def yaw(self):
         """Latest heading; fails the scenario if the vehicle has sent none for 2 s."""
@@ -596,12 +610,14 @@ class GroundStation(threading.Thread):
             raise CheckFailed("no ATTITUDE from the vehicle for 2 s: the MAVLink stream stalled")
         return att.yaw
 
-    def saw_text(self, fragment, since):
+    def saw_text(self, fragment, since, at_start=False):
+        """True if a text since a moment contains the fragment, or starts with it if at_start is true."""
         with self.lock:
-            return any(fragment in text for t, text in self.texts if t >= since)
+            texts = [text for t, text in self.texts if t >= since]
+        return any(text.startswith(fragment) if at_start else fragment in text for text in texts)
 
-    def wait_text(self, fragment, since, description, timeout=3.0):
-        """Wait for a message to the operator that contains a fragment.
+    def wait_text(self, fragment, since, description, timeout=3.0, at_start=False):
+        """Wait for a message to the operator that contains a fragment (that starts with it if at_start is true).
 
         The autopilot puts a STATUSTEXT in a queue (GCS_SEND_TEXT), and each
         channel sends it at its next update. A reply (an ACK or a
@@ -611,7 +627,7 @@ class GroundStation(threading.Thread):
         seen since the start of the check as evidence."""
         start = time.monotonic()
         while time.monotonic() - start < timeout:
-            if self.saw_text(fragment, since):
+            if self.saw_text(fragment, since, at_start=at_start):
                 return time.monotonic() - start
             time.sleep(0.05)
         with self.lock:
@@ -640,6 +656,121 @@ class GroundStation(threading.Thread):
                 return
         raise CheckFailed(f"parameter {name} was not set to {value}")
 
+    def param_get(self, name, timeout=10):
+        """Read a parameter from the vehicle (Vortex F-19: a refused write is proved by the value read back)."""
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            asked = time.monotonic()
+            self.mav.mav.param_request_read_send(self.mav.target_system, self.mav.target_component, name.encode(), -1)
+            time.sleep(0.3)
+            with self.lock:
+                entry = self.latest.get("PARAM_VALUE")
+            # only an answer that came after this request counts
+            if entry is not None and entry[0] >= asked and entry[1].param_id == name:
+                return entry[1].param_value
+        raise CheckFailed(f"parameter {name} could not be read")
+
+    def mission_upload(self, items, timeout=30):
+        """Operator uploads a mission; returns the type of the MISSION_ACK.
+
+        items: one (frame, command, p1, p2, p3, p4, x, y, z) for each item.
+        Item 0 is the home item. The vehicle asks for each item, and this
+        function answers each request, also a request that comes again."""
+        mission = mavutil.mavlink.MAV_MISSION_TYPE_MISSION
+        start = time.monotonic()
+        handled = start
+        last_count = 0.0
+        while time.monotonic() - start < timeout:
+            now = time.monotonic()
+            with self.lock:
+                ack = self.latest.get("MISSION_ACK")
+                requests = (self.latest.get("MISSION_REQUEST"), self.latest.get("MISSION_REQUEST_INT"))
+            if ack is not None and ack[0] > start and ack[1].mission_type == mission:
+                return ack[1].type
+            request = None
+            for entry in requests:
+                if entry is None or entry[0] <= handled or entry[1].mission_type != mission:
+                    continue
+                if request is None or entry[0] > request[0]:
+                    request = entry
+            if request is not None:
+                handled = request[0]
+                seq = request[1].seq
+                if seq < len(items):
+                    frame, command, p1, p2, p3, p4, x, y, z = items[seq]
+                    self.mav.mav.mission_item_int_send(
+                        self.mav.target_system,
+                        self.mav.target_component,
+                        seq,
+                        frame,
+                        command,
+                        0,
+                        1,
+                        p1,
+                        p2,
+                        p3,
+                        p4,
+                        x,
+                        y,
+                        z,
+                        mission,
+                    )
+            elif handled == start and now - last_count > 1.0:
+                # no request came: send the count, and send it again each second
+                last_count = now
+                self.mav.mav.mission_count_send(self.mav.target_system, self.mav.target_component, len(items), mission)
+            time.sleep(0.02)
+        raise CheckFailed(f"the mission upload of {len(items)} items got no MISSION_ACK in {timeout} s")
+
+    def mission_current(self):
+        """The index of the current mission item, None if unknown."""
+        message = self.get("MISSION_CURRENT")
+        return None if message is None else message.seq
+
+    def arm_disarm(self, arm):
+        """Operator arms or disarms from the ground station (not a forced arm or disarm)."""
+        self.mav.mav.command_long_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            1 if arm else 0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+
+    def arm(self, timeout, description="the arm from the station"):
+        """Vortex F-19 (owner ruling S-125): only the pilot or the station arms. The station sends the arm
+        command each 2 s until the vehicle is armed (the first arm waits for the estimator and the GPS).
+        Returns how long it took."""
+
+        def station_arms():
+            if not self.armed():
+                self.arm_disarm(True)
+            return self.armed()
+
+        return wait_until(station_arms, timeout, description, period=2.0)
+
+    def force_disarm(self):
+        """The operator stops the motors at once (an emergency stop): a forced disarm, also in flight."""
+        self.mav.mav.command_long_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            0,
+            21196,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+
     def send_guided_velocity(self, vn, ve, vd):
         """Operator sends a guided velocity target, as a ground station would."""
         type_mask = 0b0000_1101_1100_0111  # velocity only
@@ -662,8 +793,8 @@ class GroundStation(threading.Thread):
             0,
         )
 
-    def send_fly_to_here(self):
-        """Operator uses "fly to here" at the vehicle's present position, sent as a guided mission item."""
+    def send_fly_to_here(self, north_m=0):
+        """Operator uses "fly to here" north_m metres north of the vehicle, sent as a guided mission item."""
         position = self.get("GLOBAL_POSITION_INT")
         check(position is not None, "no global position from the vehicle")
         self.mav.mav.mission_item_int_send(
@@ -678,7 +809,27 @@ class GroundStation(threading.Thread):
             0,
             0,
             0,
-            position.lat,
+            position.lat + round(north_m * 1e7 / 111319.5),
+            position.lon,
+            position.relative_alt / 1000.0,
+        )
+
+    def send_reposition(self, north_m):
+        """Operator uses "go to" (DO_REPOSITION) north_m metres north of the vehicle, at its present altitude."""
+        position = self.get("GLOBAL_POSITION_INT")
+        check(position is not None, "no global position from the vehicle")
+        self.mav.mav.command_int_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            mavutil.mavlink.MAV_CMD_DO_REPOSITION,
+            0,
+            0,
+            -1,  # the default speed
+            0,  # no mode change
+            0,
+            0,
+            position.lat + round(north_m * 1e7 / 111319.5),
             position.lon,
             position.relative_alt / 1000.0,
         )
@@ -697,6 +848,27 @@ class GroundStation(threading.Thread):
             0,
             0,
             0,
+        )
+
+    def set_home_below(self, down_m):
+        """Operator sets the home position down_m metres below the vehicle (DO_SET_HOME). The home stays there: an arm
+        does not move it."""
+        position = self.get("GLOBAL_POSITION_INT")
+        check(position is not None, "no global position from the vehicle")
+        self.mav.mav.command_int_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_FRAME_GLOBAL,
+            mavutil.mavlink.MAV_CMD_DO_SET_HOME,
+            0,
+            0,
+            0,  # not the present position
+            0,
+            0,
+            0,
+            position.lat,
+            position.lon,
+            position.alt / 1000.0 - down_m,
         )
 
     def fence_enable(self, enable):
@@ -765,6 +937,9 @@ class Companion(Node):
 
         self.heartbeat_enabled = False
         self.heartbeat_counter = 0
+        # for a scenario that sends the same counter again and again
+        # (owner ruling S-122: such a heartbeat does not count)
+        self.heartbeat_counter_stuck = False
         self.create_timer(0.1, self._heartbeat_tick)
 
         self.stream_message = None
@@ -781,7 +956,8 @@ class Companion(Node):
 
     def _heartbeat_tick(self):
         if self.heartbeat_enabled:
-            self.heartbeat_counter += 1
+            if not self.heartbeat_counter_stuck:
+                self.heartbeat_counter += 1
             self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter))
 
     def _stream_tick(self):
@@ -861,27 +1037,43 @@ class Companion(Node):
             return None
         return self.status
 
-    def authority(self):
+    def in_control(self):
+        """in_control of the latest control status, None if there is no fresh status."""
         status = self.fresh_status()
-        return None if status is None else status.authority
+        return None if status is None else status.in_control
 
     def describe(self):
         status = self.fresh_status(max_age=60)
         if status is None:
             return "no control status received"
         return (
-            f"authority={AUTHORITY.get(status.authority)} reason={REASON.get(status.reason)} "
-            f"last_result={RESULT.get(status.last_result)} accepted={status.accepted_count} "
-            f"rejected={status.rejected_count}"
+            f"in_control={status.in_control} rc_cutoff={status.rc_cutoff} mode={status.mode} "
+            f"segment={status.segment} reason={REASON.get(status.reason, status.reason)} "
+            f"last_result={RESULT.get(status.last_result, status.last_result)} accepted={status.accepted_count} "
+            f"rejected={status.rejected_count} heartbeat_seen={status.heartbeat_seen} "
+            f"heartbeat_age_ms={status.heartbeat_age_ms} setpoint_age_ms={status.setpoint_age_ms}"
         )
 
-    def wait_authority(self, authority, timeout, reason=None):
+    def wait_control(self, in_control, timeout, reason=None):
+        """Wait for the control state in the control status, and for a reason if one is given.
+
+        Owner ruling S-122: the reason is why the companion last lost the
+        control. It does not change at the start of the control. Returns how
+        long it took."""
+
         def matches():
             status = self.fresh_status()
-            return status is not None and status.authority == authority and (reason is None or status.reason == reason)
+            return (
+                status is not None
+                and status.in_control == in_control
+                and (reason is None or status.reason == reason)
+            )
 
+        what = "in control" if in_control else "not in control"
+        if reason is not None:
+            what += f" with the reason {REASON.get(reason, reason)}"
         try:
-            return wait_until(matches, timeout, f"authority {AUTHORITY[authority]}")
+            return wait_until(matches, timeout, f"the companion {what}")
         except CheckFailed as error:
             raise CheckFailed(f"{error}; {self.describe()}") from None
 
@@ -896,11 +1088,20 @@ class Companion(Node):
             time.sleep(0.01)
         return future.result()
 
-    def request_authority(self):
-        return self._call(self.cli_authority, ControlAuthority.Request(acquire=True))
+    def request_control(self, acquire=True):
+        """Ask the station for control (owner ruling S-126). The call changes no state.
 
-    def release_authority(self):
-        return self._call(self.cli_authority, ControlAuthority.Request(acquire=False))
+        With acquire true the vehicle sends the text REQUEST_TEXT to the
+        stations, at most one time in 10 s: result ACCEPTED (0) when it sent
+        the text, TEMPORARILY_REJECTED (1) inside the 10 s. With acquire false
+        the call has no effect (result ACCEPTED). The response also gives
+        in_control. The station gives the control with a choice of GUIDED."""
+        return self._call(self.cli_authority, ControlAuthority.Request(acquire=acquire))
+
+    def send_heartbeat(self):
+        """One heartbeat now (and not on the timer)."""
+        self.heartbeat_counter += 1
+        self.pub_heartbeat.publish(CompanionHeartbeat(counter=self.heartbeat_counter))
 
     def command(self, command, param1=0.0, param2=0.0, latitude=0.0, longitude=0.0, altitude=0.0):
         request = VehicleCommand.Request(
@@ -1109,7 +1310,7 @@ class Flight:
         wait_until(lambda: self.companion.fresh_status() is not None, 90, "control status from the vehicle over DDS")
         # Let the vehicle read the pilot's switches for the first time.  The
         # first read of the mode switch is a pilot mode change like any other,
-        # and would rightly take authority away from a companion that got in first.
+        # and would rightly end the control of a companion that got in first.
         wait_until(lambda: getattr(self.gcs.get("RC_CHANNELS"), "chancount", 0) >= 8, 60, "RC input on the vehicle")
         time.sleep(3)
 

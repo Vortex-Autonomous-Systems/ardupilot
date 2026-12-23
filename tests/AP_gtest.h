@@ -4,8 +4,13 @@
 
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
+// Vortex: a test can compare a float with EXPECT_EQ, if the value must be
+// exact. The build stops on such a comparison in each other file
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfloat-equal"
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
+#pragma GCC diagnostic pop
 
 
 #define AP_GTEST_PRINTATBLE_PARAM_MEMBER(class_name_, printable_member_) \

@@ -2,21 +2,144 @@
 
 #if AP_EXTERNAL_CONTROL_ENABLED
 
+#include <AC_Fence/AC_Fence.h>
+#include <AP_AHRS/AP_AHRS.h>
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Notify/AP_Notify.h>
 #include <AP_Vehicle/AP_Vehicle.h>
 #include <GCS_MAVLink/GCS.h>
 #include <RC_Channel/RC_Channel.h>
 
 extern const AP_HAL::HAL& hal;
 
-// RC cut-off switch is considered high at or above this PWM
+// Vortex F-19 (EC-24): the RC cut-off switch has hysteresis. It goes on
+// at or above the high value. It goes off only at or below the low value,
+// and only with valid receiver input. A value below the lowest value is
+// no input.
 static constexpr uint16_t RC_CUTOFF_PWM_HIGH = 1700;
+static constexpr uint16_t RC_CUTOFF_PWM_LOW = 1500;
+static constexpr uint16_t RC_CUTOFF_PWM_MIN = 800;
 
-// how long a thread waits for the main thread to carry out its arming request
+// Vortex F-19: the cut-off goes off only after this time of low values
+// with no break. Some receivers give preset values for a short time at a
+// loss of the transmitter, and a preset value can be low
+static constexpr uint32_t RC_CUTOFF_CLEAR_MS = 500;
+
+// how long a thread waits for the main thread to carry out its request
 static constexpr uint32_t ARM_REQUEST_TIMEOUT_MS = 5000;
+
+// Vortex F-19 (owner ruling S-126): the shortest time between two texts
+// "Companion requests control"
+static constexpr uint32_t CONTROL_REQUEST_TEXT_MS = 10000;
+
+// Largest magnitudes accepted in a setpoint.  They are far beyond what any
+// vehicle can do: their job is to keep nonsense, and values that overflow
+// when narrowed to single precision, away from the flight code.
+static constexpr double SETPOINT_MAX_POSITION_M = 1.0e6;
+static constexpr double SETPOINT_MAX_VELOCITY_MS = 1.0e3;
+static constexpr double SETPOINT_MAX_ACCELERATION_MSS = 1.0e3;
+static constexpr double SETPOINT_MAX_ANGLE_RAD = 1.0e3;
+static constexpr double SETPOINT_MAX_RATE_RADS = 1.0e2;
+
+// A setpoint at a limit of the vehicle must pass also after the rounding
+// of a frame change. A limit is thus applied with this factor.
+static constexpr float LIMIT_TOLERANCE = 1.02f;
 
 // singleton instance
 AP_ExternalControl *AP_ExternalControl::singleton;
+
+// return true if a value is finite and no larger than limit. The
+// compare does not use fabs(): a board with no double maths has no fabs()
+// for a double.
+static bool within(const double value, const double limit)
+{
+    return isfinite(value) && value <= limit && value >= -limit;
+}
+
+// return true if all three components are finite and no larger than limit
+static bool within(const double x, const double y, const double z, const double limit)
+{
+    return within(x, limit) && within(y, limit) && within(z, limit);
+}
+
+/*
+  Vortex F-19 (S-122): the mode reasons of a failsafe action of the vehicle.
+  This is the one list. The control status, the mode rule and the mission
+  rule use it.
+ */
+static bool is_failsafe_reason(const ModeReason reason)
+{
+    switch (reason) {
+    case ModeReason::RADIO_FAILSAFE:
+    case ModeReason::BATTERY_FAILSAFE:
+    case ModeReason::GCS_FAILSAFE:
+    case ModeReason::EKF_FAILSAFE:
+    case ModeReason::GPS_GLITCH:
+    case ModeReason::FENCE_BREACHED:
+    case ModeReason::TERRAIN_FAILSAFE:
+    case ModeReason::AVOIDANCE:
+    case ModeReason::TERMINATE:
+    case ModeReason::CRASH_FAILSAFE:
+    case ModeReason::VTOL_FAILED_TRANSITION:
+    case ModeReason::VTOL_FAILED_TAKEOFF:
+    case ModeReason::FAILSAFE:
+    case ModeReason::DEADRECKON_FAILSAFE:
+    case ModeReason::MODE_TAKEOFF_FAILSAFE:
+    case ModeReason::LEAK_FAILSAFE:
+    case ModeReason::BAD_DEPTH:
+        return true;
+    default:
+        break;
+    }
+    return false;
+}
+
+/*
+  Vortex F-18, F-19 (owner ruling R2 of 2026-12-23): the mode reasons of a
+  mode that the companion must not replace or change: each failsafe, and
+  the two reasons that the autopilot gives when it continues its action.
+ */
+static bool is_safety_reason(const ModeReason reason)
+{
+    return is_failsafe_reason(reason) ||
+           // a return that continues with the landing sequence of the
+           // mission. The reason of the return is not known here
+           reason == ModeReason::RTL_COMPLETE_SWITCHING_TO_FIXEDWING_AUTOLAND ||
+           // the mode of a fence action after the fence was set to off
+           reason == ModeReason::FENCE_REENABLE;
+}
+
+/*
+  the mode reasons of a mode that the autopilot selects again after an
+  action. The new reason hides who selected that mode before
+ */
+static bool is_restored_reason(const ModeReason reason)
+{
+    return reason == ModeReason::AVOIDANCE_RECOVERY ||
+           reason == ModeReason::RADIO_FAILSAFE_RECOVERY ||
+           reason == ModeReason::FENCE_RETURN_PREVIOUS_MODE;
+}
+
+/*
+  the mode reasons of a choice of a person: the pilot or the ground
+  station. Each other reason is the companion, a failsafe or the
+  autopilot itself.
+ */
+static bool is_pilot_or_gcs_reason(const ModeReason reason)
+{
+    switch (reason) {
+    case ModeReason::RC_COMMAND:            // the mode switch of the pilot
+    case ModeReason::AUX_FUNCTION:          // an RC switch of the pilot with a mode function
+    case ModeReason::THROTTLE_LAND_ESCAPE:  // the pilot moved the throttle in a landing
+    case ModeReason::TOY_MODE:              // a button of the pilot (toy mode)
+    case ModeReason::FRSKY_COMMAND:         // the transmitter of the pilot (FrSky telemetry)
+    case ModeReason::GCS_COMMAND:           // the ground station
+        return true;
+    default:
+        break;
+    }
+    return false;
+}
 
 bool AP_ExternalControl::arm(AP_Arming::Method method, bool do_arming_checks)
 {
@@ -33,7 +156,7 @@ AP_ExternalControl::AP_ExternalControl()
     singleton = this;
 }
 
-bool AP_ExternalControl::queue_arm_request(bool arm_vehicle, AP_Arming::Method method, bool do_checks)
+bool AP_ExternalControl::queue_arm_request(bool arm_vehicle)
 {
     WITH_SEMAPHORE(sem);
     if (arm_request.pending) {
@@ -44,9 +167,9 @@ bool AP_ExternalControl::queue_arm_request(bool arm_vehicle, AP_Arming::Method m
     arm_request.started = false;
     arm_request.done = false;
     arm_request.arm = arm_vehicle;
-    arm_request.method = method;
-    arm_request.do_checks = do_checks;
     arm_request.result = false;
+    // Vortex F-19 (EC-16): each request has a number
+    arm_request.id++;
     return true;
 }
 
@@ -67,9 +190,9 @@ void AP_ExternalControl::abandon_arm_request()
     arm_request.pending = false;
 }
 
-bool AP_ExternalControl::arm_from_thread(bool arm_vehicle, AP_Arming::Method method, bool do_checks)
+bool AP_ExternalControl::arm_from_thread(bool arm_vehicle)
 {
-    if (!queue_arm_request(arm_vehicle, method, do_checks)) {
+    if (!queue_arm_request(arm_vehicle)) {
         return false;
     }
     const uint32_t start_ms = AP_HAL::millis();
@@ -88,8 +211,7 @@ bool AP_ExternalControl::arm_from_thread(bool arm_vehicle, AP_Arming::Method met
 void AP_ExternalControl::run_arm_request()
 {
     bool arm_vehicle;
-    bool do_checks;
-    AP_Arming::Method method;
+    uint8_t id;
     {
         WITH_SEMAPHORE(sem);
         if (!arm_request.pending || arm_request.started) {
@@ -97,19 +219,53 @@ void AP_ExternalControl::run_arm_request()
         }
         arm_request.started = true;
         arm_vehicle = arm_request.arm;
-        do_checks = arm_request.do_checks;
-        method = arm_request.method;
+        id = arm_request.id;
     }
 
-    // authority may have been taken away since the request was made
-    bool result = false;
-    if (has_authority() && !rc_cutoff_active()) {
-        result = arm_vehicle ? arm(method, do_checks) : disarm(method, do_checks);
-    }
+    const uint32_t start_ms = now_ms();
+    const bool result = companion_arm(arm_vehicle) == Result::ACCEPTED;
+    const uint32_t end_ms = now_ms();
 
     WITH_SEMAPHORE(sem);
-    arm_request.result = result;
-    arm_request.done = true;
+    // Vortex F-19 (watchdog fault): the thread of the companion waits for
+    // the result and reads no heartbeat in that time. The time of the
+    // request thus does not count for the heartbeat watchdog. A heartbeat
+    // that came in that time stays as it is.
+    if (int32_t(ctrl.watch_ms - start_ms) < 0) {
+        ctrl.watch_ms += end_ms - start_ms;
+    }
+
+    // Vortex F-19 (EC-16): the other thread can abandon this request and
+    // queue a new one while the main thread works. The result is only for
+    // the request with the same number.
+    if (arm_request.pending && arm_request.id == id) {
+        arm_request.result = result;
+        arm_request.done = true;
+    }
+}
+
+/*
+  Vortex F-19 (owner ruling S-125): arm or disarm for the companion. Only
+  the pilot or the station arms: an arm is always DENIED. The disarm is
+  accepted only on the ground, with the disarm checks and the method DDS.
+  It is never forced. Main thread only for the disarm.
+ */
+AP_ExternalControl::Result AP_ExternalControl::companion_arm(bool arm_vehicle)
+{
+    Result result = Result::ACCEPTED;
+    if (arm_vehicle) {
+        result = Result::DENIED;
+    } else if (sample_cutoff()) {
+        result = Result::CUT_OFF;
+    } else if (!landed()) {
+        result = Result::DENIED;
+    } else if (!disarm(AP_Arming::Method::DDS, true)) {
+        result = Result::DENIED;
+    }
+    if (result != Result::ACCEPTED) {
+        note_rejected(result);
+    }
+    return result;
 }
 
 void AP_ExternalControl::set_config(const Config &new_config)
@@ -119,21 +275,283 @@ void AP_ExternalControl::set_config(const Config &new_config)
 }
 
 /*
-  return true if the RC cut-off switch is locking the companion out.
-  The raw receiver input is used so that an RC override can never mask
-  the pilot's switch.
+  read the RC cut-off switch. The raw receiver input is used so that an
+  RC override can never mask the pilot's switch.
+  Vortex F-19 (EC-24): the switch has hysteresis, and it stays on when
+  the receiver input stops.
  */
-bool AP_ExternalControl::rc_cutoff_active() const
+bool AP_ExternalControl::sample_cutoff()
 {
     uint8_t channel;
     {
         WITH_SEMAPHORE(sem);
         channel = config.rc_cutoff_channel;
     }
+    CutoffInput input = CutoffInput::NONE;
+    if (channel != 0) {
+        const uint16_t pwm = rc_input_pwm(channel);
+        if (pwm >= RC_CUTOFF_PWM_HIGH) {
+            input = CutoffInput::HIGH;
+        } else if (pwm >= RC_CUTOFF_PWM_MIN && pwm <= RC_CUTOFF_PWM_LOW && rc_input_valid()) {
+            input = CutoffInput::LOW;
+        }
+    }
+
+    WITH_SEMAPHORE(sem);
+    if (channel == 0) {
+        // with no channel there is no cut-off
+        ctrl.cutoff = {};
+        return false;
+    }
+    // the time must be sampled with the semaphore held: a different thread
+    // can write the start of the low values
+    return cutoff_filter(ctrl.cutoff, input, now_ms(), RC_CUTOFF_CLEAR_MS);
+}
+
+/*
+  Vortex F-19 (EC-24): the filter of the RC cut-off switch. A high value
+  sets it at once. It goes off only after clear_ms of low values with no
+  other value between them.
+ */
+bool AP_ExternalControl::cutoff_filter(CutoffFilter &filter, CutoffInput input, uint32_t time_ms, uint32_t clear_ms)
+{
+    if (input != CutoffInput::LOW) {
+        filter.low = false;
+        if (input == CutoffInput::HIGH) {
+            filter.on = true;
+        }
+        return filter.on;
+    }
+    if (!filter.low) {
+        filter.low = true;
+        filter.low_start_ms = time_ms;
+    }
+    if (time_ms - filter.low_start_ms >= clear_ms) {
+        filter.on = false;
+    }
+    return filter.on;
+}
+
+/*
+  return true if the RC cut-off switch is locking the companion out.
+  This function does not change the state. It gives the state of the last
+  sample, and it also gives true at once when the raw input is high.
+ */
+bool AP_ExternalControl::rc_cutoff_active() const
+{
+    uint8_t channel;
+    bool cutoff;
+    {
+        WITH_SEMAPHORE(sem);
+        channel = config.rc_cutoff_channel;
+        cutoff = ctrl.cutoff.on;
+    }
     if (channel == 0) {
         return false;
     }
-    return rc_input_pwm(channel) >= RC_CUTOFF_PWM_HIGH;
+    return cutoff || rc_input_pwm(channel) >= RC_CUTOFF_PWM_HIGH;
+}
+
+/*
+  Vortex F-18, F-19 (S-80, S-101): true while the RC cut-off is on: the
+  companion must not act on the vehicle through any link.
+  Vortex F-19 (lock-out fault, S-101): while the DDS client does not run
+  (DDS is not enabled, or the client did not start) there is no companion
+  control to lock out. The gripper of such an airframe stays open to the
+  companion's MAVLink link.
+ */
+bool AP_ExternalControl::companion_locked_out() const
+{
+    {
+        WITH_SEMAPHORE(sem);
+        if (!config.companion_running) {
+            return false;
+        }
+    }
+    return rc_cutoff_active();
+}
+
+/*
+  Vortex F-18, F-19 (owner ruling 2026-12-23): the one mode rule of the
+  companion. The MAVLink link (GCS_Companion.cpp) and DDS use it.
+ */
+bool AP_ExternalControl::companion_mode_rule(const ModeRule &rule)
+{
+    if (rule.cut_off || rule.same_mode) {
+        return false;
+    }
+    if (!rule.armed) {
+        return rule.safety_mode || rule.guided;
+    }
+    return rule.safety_mode && (rule.in_control || rule.own_safety_mode);
+}
+
+/*
+  the state of the vehicle for the mode rule, read now. The caller sets
+  the three inputs of the request.
+ */
+AP_ExternalControl::ModeRule AP_ExternalControl::mode_rule_state(uint8_t mode, ModeReason reason) const
+{
+    ModeRule rule {};
+    rule.armed = hal.util->get_soft_armed();
+    rule.cut_off = companion_locked_out();
+    if (!rule.armed) {
+        return rule;
+    }
+
+    // a failsafe can continue the mode of the companion with no new reason
+    // (for example a landing). The mode then belongs to the failsafe
+    const bool own_mode = mode_reason_is_companion(reason) && companion_safety_mode(mode) && !failsafe_active();
+    const bool guided_control = in_external_control_mode() && mode_permits_control(reason);
+
+    WITH_SEMAPHORE(sem);
+    rule.in_control = guided_control && !ctrl.lost;
+    // a mode from before the arm belongs to the pilot or the station that
+    // armed in it. The last refresh can be older than the last mode change
+    const bool changed = mode != ctrl.mode || reason != ctrl.mode_reason;
+    rule.own_safety_mode = own_mode && ctrl.was_armed && (ctrl.mode_since_arm || changed);
+    return rule;
+}
+
+bool AP_ExternalControl::companion_mode_class_allowed(bool safety_mode) const
+{
+    uint8_t present_mode;
+    ModeReason reason;
+    if (!get_vehicle_mode(present_mode, reason)) {
+        return false;
+    }
+    ModeRule rule = mode_rule_state(present_mode, reason);
+    rule.safety_mode = safety_mode;
+    return companion_mode_rule(rule);
+}
+
+bool AP_ExternalControl::companion_mode_allowed(uint8_t mode) const
+{
+    uint8_t present_mode;
+    ModeReason reason;
+    if (!get_vehicle_mode(present_mode, reason)) {
+        return false;
+    }
+    ModeRule rule = mode_rule_state(present_mode, reason);
+    uint8_t guided_mode;
+    rule.same_mode = mode == present_mode;
+    rule.safety_mode = companion_safety_mode(mode);
+    rule.guided = companion_mode(guided_mode) && mode == guided_mode;
+    return companion_mode_rule(rule);
+}
+
+/*
+  Vortex F-18 (owner rulings R2 and R3 of 2026-12-23): the mission rule of
+  the companion.
+ */
+bool AP_ExternalControl::companion_mission_rule(const MissionRule &rule)
+{
+    if (rule.cut_off) {
+        return false;
+    }
+    if (!rule.armed || !rule.flies_mission) {
+        return true;
+    }
+    if (rule.safety_reason) {
+        return false;
+    }
+    // A failsafe can continue a landing sequence with no new reason, and a
+    // restored mode can be the mode of a failsafe. One of these signs alone
+    // is a mission of the pilot or the station. Two of them are not
+    if (rule.landing_sequence) {
+        return !rule.failsafe && !rule.restored;
+    }
+    return !(rule.failsafe && rule.restored);
+}
+
+AP_ExternalControl::MissionRule AP_ExternalControl::mission_rule_state(ModeReason reason) const
+{
+    MissionRule rule {};
+    rule.cut_off = companion_locked_out();
+    rule.armed = hal.util->get_soft_armed();
+    rule.flies_mission = flies_mission(rule.landing_sequence);
+    rule.safety_reason = is_safety_reason(reason);
+    rule.failsafe = failsafe_active();
+    rule.restored = is_restored_reason(reason);
+    return rule;
+}
+
+/*
+  Vortex F-19 (owner ruling R2): a failsafe can also select a guided mode
+  (the fence action of a Plane) or a mission, and it can continue the
+  mission with no new reason. The companion has no control there.
+ */
+bool AP_ExternalControl::mode_permits_control(ModeReason reason) const
+{
+    MissionRule rule = mission_rule_state(reason);
+    // the callers have the cut-off as a different input
+    rule.cut_off = false;
+    return !rule.safety_reason && companion_mission_rule(rule);
+}
+
+bool AP_ExternalControl::companion_segment_refused() const
+{
+    {
+        WITH_SEMAPHORE(sem);
+        if (!config.companion_enabled) {
+            return false;
+        }
+    }
+    uint8_t mode;
+    ModeReason reason;
+    return get_vehicle_mode(mode, reason) && in_companion_segment() && !mode_permits_control(reason);
+}
+
+bool AP_ExternalControl::companion_mission_change_allowed() const
+{
+    uint8_t mode;
+    ModeReason reason;
+    if (!get_vehicle_mode(mode, reason)) {
+        return false;
+    }
+    return companion_mission_rule(mission_rule_state(reason));
+}
+
+/*
+  Vortex F-19 (owner ruling 2026-12-23): when the companion selected
+  GUIDED, an arm gives it control. The methods of the pilot, and an arm
+  with no person, thus do not arm there. The station can.
+ */
+bool AP_ExternalControl::arm_method_rule(bool companion_guided, AP_Arming::Method method)
+{
+    if (!companion_guided) {
+        return true;
+    }
+    switch (method) {
+    case AP_Arming::Method::RUDDER:         // the sticks
+    case AP_Arming::Method::AUXSWITCH:      // an RC switch, a button and each other aux function
+    case AP_Arming::Method::TOYMODE:        // a button of the pilot (toy mode)
+    case AP_Arming::Method::AUTO_ARM_ONCE:  // the automatic arm of a Rover after the boot
+        return false;
+    default:
+        break;
+    }
+    return true;
+}
+
+bool AP_ExternalControl::arm_method_allowed(AP_Arming::Method method) const
+{
+    uint8_t mode;
+    uint8_t guided_mode;
+    ModeReason reason;
+    const bool companion_guided = get_vehicle_mode(mode, reason) && companion_mode(guided_mode) &&
+                                  mode == guided_mode && mode_reason_is_companion(reason);
+    return arm_method_rule(companion_guided, method);
+}
+
+/*
+  Vortex F-19 (S-123, R2): the fence is off, and the vehicle is still in the
+  mode of its action. The pilot or the station can select that mode again.
+  A fence action that is not complete (FENCE_BREACHED) keeps the mode.
+ */
+bool AP_ExternalControl::person_takes_mode_of_fence(ModeReason present, ModeReason selected)
+{
+    return present == ModeReason::FENCE_REENABLE && is_pilot_or_gcs_reason(selected);
 }
 
 // raw receiver input for an RC channel (numbered from 1), 0 if not available
@@ -143,6 +561,23 @@ uint16_t AP_ExternalControl::rc_input_pwm(uint8_t channel) const
         return 0;
     }
     return hal.rcin->read(channel - 1);
+}
+
+// true if the receiver gives input now and the vehicle has no RC failsafe
+bool AP_ExternalControl::rc_input_valid() const
+{
+#if AP_RC_CHANNEL_ENABLED
+    return rc().has_valid_input();
+#else
+    return true;
+#endif
+}
+
+// true if a failsafe of the vehicle is active now: radio, battery, station or EKF
+bool AP_ExternalControl::failsafe_active() const
+{
+    return AP_Notify::flags.failsafe_radio || AP_Notify::flags.failsafe_battery ||
+           AP_Notify::flags.failsafe_gcs || AP_Notify::flags.failsafe_ekf;
 }
 
 // current vehicle mode and the reason it was entered, false if there is no vehicle
@@ -157,309 +592,319 @@ bool AP_ExternalControl::get_vehicle_mode(uint8_t &mode, ModeReason &reason) con
     return true;
 }
 
-// remove all RC overrides
-void AP_ExternalControl::clear_rc_overrides()
-{
-#if AP_RC_CHANNEL_ENABLED
-    RC_Channels::clear_overrides();
-#endif
-}
-
 uint32_t AP_ExternalControl::now_ms() const
 {
     return AP_HAL::millis();
 }
 
-bool AP_ExternalControl::get_last_disarm_method(AP_Arming::Method &method) const
+// the defaults of the vehicle interface: a vehicle with no backend
+bool AP_ExternalControl::get_limits(Limits &limits) const
 {
-    const AP_Arming *arming = AP_Arming::get_singleton();
-    if (arming == nullptr) {
-        return false;
-    }
-    method = arming->last_disarm_method();
+    return false;
+}
+
+bool AP_ExternalControl::companion_mode(uint8_t &mode) const
+{
+    return false;
+}
+
+bool AP_ExternalControl::landed() const
+{
     return true;
 }
 
-/*
-  a disarm by the pilot or the ground station takes authority away, so the
-  companion can never undo it on its own: an arm request it queued before
-  the disarm is refused, and it has to ask for authority again. Its own
-  disarm, landing and failsafe disarms leave authority alone.
- */
-void AP_ExternalControl::check_disarm()
+bool AP_ExternalControl::set_vehicle_mode(uint8_t mode)
 {
+    AP_Vehicle *vehicle = AP::vehicle();
+    if (vehicle == nullptr) {
+        return false;
+    }
+    return vehicle->set_mode(mode, ModeReason::DDS_COMMAND);
+}
+
+bool AP_ExternalControl::start_takeoff(float alt_m)
+{
+    AP_Vehicle *vehicle = AP::vehicle();
+    if (vehicle == nullptr) {
+        return false;
+    }
+    return vehicle->start_takeoff(alt_m);
+}
+
+bool AP_ExternalControl::takeoff_target(float alt_m, Location &loc) const
+{
+    if (!get_current_location(loc)) {
+        return false;
+    }
+    loc.set_alt_m(alt_m, Location::AltFrame::ABOVE_HOME);
+    return true;
+}
+
+bool AP_ExternalControl::get_yaw_rad(float &yaw_rad) const
+{
+    yaw_rad = AP::ahrs().get_yaw_rad();
+    return true;
+}
+
+bool AP_ExternalControl::get_current_location(Location &loc) const
+{
+    return AP::ahrs().get_location(loc);
+}
+
+bool AP_ExternalControl::local_position_to_location(const Vector3p &position_ned_m, Location &loc) const
+{
+    // without an origin the offset would be taken from latitude and longitude zero
+    Location origin;
+    if (!AP::ahrs().get_origin(origin)) {
+        return false;
+    }
+    loc = Location::from_ekf_offset_NED_m(position_ned_m, Location::AltFrame::ABOVE_ORIGIN);
+    return true;
+}
+
+bool AP_ExternalControl::height_above_home_m(const Location &loc, float &height_m) const
+{
+    return loc.get_alt_m(Location::AltFrame::ABOVE_HOME, height_m);
+}
+
+bool AP_ExternalControl::inside_fence(const Location &loc) const
+{
+#if AP_FENCE_ENABLED
+    AC_Fence *fence = AP::fence();
+    if (fence != nullptr) {
+        return fence->check_destination_within_fence(loc);
+    }
+#endif
+    return true;
+}
+
+void AP_ExternalControl::send_control_request_text()
+{
+    GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Companion requests control");
+}
+
+// set the reason of the status. Must be called with the semaphore held
+void AP_ExternalControl::set_reason_locked(ControlReason reason)
+{
+    if (ctrl.reason != reason) {
+        ctrl.change_count++;
+    }
+    ctrl.reason = reason;
+}
+
+/*
+  Vortex F-19 (S-122): why control ended. The disarm and the RC cut-off
+  come first. A segment that ended in the same mode (AUTO continues) is
+  the end of the segment. Else the reason of the new mode gives it.
+ */
+AP_ExternalControl::ControlReason AP_ExternalControl::end_reason(bool armed, bool cutoff, bool segment_ended, bool safety_mode, ModeReason mode_reason) const
+{
+    if (!armed) {
+        return ControlReason::DISARMED;
+    }
+    if (cutoff) {
+        return ControlReason::CUT_OFF;
+    }
+    if (segment_ended) {
+        return ControlReason::SEGMENT_END;
+    }
+    if (safety_mode || is_failsafe_reason(mode_reason)) {
+        return ControlReason::FAILSAFE;
+    }
+    if (is_pilot_or_gcs_reason(mode_reason)) {
+        return ControlReason::PILOT_MODE_CHANGE;
+    }
+    if (mode_reason_is_companion(mode_reason)) {
+        return ControlReason::COMPANION_MODE_CHANGE;
+    }
+    return ControlReason::OTHER_MODE_CHANGE;
+}
+
+/*
+  Vortex F-19 (owner ruling S-122): the mode is the authority. The
+  companion is in control while the vehicle is armed, in GUIDED or in a
+  companion segment that no safety reason selected (R2), the RC cut-off is
+  off and the companion was not lost.
+  This function sees the start and the end of control:
+  - at the start (also at the start of a new segment) the watchdogs start
+    from now and forget the stream of an earlier control;
+  - at the end the status gets the reason. When the RC cut-off ends
+    control while the vehicle follows the companion, the vehicle holds.
+  The state "companion lost" ends at a disarm and when the vehicle enters
+  GUIDED or a segment again (a new choice of the station or the pilot).
+ */
+bool AP_ExternalControl::refresh_control()
+{
+    uint8_t mode = 0;
+    ModeReason mode_reason = ModeReason::UNKNOWN;
+    const bool have_vehicle = get_vehicle_mode(mode, mode_reason);
+    const bool cutoff = sample_cutoff();
     const bool armed = hal.util->get_soft_armed();
-    const bool just_disarmed = was_armed && !armed;
-    was_armed = armed;
-    if (!just_disarmed || !has_authority()) {
+    const bool guided = have_vehicle && in_external_control_mode();
+    const bool in_mode = guided && mode_permits_control(mode_reason);
+    const bool safety_mode = guided && !in_mode;
+    const bool segment = in_mode && in_companion_segment();
+    const uint32_t segment_id = segment ? companion_segment_id() : 0;
+    const uint32_t time_ms = now_ms();
+
+    bool hold_now = false;
+    bool now;
+    {
+        WITH_SEMAPHORE(sem);
+        const bool new_segment = segment && (!ctrl.segment || segment_id != ctrl.segment_id);
+        if (ctrl.lost && (!armed || (in_mode && !ctrl.was_in_mode) || new_segment)) {
+            ctrl.lost = false;
+            ctrl.change_count++;
+        }
+        now = armed && in_mode && !cutoff && !ctrl.lost;
+        const bool was = ctrl.in_control;
+        if (was && !now) {
+            // the loss action gave its own reason
+            if (!ctrl.lost) {
+                const bool segment_ended = ctrl.segment && !segment && !safety_mode && mode == ctrl.mode;
+                set_reason_locked(end_reason(armed, cutoff, segment_ended, safety_mode, mode_reason));
+            }
+            hold_now = cutoff && ctrl.following && armed && in_mode;
+            ctrl.streaming = false;
+            ctrl.following = false;
+        }
+        if (now && (!was || new_segment)) {
+            // the start of control: the watchdogs start from now. The
+            // companion is present if its last heartbeat is not too old.
+            // Sample the time here: a different thread writes that heartbeat
+            ctrl.watch_ms = time_ms;
+            ctrl.present = ctrl.heartbeat_seen && now_ms() - ctrl.last_heartbeat_ms <= config.heartbeat_timeout_ms;
+            ctrl.streaming = false;
+            ctrl.following = false;
+            ctrl.setpoint_type = SetpointType::NONE;
+        }
+        if (was != now || ctrl.mode != mode || ctrl.segment != segment || ctrl.reported_cutoff != cutoff) {
+            ctrl.change_count++;
+        }
+        // the owner of the mode for the mode rule: was the present mode
+        // selected after the arm?
+        if (!armed || !ctrl.was_armed) {
+            ctrl.mode_since_arm = false;
+        } else if (ctrl.mode != mode || ctrl.mode_reason != mode_reason) {
+            ctrl.mode_since_arm = true;
+        }
+        ctrl.was_armed = armed;
+        ctrl.mode_reason = mode_reason;
+        ctrl.in_control = now;
+        ctrl.was_in_mode = in_mode;
+        ctrl.segment = segment;
+        ctrl.segment_id = segment_id;
+        ctrl.mode = mode;
+        ctrl.reported_cutoff = cutoff;
+    }
+
+    if (hold_now && !hold()) {
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "ExtCtrl: hold failed");
+    }
+    return now;
+}
+
+/*
+  Vortex F-19 (owner ruling S-122): proof of life from the companion. It
+  counts only with a counter that is not the counter of the last heartbeat
+  that counted. It ends the state "companion lost".
+ */
+void AP_ExternalControl::heartbeat(uint32_t counter)
+{
+    WITH_SEMAPHORE(sem);
+    if (ctrl.heartbeat_seen && counter == ctrl.last_counter) {
         return;
     }
-    AP_Arming::Method method;
-    if (!get_last_disarm_method(method)) {
-        return;
-    }
-    switch (method) {
-    case AP_Arming::Method::RUDDER:
-    case AP_Arming::Method::AUXSWITCH:
-        release_authority(AuthorityReason::PILOT_DISARM);
-        break;
-    case AP_Arming::Method::MAVLINK:
-        release_authority(AuthorityReason::GCS_DISARM);
-        break;
-    default:
-        break;
-    }
-}
-
-// change the authority state, must be called with the semaphore held
-void AP_ExternalControl::set_state(AuthorityState new_state, AuthorityReason new_reason)
-{
-    if (auth.state != new_state) {
-        auth.change_count++;
-    }
-    auth.state = new_state;
-    auth.reason = new_reason;
-}
-
-// give the companion authority
-void AP_ExternalControl::grant()
-{
-    // authority applies from the flight mode the vehicle is in now.  Mode
-    // changes from before this moment must not count against the companion.
-    sync_mode();
-
-    WITH_SEMAPHORE(sem);
-    set_state(AuthorityState::ACTIVE, AuthorityReason::GRANTED);
-    auth.streaming = false;
-    auth.have_setpoint = false;
-    auth.following = false;
-    auth.rc_override_used = false;
-    auth.setpoint_type = SetpointType::NONE;
-    auth.heartbeat_seen = false;
-    // the heartbeat watchdog runs from the moment authority is granted
-    auth.last_heartbeat_ms = now_ms();
-}
-
-// remember the current flight mode as the one authority applies to
-void AP_ExternalControl::sync_mode()
-{
-    uint8_t mode;
-    ModeReason mode_reason;
-    const bool have_mode = get_vehicle_mode(mode, mode_reason);
-
-    WITH_SEMAPHORE(sem);
-    auth.have_last_mode = have_mode;
-    if (have_mode) {
-        auth.last_mode = mode;
-        auth.last_mode_reason = mode_reason;
-    }
-}
-
-void AP_ExternalControl::companion_changed_mode()
-{
-    // Only a mode the companion asked for becomes the new baseline.  If its
-    // command was refused, the mode in force may be one the pilot or the
-    // ground station has just set, and that change still has to be seen.
-    uint8_t mode;
-    ModeReason mode_reason;
-    if (get_vehicle_mode(mode, mode_reason) && mode_reason == ModeReason::DDS_COMMAND) {
-        sync_mode();
+    ctrl.last_counter = counter;
+    ctrl.heartbeat_seen = true;
+    const uint32_t time_ms = now_ms();
+    ctrl.last_heartbeat_ms = time_ms;
+    ctrl.watch_ms = time_ms;
+    ctrl.present = true;
+    if (ctrl.lost) {
+        ctrl.lost = false;
+        ctrl.change_count++;
     }
 }
 
 /*
-  take authority away if somebody other than the companion has changed
-  the flight mode since the last look.  Returns false if there is no
-  vehicle to look at.
+  Vortex F-19 (owner ruling S-126): the companion asks for control. The
+  station or the pilot gives it with a choice of GUIDED. This changes no
+  state. At most one text in CONTROL_REQUEST_TEXT_MS.
  */
-bool AP_ExternalControl::check_mode_change()
+bool AP_ExternalControl::request_control()
 {
-    uint8_t mode;
-    ModeReason mode_reason;
-    if (!get_vehicle_mode(mode, mode_reason)) {
-        return false;
-    }
-
-    // A different reason for the same mode is also a change: the mode was
-    // left and entered again between two looks.
-    bool mode_changed;
-    bool held;
+    const uint32_t time_ms = now_ms();
     {
         WITH_SEMAPHORE(sem);
-        mode_changed = auth.have_last_mode && (mode != auth.last_mode || mode_reason != auth.last_mode_reason);
-        auth.last_mode = mode;
-        auth.last_mode_reason = mode_reason;
-        auth.have_last_mode = true;
-        held = auth.state != AuthorityState::RELEASED;
+        if (ctrl.request_text_sent && time_ms - ctrl.request_text_ms < CONTROL_REQUEST_TEXT_MS) {
+            return false;
+        }
+        ctrl.request_text_sent = true;
+        ctrl.request_text_ms = time_ms;
     }
-
-    if (!held || !mode_changed || in_external_control_mode()) {
-        return true;
-    }
-
-    switch (mode_reason) {
-    case ModeReason::DDS_COMMAND:
-        // the companion changed the mode itself
-        break;
-    case ModeReason::RC_COMMAND:
-    case ModeReason::AUX_FUNCTION:
-        release_authority(AuthorityReason::PILOT_MODE_CHANGE);
-        break;
-    case ModeReason::GCS_COMMAND:
-        release_authority(AuthorityReason::GCS_MODE_CHANGE);
-        break;
-    default:
-        release_authority(AuthorityReason::FAILSAFE_MODE_CHANGE);
-        break;
-    }
+    send_control_request_text();
     return true;
+}
+
+bool AP_ExternalControl::in_control() const
+{
+    WITH_SEMAPHORE(sem);
+    return ctrl.in_control;
+}
+
+// Vortex F-19 (S-122): the link to the companion stopped. Any thread.
+void AP_ExternalControl::note_link_lost()
+{
+    WITH_SEMAPHORE(sem);
+    ctrl.link_lost_event = true;
 }
 
 /*
-  stop the vehicle acting on what the companion last asked for
+  true if no valid heartbeat came in the heartbeat time limit since the
+  start of control. Must be called with the semaphore held.
  */
-void AP_ExternalControl::stop_following_companion(bool commanded, bool rc_overrides, bool hold_position)
+bool AP_ExternalControl::heartbeat_expired_locked(uint32_t time_ms) const
 {
-    if (rc_overrides) {
-        // give the sticks back to the pilot now, not when the overrides time out
-        clear_rc_overrides();
-    }
-
-    // never leave the vehicle following something the companion asked for
-    if (hold_position && commanded && hal.util->get_soft_armed() && in_external_control_mode()) {
-        if (!hold()) {
-            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "ExtCtrl: hold failed");
-        }
-    }
-}
-
-bool AP_ExternalControl::request_authority(AuthorityReason &deny_reason)
-{
-    if (rc_cutoff_active()) {
-        deny_reason = AuthorityReason::RC_CUTOFF;
-        note_rejected(Result::NO_AUTHORITY);
-        return false;
-    }
-
-    if (!has_authority()) {
-        grant();
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ExtCtrl: companion authority granted");
-    }
-    deny_reason = AuthorityReason::NONE;
-    return true;
-}
-
-void AP_ExternalControl::release_authority(AuthorityReason reason)
-{
-    bool commanded;
-    bool rc_overrides;
-    {
-        WITH_SEMAPHORE(sem);
-        if (auth.state == AuthorityState::RELEASED) {
-            return;
-        }
-        commanded = auth.following;
-        rc_overrides = auth.rc_override_used;
-        set_state(AuthorityState::RELEASED, reason);
-        auth.streaming = false;
-        auth.following = false;
-        auth.rc_override_used = false;
-    }
-
-    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ExtCtrl: companion authority released (%u)", unsigned(reason));
-
-    stop_following_companion(commanded, rc_overrides, true);
-}
-
-void AP_ExternalControl::heartbeat()
-{
-    WITH_SEMAPHORE(sem);
-    auth.last_heartbeat_ms = now_ms();
-    auth.heartbeat_seen = true;
-}
-
-bool AP_ExternalControl::has_authority() const
-{
-    WITH_SEMAPHORE(sem);
-    return auth.state != AuthorityState::RELEASED;
-}
-
-AP_ExternalControl::Result AP_ExternalControl::check_authority(bool deliberate)
-{
-    // a mode change by the pilot or the ground station that the watchdog
-    // has not looked at yet has to take effect before this command does
-    if (!check_mode_change()) {
-        return Result::NO_AUTHORITY;
-    }
-
-    if (rc_cutoff_active()) {
-        return Result::NO_AUTHORITY;
-    }
-
-    {
-        WITH_SEMAPHORE(sem);
-        if (auth.state != AuthorityState::RELEASED) {
-            return Result::ACCEPTED;
-        }
-        if (!config.implicit_authority) {
-            return Result::NO_AUTHORITY;
-        }
-        // Authority that was taken away is not taken back by a setpoint
-        // stream that simply carries on, or the pilot and the ground
-        // station could never keep the vehicle.
-        const bool taken_away = auth.reason != AuthorityReason::NONE &&
-                                auth.reason != AuthorityReason::RELEASED_BY_COMPANION;
-        if (taken_away && !deliberate) {
-            return Result::NO_AUTHORITY;
-        }
-    }
-
-    // legacy behaviour: a command takes authority
-    grant();
-    return Result::ACCEPTED;
+    return config.heartbeat_timeout_ms != 0 &&
+           time_ms - ctrl.watch_ms > config.heartbeat_timeout_ms;
 }
 
 void AP_ExternalControl::note_setpoint(SetpointType type, bool streaming)
 {
     WITH_SEMAPHORE(sem);
-    if (auth.state == AuthorityState::RELEASED) {
-        return;
+    ctrl.last_setpoint_ms = now_ms();
+    if (!ctrl.present) {
+        // the companion shows itself. In a segment the time limit runs
+        // from the start of the segment
+        ctrl.present = true;
+        if (!ctrl.segment) {
+            ctrl.watch_ms = ctrl.last_setpoint_ms;
+        }
     }
-    auth.last_setpoint_ms = now_ms();
-    auth.have_setpoint = true;
-    auth.following = true;
-    auth.setpoint_type = type;
-    auth.streaming = streaming;
-    auth.last_result = Result::ACCEPTED;
-    auth.accepted_count++;
-    if (auth.state == AuthorityState::HOLD) {
-        set_state(AuthorityState::ACTIVE, AuthorityReason::SETPOINT_RESUMED);
-    }
+    ctrl.have_setpoint = true;
+    ctrl.following = true;
+    ctrl.setpoint_type = type;
+    ctrl.streaming = streaming;
+    ctrl.last_result = Result::ACCEPTED;
+    ctrl.accepted_count++;
+}
+
+void AP_ExternalControl::note_guided_target()
+{
+    WITH_SEMAPHORE(sem);
+    ctrl.streaming = false;
+    ctrl.following = false;
 }
 
 void AP_ExternalControl::note_rejected(Result why)
 {
     WITH_SEMAPHORE(sem);
-    auth.last_result = why;
-    auth.rejected_count++;
+    ctrl.last_result = why;
+    ctrl.rejected_count++;
 }
 
-void AP_ExternalControl::note_rc_override()
-{
-    WITH_SEMAPHORE(sem);
-    if (auth.state != AuthorityState::RELEASED) {
-        auth.rc_override_used = true;
-    }
-}
-
-void AP_ExternalControl::gcs_override()
-{
-    if (has_authority()) {
-        release_authority(AuthorityReason::GCS_OVERRIDE);
-    }
-}
-
-// carry out the configured heartbeat loss action
+// carry out the configured loss action
 void AP_ExternalControl::do_loss_action(LossAction action)
 {
     switch (action) {
@@ -487,91 +932,65 @@ void AP_ExternalControl::do_loss_action(LossAction action)
 
 /*
   run the watchdog.  Called from the main thread.
+  Vortex F-19 (owner ruling S-122): it acts only while the companion is in
+  control:
+  - the DDS link or the companion heartbeat stops: the loss action, one
+    time. The companion is then "lost" and not in control
+  - a streaming setpoint goes stale: the vehicle holds. The companion
+    stays in control and can send setpoints again. The vehicle does not
+    hold when a newer target of a different source replaced the stream
+  In GUIDED a companion that did not show itself in this control cannot be
+  lost: the station or the pilot flies the vehicle there, and the loss
+  action must not stop its target. In a segment only the companion flies,
+  so the loss action also acts when the companion never came.
  */
 void AP_ExternalControl::update()
 {
-    // anybody else changing the flight mode takes authority away
-    if (!check_mode_change()) {
-        return;
-    }
-
-    // before the arm request: one queued just before a pilot or GCS disarm
-    // must not go through
-    check_disarm();
-
     run_arm_request();
 
-    if (!has_authority()) {
-        return;
-    }
+    update_lock_update();
 
-    if (rc_cutoff_active()) {
-        release_authority(AuthorityReason::RC_CUTOFF);
-        return;
-    }
+    const bool now = refresh_control();
 
-    const bool under_control = in_external_control_mode() && hal.util->get_soft_armed();
-
-    bool heartbeat_lost = false;
-    bool setpoint_stale = false;
-    bool rc_overrides = false;
-    LossAction loss_action;
+    bool lost = false;
+    bool stale = false;
+    LossAction loss_action = LossAction::HOLD;
     {
         WITH_SEMAPHORE(sem);
+        const bool link_lost = ctrl.link_lost_event;
+        ctrl.link_lost_event = false;
         // the time must be sampled with the semaphore held so that it can
         // never be older than a timestamp written by another thread
         const uint32_t time_ms = now_ms();
-        loss_action = config.loss_action;
-
-        if (!under_control) {
-            // A stream only has to be kept up while it flies the vehicle.
-            // Forgetting it here stops an old stream from tripping the
-            // watchdog the moment the vehicle is armed in guided mode again.
-            auth.streaming = false;
-        }
-
-        // with implicit authority the heartbeat is only enforced once the
-        // companion has shown that it sends one
-        const bool heartbeat_required = !config.implicit_authority || auth.heartbeat_seen;
-        if (config.heartbeat_timeout_ms != 0 && heartbeat_required &&
-            time_ms - auth.last_heartbeat_ms > config.heartbeat_timeout_ms) {
-            heartbeat_lost = true;
-        } else if (config.setpoint_timeout_ms != 0 &&
-                   auth.state == AuthorityState::ACTIVE &&
-                   auth.streaming && under_control &&
-                   time_ms - auth.last_setpoint_ms > config.setpoint_timeout_ms) {
-            setpoint_stale = true;
-            set_state(AuthorityState::HOLD, AuthorityReason::SETPOINT_TIMEOUT);
-            auth.streaming = false;
+        const bool can_be_lost = ctrl.segment ? config.companion_enabled : ctrl.present;
+        if (!now) {
+            // A stream only has to be kept up while it flies the vehicle
+            ctrl.streaming = false;
+        } else if (can_be_lost && (link_lost || heartbeat_expired_locked(time_ms))) {
+            lost = true;
+            ctrl.lost = true;
+            set_reason_locked(link_lost ? ControlReason::LINK_LOST : ControlReason::HEARTBEAT_LOST);
+            ctrl.streaming = false;
+            ctrl.following = false;
+            loss_action = config.loss_action;
+        } else if (config.setpoint_timeout_ms != 0 && ctrl.streaming &&
+                   time_ms - ctrl.last_setpoint_ms > config.setpoint_timeout_ms) {
+            stale = true;
+            ctrl.streaming = false;
             // the vehicle is told to hold below, which ends the companion's last command
-            auth.following = false;
+            ctrl.following = false;
+            set_reason_locked(ControlReason::SETPOINT_TIMEOUT);
         }
     }
 
-    if (heartbeat_lost) {
-        // stage 2: the companion is gone
-        {
-            WITH_SEMAPHORE(sem);
-            set_state(AuthorityState::RELEASED, AuthorityReason::HEARTBEAT_TIMEOUT);
-            auth.streaming = false;
-            auth.following = false;
-            rc_overrides = auth.rc_override_used;
-            auth.rc_override_used = false;
-        }
-        // the loss action below moves the vehicle, so no hold is asked for here
-        stop_following_companion(false, rc_overrides, false);
-        if (under_control) {
-            do_loss_action(loss_action);
-            // the action may have changed the flight mode
-            sync_mode();
-        } else {
-            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ExtCtrl: companion heartbeat lost");
-        }
+    if (lost) {
+        do_loss_action(loss_action);
+        // the companion is not in control now
+        UNUSED_RESULT(refresh_control());
         return;
     }
 
-    if (setpoint_stale) {
-        // stage 1: stop following a setpoint nobody is refreshing
+    if (stale) {
         if (hold()) {
             GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ExtCtrl: setpoint timeout, holding");
         } else {
@@ -586,17 +1005,750 @@ void AP_ExternalControl::get_status(Status &status) const
 
     WITH_SEMAPHORE(sem);
     const uint32_t time_ms = now_ms();
-    status.state = auth.state;
-    status.reason = auth.reason;
-    status.setpoint_type = auth.setpoint_type;
-    status.last_result = auth.last_result;
+    status.in_control = ctrl.in_control;
     status.rc_cutoff = cutoff;
-    status.heartbeat_seen = auth.heartbeat_seen;
-    status.setpoint_age_ms = auth.have_setpoint ? time_ms - auth.last_setpoint_ms : UINT32_MAX;
-    status.heartbeat_age_ms = auth.heartbeat_seen ? time_ms - auth.last_heartbeat_ms : UINT32_MAX;
-    status.accepted_count = auth.accepted_count;
-    status.rejected_count = auth.rejected_count;
-    status.change_count = auth.change_count;
+    status.mode = ctrl.mode;
+    status.segment = ctrl.segment;
+    status.reason = ctrl.reason;
+    status.setpoint_type = ctrl.setpoint_type;
+    status.last_result = ctrl.last_result;
+    status.heartbeat_seen = ctrl.heartbeat_seen;
+    status.setpoint_age_ms = ctrl.have_setpoint ? time_ms - ctrl.last_setpoint_ms : UINT32_MAX;
+    status.heartbeat_age_ms = ctrl.heartbeat_seen ? time_ms - ctrl.last_heartbeat_ms : UINT32_MAX;
+    status.accepted_count = ctrl.accepted_count;
+    status.rejected_count = ctrl.rejected_count;
+    status.change_count = ctrl.change_count;
+}
+
+/*
+  Vortex F-19 (S-90, S-105): companion control with no RC cut-off channel
+  must not arm. An airframe with no RC receiver by design declares that
+  with an option.
+  Vortex F-19 (pre-arm fault): the receiver must also give the channel. A
+  channel that the receiver does not have, or a value below the lowest
+  value, is no input.
+  Vortex S-150: the update lease is the first check. It applies also with
+  companion control off, and with no RC by design.
+ */
+bool AP_ExternalControl::prearm_check(char *failure_msg, uint8_t failure_msg_len) const
+{
+    int16_t lock_s;
+    if (update_lock_get(lock_s) && lock_s > 0) {
+        hal.util->snprintf(failure_msg, failure_msg_len, "Update in progress (%d s)",
+                           int(constrain_int16(lock_s, 0, UPDATE_LOCK_MAX_S)));
+        return false;
+    }
+
+    uint8_t channel;
+    {
+        WITH_SEMAPHORE(sem);
+        if (!config.companion_enabled || config.no_rc_by_design) {
+            return true;
+        }
+        if (config.rc_cutoff_channel == 0) {
+            hal.util->snprintf(failure_msg, failure_msg_len, "Companion cut-off not set (DDS_RC_CUT_CH)");
+            return false;
+        }
+        channel = config.rc_cutoff_channel;
+    }
+    if (rc_input_pwm(channel) < RC_CUTOFF_PWM_MIN) {
+        hal.util->snprintf(failure_msg, failure_msg_len, "Companion cut-off channel has no input");
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Vortex S-150: the update lock
+// ---------------------------------------------------------------------------
+
+void AP_ExternalControl::set_update_lock_param(AP_Int16 *param)
+{
+    update_lock_param = param;
+    update_lock_boot();
+}
+
+bool AP_ExternalControl::restart_in_flight() const
+{
+    return hal.util->was_watchdog_armed();
+}
+
+/*
+  Vortex S-150: after a watchdog reset in flight the motors stay stopped
+  until the station arms the vehicle again. A lease from before the reset
+  must not refuse that arm, and no install can run in flight. It is
+  cleared one time for each boot: a later lease operates as usual.
+ */
+void AP_ExternalControl::update_lock_boot()
+{
+    if (update_lock_active() && restart_in_flight()) {
+        update_lock_set(0, true);
+        send_update_lock_text(false);
+    }
+}
+
+bool AP_ExternalControl::update_lock_get(int16_t &value_s) const
+{
+    if (update_lock_param == nullptr) {
+        return false;
+    }
+    value_s = update_lock_param->get();
+    return true;
+}
+
+bool AP_ExternalControl::update_lock_active() const
+{
+    int16_t value_s;
+    return update_lock_get(value_s) && value_s > 0;
+}
+
+void AP_ExternalControl::update_lock_set(int16_t value_s, bool save)
+{
+    if (update_lock_param == nullptr) {
+        return;
+    }
+    if (save) {
+        update_lock_param->set_and_save(value_s);
+    } else {
+        update_lock_param->set(value_s);
+    }
+}
+
+void AP_ExternalControl::send_update_lock_text(bool expired)
+{
+    if (expired) {
+        GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Update lock expired");
+    } else {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Update lock cleared");
+    }
+}
+
+/*
+  Vortex S-150: count the update lease down, 1 s at a time, in RAM. A value
+  that is not the value of the last count is a write: the count starts
+  again from it, and the vehicle saves it. A write of the value that the
+  count has now is not seen. The count then continues from the same value,
+  and the saved value is that value: the lease is the same.
+ */
+void AP_ExternalControl::update_lock_update()
+{
+    int16_t value;
+    if (!update_lock_get(value)) {
+        return;
+    }
+    const uint32_t time_ms = now_ms();
+
+    if (!update_lock.started || value != update_lock.seen) {
+        // the value of the boot, or a write
+        const bool write = update_lock.started;
+        const int16_t lease_s = constrain_int16(value, 0, UPDATE_LOCK_MAX_S);
+        if (write || lease_s != value) {
+            update_lock_set(lease_s, true);
+        }
+        if (write && lease_s == 0 && update_lock.seen > 0) {
+            send_update_lock_text(false);
+        }
+        update_lock.started = true;
+        update_lock.seen = lease_s;
+        update_lock.step_ms = time_ms;
+        return;
+    }
+
+    if (value <= 0) {
+        update_lock.step_ms = time_ms;
+        return;
+    }
+    const uint32_t steps = (time_ms - update_lock.step_ms) / 1000U;
+    if (steps == 0) {
+        return;
+    }
+    update_lock.step_ms += steps * 1000U;
+    const int16_t remaining_s = steps >= uint32_t(value) ? 0 : int16_t(value - int16_t(steps));
+    update_lock.seen = remaining_s;
+    if (remaining_s > 0) {
+        update_lock_set(remaining_s, false);
+        return;
+    }
+    // the lease expired: the next boot has no lock
+    update_lock_set(0, true);
+    send_update_lock_text(true);
+}
+
+// ---------------------------------------------------------------------------
+// Vortex F-19 (S-80): the front door for the companion
+// ---------------------------------------------------------------------------
+
+/*
+  turn a velocity in the heading frame (x forward, y right, z down) into
+  the earth frame NED. Only the yaw angle is used (EC-08): the roll and
+  pitch angles of the vehicle give no vertical speed from a horizontal
+  demand.
+ */
+Vector3f AP_ExternalControl::heading_frame_to_ned(const Vector3f &velocity_frd_ms, float yaw_rad)
+{
+    const float cos_yaw = cosf(yaw_rad);
+    const float sin_yaw = sinf(yaw_rad);
+    return Vector3f(velocity_frd_ms.x * cos_yaw - velocity_frd_ms.y * sin_yaw,
+                    velocity_frd_ms.x * sin_yaw + velocity_frd_ms.y * cos_yaw,
+                    velocity_frd_ms.z);
+}
+
+// the limits of the vehicle, or no limits
+AP_ExternalControl::Limits AP_ExternalControl::vehicle_limits() const
+{
+    Limits limits {};
+    limits.altitude_floor = true;
+    UNUSED_RESULT(get_limits(limits));
+    return limits;
+}
+
+/*
+  Vortex F-19 (S-122): the control check of a setpoint or of a flight
+  command. CUT_OFF while the RC cut-off is on. NOT_READY while the
+  companion is not in control: not armed, not in GUIDED or its segment, a
+  NAV_SCRIPT_TIME item (in_external_control_mode() is false there), or the
+  companion was lost. The caller records a refusal.
+ */
+AP_ExternalControl::Result AP_ExternalControl::control_check()
+{
+    if (refresh_control()) {
+        return Result::ACCEPTED;
+    }
+    return rc_cutoff_active() ? Result::CUT_OFF : Result::NOT_READY;
+}
+
+/*
+  work out why the vehicle refused a setpoint
+ */
+AP_ExternalControl::Result AP_ExternalControl::refusal_reason() const
+{
+    return in_control() ? Result::DENIED : Result::NOT_READY;
+}
+
+/*
+  Vortex F-19 (script item fault, S-116): in a NAV_SCRIPT_TIME item of a
+  mission a Lua script flies the vehicle. While the vehicle is armed that
+  is the control of the script, not of the companion.
+ */
+bool AP_ExternalControl::script_has_control() const
+{
+    return hal.util->get_soft_armed() && in_script_control();
+}
+
+// record the result of a setpoint and return it
+AP_ExternalControl::Result AP_ExternalControl::finish(Result result, SetpointType type, bool streaming)
+{
+    if (result == Result::ACCEPTED) {
+        note_setpoint(type, streaming);
+    } else {
+        note_rejected(result);
+    }
+    return result;
+}
+
+/*
+  the altitude floor of the companion (S-102). It is not a fence and it
+  does not act on the pilot. INVALID below the floor. NOT_READY if the
+  height is not known: that is a state, it is not bad data. A height above
+  the terrain is compared with the floor as it is.
+ */
+AP_ExternalControl::Result AP_ExternalControl::check_altitude_floor(const Location &loc, const Limits &limits) const
+{
+    float alt_min_m;
+    {
+        WITH_SEMAPHORE(sem);
+        alt_min_m = config.alt_min_m;
+    }
+    if (!limits.altitude_floor || is_negative(alt_min_m)) {
+        return Result::ACCEPTED;
+    }
+    float height_m;
+    if (loc.get_alt_frame() == Location::AltFrame::ABOVE_TERRAIN) {
+        height_m = loc.alt * 0.01f;
+    } else if (!height_above_home_m(loc, height_m)) {
+        return Result::NOT_READY;
+    }
+    return height_m < alt_min_m ? Result::INVALID : Result::ACCEPTED;
+}
+
+/*
+  the checks of a position target (EC-07, EC-14): the altitude floor of
+  the companion, and each fence that is on, for each vehicle.
+ */
+AP_ExternalControl::Result AP_ExternalControl::check_position_target(const Location &loc, const Limits &limits) const
+{
+    const Result floor = check_altitude_floor(loc, limits);
+    if (floor != Result::ACCEPTED) {
+        return floor;
+    }
+    if (!inside_fence(loc)) {
+        return refusal_reason();
+    }
+    return Result::ACCEPTED;
+}
+
+// true if a velocity is inside the speed limits of the vehicle (EC-14)
+bool AP_ExternalControl::velocity_within(const Vector3f &velocity_ned_ms, const Limits &limits)
+{
+    if (is_positive(limits.speed_ne_ms) && velocity_ned_ms.xy().length() > limits.speed_ne_ms * LIMIT_TOLERANCE) {
+        return false;
+    }
+    if (is_positive(limits.speed_up_ms) && -velocity_ned_ms.z > limits.speed_up_ms * LIMIT_TOLERANCE) {
+        return false;
+    }
+    if (is_positive(limits.speed_down_ms) && velocity_ned_ms.z > limits.speed_down_ms * LIMIT_TOLERANCE) {
+        return false;
+    }
+    return true;
+}
+
+/*
+  the value checks and the limits of a velocity in the earth frame. NaN
+  for the yaw rate means "do not control yaw"
+ */
+bool AP_ExternalControl::velocity_valid(const Vector3f &velocity_ned_ms, float yaw_rate_rads, const Limits &limits)
+{
+    if (!within(velocity_ned_ms.x, velocity_ned_ms.y, velocity_ned_ms.z, SETPOINT_MAX_VELOCITY_MS) ||
+        (!isnan(yaw_rate_rads) && !within(yaw_rate_rads, SETPOINT_MAX_RATE_RADS))) {
+        return false;
+    }
+    return velocity_within(velocity_ned_ms, limits);
+}
+
+/*
+  the result of a setpoint or a request that the request check refused.
+  It is recorded. The control check does not run: the result is why
+ */
+AP_ExternalControl::Result AP_ExternalControl::companion_malformed(Result why)
+{
+    note_rejected(why);
+    return why;
+}
+
+/*
+  Vortex F-19: in each setpoint function the value checks and the limits
+  of the vehicle come before the control check. A setpoint that fails
+  them goes to companion_malformed(). The checks that come from the state
+  of the vehicle (an unknown origin or home, the fence, on the ground)
+  stay after the control check.
+ */
+AP_ExternalControl::Result AP_ExternalControl::companion_trajectory(const TrajectorySetpoint &setpoint)
+{
+    TrajectorySetpoint sp = setpoint;
+    SetpointType type = SetpointType::TRAJECTORY;
+    if (sp.use_position && !sp.use_velocity && !sp.use_acceleration) {
+        type = SetpointType::LOCAL_POSITION;
+    } else if (!sp.use_position && sp.use_velocity && !sp.use_acceleration) {
+        type = SetpointType::VELOCITY;
+    } else if (!sp.use_position && !sp.use_velocity) {
+        type = SetpointType::ACCELERATION;
+    }
+    // a bare position is a go-to target, everything else must be refreshed
+    const bool streaming = sp.use_velocity || sp.use_acceleration;
+
+    // the value checks: something is commanded, and each commanded value
+    // is finite and not absurd
+    bool valid = sp.use_position || sp.use_velocity || sp.use_acceleration;
+    if (sp.use_position) {
+        valid = valid && within(sp.position_ned_m.x, sp.position_ned_m.y, sp.position_ned_m.z, SETPOINT_MAX_POSITION_M);
+    }
+    if (sp.use_velocity) {
+        valid = valid && within(sp.velocity_ned_ms.x, sp.velocity_ned_ms.y, sp.velocity_ned_ms.z, SETPOINT_MAX_VELOCITY_MS);
+    }
+    if (sp.use_acceleration) {
+        valid = valid && within(sp.acceleration_ned_mss.x, sp.acceleration_ned_mss.y, sp.acceleration_ned_mss.z, SETPOINT_MAX_ACCELERATION_MSS);
+    }
+    if (sp.use_yaw) {
+        // the caller can add a quarter turn for a frame change
+        valid = valid && within(sp.yaw_rad, SETPOINT_MAX_ANGLE_RAD + M_PI);
+    }
+    if (sp.use_yaw_rate) {
+        valid = valid && within(sp.yaw_rate_rads, SETPOINT_MAX_RATE_RADS);
+    }
+    if (!valid) {
+        return companion_malformed();
+    }
+    // the vehicle gets no value that is not commanded
+    if (!sp.use_position) {
+        sp.position_ned_m.zero();
+    }
+    if (!sp.use_velocity) {
+        sp.velocity_ned_ms.zero();
+    }
+    if (!sp.use_acceleration) {
+        sp.acceleration_ned_mss.zero();
+    }
+    sp.yaw_rad = sp.use_yaw ? wrap_PI(sp.yaw_rad) : 0.0f;
+    if (!sp.use_yaw_rate) {
+        sp.yaw_rate_rads = 0.0f;
+    }
+
+    // the limits of the vehicle (EC-14)
+    const Limits limits = vehicle_limits();
+    if (sp.use_velocity && !velocity_within(sp.velocity_ned_ms, limits)) {
+        return companion_malformed();
+    }
+    if (sp.use_acceleration) {
+        if (is_positive(limits.accel_ne_mss) && sp.acceleration_ned_mss.xy().length() > limits.accel_ne_mss * LIMIT_TOLERANCE) {
+            return companion_malformed();
+        }
+        if (is_positive(limits.accel_d_mss) && fabsf(sp.acceleration_ned_mss.z) > limits.accel_d_mss * LIMIT_TOLERANCE) {
+            return companion_malformed();
+        }
+    }
+
+    // a position target below the altitude floor. When the origin or the
+    // height is not known, the check after the control check gives NOT_READY
+    Location loc;
+    const bool have_loc = sp.use_position && local_position_to_location(sp.position_ned_m, loc);
+    if (have_loc && check_altitude_floor(loc, limits) == Result::INVALID) {
+        return companion_malformed();
+    }
+
+    const Result control = control_check();
+    if (control != Result::ACCEPTED) {
+        note_rejected(control);
+        return control;
+    }
+
+    // a position target: the altitude floor and the fence
+    if (sp.use_position) {
+        if (!have_loc) {
+            return finish(refusal_reason(), type, streaming);
+        }
+        const Result target = check_position_target(loc, limits);
+        if (target != Result::ACCEPTED) {
+            return finish(target, type, streaming);
+        }
+    }
+
+    if (!set_trajectory(sp)) {
+        return finish(refusal_reason(), type, streaming);
+    }
+    return finish(Result::ACCEPTED, type, streaming);
+}
+
+AP_ExternalControl::Result AP_ExternalControl::companion_global_position(const Location &loc)
+{
+    const SetpointType type = SetpointType::GLOBAL_POSITION;
+    // Vortex F-19 (target fault): latitude, longitude and altitude all
+    // zero is a location that is not initialised. It is malformed
+    if (!loc.check_latlng() || !loc.initialised()) {
+        return companion_malformed();
+    }
+    // below the altitude floor. An unknown height of home gives NOT_READY
+    // after the control check
+    const Limits limits = vehicle_limits();
+    if (check_altitude_floor(loc, limits) == Result::INVALID) {
+        return companion_malformed();
+    }
+    const Result control = control_check();
+    if (control != Result::ACCEPTED) {
+        note_rejected(control);
+        return control;
+    }
+    const Result target = check_position_target(loc, limits);
+    if (target != Result::ACCEPTED) {
+        return finish(target, type, false);
+    }
+    if (!set_global_position(loc)) {
+        return finish(refusal_reason(), type, false);
+    }
+    return finish(Result::ACCEPTED, type, false);
+}
+
+// the common part of the velocity setpoints. The caller made the value
+// checks and the control check
+AP_ExternalControl::Result AP_ExternalControl::velocity_setpoint(const Vector3f &velocity_ned_ms, float yaw_rate_rads)
+{
+    const SetpointType type = SetpointType::VELOCITY;
+    if (!set_linear_velocity_and_yaw_rate(velocity_ned_ms, yaw_rate_rads)) {
+        return finish(refusal_reason(), type, true);
+    }
+    return finish(Result::ACCEPTED, type, true);
+}
+
+AP_ExternalControl::Result AP_ExternalControl::companion_velocity(const Vector3f &velocity_ned_ms, float yaw_rate_rads)
+{
+    if (!velocity_valid(velocity_ned_ms, yaw_rate_rads, vehicle_limits())) {
+        return companion_malformed();
+    }
+    const Result control = control_check();
+    if (control != Result::ACCEPTED) {
+        note_rejected(control);
+        return control;
+    }
+    return velocity_setpoint(velocity_ned_ms, yaw_rate_rads);
+}
+
+AP_ExternalControl::Result AP_ExternalControl::companion_body_velocity(const Vector3f &velocity_frd_ms, float yaw_rate_rads)
+{
+    // the value checks use the velocity in the earth frame. When the yaw
+    // angle is not known they use the velocity as it is, and the vehicle
+    // refuses after the control check (NOT_READY). A value that is not
+    // finite stays not finite in the turn
+    float yaw_rad;
+    const bool have_yaw = get_yaw_rad(yaw_rad);
+    const Vector3f velocity_ned_ms = have_yaw ? heading_frame_to_ned(velocity_frd_ms, yaw_rad) : velocity_frd_ms;
+    if (!velocity_valid(velocity_ned_ms, yaw_rate_rads, vehicle_limits())) {
+        return companion_malformed();
+    }
+    const Result control = control_check();
+    if (control != Result::ACCEPTED) {
+        note_rejected(control);
+        return control;
+    }
+    if (!have_yaw) {
+        return finish(refusal_reason(), SetpointType::VELOCITY, true);
+    }
+    return velocity_setpoint(velocity_ned_ms, yaw_rate_rads);
+}
+
+AP_ExternalControl::Result AP_ExternalControl::companion_airspeed(float airspeed_ms)
+{
+    const SetpointType type = SetpointType::AIRSPEED;
+    if (!within(airspeed_ms, SETPOINT_MAX_VELOCITY_MS)) {
+        return companion_malformed();
+    }
+    const Result control = control_check();
+    if (control != Result::ACCEPTED) {
+        note_rejected(control);
+        return control;
+    }
+    if (!set_airspeed(airspeed_ms)) {
+        return finish(refusal_reason(), type, false);
+    }
+    return finish(Result::ACCEPTED, type, false);
+}
+
+AP_ExternalControl::Result AP_ExternalControl::companion_attitude(const AttitudeSetpoint &setpoint)
+{
+    AttitudeSetpoint sp = setpoint;
+    const SetpointType type = sp.use_body_rates ? SetpointType::BODY_RATE : SetpointType::ATTITUDE;
+
+    // the value checks
+    bool valid = within(sp.body_rates_rads.x, sp.body_rates_rads.y, sp.body_rates_rads.z, SETPOINT_MAX_RATE_RADS);
+    if (!sp.use_body_rates) {
+        valid = valid && isfinite(sp.attitude.q1) && isfinite(sp.attitude.q2) && isfinite(sp.attitude.q3) && isfinite(sp.attitude.q4);
+        if (valid) {
+            // reject anything that is clearly not a rotation, tidy up the rest
+            const float length = sp.attitude.length();
+            valid = length >= 0.9f && length <= 1.1f;
+        }
+        if (valid) {
+            sp.attitude.normalize();
+        }
+    }
+    if (sp.use_thrust) {
+        valid = valid && isfinite(sp.thrust) && sp.thrust >= 0.0f && sp.thrust <= 1.0f;
+    } else {
+        valid = valid && within(sp.climb_rate_ms, SETPOINT_MAX_VELOCITY_MS);
+    }
+    if (!valid) {
+        return companion_malformed();
+    }
+    // the vehicle gets no value that is not commanded
+    if (sp.use_thrust) {
+        sp.climb_rate_ms = 0.0f;
+    } else {
+        sp.thrust = 0.0f;
+    }
+
+    // the envelope of the vehicle (EC-09)
+    const Limits limits = vehicle_limits();
+    if (!sp.use_body_rates && is_positive(limits.lean_max_rad)) {
+        float roll_rad, pitch_rad, yaw_rad;
+        sp.attitude.to_euler(roll_rad, pitch_rad, yaw_rad);
+        const float tilt_rad = acosf(constrain_float(cosf(roll_rad) * cosf(pitch_rad), -1.0f, 1.0f));
+        if (tilt_rad > limits.lean_max_rad * LIMIT_TOLERANCE) {
+            return companion_malformed();
+        }
+    }
+    for (uint8_t i = 0; i < 3; i++) {
+        if (is_positive(limits.rate_max_rads[i]) && fabsf(sp.body_rates_rads[i]) > limits.rate_max_rads[i] * LIMIT_TOLERANCE) {
+            return companion_malformed();
+        }
+    }
+    if (sp.use_thrust) {
+        if (is_positive(limits.thrust_max) && (sp.thrust < limits.thrust_min || sp.thrust > limits.thrust_max)) {
+            return companion_malformed();
+        }
+    } else {
+        if (is_positive(limits.speed_up_ms) && sp.climb_rate_ms > limits.speed_up_ms * LIMIT_TOLERANCE) {
+            return companion_malformed();
+        }
+        if (is_positive(limits.speed_down_ms) && -sp.climb_rate_ms > limits.speed_down_ms * LIMIT_TOLERANCE) {
+            return companion_malformed();
+        }
+    }
+
+    const Result control = control_check();
+    if (control != Result::ACCEPTED) {
+        note_rejected(control);
+        return control;
+    }
+
+    // a vehicle on the ground goes into the air only with the takeoff command
+    if (is_positive(limits.lean_max_rad) && landed()) {
+        return finish(Result::NOT_READY, type, true);
+    }
+
+    if (!set_attitude(sp)) {
+        return finish(refusal_reason(), type, true);
+    }
+    return finish(Result::ACCEPTED, type, true);
+}
+
+/*
+  Vortex F-19 (owner ruling 2026-12-23): the companion selects a mode with
+  the mode rule: CUT_OFF while the RC cut-off is on, DENIED for each mode
+  that the rule refuses.
+ */
+AP_ExternalControl::Result AP_ExternalControl::companion_set_mode(uint8_t mode)
+{
+    Result result = Result::ACCEPTED;
+    if (sample_cutoff()) {
+        result = Result::CUT_OFF;
+    } else if (!companion_mode_allowed(mode)) {
+        result = Result::DENIED;
+    } else if (!set_vehicle_mode(mode)) {
+        result = Result::DENIED;
+    }
+    if (result != Result::ACCEPTED) {
+        note_rejected(result);
+        return result;
+    }
+    // an end of control gets the reason COMPANION_MODE_CHANGE
+    UNUSED_RESULT(refresh_control());
+    return result;
+}
+
+/*
+  Vortex F-19 (EC-02): the takeoff command. The vehicle must be armed, on
+  the ground and in the guided mode itself (the station armed it there).
+  The caller made the control check. The end point of the takeoff must be
+  inside the fence. The vehicle gives that point: the takeoff height can be
+  above home, above the ground or above the vehicle.
+ */
+AP_ExternalControl::Result AP_ExternalControl::takeoff_command(float alt_m)
+{
+    uint8_t mode;
+    uint8_t guided_mode;
+    ModeReason mode_reason;
+    if (!get_vehicle_mode(mode, mode_reason) || !companion_mode(guided_mode) || mode != guided_mode) {
+        return Result::NOT_READY;
+    }
+    if (!landed()) {
+        return Result::DENIED;
+    }
+    Location loc;
+    if (!takeoff_target(alt_m, loc)) {
+        return Result::DENIED;
+    }
+    if (!inside_fence(loc)) {
+        return Result::DENIED;
+    }
+    if (!start_takeoff(alt_m)) {
+        return Result::DENIED;
+    }
+    return Result::ACCEPTED;
+}
+
+AP_ExternalControl::Result AP_ExternalControl::companion_command(Command command, float param)
+{
+    // the request check comes first
+    Result request = Result::ACCEPTED;
+    switch (command) {
+    case Command::HOLD:
+    case Command::LAND:
+    case Command::RTL:
+    case Command::END_SEGMENT:
+        break;
+    case Command::TAKEOFF:
+        if (!is_positive(param) || param > SETPOINT_MAX_POSITION_M) {
+            request = Result::INVALID;
+        }
+        break;
+    default:
+        request = Result::UNSUPPORTED;
+        break;
+    }
+    if (!isfinite(param)) {
+        request = Result::INVALID;
+    }
+    if (request != Result::ACCEPTED) {
+        return companion_malformed(request);
+    }
+
+    Result result = Result::ACCEPTED;
+    switch (command) {
+    case Command::LAND:
+    case Command::RTL:
+        // Vortex F-19 (S-124): a safety mode, with the mode rule
+        if (sample_cutoff()) {
+            result = Result::CUT_OFF;
+        } else if (!companion_mode_class_allowed(true)) {
+            result = Result::DENIED;
+        } else if (command == Command::LAND) {
+            result = land(ModeReason::DDS_COMMAND) ? Result::ACCEPTED : Result::DENIED;
+        } else {
+            result = return_to_launch(param >= 0.5f, ModeReason::DDS_COMMAND) ? Result::ACCEPTED : Result::DENIED;
+        }
+        if (result == Result::ACCEPTED) {
+            // an end of control gets the reason COMPANION_MODE_CHANGE
+            UNUSED_RESULT(refresh_control());
+        }
+        break;
+
+    default:
+        // Vortex F-19 (S-122): the commands that fly the vehicle need control
+        result = control_check();
+        if (result != Result::ACCEPTED) {
+            break;
+        }
+        if (command == Command::HOLD) {
+            result = hold() ? Result::ACCEPTED : Result::DENIED;
+        } else if (command == Command::TAKEOFF) {
+            result = takeoff_command(param);
+        } else if (command == Command::END_SEGMENT) {
+            // Vortex F-19, F-22 (S-106): the vehicle ends the segment at
+            // its next mission update. No segment: a state
+            result = end_segment() ? Result::ACCEPTED : Result::NOT_READY;
+        } else {
+            result = Result::UNSUPPORTED;
+        }
+        break;
+    }
+
+    if (result != Result::ACCEPTED) {
+        note_rejected(result);
+    } else if (command == Command::HOLD || command == Command::TAKEOFF) {
+        // A hold is a state, not a setpoint that has to be refreshed. The
+        // climb of a takeoff is the companion's doing, so the vehicle
+        // stops it when the RC cut-off comes
+        note_setpoint(SetpointType::NONE, false);
+    }
+    return result;
+}
+
+/*
+  Vortex F-19 (script item fault, S-116, S-122): the check of a companion
+  command that does not fly the vehicle (home, fence, servo). CUT_OFF
+  while the RC cut-off is on. NOT_READY while a script item has the
+  control.
+ */
+AP_ExternalControl::Result AP_ExternalControl::companion_command_check()
+{
+    Result result = Result::ACCEPTED;
+    if (sample_cutoff()) {
+        result = Result::CUT_OFF;
+    } else if (script_has_control()) {
+        result = Result::NOT_READY;
+    }
+    if (result != Result::ACCEPTED) {
+        note_rejected(result);
+    }
+    return result;
 }
 
 namespace AP

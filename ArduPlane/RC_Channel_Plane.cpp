@@ -38,6 +38,38 @@ RC_Channel * RC_Channels_Plane::get_arming_channel(void) const
     return plane.channel_rudder;
 }
 
+// aux_function_selects_mode - true if the aux function selects a flight
+// mode when its switch goes high. Keep this list in step with the
+// functions that call do_aux_function_change_mode.
+bool RC_Channel_Plane::aux_function_selects_mode(const AUX_FUNC ch_option) const
+{
+    switch (ch_option) {
+    case AUX_FUNC::AUTO:
+    case AUX_FUNC::CIRCLE:
+    case AUX_FUNC::ACRO:
+    case AUX_FUNC::TRAINING:
+    case AUX_FUNC::LOITER:
+    case AUX_FUNC::GUIDED:
+    case AUX_FUNC::MANUAL:
+    case AUX_FUNC::RTL:
+    case AUX_FUNC::TAKEOFF:
+    case AUX_FUNC::FBWA:
+    case AUX_FUNC::CRUISE:
+        return true;
+#if HAL_QUADPLANE_ENABLED
+    case AUX_FUNC::QRTL:
+    case AUX_FUNC::QSTABILIZE:
+        return true;
+#endif
+#if MODE_AUTOLAND_ENABLED
+    case AUX_FUNC::AUTOLAND:
+        return true;
+#endif
+    default:
+        return false;
+    }
+}
+
 void RC_Channel_Plane::do_aux_function_change_mode(const Mode::Number number,
                                                    const AuxSwitchPos ch_flag)
 {

@@ -133,6 +133,8 @@ thus has a different length in simulation time on each run.
 | WatchdogHome | `ec817c406a` | SITL saves the persistent data every 100 ms of sim time. The test now waits 0.5 s of sim time (five save periods) before the reset |
 | ATTITUDE_FAST and others | `17353ecedd` | The SITL logger thread woke at most 1000 times each wall second. At a high speedup it could not drain the log. Upstream ec488ac50e wakes it more often |
 | ardupilot_dds_tests | `0b6c1f1bee` | Waits with no limit held the job to the 60-minute limit. Each wait now has a 30 s limit |
+| VortexLandDetectorAllPositionModes, VortexGuidedLandHold | step 3 | `DISARM_DELAY` 2 is not longer than ARMING_DELAY_SEC (2 s). In that time the interlock is off, so `AP_MotorsMulticopter` keeps the spool state SHUT_DOWN and the disarm timer runs. A GUIDED takeoff with the stick at zero then disarmed on the ground. The tests now use 5 s |
+| VortexModeButtonPreArm | step 3 | The test asked for the pre-arm checks directly after `SIM_RC_FAIL` 1. The RC values stay valid for RC_FS_TIMEOUT (1 s). The test now waits until SYS_STATUS shows the RC receiver as not healthy |
 | ParametersMIS_TOTAL | `bd3e44f0a6` | A race against the EKF home set (upstream fix) |
 
 **Rules.**
@@ -142,6 +144,25 @@ thus has a different length in simulation time on each run.
 - Give each wait a limit and a clear failure text.
 - When a wait depends on a periodic event, wait for more than one period,
   and state the period in the commit message.
+- The vehicle forwards the HEARTBEAT of a payload board or a companion to the
+  other links, with the system id of the vehicle. So `armed(cached=True)` and
+  `mode_is(cached=True)` can read the wrong HEARTBEAT. In a test with a
+  second component, keep only the HEARTBEAT with the component id 1
+  (`VortexPayloadPlaceRelease`).
+
+**Measure the condition that a test needs.** `VortexLandDetectorUpdraftHold`
+passed in the first CI run and failed in the next three. The test needs an
+updraft that puts the motors at the lower limit. It calculated the updraft
+from one measurement at 18 m/s and did not measure the result. The result was
+at the edge: 15.94 m/s gave the signs for 6 s, and 15.88 m/s for 0.3 s. Two
+explanations were wrong before that: a hold that is too short, and log
+records that the logger dropped. The output "time without each contact sign"
+showed the cause. The test now measures the updraft that it uses.
+
+A log can also lose a record: the logger drops a record when its buffer is
+full, and the vehicle writes LDET only on a change. The two tests that read
+LDET run at speedup 8, and they fail when `DSF.Dp` shows a dropped record. Do
+the same in each test that uses the absence of a record as evidence.
 
 ## 7.6 A real race in the SITL CAN driver
 
@@ -216,7 +237,7 @@ Before F-23, `fw_e2e_job.sh` ended with a `grep` of the exit code files,
 so its own exit status was 0 also when a phase failed. For a run of a head
 without F-23, read each `<phase>.exit_code` file.
 
-F-23 (`20b8324f80`, in the step 1 candidate) corrects this. The job now
+F-23 (`20b8324f80`, in step 1) corrects this. The job now
 writes `verdict.json` and `manifest.json`, and its exit status is the
 largest phase exit status or the status of the verdict
 ([chapter 4](04-tests.md)).
@@ -445,3 +466,52 @@ commit.
 
 **Rule.** List the runs by commit, never by branch. Make the record again
 after each push of the same commit. Let a tool make the record.
+
+## 7.22 The control status is a state, not an answer
+
+**Symptom.** The AWS run of `60a6669790` failed 32 companion results on
+Copter and Rover. Examples: "GUIDED from the companion in a failsafe gave the
+result 2, expected 5" and "the hold gave the reason 7, expected
+SETPOINT_TIMEOUT".
+
+**Cause.** The vehicle sends the control status each 200 ms, and at once only
+when the control state changes. A refusal does not change that state. The
+scenarios read the status directly after an answer or a text on a different
+link, and got the status from before the event. In each failure of a hold,
+`setpoint_age_ms` was between 307 and 517 ms, with a time limit of 500 ms. In
+the failsafe flight the stream of the companion also continued, and its
+result NOT_READY replaced the DENIED of the mode service.
+
+**One real fault was in the same run.** The scenario
+`cable_unplugged_in_flight_and_plugged_back` gave the reason
+SETPOINT_TIMEOUT after the link came back. The companion stopped its stream
+before the repair of the link. So the vehicle accepted a setpoint from before
+the loss. `AP_DDS_Entity_Gate` corrects it.
+
+**Rule.** Before you call a wrong value a race, find the time of the value.
+If the age of the status does not explain it, the vehicle can be wrong.
+
+## 7.23 A ping does not prove that a stream operates
+
+**Symptom.** In the first GitHub run of the companion flights,
+`short_link_loss_bounds_an_old_setpoint` had no control status in the 8 s
+after a link loss of 0.9 s. The services gave no answer for the rest of the
+flight. No text showed a loss of the link.
+
+**Cause.** The reliable output stream of the vehicle has a window of 8
+messages. At 165 topic messages in 1 s the window is full in
+approximately 0.1 s, and the loss took all of them. The agent answers only a message or a
+heartbeat of the stream, so it said nothing. The client library must send
+the heartbeat, but `uxr_update_output_stream_heartbeat_timestamp()` moves
+its time 200 ms ahead in each call. The DDS thread calls it each 2 to 3 ms, so
+the heartbeat never went out. The pings do not use the stream, and they held the
+session open. The library of eProsima has the correction. The pinned ArduPilot
+fork of the library (`9717530442`) does not.
+
+**Fix.** `AP_DDS_Stream_Watch` in the DDS client. After 200 ms with no
+progress it makes the library send the heartbeat. After 10 requests with no
+answer the link is lost, as with the pings.
+
+**Rule.** Prove a link with the data that it must carry. A loss longer than
+the time limit of a session hides this fault, because a new session starts.
+So test a loss below each time limit also.

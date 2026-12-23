@@ -17,12 +17,17 @@ arrives on a signed channel. A 3001 opens a window of 5 seconds for one arm.
 
 The owner set these limits on the lock (request F-4):
 
-- It must never block GCS, stick, DDS or companion arming when
-  `VDCA_ENABLE` is 0.
+- It must never block an arm when `VDCA_ENABLE` is 0 and the script runs.
+  (The companion never arms: S-125.)
 - The script clears `VDCA_ENABLE` at every boot. A cloud session never
   survives a reboot.
 - Start-up is fail-open: a script that cannot start leaves arming as it is.
 - The pilot's physical sticks and switches always bypass the lock.
+
+Each "passed" answer of the script is valid for 2 s
+(`set_aux_auth_timeout()`). The script repeats it in each run. If the script
+stops, the station cannot arm ("Waiting for auxiliary authorisation"), and
+the sticks can. One run of the script reads at most 8 messages.
 
 ## Parts of the feature
 
@@ -35,6 +40,7 @@ The owner set these limits on the lock (request F-4):
 | `PhysicalSwitchArming` | `libraries/RC_Channel/RC_Channel.cpp` | Tells `AP_Arming` that a physical RC switch, not MAVLink, a script or a button, started an aux-switch arm |
 | `gcs:channel_signing_active()` | `libraries/GCS_MAVLink/GCS.h` | True if a channel drops unsigned messages |
 | Lua bindings | `libraries/AP_Scripting/generator/description/bindings.desc`, `libraries/AP_Scripting/docs/docs.lua` | The three Vortex bindings above |
+| `set_aux_auth_timeout()` | `libraries/AP_Arming/AP_Arming.cpp` | A time limit for a "passed" state. A test: `libraries/AP_Arming/tests/test_aux_auth_timeout.cpp` |
 | ROMFS embed | `libraries/AP_HAL_ChibiOS/hwdef/CubeOrangePlus/hwdef.dat` | The script and its three MAVLink modules are in the Cube Orange+ image, so they are part of the build identity |
 
 ### The pilot exemption
@@ -66,7 +72,9 @@ check still applies to the sticks.
 | `SCR_LD_CHECKSUM` | Setup | Pinned to the airframe's script set (this script and the SD card scripts) |
 | `SCR_RUN_CHECKSUM` | Setup | Stays -1 |
 
-The prefix VDCA_ is protected from the companion over MAVLink and DDS
+The companion cannot write a VDCA_ parameter or `SCR_LD_CHECKSUM` over
+MAVLink or DDS, because they have no row in its parameter table (R1). It
+cannot stop or restart the scripts (CR-0003)
 ([section 3.2](03-2-mavlink-rules.md)).
 
 ## Rules for a change to the script
@@ -102,8 +110,8 @@ change removes the risk.
   the window open for a second arm within its 5 s.
 - An arm less than 100 ms after `VDCA_ENABLE` changes from 0 to 1 is not refused
   yet.
-- If scripting is stopped, the last answer stays until scripting starts
-  again or the vehicle reboots.
+- If scripting is stopped, station arms are refused until scripting starts
+  again or the vehicle reboots. The sticks still arm.
 
 ## Tests
 
@@ -113,6 +121,7 @@ change removes the risk.
 | `VortexCloudArmAuthChecksum` | Copter, Plane | With the checksums pinned, an extra SD script that passes every aux auth fails the pre-arm checks |
 | `VortexCloudArmAuthFailOpen` | Copter, Plane | A script that cannot start says so, and arming is not affected |
 | `VortexCloudArmAuthPilotScope` | Copter, Plane | The sticks skip only the cloud lock, not other scripts' checks |
+| `VortexCloudArmAuthCompanion` | Copter, Plane | The companion cannot write `VDCA_ENABLE` and cannot stop or restart the scripts. The lock stays |
 | `VortexCloudArmAuthPilotOnly` | Copter, Plane | Only the physical receiver outranks the lock: DO_AUX_FUNCTION and RC overrides do not |
 | `VortexCloudArmAuthRestartInFlight` | Copter | A restart of the script in flight clears `VDCA_ENABLE` and does not affect the flight |
 | fw-e2e phase vdca | Copter | The companion flights with the script installed and `VDCA_ENABLE` 0 ([chapter 4](04-tests.md)) |

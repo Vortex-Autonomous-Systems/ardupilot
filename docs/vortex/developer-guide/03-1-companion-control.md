@@ -6,178 +6,264 @@ The interface contract is
 [libraries/AP_DDS/COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md).
 Read it first. This section tells you how the code is arranged behind it.
 
-## What it does
+> **CAUTION:** The owner rulings of 2026-12-23 (mode rule, mission rule, arm
+> rule, permitted parameters, `DDS_IF_VER` 3) are built, gate pending.
 
-A companion computer (a Raspberry Pi 5 or a Jetson with ROS 2) flies the
-vehicle over DDS. It must hold control authority before the vehicle accepts
-a command from it. The pilot and the ground station outrank it. A two-stage
-watchdog stops the vehicle when the companion goes silent. Telemetry is
-always published, with or without authority.
+History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
+write ban (S-89) and the DDS authority protocol (S-81, S-112: request,
+grant, session, waiting request, trust latch) were replaced by S-121..S-126
+on 2026-12-21.
 
-## Why
+## The model
 
-The first commits (2026-11-15) added the interface: `c862dd5375` (authority,
-watchdog and setpoints), `fe71417612`, `bb7ab9b1ef`, `01f0eef427` (Copter,
-Plane and Rover backends), `2985cfb765` (the DDS interface) and
-`8305c01dab` (the watchdog in the main loop). Later decisions changed it:
+The flight mode is the authority (S-122). The companion is in control
+while the vehicle is armed, in GUIDED or in a companion segment of a
+mission (S-116), the RC cut-off is off, and the companion is not "lost".
+There is no request, grant, session or latch. The research for the owner
+direction examined DJI OSDK and PSDK, PX4 offboard and external modes,
+upstream ArduPilot, Auterion and VOXL. No system has a time window or a
+long protected list. The pilot always wins, and the mode is the authority.
 
-| Decision | Change | Commit |
-|---|---|---|
-| S-64 | The companion is never RC input. `/ap/joy` is not built | `2a583dac33` |
-| D-50 | IMU, time and clock topics at 10 Hz, with periods as parameters | `aa352b4e3b` |
-| Review | Fixes from the companion-control review | `0a98aa384b` |
-| Ground station priority | A ground station guided command takes the vehicle from the companion | `b8220369de` |
-
-D-50 is a deliberate change from upstream. At the upstream rates (200 Hz
-IMU, 100 Hz time and clock), DDS alone used 59 of the 92 KB/s of a 921600
-baud PPP link. At 10 Hz the whole link (DDS and MAVLink) used 21 %.
+| Ruling | Rule |
+|---|---|
+| S-122 | The mode is the authority. Kept: the RC cut-off channel, the setpoint value checks, the setpoint timeout, one loss action |
+| S-123 | The companion never selects GUIDED or AUTO in flight. Each takeover needs a mode choice of the station or the pilot |
+| S-124 | In flight the companion selects only a safety mode of the vehicle |
+| R2 (2026-12-23) | The companion selects a safety mode in flight only with control, or from a safety mode that it selected. It never replaces a mode of the pilot, the station or a failsafe |
+| S-125 | Only the pilot or the station arms. On the ground the companion selects GUIDED or a safety mode (R2) |
+| S-126 | One DDS call sends "Companion requests control" to the station, at most one time in 10 s, with no state |
+| S-120 | `DDS_IF_VER` is the interface version. 3 since the rulings of 2026-12-23 |
 
 ## Code map
 
 | Layer | File | Main functions |
 |---|---|---|
-| Authority state machine and watchdog | `libraries/AP_ExternalControl/AP_ExternalControl.cpp` | `request_authority()`, `release_authority()`, `heartbeat()`, `check_authority()`, `note_setpoint()`, `gcs_override()`, `companion_changed_mode()`, `update()`, `do_loss_action()`, `arm_from_thread()` |
-| Vehicle backends | `ArduCopter/AP_ExternalControl_Copter.cpp`, `ArduPlane/AP_ExternalControl_Plane.cpp`, `Rover/AP_ExternalControl_Rover.cpp` | `set_trajectory()`, `set_attitude()` (Copter only), `hold()`, `land()`, `return_to_launch()`, `in_external_control_mode()` |
-| DDS handlers | `libraries/AP_DDS/AP_DDS_ExternalControl.cpp` | `command_allowed()`, `handle_trajectory()`, `handle_attitude()`, `handle_heartbeat()`, `handle_control_authority()`, `handle_vehicle_command()`, `arm()`, `set_mode()`, `start_takeoff()` |
-| DDS client | `libraries/AP_DDS/AP_DDS_Client.cpp` | `update_control_config()`, `write_control_status_topic()`, the parameter service check |
+| Control model, watchdog and front door | `libraries/AP_ExternalControl/AP_ExternalControl.cpp` | `refresh_control()`, `update()`, `heartbeat()`, `request_control()`, `note_link_lost()`, `companion_mode_rule()`, `companion_mission_rule()`, `arm_method_rule()`, `cutoff_filter()`, `companion_locked_out()`, `update_lock_active()`, `prearm_check()`, and the front door: `companion_trajectory()`, `companion_attitude()`, `companion_velocity()`, `companion_body_velocity()`, `companion_global_position()`, `companion_airspeed()`, `companion_command()`, `companion_command_check()`, `companion_set_mode()`, `companion_arm()`, `companion_malformed()` |
+| Vehicle backends | `ArduCopter/AP_ExternalControl_Copter.cpp`, `ArduPlane/AP_ExternalControl_Plane.cpp`, `Rover/AP_ExternalControl_Rover.cpp` | `set_trajectory()`, `set_attitude()` (Copter), `hold()`, `land()`, `return_to_launch()`, `in_external_control_mode()`, `in_companion_segment()`, `companion_segment_id()`, `in_script_control()`, `companion_safety_mode()`, `get_limits()`, `companion_mode()`, `landed()`, `end_segment()` (Plane) |
+| DDS converters | `libraries/AP_DDS/AP_DDS_ExternalControl.cpp` | `handle_trajectory()`, `handle_attitude()`, `handle_heartbeat()`, `handle_control_authority()`, `handle_vehicle_command()`, `arm()`, `disarm()`, `set_mode()`, `start_takeoff()` |
+| DDS client | `libraries/AP_DDS/AP_DDS_Client.cpp` | `update_control_config()`, the control status topic, the parameter service, the link loss report |
+| Interface version | `libraries/AP_DDS/AP_DDS_config.h` | `AP_DDS_COMPANION_INTERFACE_VERSION` |
+| Arming checks | `libraries/AP_Arming/AP_Arming.cpp` | `companion_cutoff_checks()`, `companion_mode_checks()`, `update_lock_active()` |
+| Parameter values, text limit, update lock, entities of the session, acknowledges of the stream | `libraries/AP_DDS/AP_DDS_Param_Value.h`, `libraries/AP_DDS/AP_DDS_Text_Limit.h`, `libraries/AP_DDS/AP_DDS_Update_Lock.h`, `libraries/AP_DDS/AP_DDS_Entity_Gate.h`, `libraries/AP_DDS/AP_DDS_Stream_Watch.h` | `set_parameter()` of the DDS client, `service_text_end()`, `saved_lease_s()`, `on_topic()` and `on_request()`, `check_output_stream()` |
 | Axis conversions | `libraries/AP_DDS/AP_DDS_Frames.h` | ROS ENU/FLU to ArduPilot NED/FRD and back |
-| Topic and service tables | `libraries/AP_DDS/AP_DDS_Topic_Table.h`, `libraries/AP_DDS/AP_DDS_Service_Table.h` | |
 | Message definitions | `libraries/AP_DDS/Idl/ardupilot_msgs` and `Tools/ros2/ardupilot_msgs` | ControlStatus, CompanionHeartbeat, TrajectorySetpoint, AttitudeSetpoint, ControlAuthority, VehicleCommand |
 | Scheduler hook | `libraries/AP_Vehicle/AP_Vehicle.cpp` | `update_external_control()` |
 
+The MAVLink side (`libraries/GCS_MAVLink/GCS_Companion.cpp`) uses
+`companion_mode_class_allowed()`, `companion_mode_allowed()`,
+`companion_mission_change_allowed()` and `companion_locked_out()`. Thus one
+mode rule and one cut-off apply to the two links
+([section 3.2](03-2-mavlink-rules.md)).
+
+### `refresh_control()`
+
+This function reads the vehicle and gives the control state. The main
+loop, each front door function and each mode change of the companion call
+it.
+
+1. It reads the mode, the RC cut-off, the armed state,
+   `in_external_control_mode()`, `in_companion_segment()` and
+   `companion_segment_id()`.
+2. It ends the "lost" state at a disarm, at a new entry into GUIDED or a
+   segment, or at a new segment id.
+3. In control = armed, in the mode, cut-off off, not lost, and no safety
+   reason selected the mode or the mission (`mode_permits_control()`, R2).
+   A GUIDED of a failsafe or the fence, and a mission that a failsafe flies,
+   give no control. The reason is then FAILSAFE. A companion segment in such
+   a mission ends with "Guided segment: ended, failsafe", and the mission
+   continues.
+4. At the end of control it sets the reason (`end_reason()`). When the
+   cut-off ends control while the vehicle obeys the companion, it calls
+   `hold()`.
+5. At a start of control (also a new segment) the watchdog starts from
+   now and forgets the old stream.
+
+`end_reason()` uses the mode reason: a failsafe reason gives FAILSAFE; a
+reason of the pilot or the station (RC_COMMAND, AUX_FUNCTION,
+THROTTLE_LAND_ESCAPE, TOY_MODE, FRSKY_COMMAND, GCS_COMMAND) gives
+PILOT_MODE_CHANGE; DDS_COMMAND and COMPANION_COMMAND give
+COMPANION_MODE_CHANGE; each other
+reason gives OTHER_MODE_CHANGE. A disarm and the cut-off come first. A
+segment that ended in the same mode gives SEGMENT_END.
+
+### The front door
+
+The DDS handlers only convert. They change the frame and the types, and
+they call one front door function. Each front door function does these
+steps in this order:
+
+1. the value checks and the limits of the vehicle (INVALID);
+2. for a position target: the altitude floor (`check_altitude_floor()`);
+3. the control check (`control_check()`: CUT_OFF or NOT_READY);
+4. for a position target: the fence (`check_position_target()`);
+5. the call of the vehicle;
+6. the record of the result (`note_setpoint()` or `note_rejected()`).
+
+A request that the value check refuses goes to `companion_malformed()`.
+LAND and RTL use the mode rule, not the control check: they are safety
+modes. Thus they need control, or a safety mode of the companion (R2). HOLD, TAKEOFF and END_SEGMENT need control. The other DDS commands
+(home, fence, servo) use `companion_command_check()`: CUT_OFF, or
+NOT_READY in a script item while armed.
+
+A newer guided target of a different source, for example of the station,
+stays when the stream of the companion ends. The vehicle does not replace it
+with a hold (`note_guided_target()`). The next setpoint of the companion
+takes the target again.
+
+The take-off makes the fence check at its real end point
+(`takeoff_target()`). The take-off height can be above home, above the ground
+with a rangefinder, or above the vehicle.
+
+A new source of companion commands must call the front door. It must not
+call `set_trajectory()` or `set_attitude()` of a backend: they make no
+check.
+
 ### Threads
 
-The DDS client runs in its own thread. The DDS thread and the main thread
-both use the authority state machine. A semaphore (`sem` in
-`AP_ExternalControl`) protects its state. Note these points when you change
-it:
-
-- The watchdog runs in the main loop, not in the DDS thread.
-  `AP_Vehicle::update_external_control()` is a scheduler task at 20 Hz. It
-  calls `AP_DDS_Client::update_control_config()` and then
-  `AP_ExternalControl::update()`. So the watchdog works and follows its
-  parameters when the DDS link or the DDS thread stops.
-- Arming from DDS uses `arm_from_thread()`. The DDS thread queues the
-  request, and the main thread runs it in `update()`. The reason, from the
-  header: arming can wait for the logger and runs the estimator, so it must
-  not run in another thread or with the scheduler semaphore held. The main
-  thread refuses the request if the companion lost authority before it ran.
-- `set_config()` may be called from any thread.
-
-### Authority states and reasons
-
-The enums are in `libraries/AP_ExternalControl/AP_ExternalControl.h`. The
-ControlStatus message carries the same values.
-
-| AuthorityState | Value | Description |
+| Function | Thread | Lock |
 |---|---|---|
-| RELEASED | 0 | Companion commands are refused |
-| ACTIVE | 1 | The companion has authority |
-| HOLD | 2 | The companion has authority. A streaming setpoint went stale and the vehicle holds |
+| `update()`, `do_loss_action()`, `run_arm_request()`, `companion_arm()` | main | `sem` for each access to the state. No lock during a call of the vehicle |
+| Front door functions | DDS, with the scheduler semaphore | `sem` for the state |
+| `heartbeat()`, `request_control()`, `note_link_lost()`, `note_rejected()` | DDS | `sem`. They set values only |
+| `arm_from_thread()` | DDS, with no scheduler semaphore | `sem` for the request record. The main thread does the disarm |
+| `get_status()`, `in_control()`, `companion_locked_out()`, `prearm_check()`, `set_config()` | each thread | `sem` |
 
-| AuthorityReason | Value |
-|---|---|
-| NONE | 0 |
-| GRANTED | 1 |
-| RELEASED_BY_COMPANION | 2 |
-| PILOT_MODE_CHANGE | 3 |
-| GCS_MODE_CHANGE | 4 |
-| FAILSAFE_MODE_CHANGE | 5 |
-| RC_CUTOFF | 6 |
-| GCS_OVERRIDE | 7 |
-| SETPOINT_TIMEOUT | 8 |
-| SETPOINT_RESUMED | 9 |
-| HEARTBEAT_TIMEOUT | 10 |
-| PILOT_DISARM | 11 |
-| GCS_DISARM | 12 |
+- `AP_Vehicle::update_external_control()` runs at 20 Hz. It calls
+  `AP_DDS_Client::update_control_config()` and then
+  `AP_ExternalControl::update()`. Thus the watchdog obeys its parameters
+  when the DDS link stops.
+- The disarm from DDS uses `arm_from_thread()`. Each request has a number:
+  a result goes only to the request with the same number (EC-16).
+- `Config::companion_enabled` is true when the DDS thread runs or
+  `DDS_ENABLE` is set: the arming check uses it (S-90).
+  `Config::companion_running` is true only when the DDS thread runs:
+  `companion_locked_out()` uses it (S-101). Do not use one for the other.
 
-The Result enum gives the answer to a command: ACCEPTED 0, NO_AUTHORITY 1,
-NOT_READY 2, INVALID 3, UNSUPPORTED 4, DENIED 5.
+### The mode rule, the arm rule and the cut-off
 
-Do not change or reuse a value. The companion software (vortex_device_side)
-vendors these messages, and it reads the reason values PILOT_DISARM 11 and
-GCS_DISARM 12.
+**Mode rule (R2).** The table is in
+[section 3.2](03-2-mavlink-rules.md#the-companion-lists-of-permitted-items-r1).
+A request for the present mode is refused. The commands LAND and RTL have no
+mode number: a repeat of them is accepted.
 
-## Topics and services
+**Arm rule (R2).** While the present mode is GUIDED and the companion
+selected it, `arm_method_rule()` refuses the sticks, an RC switch, each aux
+function, toy mode and the automatic arm of a Rover. The text is "Companion
+selected GUIDED". The arm of the station works. It applies to a forced arm
+also. A mode selection of the pilot or the station ends the rule, also a
+selection of the same mode.
 
-The full tables are in
-[COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md#topics).
-The Vortex additions are:
+**RC cut-off.** The switch is on at once at 1700 or more. It goes off only
+after 0.5 s of values from 800 to 1500 with valid input and no break.
 
-| Name | Direction | Notes |
+### Time limits
+
+| Limit | Value | Where |
 |---|---|---|
-| `/ap/control_status` | Published | 5 Hz (`AP_DDS_DELAY_CONTROL_STATUS_TOPIC_MS` 200), and at once on a change |
-| `/ap/companion_heartbeat` | Subscribed | Proof of life. The companion publishes at 5 Hz or faster |
-| `/ap/cmd_traj` | Subscribed | Position, velocity, acceleration, heading or yaw rate. NaN marks a group as not commanded |
-| `/ap/cmd_attitude` | Subscribed | Attitude or body rates with thrust or climb rate. Copter only |
-| `/ap/control_authority` | Service | Request or give up authority |
-| `/ap/vehicle_command` | Service | Hold, land, return, set home, enable fences, set a servo |
+| Setpoint stream | `DDS_SP_TIMEOUT`, default 500 ms | `update()` |
+| Heartbeat | `DDS_HB_TIMEOUT`, default 5000 ms, from the start of control, the first accepted setpoint or the last heartbeat. In GUIDED only if the companion showed itself (`ctrl.present`), in a segment always | `heartbeat_expired_locked()`, `update()` |
+| Link | 3 pings with no answer, one ping each 500 ms. Or 10 requests for an acknowledge with no answer, one each 200 ms (`AP_DDS_Stream_Watch`) | `AP_DDS_Client::main_loop()` |
+| Text "Companion requests control" | At most one in 10 s | `request_control()` |
+| Watchdog period | 50 ms (20 Hz) | `AP_Vehicle::update_external_control()` |
+| Control status | 200 ms, and at a change | `AP_DDS_DELAY_CONTROL_STATUS_TOPIC_MS` |
 
-The upstream services `/ap/arm_motors`, `/ap/mode_switch`,
-`/ap/experimental/takeoff` and `/ap/set_parameters` need authority in the
-Vortex build. `/ap/set_parameters` is off unless `DDS_OPTIONS` bit 1 is set.
+## Fault classes
 
-### Protected parameters
+Owner ruling S-86 asks for the full detail of each closed fault class in
+the books. The audit of 2026-12-18 found 26 faults in companion control
+(EC-01 to EC-26). The table gives the class and the rule now. The unit
+tests and the fw-e2e scenarios ([chapter 4](04-tests.md)) prove the rules.
 
-The DDS parameter service and MAVLink PARAM_SET use the same list:
-`GCS_MAVLINK::parameter_protected_from_companion()` in
-`libraries/GCS_MAVLink/GCS_Companion.cpp`. The prefixes are DDS_, RC,
-FLTMODE, MODE_CH, FS_, FENCE_, ARMING_, BRD_, SERIAL, NET_, MAV, BATT,
-SERVO, SCR_, VDCA_, AHRS_, EK2_, EK3_, DISARM_ and GRIP_. A name that
-contains "_FS_" or "FAILSAFE" is also protected. The test is not case
-sensitive.
+| Finding | Fault class before F-19 | Rule now |
+|---|---|---|
+| EC-01 | The mode service accepted each mode in flight, also a mode with no position control | The mode rule (S-124, R2): in flight only a safety mode |
+| EC-02 | The take-off had no check of the vehicle state | Take-off only in control (armed, GUIDED), on the ground, with the point inside the fence |
+| EC-03 | The companion could move home in flight. Home is the centre of the fences and the return point | Set-home is always refused (owner ruling A-53, 2026-12-23) |
+| EC-05 | The cut-off was off by default | The arming check of the cut-off channel (S-90, S-105) |
+| EC-06 | The companion's MAVLink link was outside the DDS rules | The same mode rule and cut-off on the two links |
+| EC-07 | Plane and Rover did not check a position target against the fence | Each vehicle checks the fence |
+| EC-08 | A body-frame velocity used the full attitude: a forward speed gave a descent | Only the yaw angle turns the frame |
+| EC-09 | The attitude setpoint had no envelope and could lift the vehicle | The lean, rate, thrust and climb limits. Refused on the ground |
+| EC-12 | A mode change of the pilot into GUIDED did not end the old control | The mode is the authority: each mode choice of a person starts a new control |
+| EC-13 | An autopilot disarm kept the old control | Control ends at each disarm |
+| EC-14 | No vehicle limit on a velocity. No altitude floor | The vehicle limits. `DDS_ALT_MIN` (S-102) |
+| EC-16 | The result of a request could go to the next request | Each request has a number |
+| EC-17 | A group with some NaN values, and an ignore bit, removed data with no refusal | INVALID |
+| EC-18 | The heartbeat counter was not used | A heartbeat counts only with a new counter |
+| EC-22 | An RC override path was in the tree | Removed |
+| EC-24 | The cut-off switch had no hysteresis | On at 1700. Off after 0.5 s at 1500 or less with valid RC. The state stays with no RC input |
+| Pre-arm fault | A cut-off channel with no receiver input passed the arming check | "Companion cut-off channel has no input" |
+| Target fault | A global position of 0, 0, 0 stopped SITL in the location code | INVALID before the target checks |
+| Script item fault | Copter and Rover accepted companion setpoints in a `MAV_CMD_NAV_SCRIPT_TIME` item, where a Lua script flies | In AUTO the companion flies only a companion segment. In a script item each setpoint and command gets NOT_READY |
+| Segment fault | With two segment items one after the other, the old control continued into the second item | Each segment start is a new start of control (`companion_segment_id()`) |
+| Ground idle fault | A QuadPlane that hovers in GUIDED (`Q_GUIDED_MODE` 1) counted as flying 5 s after its motors idled on the ground. The take-off of the companion, and the normal disarm of the companion and the station, were refused | `QuadPlane::is_flying_vtol()` uses `AP_ExternalControl_VtolGround`: motors in ground idle with no throttle in GUIDED are not a VTOL flight. The speed checks of `Plane::is_flying()` stay |
+| Fence mode fault | After a fence return in GUIDED, with the fence off, GUIDED of the station was accepted but gave no control. With `FENCE_ACTION` 7 the throttle stayed with the stick | `person_takes_mode_of_fence()` in `Plane::set_mode()`: a selection of the pilot or the station takes the mode (S-123). `Plane::fence_check()` ends the throttle passthrough |
+| Old message fault | After a loss of the link the agent sent the setpoints of the last session in the new session. The vehicle accepted them | `AP_DDS_Entity_Gate`: a message counts only for a reader or a replier that this session made |
+| Stopped stream fault | After a loss of the link of less than 2 s the session stayed, but no topic and no service answer came again. The client library never sent the heartbeat of its output stream | `AP_DDS_Stream_Watch`: the vehicle asks for an acknowledge after 200 ms with no progress ([lesson 7.23](07-debug-lessons.md#723-a-ping-does-not-prove-that-a-stream-operates)) |
+| Lock-out fault (S-101) | The cut-off acted on an airframe with DDS off | `companion_locked_out()` is false while the DDS client does not run |
 
-The DDS check is in `AP_DDS_Client.cpp` (search for
-`parameter_protected_from_companion`). It refuses each protected parameter
-with the reason "Parameter is protected". The fence parameters have no
-exception: the station is the only fence writer (owner decision D-97).
+Closed with the changes of 2026-12-23: EC-20 (the parameter read now holds
+the scheduler semaphore for each name) and EC-21 (each service has at most
+one text in 5 s).
 
-History: before F-11, the check permitted the D-49 fence changes on the
-ground. F-11 (`b4ead01af3`) removed that right and the function that gave
-it ([chapter 8](08-open-work.md)).
+Not changed, because no ruling asks for it: EC-19 (the priority of the
+watchdog task) and EC-25 (the time source of the XRCE client).
+
+Open points:
+
+- The time stamps of the setpoints are not checked (second part of EC-18).
+- The link time limit (about 2 s) does not change with `DDS_HB_TIMEOUT`.
 
 ## Parameters
 
-| Parameter | Default | Description |
-|---|---|---|
-| `DDS_OPTIONS` | 0 | Bit 0: implicit authority, for older clients. Bit 1: the companion may change parameters that are not protected |
-| `DDS_SP_TIMEOUT` | 500 ms | Stage 1: hold when no streaming setpoint arrives in this time. 0 disables. Limited to 0 to 10000 |
-| `DDS_HB_TIMEOUT` | 5000 ms | Stage 2: remove authority when no heartbeat arrives in this time. 0 disables. Limited to 0 to 30000 |
-| `DDS_LOSS_ACT` | 0 | Stage 2 action in guided mode: 0 Hold, 1 RTL (SmartRTL first on Copter and Rover), 2 Land |
-| `DDS_RC_CUT_CH` | 0 | RC channel of the pilot's cut-off switch. Above 1700 the companion is locked out. 0 disables |
-| `DDS_SERVO_MASK` | 0 | Output channels the companion may drive |
-| `DDS_IMU_MS` | 100 | IMU topic period. Never shorter than 5 ms (upstream) |
-| `DDS_TIME_MS` | 100 | `/ap/time` period. Never shorter than 10 ms |
-| `DDS_CLK_MS` | 100 | `/ap/clock` period. Never shorter than 10 ms |
+| Parameter | Default | Index | Description |
+|---|---|---|---|
+| `DDS_OPTIONS` | 0 | 10 | Bits 0 and 1: reserved, no effect (bit 0 was implicit authority, bit 1 was the parameter write). Bit 2: no RC receiver by design (S-105). Bit 3: external odometry (Q-9) |
+| `DDS_SP_TIMEOUT` | 500 ms | 11 | Setpoint timeout. 0 to 10000. 0 disables |
+| `DDS_HB_TIMEOUT` | 5000 ms | 12 | Heartbeat time limit. 0 to 30000. 0 disables |
+| `DDS_LOSS_ACT` | 0 | 13 | Loss action: 0 hold, 1 return, 2 land |
+| `DDS_RC_CUT_CH` | 0 | 14 | RC channel of the cut-off switch, 0 to 16 |
+| `DDS_SERVO_MASK` | 0 | 15 | Output channels that the companion can drive |
+| `DDS_IMU_MS` | 100 | 16 | IMU topic period. Never shorter than 5 ms |
+| `DDS_TIME_MS` | 100 | 17 | `/ap/time` period. Never shorter than 10 ms |
+| `DDS_CLK_MS` | 100 | 18 | `/ap/clock` period. Never shorter than 10 ms |
+| `DDS_ALT_MIN` | 2 m | 19 | Altitude floor of the companion's position targets (S-102) |
+| `DDS_IF_VER` | 3 | 40 | Interface version (S-120), flag `AP_PARAM_FLAG_INTERNAL_USE_ONLY`. 3 = DDS control 0.3.x and MAVLink profile 0.6.x. 2 was 0.2.x and 0.5.x |
+| `DDS_UPD_LOCK` | 0 s | 41 | The update lock (S-150), 0 to 1800 s. Above 0, the mandatory pre-arm check fails with "Update in progress (<n> s)". The vehicle counts it down in RAM, 1 s at a time. A write starts the count again and saves the value. At 0 by time it saves 0 and sends "Update lock expired". A write of 0 sends "Update lock cleared". The companion writes a value above 0 only while the vehicle is disarmed, and it can write 0 at each time. After a watchdog reset in flight, the boot clears the lease, so that the station can arm (`update_lock_boot()`). The lease also stops the motor test, the motor compass calibration, the turtle mode and the ESC calibration at boot. `AP_ExternalControl::update_lock_update()` |
 
-The limits on the watchdog values are in `update_control_config()`. The
-lower limits on the topic periods are in `topic_period_ms()` in
-`AP_DDS_Client.cpp`: no setting can make DDS send more than upstream does.
+Do not move an index: the stored parameters use it. Raise `DDS_IF_VER` by
+one in the same commit as each MINOR or MAJOR change of the DDS control
+contract or the MAVLink profile.
 
-The SITL default parameter files for the upstream DDS examples
-(`Tools/ros2/ardupilot_sitl/config/default_params/dds_udp.parm` and
-`dds_serial.parm`) set `DDS_OPTIONS` 3. The upstream example tests were
-written before the handshake. Never use that value on a vehicle that flies.
+The parameter service of `AP_DDS_Client.cpp` (`set_parameter()`) writes only
+the permitted parameters of
+[section 3.2](03-2-mavlink-rules.md#the-permitted-parameters-r1), with
+`GCS_MAVLINK::companion_parameter_permitted()`.
 
-## Tests
+| Reason text | Cause |
+|---|---|
+| "Parameter accepted" | The value is set and saved |
+| "Parameter is operator-only" | No row in the table, or the vehicle is armed |
+| "Parameter not found" | Unknown name, a value that is not finite or too large, or a wrong type |
+| "Parameter is read only" | The parameter is read only |
+| "Busy, try again" | The save queue has 10 free places or less. Nothing changed |
 
-| Test | Where | What it proves |
-|---|---|---|
-| `test_authority.cpp` | `libraries/AP_ExternalControl/tests` | The state machine and the watchdog, with a fake vehicle and a clock the test drives through `AP_ExternalControl::now_ms()` |
-| `test_ap_dds_frames.cpp` | `libraries/AP_DDS/tests` | The axis conversions in both directions. It does not need DDS, so every board builds and runs it |
-| Companion control flights | `Tools/ros2/companion_control_tests` | Copter, Rover and QuadPlane flights over UDP, serial and PPP ([chapter 4](04-tests.md)) |
-| `VortexCompanionIsNeverRCInput` | `Tools/autotest/vehicle_test_suite.py` | RC_CHANNELS_OVERRIDE and MANUAL_CONTROL from the companion are refused |
-
-The fake vehicle in `test_authority.cpp` is a temporary exception (S-57).
-It goes away when the same cases run as SITL scenarios in CI.
+The SITL default parameter files of the upstream DDS examples
+(`Tools/ros2/ardupilot_sitl/config/default_params`) set `DDS_OPTIONS` 5.
+Bit 0 has no effect now. Bit 2 tells the arming check that the simulation
+has no cut-off switch. Never use bit 2 on a vehicle with an RC receiver.
 
 ## Cautions for a change
 
-- Do not make the watchdog depend on the DDS thread.
-- Do not let the companion obtain authority again automatically after any
-  removal.
-- Keep the input checks: a refused setpoint does not count as a refresh.
-- A change to a message or service is a contract change. Update
-  `Tools/ros2/ardupilot_msgs` and `libraries/AP_DDS/Idl` together, and tell
-  the companion session.
-- Run the companion flights on AWS (fw-e2e job) for every change here.
+- Do not make the watchdog a function of the DDS thread.
+- Do not add a path that gives control without a mode choice of the
+  station or the pilot in flight (S-123).
+- Do not add a mode to `companion_safety_mode()` without an owner ruling.
+- Change a rule function only with its truth table test and its mutant
+  ([section 3.2](03-2-mavlink-rules.md#how-to-add-a-row)).
+- Do not call a backend function from a new source of companion commands.
+  Call the front door.
+- A change to a message or a service is a contract change. Change
+  `Tools/ros2/ardupilot_msgs`, `libraries/AP_DDS/Idl` and the fw-e2e
+  harness in one commit. Raise `DDS_IF_VER`.
+- Do the companion flights on AWS (fw-e2e job) for each change here.

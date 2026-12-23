@@ -111,8 +111,28 @@
       "may_skip": false
     },
     {
+      "name": "vortex companion flights",
+      "path": ".github/workflows/vortex_companion_flights.yml",
+      "may_skip": false
+    },
+    {
       "name": "vortex docs check",
       "path": ".github/workflows/vortex_docs.yml",
+      "may_skip": false
+    },
+    {
+      "name": "vortex gtest sanitizers",
+      "path": ".github/workflows/vortex_sanitizers.yml",
+      "may_skip": false
+    },
+    {
+      "name": "vortex static analysis",
+      "path": ".github/workflows/vortex_static.yml",
+      "may_skip": false
+    },
+    {
+      "name": "vortex mutation check",
+      "path": ".github/workflows/vortex_mutation.yml",
       "may_skip": false
     },
     {

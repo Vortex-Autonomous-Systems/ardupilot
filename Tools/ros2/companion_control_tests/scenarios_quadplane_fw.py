@@ -8,6 +8,11 @@ it.  That is how a companion takes a QuadPlane into forward flight.  The
 flight checks that a hold or a lost companion never starts that transition
 on an aircraft that is hovering, and that forward flight is handled all the
 way to a vertical landing.
+
+Vortex F-19 (owner rulings S-122 to S-129, R1, R2): after a loss of the companion
+there is no latch. The next heartbeat ends the state "companion lost", and
+a choice of GUIDED by the station gives the control back after a loss
+action. Thus the flight needs no landing and no new take-off in the middle.
 """
 
 import math
@@ -15,7 +20,14 @@ import time
 
 import scenarios_quadplane as quadplane
 from harness import check, stays_true, wait_until
-from helpers import ensure_control, status
+from helpers import (
+    ensure_control,
+    expect_refused,
+    rejected,
+    safety_modes_are_refused,
+    station_gives_control,
+    status,
+)
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -29,6 +41,8 @@ HOVER_SPEED = 4.0
 CRUISE_SPEED = 12.0
 
 PARAMS = {
+    # Vortex F-19 (S-90): companion control needs the cut-off channel, or the vehicle does not arm
+    "DDS_RC_CUT_CH": quadplane.CUTOFF_CHANNEL,
     "Q_GUIDED_MODE": 0,
     "THR_FAILSAFE": 0,
 }
@@ -43,13 +57,28 @@ def _height(flight):
 
 def _hovering(flight):
     """True while the aircraft is flying as a multicopter."""
-    if (flight.gcs.ground_speed() or 0) > HOVER_SPEED:
+    if flight.gcs.ground_speed() > HOVER_SPEED:
         return False
     state = flight.gcs.get("EXTENDED_SYS_STATE")
     return state is None or state.vtol_state in (
         mavutil.mavlink.MAV_VTOL_STATE_MC,
         mavutil.mavlink.MAV_VTOL_STATE_UNDEFINED,
     )
+
+
+def _ensure_forward_flight(flight):
+    """The companion is in control in forward flight. If a scenario before this one failed and left the aircraft in
+    a hover, a far target starts the forward flight again."""
+    companion = flight.companion
+    ensure_control(flight, GUIDED)
+    if flight.gcs.ground_speed() > 8.0:
+        return
+    start = flight.gcs.local()
+    target = companion.trajectory(NED, position=(start.x + 500, start.y, -60.0))
+    for _ in range(3):
+        companion.pub_traj.publish(target)
+        time.sleep(0.05)
+    wait_until(lambda: flight.gcs.ground_speed() > CRUISE_SPEED, 90, "forward flight before the scenario")
 
 
 def hold_keeps_a_hovering_aircraft_hovering(flight):
@@ -68,7 +97,11 @@ def hold_keeps_a_hovering_aircraft_hovering(flight):
 
 
 def lost_companion_leaves_the_aircraft_hovering(flight):
-    """With the default loss action a hovering aircraft holds its hover when the companion dies."""
+    """With the default loss action a hovering aircraft holds its hover when the companion dies. The next
+    heartbeat gives the control back in GUIDED (S-122).
+
+    Inverted by design: before S-122 the companion was locked out until the
+    disarm (S-81), and the station landed the aircraft for a new take-off."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
@@ -81,14 +114,18 @@ def lost_companion_leaves_the_aircraft_hovering(flight):
     start = flight.gcs.local()
     died = time.monotonic()
     companion.heartbeat_enabled = False
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 4, ControlStatus.REASON_HEARTBEAT_TIMEOUT)
-    flight.gcs.wait_text("companion lost, holding", died, "operator was not told the companion was lost")
-    stays_true(lambda: _hovering(flight), 12, "aircraft keeps hovering after the companion died", period=0.2)
-    local = flight.gcs.local()
-    drift = math.hypot(local.x - start.x, local.y - start.y)
-    check(drift < 15, f"aircraft moved {drift:.0f} m after the companion died")
-    check(flight.gcs.mode() == GUIDED and flight.gcs.armed(), "mode or arming changed")
-    return f"drift {drift:.1f} m in 12 s"
+    try:
+        companion.wait_control(False, 4, ControlStatus.REASON_HEARTBEAT_LOST)
+        flight.gcs.wait_text("companion lost, holding", died, "operator was not told the companion was lost")
+        stays_true(lambda: _hovering(flight), 12, "aircraft keeps hovering after the companion died", period=0.2)
+        local = flight.gcs.local()
+        drift = math.hypot(local.x - start.x, local.y - start.y)
+        check(drift < 15, f"aircraft moved {drift:.0f} m after the companion died")
+        check(flight.gcs.mode() == GUIDED and flight.gcs.armed(), "mode or arming changed")
+    finally:
+        companion.heartbeat_enabled = True
+    companion.wait_control(True, 2)
+    return f"drift {drift:.1f} m in 12 s; control again with the next heartbeat"
 
 
 def position_target_takes_the_aircraft_into_forward_flight(flight):
@@ -100,12 +137,9 @@ def position_target_takes_the_aircraft_into_forward_flight(flight):
     for _ in range(3):
         companion.pub_traj.publish(target)
         time.sleep(0.05)
-    took = wait_until(lambda: (flight.gcs.ground_speed() or 0) > CRUISE_SPEED, 90, "forward flight")
+    took = wait_until(lambda: flight.gcs.ground_speed() > CRUISE_SPEED, 90, "forward flight")
     wait_until(lambda: _height(flight) > 45, 90, "climb toward the target height")
-    check(
-        status(flight).authority == ControlStatus.AUTHORITY_ACTIVE,
-        f"companion lost control during the transition: {companion.describe()}",
-    )
+    check(status(flight).in_control, f"companion lost control during the transition: {companion.describe()}")
     check(flight.gcs.mode() == GUIDED, "mode changed")
     return f"forward flight {took:.1f}s after the target"
 
@@ -121,7 +155,7 @@ def hold_in_forward_flight_circles(flight):
         local = flight.gcs.local()
         return (
             local is not None
-            and (flight.gcs.ground_speed() or 0) > 8.0
+            and flight.gcs.ground_speed() > 8.0
             and math.hypot(local.x - here.x, local.y - here.y) < 300
             and -local.z > 30
         )
@@ -130,48 +164,183 @@ def hold_in_forward_flight_circles(flight):
     check(flight.gcs.mode() == GUIDED, "mode changed")
 
 
-def lost_companion_in_forward_flight_returns(flight):
-    """With the loss action set to RTL an aircraft in forward flight returns as a fixed wing."""
+def _fence_returns_the_aircraft(flight):
+    """A breach of the circle fence with `FENCE_ACTION` 6 (GUIDED): the aircraft flies to its return point (home).
+    The mode stays GUIDED, but it belongs to the fence now (R2). The companion has no control: a hold and a
+    position target are refused with NOT_READY, and the aircraft returns.
+
+    The companion flies more than 450 m from home. The operator then sets a
+    circle of 200 m and enables the fence. A hold that the vehicle accepts
+    would keep the aircraft there, outside the fence. Source:
+    `Plane::fence_check()` and `AP_ExternalControl::mode_permits_control()`."""
+    companion = flight.companion
+    radius = 200.0
+    ensure_control(flight, GUIDED)
+
+    def distance():
+        local = flight.gcs.local()
+        return math.hypot(local.x, local.y)
+
+    far = companion.trajectory(NED, position=(600.0, 0.0, -60.0))
+    for _ in range(3):
+        companion.pub_traj.publish(far)
+        time.sleep(0.05)
+    wait_until(lambda: distance() > 450, 120, "the aircraft 450 m from home")
+    check(flight.gcs.ground_speed() > 8.0, "aircraft is not in forward flight")
+    old = {name: flight.gcs.param_get(name) for name in ("FENCE_TYPE", "FENCE_RADIUS", "FENCE_ACTION")}
+    try:
+        flight.gcs.param_set("FENCE_TYPE", 2)
+        flight.gcs.param_set("FENCE_RADIUS", radius)
+        flight.gcs.param_set("FENCE_ACTION", 6)
+        since = time.monotonic()
+        flight.gcs.fence_enable(True)
+        flight.gcs.wait_text("fence breached", since, "no text for the breach", timeout=5)
+        companion.wait_control(False, 3, ControlStatus.REASON_FAILSAFE)
+        # a target inside the fence, away from the return point: only the control rule can refuse it
+        near = companion.trajectory(NED, position=(0.0, 150.0, -60.0))
+        asked = 0
+
+        def back_inside():
+            nonlocal asked
+            if time.monotonic() - since > 3 * asked:
+                asked += 1
+                response = companion.command(VehicleCommand.Request.CMD_HOLD)
+                check(
+                    not response.accepted and response.result == ControlStatus.RESULT_NOT_READY,
+                    f"hold in the return of the fence gave result {response.result}, expected NOT_READY",
+                )
+                expect_refused(
+                    flight,
+                    lambda: companion.pub_traj.publish(near),
+                    ControlStatus.RESULT_NOT_READY,
+                    "a target in the return of the fence",
+                )
+                check(flight.gcs.mode() == GUIDED, f"the mode is {flight.gcs.mode()} in the return of the fence")
+            return distance() < radius - 50
+
+        # 300 m or more at 15 m/s, and a turn
+        took = wait_until(back_inside, 90, "the return of the aircraft into the fence")
+        stays_true(lambda: not status(flight).in_control, 2, "the companion gets no control inside the fence")
+        # The mode before the return was GUIDED too. With the fence off the aircraft thus stays in GUIDED at its
+        # return point: the end of the fence action gives no control to the companion (R2)
+        flight.gcs.fence_enable(False)
+        wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
+        stays_true(
+            lambda: flight.gcs.mode() == GUIDED and not status(flight).in_control,
+            2,
+            "GUIDED with no control of the companion after the fence action",
+        )
+        response = companion.command(VehicleCommand.Request.CMD_HOLD)
+        check(
+            not response.accepted and response.result == ControlStatus.RESULT_NOT_READY,
+            f"hold after the end of the fence action gave result {response.result}, expected NOT_READY",
+        )
+    finally:
+        flight.gcs.fence_enable(False)
+        for name, value in old.items():
+            flight.gcs.param_set(name, value)
+    # S-123: the station selects GUIDED while the mode is GUIDED already, and that gives the control
+    station_gives_control(flight, GUIDED)
+    return f"back inside the fence {took:.0f}s after the breach; {asked} holds and targets refused"
+
+
+def fence_return_wins_over_the_guided_of_the_companion(flight):
+    """The fence action GUIDED takes the aircraft when the companion selected GUIDED (on the ground)."""
+    return _fence_returns_the_aircraft(flight)
+
+
+def fence_return_wins_over_the_guided_of_the_station(flight):
+    """The fence action GUIDED takes the aircraft when the station selected GUIDED in flight. The station did it in
+    the scenario before (R2)."""
+    return _fence_returns_the_aircraft(flight)
+
+
+def _companion_dies_in_forward_flight(flight):
+    """The loss action RTL in forward flight. Returns the time from the last heartbeat to RTL."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 1)
-    ensure_control(flight, GUIDED)
-    wait_until(lambda: status(flight).loss_action == 1, 3, "new loss action to take effect")
-    check((flight.gcs.ground_speed() or 0) > 8.0, "aircraft is not in forward flight")
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
+    _ensure_forward_flight(flight)
+    wait_until(
+        lambda: status(flight).loss_action == 1 and status(flight).heartbeat_timeout_ms == 2000,
+        3,
+        "new watchdog settings",
+    )
 
     died = time.monotonic()
     companion.heartbeat_enabled = False
     wait_until(lambda: flight.gcs.mode() == RTL, 4, "RTL mode")
     took = time.monotonic() - died
-    companion.wait_authority(ControlStatus.AUTHORITY_RELEASED, 2, ControlStatus.REASON_HEARTBEAT_TIMEOUT)
-    stays_true(lambda: (flight.gcs.ground_speed() or 0) > 8.0, 5, "aircraft keeps flying on its way home")
+    companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
+    return took
+
+
+def lost_companion_in_forward_flight_returns(flight):
+    """With the loss action set to RTL an aircraft in forward flight returns as a fixed wing."""
+    took = _companion_dies_in_forward_flight(flight)
+    stays_true(lambda: flight.gcs.ground_speed() > 8.0, 5, "aircraft keeps flying on its way home")
     return f"returning {took:.2f}s after the companion died"
 
 
-def companion_lands_from_forward_flight(flight):
-    """The companion takes the aircraft back and lands it vertically."""
+def companion_stays_locked_out_in_forward_flight(flight):
+    """A companion that comes back cannot take the aircraft from the return of the loss action (R2): GUIDED
+    is refused, and a hold gets NOT_READY. The station can: its choice of GUIDED gives the control back
+    (S-123), in forward flight.
+
+    Inverted by design: before S-122 the companion was locked out until the
+    disarm (S-81), and the station landed the aircraft."""
     companion = flight.companion
+    if flight.gcs.mode() != RTL:
+        # the scenario before this one failed: the loss action must run first
+        _companion_dies_in_forward_flight(flight)
+    companion.heartbeat_enabled = True
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
-    ensure_control(flight, GUIDED)
+    before = rejected(flight)
+    response = companion.command(VehicleCommand.Request.CMD_HOLD)
+    check(
+        not response.accepted and response.result == ControlStatus.RESULT_NOT_READY,
+        f"hold in the return gave result {response.result}, expected NOT_READY",
+    )
+    # The status comes each 200 ms, and a refusal does not send it before that. Wait for the refusal of the hold,
+    # then for the refusal of the mode: else the status still shows the result of the hold
+    wait_until(lambda: rejected(flight) > before, 2, "the refusal of the hold in the control status")
+    safety_modes_are_refused(flight, (GUIDED,), "the loss action")
+    stays_true(
+        lambda: flight.gcs.mode() == RTL and not status(flight).in_control, 5, "the loss action keeps the aircraft"
+    )
+    took = station_gives_control(flight, GUIDED)
+    stays_true(lambda: flight.gcs.ground_speed() > 8.0, 5, "aircraft keeps flying forward in GUIDED")
+    return f"control again {took:.2f}s after the station selected GUIDED"
+
+
+def companion_lands_from_forward_flight(flight):
+    """The companion lands the aircraft vertically from forward flight. QLAND is a safety mode (R2): the
+    choice ends the control with the reason COMPANION_MODE_CHANGE.
+
+    Before S-122 the flight before this scenario ended with a latch, and the
+    companion took off and flew forward again first."""
+    companion = flight.companion
+    _ensure_forward_flight(flight)
     response = companion.command(VehicleCommand.Request.CMD_LAND)
     check(response.accepted, f"land refused with result {response.result}")
     wait_until(lambda: flight.gcs.mode() == QLAND, 3, "QLAND mode")
+    companion.wait_control(False, 2, ControlStatus.REASON_COMPANION_MODE_CHANGE)
     took = wait_until(lambda: not flight.gcs.armed(), 300, "aircraft to land and disarm")
     check(_height(flight) < 3, f"aircraft disarmed {_height(flight):.1f} m up")
-    check(
-        status(flight).authority != ControlStatus.AUTHORITY_RELEASED,
-        f"authority lost during the landing: {companion.describe()}",
-    )
     return f"on the ground {took:.0f}s after the land command"
 
 
 SCENARIOS = [
-    quadplane.no_authority_is_refused,
+    quadplane.not_in_control_on_the_ground,
     quadplane.vtol_takeoff,
     hold_keeps_a_hovering_aircraft_hovering,
     lost_companion_leaves_the_aircraft_hovering,
     position_target_takes_the_aircraft_into_forward_flight,
     hold_in_forward_flight_circles,
+    fence_return_wins_over_the_guided_of_the_companion,
     lost_companion_in_forward_flight_returns,
+    companion_stays_locked_out_in_forward_flight,
+    fence_return_wins_over_the_guided_of_the_station,
     companion_lands_from_forward_flight,
 ]
 

@@ -49,9 +49,29 @@ public:
 
     /*
       Return true in a mode the companion flies: Guided, GuidedNoGPS, or
-      Auto handing control over. Not AVOID_ADSB, FOLLOW or scripted modes.
+      a companion segment of Auto. Not AVOID_ADSB, FOLLOW, scripted modes
+      or a NAV_SCRIPT_TIME item.
     */
     bool in_external_control_mode() const override WARN_IF_UNUSED;
+
+protected:
+    // Vortex F-19: the vehicle interface of the front door
+    bool get_limits(Limits &limits) const override WARN_IF_UNUSED;
+    bool companion_mode(uint8_t &mode) const override WARN_IF_UNUSED;
+    bool landed() const override WARN_IF_UNUSED;
+    // Vortex F-18, F-19 (S-124): LAND, RTL, SMART_RTL, BRAKE, LOITER
+    bool companion_safety_mode(uint8_t mode) const override WARN_IF_UNUSED;
+    bool start_takeoff(float alt_m) override WARN_IF_UNUSED;
+    // Vortex F-19 (EC-02): with a rangefinder the height is above the ground
+    bool takeoff_target(float alt_m, Location &loc) const override WARN_IF_UNUSED;
+    // Vortex F-19 (S-112 with S-106): a companion segment of a mission runs
+    bool in_companion_segment() const override WARN_IF_UNUSED;
+    // Vortex F-19: a Lua script flies a NAV_SCRIPT_TIME item of a mission
+    bool in_script_control() const override WARN_IF_UNUSED;
+    // Vortex F-19: the identity of the companion segment that runs now
+    uint32_t companion_segment_id() const override WARN_IF_UNUSED;
+    // Vortex F-18: AUTO, and each return that uses the mission
+    bool flies_mission(bool &landing_sequence) const override WARN_IF_UNUSED;
 
 private:
     /*
@@ -62,7 +82,8 @@ private:
 
     /*
       Return true in a mode that flies Guided's position controller:
-      Guided, or Auto handing control over (NAV_GUIDED_ENABLE).
+      Guided, or a companion segment of Auto (NAV_GUIDED_ENABLE). Not a
+      NAV_SCRIPT_TIME item.
     */
     bool in_position_control_mode() const WARN_IF_UNUSED;
 };

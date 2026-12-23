@@ -9,6 +9,9 @@ class RC_Channel_Copter : public RC_Channel
 
 public:
 
+    // true if the aux function selects a flight mode (S-93)
+    bool aux_function_selects_mode(AUX_FUNC ch_option) const override;
+
 protected:
 
     __INITFUNC__ void init_aux_function(AUX_FUNC ch_option, AuxSwitchPos) override;

@@ -89,6 +89,11 @@ param set SERIAL1_BAUD 115
 param set SERIAL1_PROTOCOL 45
 ```
 
+With `DDS_ENABLE` on and no RC cut-off channel, the vehicle does not arm: the pre-arm check
+fails with "Companion cut-off not set (DDS_RC_CUT_CH)". In the simulator, set `DDS_RC_CUT_CH` to a
+channel, or set bit 2 of `DDS_OPTIONS` (value 4, no RC by design). The default parameter files of
+`Tools/ros2/ardupilot_sitl` set `DDS_OPTIONS` 5. Refer to `COMPANION_CONTROL.md`.
+
 DDS is currently enabled by default, if it's part of the build. To disable it, run the following and reboot the simulator.
 
 ```text
@@ -182,7 +187,6 @@ Published topics:
 Subscribed topics:
  * /ap/cmd_gps_pose [ardupilot_msgs/msg/GlobalPosition] 1 subscriber
  * /ap/cmd_vel [geometry_msgs/msg/TwistStamped] 1 subscriber
- * /ap/joy [sensor_msgs/msg/Joy] 1 subscriber
  * /ap/tf [tf2_msgs/msg/TFMessage] 1 subscriber
 ```
 
@@ -235,14 +239,15 @@ $ ros2 service list -t
 /ap/experimental/takeoff [ardupilot_msgs/srv/Takeoff]
 ```
 
-Call the arm motors service:
+Call the arm motors service. The companion never arms the vehicle (owner ruling S-125): the arm
+always fails, and only the pilot or the ground station arms. The disarm works only on the ground.
 
 ```bash
 $ ros2 service call /ap/arm_motors ardupilot_msgs/srv/ArmMotors "{arm: True}"
 requester: making request: ardupilot_msgs.srv.ArmMotors_Request(arm=True)
 
 response:
-ardupilot_msgs.srv.ArmMotors_Response(result=True)
+ardupilot_msgs.srv.ArmMotors_Response(result=False)
 ```
 
 Call the mode switch service:
@@ -269,7 +274,8 @@ or
 std_srvs.srv.Trigger_Response(success=True, message='Vehicle is Armable')
 ```
 
-Call the takeoff service:
+Call the takeoff service. The vehicle must be armed in GUIDED and on the ground (the pilot or the
+ground station arms it). Else the answer is `status=False`:
 
 ```bash
 $ ros2 service call /ap/experimental/takeoff ardupilot_msgs/srv/Takeoff "{alt: 10.5}"
@@ -283,22 +289,14 @@ ardupilot_msgs.srv.Takeoff_Response(status=True)
 
 The following topic can be used to control the vehicle.
 
-- `/ap/joy` (type `sensor_msgs/msg/Joy`): overrides a maximum of 8 RC channels,
-
-at least 4 axes must be sent. Values are clamped between -1.0 and 1.0.
-Use `NaN` to disable the override of a single channel.
-A channel defaults back to RC after 1 second of not receiving commands.
-
-```bash
-ros2 topic pub /ap/joy sensor_msgs/msg/Joy "{axes: [0.0, 0.0, 0.0, 0.0]}"
-
-publisher: beginning loop
-publishing #1: sensor_msgs.msg.Joy(header=std_msgs.msg.Header(stamp=builtin_interfaces.msg.Time(sec=0, nanosec=0), frame_id=''), axes=[0.0, 0.0, 0.0, 0.0], buttons=[])
-```
+This tree has no joystick topic. Upstream ArduPilot has a topic for RC
+override from `sensor_msgs/msg/Joy`. The Vortex tree removed it, because the
+companion is never RC input (owner decision S-64).
 
 - `/ap/cmd_gps_pose` (type `ardupilot_msgs/msg/GlobalPosition`): sends
 
-a waypoint to head to when the selected mode is GUIDED.
+a waypoint to head to. The vehicle accepts it only while the companion is in control: the vehicle
+is armed in GUIDED (or in a companion segment of a mission) and the RC cut-off is off.
 
 ```bash
 ros2 topic pub /ap/cmd_gps_pose ardupilot_msgs/msg/GlobalPosition "{latitude: 34, longitude: 118, altitude: 1000}"

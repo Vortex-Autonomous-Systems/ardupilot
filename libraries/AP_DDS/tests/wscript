@@ -2,15 +2,15 @@
 
 def build(bld):
     if not bld.env.OPTIONS.get('enable_DDS', False):
-        # the frame conversions do not depend on DDS, so their test is
-        # built and run on every board
+        # the frame conversions, the parameter values and the text limit do
+        # not depend on DDS, so their tests are built and run on every board
         bld.ap_find_tests(
             use='ap',
-            incl='test_ap_dds_frames.cpp',
+            incl=['test_ap_dds_frames.cpp', 'test_ap_dds_params.cpp'],
         )
         return
 
     bld.ap_find_tests(
         use='ap',
-        DOUBLE_PRECISION_SOURCES=['test_ap_dds_external_odom.cpp']
+        DOUBLE_PRECISION_SOURCES=['test_ap_dds_external_odom.cpp', 'test_ap_dds_external_control.cpp']
     )

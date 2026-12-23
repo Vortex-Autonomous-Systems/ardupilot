@@ -16,6 +16,10 @@
   result_param2 = 5 (the window in seconds), or DENIED. The station arms only
   on ACCEPTED, so the ACK is the evidence that the script is running.
 
+  Each "passed" answer of the script is valid for PASS_TIMEOUT_MS. The
+  script repeats it in each run. If the script stops, the vehicle waits for
+  the authorisation again: only the sticks or an RC switch can then arm.
+
   It must be the only script that reads MAVLink (mavlink:receive_chan):
   received messages go to one buffer shared by every script.
 --]]
@@ -33,6 +37,11 @@ local MAV_SEVERITY_INFO = 6
 local WINDOW_MS = 5000
 local WINDOW_S = 5
 local PERIOD_MS = 100
+-- 20 runs of this script. A slow run of another script does not reach it
+local PASS_TIMEOUT_MS = 2000
+-- the most messages that one run reads. The receive buffer has 4 places, so
+-- a run can read more only while new messages arrive
+local MAX_MESSAGES = 8
 local NOT_AUTHORISED = "Cloud: launch not authorised"
 
 --[[
@@ -111,6 +120,7 @@ local function setup()
     -- passed before anything else that could fail, so a failure leaves arming unaffected
     arming:set_aux_auth_passed(auth_id)
     arming:set_aux_auth_pilot_exempt(auth_id)
+    arming:set_aux_auth_timeout(auth_id, PASS_TIMEOUT_MS)
 end
 
 local setup_ok, setup_err = pcall(setup)
@@ -181,8 +191,11 @@ local function authorisation_valid(cmd, chan)
 end
 
 local function handle_mavlink()
-    local msg, chan = mavlink:receive_chan()
-    while msg ~= nil do
+    for _ = 1, MAX_MESSAGES do
+        local msg, chan = mavlink:receive_chan()
+        if msg == nil then
+            return
+        end
         -- the receive buffer is shared by every script: anything another
         -- script registered for is skipped before decoding (decode errors
         -- on message ids it has no name for)
@@ -200,7 +213,6 @@ local function handle_mavlink()
                 send_ack(chan, cmd, MAV_RESULT_DENIED, 0)
             end
         end
-        msg, chan = mavlink:receive_chan()
     end
 end
 

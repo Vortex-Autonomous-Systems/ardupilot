@@ -58,6 +58,7 @@
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 #include <AP_Scheduler/AP_Scheduler.h>
 #include <AP_KDECAN/AP_KDECAN.h>
+#include <AP_ExternalControl/AP_ExternalControl.h>
 #include <AP_Vehicle/AP_Vehicle.h>
 #include <AP_ICEngine/AP_ICEngine.h>
 
@@ -899,6 +900,22 @@ bool AP_Arming::rc_calibration_checks(bool report)
     return check_passed;
 }
 
+// fail while an aux function that selects a flight mode is high. The
+// function acts on an edge, so a high switch at arming makes the first
+// push do nothing. No failure when the RC input is not valid.
+bool AP_Arming::rc_mode_button_checks(bool report)
+{
+    if (!rc().has_valid_input()) {
+        return true;
+    }
+    const RC_Channel *c = rc().find_high_mode_button();
+    if (c == nullptr) {
+        return true;
+    }
+    check_failed(Check::RC, report, "RC%d: mode button is high", c->ch());
+    return false;
+}
+
 bool AP_Arming::rc_in_calibration_check(bool report)
 {
     if (rc().calibrating()) {
@@ -918,6 +935,10 @@ bool AP_Arming::manual_transmitter_checks(bool report)
         }
 
         if (!rc_calibration_checks(report)) {
+            return false;
+        }
+
+        if (!rc_mode_button_checks(report)) {
             return false;
         }
     }
@@ -1510,6 +1531,20 @@ void AP_Arming::set_aux_auth_passed(uint8_t auth_id)
     }
 
     aux_auth_state[auth_id] = AuxAuthStates::AUTH_PASSED;
+    aux_auth_pass_ms[auth_id] = AP_HAL::millis();
+}
+
+// Vortex: see AP_Arming.h
+void AP_Arming::set_aux_auth_timeout(uint8_t auth_id, uint16_t timeout_ms)
+{
+    WITH_SEMAPHORE(aux_auth_sem);
+
+    // sanity check auth_id
+    if (auth_id >= aux_auth_count) {
+        return;
+    }
+
+    aux_auth_timeout_ms[auth_id] = timeout_ms;
 }
 
 /*
@@ -1572,6 +1607,8 @@ void AP_Arming::reset_all_aux_auths()
     // reset states for all auxiliary authorisation ids
     for (uint8_t i = 0; i < aux_auth_count_max; i++) {
         aux_auth_state[i] = AuxAuthStates::NO_RESPONSE;
+        aux_auth_timeout_ms[i] = 0;
+        aux_auth_pass_ms[i] = 0;
     }
 
     // free up the failure message buffer
@@ -1646,6 +1683,11 @@ bool AP_Arming::aux_auth_checks(bool display_failure)
     for (uint8_t i = 0; i < aux_auth_count; i++) {
         if (aux_auth_skipped_for_pilot(i)) {
             continue;
+        }
+        if (aux_auth_state[i] == AuxAuthStates::AUTH_PASSED &&
+            aux_auth_pass_expired(aux_auth_timeout_ms[i], aux_auth_pass_ms[i], AP_HAL::millis())) {
+            // Vortex: the authoriser does not answer any more
+            aux_auth_state[i] = AuxAuthStates::NO_RESPONSE;
         }
         switch (aux_auth_state[i]) {
         case AuxAuthStates::NO_RESPONSE:
@@ -1742,6 +1784,81 @@ bool AP_Arming::signing_exemption_checks(bool display_failure)
     }
 #endif
     return true;
+}
+
+/*
+  Vortex F-18 (S-114): the class of each MAVLink link comes from the link
+  parameters at boot. A changed value acts only after a reboot. Until
+  then the vehicle must not arm: the operator expects the new value.
+  Mandatory, as the signing check above.
+ */
+bool AP_Arming::port_settings_checks(bool display_failure)
+{
+#if HAL_GCS_ENABLED
+    char failure_msg[50] = {};
+    if (!gcs().port_settings_prearm_check(failure_msg, ARRAY_SIZE(failure_msg))) {
+        check_failed(display_failure, "%s", failure_msg);
+        return false;
+    }
+#endif
+    return true;
+}
+
+/*
+  Vortex F-19 (owner rulings S-90 and S-105): a vehicle with companion
+  control on and with no RC cut-off channel must not arm. The cut-off
+  switch is the one control of the pilot that the companion cannot pass.
+  An airframe with no RC receiver by design declares that with an option
+  (DDS_OPTIONS bit 2).
+
+  As the signing check above, this is a mandatory check: it also applies
+  to a forced arm and with ARMING_SKIPCHK -1. It applies to each arm
+  method.
+
+  Vortex S-150: the same check stops each arm while the update lock
+  (DDS_UPD_LOCK) is above 0, the RC arm included.
+ */
+bool AP_Arming::companion_cutoff_checks(bool display_failure)
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    char failure_msg[50] = {};
+    if (external_control != nullptr && !external_control->prearm_check(failure_msg, ARRAY_SIZE(failure_msg))) {
+        check_failed(display_failure, "%s", failure_msg);
+        return false;
+    }
+#endif
+    return true;
+}
+
+/*
+  Vortex F-19 (owner ruling 2026-12-23): when the companion selected
+  GUIDED on the ground, an arm gives the vehicle to the companion. The
+  sticks, an RC switch and each aux function do not arm there: the pilot
+  can think that he has the vehicle. The station can arm. A mode selection
+  of the pilot or the station ends this. This check needs the arm method,
+  so it is not a pre-arm check. It also applies to a forced arm.
+ */
+bool AP_Arming::companion_mode_checks(Method method) const
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr && !external_control->arm_method_allowed(method)) {
+        check_failed(true, "Companion selected GUIDED");
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool AP_Arming::update_lock_active()
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    return external_control != nullptr && external_control->update_lock_active();
+#else
+    return false;
+#endif
 }
 
 //Check for estop
@@ -1852,6 +1969,8 @@ bool AP_Arming::pre_arm_checks(bool report)
 #endif
         &  serial_protocol_checks(report)
         &  signing_exemption_checks(report)
+        &  port_settings_checks(report)
+        &  companion_cutoff_checks(report)
         &  estop_checks(report);
 
     if (!checks_result && last_prearm_checks_result) { // check went from true to false
@@ -1955,6 +2074,8 @@ bool AP_Arming::mandatory_checks(bool report)
     ret &= rc_in_calibration_check(report);
     ret &= serial_protocol_checks(report);
     ret &= signing_exemption_checks(report);
+    ret &= port_settings_checks(report);
+    ret &= companion_cutoff_checks(report);
     return ret;
 }
 
@@ -1979,10 +2100,10 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
     running_arming_checks = true;  // so we show Arm: rather than Disarm: in messages
     arming_method_in_progress = method;
 
-    if ((!do_arming_checks && mandatory_checks(true)) || (pre_arm_checks(true) && arm_checks(method))) {
+    if (companion_mode_checks(method) &&
+        ((!do_arming_checks && mandatory_checks(true)) || (pre_arm_checks(true) && arm_checks(method)))) {
         armed = true;
         last_arm_time_us = AP_HAL::micros64();
-
         _last_arm_method = method;
 
 #if HAL_LOGGING_ENABLED

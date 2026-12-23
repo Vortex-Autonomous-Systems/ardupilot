@@ -16,6 +16,7 @@ from pymavlink.rotmat import Vector3
 import vehicle_test_suite
 from vehicle_test_suite import Test
 from vehicle_test_suite import AutoTestTimeoutException, NotAchievedException, PreconditionFailedException
+from vortex_access_tests import VortexAccessTests
 
 import operator
 
@@ -26,7 +27,7 @@ WIND = "0,180,0.2"  # speed,direction,variance
 SITL_START_LOCATION = mavutil.location(-27.274439, 151.290064, 343, 8.7)
 
 
-class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
+class AutoTestQuadPlane(VortexAccessTests, vehicle_test_suite.TestSuite):
 
     @staticmethod
     def get_not_armable_mode_list():
@@ -3344,4 +3345,5 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             self.FenceRelativeToTerrainMinAlt,
             self.TECSThrSpikeOnModeChange,
         ])
+        ret.extend(self.vortex_access_tests_quadplane())
         return ret

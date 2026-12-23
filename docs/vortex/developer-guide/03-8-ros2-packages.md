@@ -8,8 +8,8 @@ Vortex changes. Two are Vortex additions.
 | Package or folder | Origin | Vortex content |
 |---|---|---|
 | `Tools/ros2/ardupilot_msgs` | Upstream, extended | The companion control messages and services |
-| `Tools/ros2/ardupilot_dds_tests` | Upstream, changed | Tests that work with control authority, clean rclpy shutdown, bounded waits |
-| `Tools/ros2/ardupilot_sitl` | Upstream, changed | `DDS_OPTIONS` 3 in the DDS default parameter files |
+| `Tools/ros2/ardupilot_dds_tests` | Upstream, changed | Clean rclpy shutdown, bounded waits, the parameter service test |
+| `Tools/ros2/ardupilot_sitl` | Upstream, changed | `DDS_OPTIONS` 5 in the DDS default parameter files. Bit 2: no RC receiver by design. Bit 0 has no effect since S-122 |
 | `Tools/ros2/companion_control_tests` | Vortex | The end-to-end companion flights and the AWS fw-e2e job |
 | `Tools/ros2/companion_setup` | Vortex | Setup of a Raspberry Pi 5 or Jetson companion, the PPP link, the radio signing bench checklist |
 | `Tools/ros2/ros2.repos` | Upstream | The ROS 2 sources for the colcon CI job. Not pinned today (F-15 proposes a pin) |
@@ -18,16 +18,22 @@ Vortex changes. Two are Vortex additions.
 
 | File | Type | Purpose |
 |---|---|---|
-| `msg/CompanionHeartbeat.msg` | Message | Proof of life. One field: `counter` |
-| `msg/ControlStatus.msg` | Message | Authority state, reason, setpoint type, last result, ages and counts ([section 3.1](03-1-companion-control.md)) |
+| `msg/CompanionHeartbeat.msg` | Message | Proof of life. One field: `counter`. The session field was removed (S-122) |
+| `msg/ControlStatus.msg` | Message | `in_control`, the RC cut-off, the mode, the segment, the reason, the setpoint type, the last result, the ages and the counts. DDS control 0.2.x renumbered it (S-122, [section 3.1](03-1-companion-control.md)) |
 | `msg/TrajectorySetpoint.msg` | Message | Position, velocity, acceleration, yaw or yaw rate, with a frame |
 | `msg/AttitudeSetpoint.msg` | Message | Attitude or body rates, thrust or climb rate |
-| `srv/ControlAuthority.srv` | Service | Request (`acquire: true`) or give up authority |
-| `srv/VehicleCommand.srv` | Service | Hold, land, return, set home, enable fences, set a servo |
+| `srv/ControlAuthority.srv` | Service | The control request (S-126): `acquire: true` sends "Companion requests control" to the station, at most one time in 10 s. It changes no state |
+| `srv/VehicleCommand.srv` | Service | Hold, land, return, set home, enable fences, set a servo, end a companion segment (`CMD_END_SEGMENT` 7, F-19) |
 
 Each message has a twin IDL file in `libraries/AP_DDS/Idl/ardupilot_msgs`.
 The firmware uses the IDL files. The companion uses the ROS 2 files. Change
-both in the same commit.
+the two, and the harness of the companion flights, in the same commit. The
+exact definitions are in
+[COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md).
+
+A companion with the old definitions cannot read a changed message: the
+two sides must change together. Raise `DDS_IF_VER` with each contract
+change. This tree has DDS control 0.3.x (`DDS_IF_VER` 3).
 
 ## `ardupilot_dds_tests`
 
@@ -38,11 +44,16 @@ The Vortex changes:
   in a single-threaded executor and joins the spin thread with a time limit
   of 10 s (`f5cfb87f75`).
 - `test_parameter_service.py` has a 30 s limit on each wait (`0b6c1f1bee`).
-  Before, a lost reply held the job until the 60-minute CI limit.
+  Before, a lost reply held the job until the 60-minute CI limit. F-19
+  inverted this test for the parameter write ban (S-89). S-121 and then R1
+  replaced that ban, and the test must change again
+  ([chapter 8](08-open-work.md)).
 - `test_joy_msg_received.py` is skipped. The Vortex build has no `/ap/joy`
   (S-64). The skip reason in the code states this.
-- The other tests use the control authority handshake through
-  `DDS_OPTIONS` 3 in `Tools/ros2/ardupilot_sitl/config/default_params`.
+- The other tests operate through `DDS_OPTIONS` 5 in
+  `Tools/ros2/ardupilot_sitl/config/default_params`: bit 2 tells the
+  arming check that this simulation has no RC cut-off switch. Bit 0 has
+  no effect since S-122.
 
 The colcon workflow also has Vortex changes: a 300 s limit for each test
 (pytest-timeout), a 20-minute limit for the test step, and output at once
@@ -55,10 +66,13 @@ The colcon workflow also has Vortex changes: a 300 s limit for each test
 |---|---|
 | `run.py` | Starts the flights. Each vehicle flies in its own process and ROS 2 domain |
 | `harness.py` | SITL, the Micro XRCE-DDS agent, a simulated RC transmitter, the companion node, the MAVLink ground station, the stall watch |
-| `helpers.py` | Common helpers |
-| `scenarios_copter.py`, `scenarios_copter_implicit.py`, `scenarios_copter_ppp.py`, `scenarios_rover.py`, `scenarios_quadplane.py`, `scenarios_quadplane_fw.py` | The scenarios for each flight |
+| `helpers.py` | Common checks, and the scenarios that more than one vehicle has |
+| The `scenarios_*.py` files | The scenarios for each flight ([chapter 4](04-tests.md)) |
+| `scripts/e2e_nav_script_time.lua` | The Lua script of the NAV_SCRIPT_TIME item of the flight `copter` |
 | `aws/fw_e2e_job.sh` | The fw-e2e job for vortex-sim on AWS ([chapter 4](04-tests.md)) |
 | `aws/fw_e2e_verdict.py` | F-23: writes `manifest.json` and `verdict.json` of one fw-e2e job. It uses the standard library only and starts no flight |
+| `ci/run_flights.sh` | One flight job of the workflow `vortex companion flights` ([chapter 4](04-tests.md#vortex-companion-flights)) |
+| `ci/flight_report.py` | Writes each result that is not PASS to the log of a GitHub job, and compares the clock of the vehicle with the clock of the runner. `--self-test` tests it |
 | `aws/vdca_flight.py` | The Copter scenarios with the cloud arming lock script installed and `VDCA_ENABLE` 0 |
 | `check_all_flights.m`, `check_flight.m`, `plot_flight.m` | MATLAB checks and plots of the recorded flights |
 
@@ -82,13 +96,27 @@ Harness lessons that are now in the code:
   `--list` of `run.py` prints the expected result names
   ([chapter 4](04-tests.md)).
 
+Rules for a scenario:
+
+- The scenarios follow the model of S-122 to S-126 and the rules R1 to R3
+  ([section 3.1](03-1-companion-control.md)): the station or the pilot
+  arms and selects GUIDED in flight, and the companion flies in GUIDED or
+  in its segment.
+- Each parameter set has `DDS_RC_CUT_CH`, and the pilot of the flight has
+  that channel low. Without the channel the vehicle does not arm.
+- The companion node increases the heartbeat counter in each message.
+- `GroundStation.param_get()` reads a parameter. A refused write is proved
+  by the value that the station reads back, not by a text.
+- `GroundStation.mission_upload()` uploads a mission for the scenario of
+  the companion segment.
+
 ## `companion_setup`
 
 | File | Purpose |
 |---|---|
 | `setup_companion.sh` | Prepares a Raspberry Pi 5 or Jetson: the serial port, `pppd` as a service, the DDS agent as a service |
 | `check_companion_link.sh` | Checks the link after the setup |
-| `cube_orange_plus_ppp.parm` | The autopilot side of the PPP link |
+| `cube_orange_plus_ppp.parm` | The autopilot side of the PPP link. It has `DDS_RC_CUT_CH` 0: the operator sets the channel of the cut-off switch, or the vehicle does not arm |
 | `ppp-options` | The `pppd` options. The PPP flights use the same options |
 | `radio_signing_bench.md` | The bench checklist for signed MAVLink through a telemetry radio |
 

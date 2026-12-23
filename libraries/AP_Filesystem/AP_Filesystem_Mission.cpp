@@ -23,8 +23,10 @@
 #include "AP_Filesystem.h"
 #include "AP_Filesystem_Mission.h"
 #include <AP_Mission/AP_Mission.h>
+#include <AP_Mission/AP_Mission_ItemList.h>
 #include <AC_Fence/AC_Fence.h>
 #include <AP_Rally/AP_Rally.h>
+#include <AP_Scheduler/AP_Scheduler.h>
 #include <GCS_MAVLink/MissionItemProtocol_Rally.h>
 #include <GCS_MAVLink/MissionItemProtocol_Fence.h>
 #include <GCS_MAVLink/GCS.h>
@@ -72,6 +74,13 @@ int AP_Filesystem_Mission::open(const char *fname, int flags, bool allow_absolut
     r.open = true;
     r.mtype = mtype;
     r.num_items = get_num_items(r.mtype);
+    r.written_end = 0;
+    r.mission_change_ms = 0;
+#if AP_MISSION_ENABLED
+    if (AP::mission() != nullptr) {
+        r.mission_change_ms = AP::mission()->last_change_time_ms();
+    }
+#endif
     if (!readonly) {
         // setup for upload
         r.writebuf = NEW_NOTHROW ExpandingString();
@@ -96,6 +105,9 @@ int AP_Filesystem_Mission::close(int fd)
         delete r.writebuf;
         r.writebuf = nullptr;
         if (!ok) {
+            if (r.mtype == MAV_MISSION_TYPE_MISSION) {
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Mission file refused, mission not changed");
+            }
             errno = EINVAL;
             return -1;
         }
@@ -343,6 +355,7 @@ int32_t AP_Filesystem_Mission::write(int fd, const void *buf, uint32_t count)
     uint8_t *b = (uint8_t *)r.writebuf->get_writeable_string();
     memcpy(&b[r.file_ofs], buf, count);
     r.file_ofs += count;
+    r.written_end = MAX(r.written_end, r.file_ofs);
     return count;
 }
 
@@ -376,6 +389,13 @@ bool AP_Filesystem_Mission::finish_upload(const rfile &r)
         return false;
     }
     if (nitems != hdr.num_items) {
+        return false;
+    }
+
+    // Vortex (R4): write() makes the buffer as large as the header tells. If
+    // the client stopped before the end, the last item can have only its
+    // first bytes, and it is then not all zeros
+    if (r.written_end < sizeof(hdr) + nitems * item_size) {
         return false;
     }
 
@@ -416,9 +436,23 @@ bool AP_Filesystem_Mission::finish_upload_mission(const struct header &hdr, cons
     if (mission == nullptr) {
         return false;
     }
-    WITH_SEMAPHORE(mission->get_semaphore());
-    if ((hdr.options & unsigned(Options::NO_CLEAR)) == 0) {
-        mission->clear();
+
+    // Vortex (R4): the new mission replaces the old one in one step, or not
+    // at all. All items go into a list in memory first
+    const bool partial = (hdr.options & unsigned(Options::NO_CLEAR)) != 0;
+    const uint32_t end = uint32_t(hdr.start) + hdr.num_items;
+    if (end > mission->num_commands_max()) {
+        return false;
+    }
+    if (!partial && hdr.start != 0) {
+        // a new mission starts at home
+        return false;
+    }
+    const uint16_t total = partial ? MAX(mission->num_commands(), uint16_t(end)) : hdr.num_items;
+
+    AP_Mission_ItemList list;
+    if (!list.begin(hdr.start, hdr.num_items, total)) {
+        return false;
     }
     for (uint32_t i=0; i<hdr.num_items; i++) {
         mavlink_mission_item_int_t m {};
@@ -429,20 +463,31 @@ bool AP_Filesystem_Mission::finish_upload_mission(const struct header &hdr, cons
         if (res != MAV_MISSION_ACCEPTED) {
             return false;
         }
-        if (cmd.id == MAV_CMD_DO_JUMP &&
-            (cmd.content.jump.target >= hdr.num_items || cmd.content.jump.target == 0)) {
+        // the place in the file gives the index
+        cmd.index = hdr.start + i;
+        if (list.append(cmd) != MAV_MISSION_ACCEPTED) {
             return false;
         }
-        uint16_t idx = i + hdr.start;
-        if (idx == mission->num_commands()) {
-            if (!mission->add_cmd(cmd)) {
-                return false;
-            }
-        } else {
-            if (!mission->replace_cmd(idx, cmd)) {
-                return false;
-            }
-        }
+    }
+
+    // this is the thread of the FTP worker or of a script. The main loop
+    // releases the semaphore of the scheduler only between two loops. Thus
+    // AP_Mission::update() and an upload with the mission protocol cannot
+    // run at the same time
+#if AP_SCHEDULER_ENABLED
+    WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+#endif
+
+    if (partial && mission->last_change_time_ms() != r.mission_change_ms) {
+        // the indexes of the items can be wrong now
+        return false;
+    }
+    if (!mission->replace_items(list)) {
+        return false;
+    }
+    if (!partial && mission->state() != AP_Mission::MISSION_RUNNING) {
+        // as before: a new mission that does not run starts at its first item
+        mission->reset();
     }
     return true;
 }

@@ -54,8 +54,17 @@ example. The schema:
   accepted_failures      list, usually empty
   flight_code_changes    list of {"commit": ..., "summary": ..., "test": ...}
   operator_note          text
-  release_image_sha256   optional object: file name -> SHA-256 of the release
-                         image files (arducopter.apj, .abin, .bin)
+  release_image_sha256   object: file name -> SHA-256 of the release image
+                         files (arducopter.apj, .abin, .bin). It can be
+                         absent when --release-image-dir gives the files
+
+The release image rule
+
+GREEN needs the SHA-256 of each release image file. Without these values the
+record does not say which image passed the gate. --release-image-dir names a
+directory with the artifact of the release image run: the tool then
+calculates the values. Else the AWS record must have them. If the two have
+values, they must be the same.
 
 A set is one flight of the fw-e2e job (for example "copter_ppp"). The file
 manifest.json of the job (aws/fw_e2e_job.sh) has "fork_commit", "phases",
@@ -90,8 +99,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -123,7 +134,17 @@ EXIT_ERROR = 4
 # The phases of the fw-e2e job and the flights (sets) of each phase. Keep
 # this the same as Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh.
 AWS_PHASE_SETS = {
-    "companion": ["copter", "copter_implicit", "rover", "quadplane", "quadplane_fw", "copter_serial", "rover_serial"],
+    "companion": [
+        "copter",
+        "copter_implicit",
+        "copter_latch",
+        "copter_failsafe",
+        "rover",
+        "quadplane",
+        "quadplane_fw",
+        "copter_serial",
+        "rover_serial",
+    ],
     "ppp": ["copter_ppp", "rover_ppp", "quadplane_ppp"],
     "vdca": ["copter_vdca"],
 }
@@ -488,13 +509,31 @@ def evaluate_github(sha, lists, files, runs, api):
     }
 
 
-def release_image_part(workflows, api, operator_sha256, warnings):
-    """The release image runs (S-83). The tool does not download an artifact."""
-    part = {
-        "runs": [],
-        "sha256": operator_sha256,
-        "sha256_source": "the operator's AWS record; this tool did not check the values" if operator_sha256 else None,
-    }
+def release_image_sha256(image_dir, operator_sha256):
+    """Return (values, source, reasons). No value is guessed."""
+    reasons = []
+    measured = None
+    if image_dir:
+        measured = {}
+        for name in RELEASE_IMAGE_FILES:
+            path = os.path.join(image_dir, name)
+            if os.path.isfile(path):
+                measured[name] = sha256_of_file(path)
+    values = measured if measured else (operator_sha256 or {})
+    source = "the files of the release image artifact" if measured else None
+    if not measured and operator_sha256:
+        source = "the operator's AWS record; this tool did not check the values"
+    for name in RELEASE_IMAGE_FILES:
+        if not values.get(name):
+            reasons.append(f"The SHA-256 of the release image file {name} is absent.")
+        elif measured and operator_sha256 and operator_sha256.get(name) != measured[name]:
+            reasons.append(f"The SHA-256 of {name} in the AWS record is not the SHA-256 of the release image artifact.")
+    return values or None, source, reasons
+
+
+def release_image_part(workflows, api, values, source, warnings):
+    """The release image runs (S-83) and the SHA-256 values."""
+    part = {"runs": [], "sha256": values, "sha256_source": source}
     for workflow in workflows:
         if workflow.get("role") != "release_image":
             continue
@@ -516,11 +555,6 @@ def release_image_part(workflows, api, operator_sha256, warnings):
                     ),
                 }
             )
-    if part["runs"] and not operator_sha256:
-        warnings.append(
-            "The record does not have the SHA-256 values of the release image. "
-            "They are in the artifacts; the AWS record can give them (release_image_sha256)."
-        )
     return part
 
 
@@ -723,7 +757,19 @@ def make_record(args, api):
     else:
         reasons.append("No AWS record: the AWS part of the gate is absent.")
 
-    if github["verdict"] == RED or aws["verdict"] in (RED, ABSENT):
+    # GREEN needs the identity of the release image. A record without the
+    # AWS part is not complete, and it cannot be GREEN
+    sha256, sha256_source, image_reasons = release_image_sha256(
+        getattr(args, "release_image_dir", None), operator.get("release_image_sha256")
+    )
+    image_verdict = RED if image_reasons else GREEN
+    if args.github_only:
+        image_verdict = NOT_EVALUATED
+        warnings += image_reasons
+    else:
+        reasons += image_reasons
+
+    if github["verdict"] == RED or aws["verdict"] in (RED, ABSENT) or image_verdict == RED:
         overall, status = RED, EXIT_RED
     elif github["verdict"] == PENDING:
         overall, status = PENDING, EXIT_PENDING
@@ -732,7 +778,7 @@ def make_record(args, api):
     else:
         overall, status = GREEN, EXIT_GREEN
 
-    release_image = release_image_part(github["workflows"], api, operator.get("release_image_sha256"), warnings)
+    release_image = release_image_part(github["workflows"], api, sha256, sha256_source, warnings)
     record = {
         "schema_version": 1,
         "generated_by": generated_by(args.workflows_file),
@@ -754,6 +800,7 @@ def make_record(args, api):
         "verdict": {
             "github": github["verdict"],
             "aws": aws["verdict"],
+            "release_image": image_verdict,
             "overall": overall,
             "reasons": reasons,
             "warnings": warnings,
@@ -775,6 +822,8 @@ def print_summary(record, out=sys.stdout):
     for run in record["release_image"]["runs"]:
         names = ", ".join(artifact["name"] for artifact in run["artifacts"])
         print(f"  release image: run {run['run_id']}, artifacts: {names or 'none'}", file=out)
+    for name, value in sorted((record["release_image"]["sha256"] or {}).items()):
+        print(f"  release image: {name} SHA-256 {value}", file=out)
     for reason in verdict["reasons"]:
         print(f"  REASON: {reason}", file=out)
     for warning in verdict["warnings"]:
@@ -822,16 +871,31 @@ def self_test():
             aws_change=case.get("aws_change"),
             previous_gate_sha=None,
             api_fixture_dir=FIXTURE_DIR,
+            release_image_dir=None,
         )
+        if case.get("release_image_files"):
+            args.release_image_dir = tempfile.mkdtemp()
+            for name in case["release_image_files"]:
+                with open(os.path.join(args.release_image_dir, name), "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(f"fixture {name}\n")
         want = case["expect"]
         try:
             record, status = make_record(args, Api(args.repo, fixture_dir=FIXTURE_DIR))
             verdict = record["verdict"]
-            got = {"github": verdict["github"], "aws": verdict["aws"], "overall": verdict["overall"], "exit": status}
+            got = {
+                "github": verdict["github"],
+                "aws": verdict["aws"],
+                "release_image": verdict["release_image"],
+                "overall": verdict["overall"],
+                "exit": status,
+            }
             texts = verdict["reasons"] + verdict["warnings"]
         except GateError as error:
             got = {"exit": EXIT_ERROR}
             texts = [str(error)]
+        finally:
+            if args.release_image_dir:
+                shutil.rmtree(args.release_image_dir)
         problems = [f"{key}: expected {want[key]}, got {got.get(key)}" for key in sorted(want) if got.get(key) != want[key]]
         for fragment in case.get("text_contains", []):
             if not any(fragment in text for text in texts):
@@ -875,6 +939,7 @@ def main():
     parser.add_argument("--repo", default=DEFAULT_REPO, help="the GitHub repository (default %(default)s)")
     parser.add_argument("--workflows-file", default=DEFAULT_WORKFLOWS_FILE, help="the lists of workflows")
     parser.add_argument("--aws-record", help="the operator's JSON file with the facts of the AWS runs")
+    parser.add_argument("--release-image-dir", help="a directory with the files of the release image artifact")
     parser.add_argument("--github-only", action="store_true", help="make a record without the AWS part (exit status 2)")
     parser.add_argument("--previous-gate-sha", help="the gated commit before this one, for the list of changed files")
     parser.add_argument("--out", help="the path of the record to write")

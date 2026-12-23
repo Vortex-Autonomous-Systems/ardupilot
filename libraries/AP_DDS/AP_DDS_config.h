@@ -138,9 +138,10 @@
 #endif
 
 // Vortex: the companion computer controls the vehicle only through setpoints
-// and guided commands, never as RC input (owner decision S-64), so the
-// /ap/joy RC-override subscription is not built. Define it to 1 to get the
-// upstream behaviour back.
+// and guided commands, never as RC input (owner decision S-64). The
+// /ap/joy RC-override subscription of upstream ArduPilot is removed from
+// this tree (F-19, EC-22). No code reads AP_DDS_JOY_SUB_ENABLED: the
+// value has no effect on the build.
 #ifndef AP_DDS_JOY_SUB_ENABLED
 #define AP_DDS_JOY_SUB_ENABLED 0
 #endif
@@ -177,8 +178,29 @@
 #define AP_DDS_ARM_CHECK_SERVER_ENABLED 1
 #endif
 
-// Companion control: control authority handshake, companion heartbeat,
+// Companion control: the control request, the companion heartbeat,
 // trajectory and attitude setpoints, control status and vehicle commands
+// Vortex S-120: the companion interface version, read-only parameter
+// DDS_IF_VER. Raise it by one at each change of the contracts
+// autopilot-companion-dds-control or autopilot-mavlink-profile. A companion
+// does not fly the vehicle with a value that it does not know. A MINOR or
+// MAJOR version of either contract raises it; a PATCH keeps it.
+// 1: DDS control 0.1.x and MAVLink profile 0.4.x (vortex-contracts 55a535a,
+// 74270a2). 2: DDS control 0.2.x and MAVLink profile 0.5.x (S-121 to S-129:
+// the mode is the authority, the trusted companion link).
+// 3: DDS control 0.3.x and MAVLink profile 0.6.x (owner rulings of
+// 2026-12-23). For DDS:
+// - a safety mode in flight needs control, or a present safety mode of the
+//   companion itself. The present mode is refused
+// - on the ground only the safety modes and GUIDED
+// - in a GUIDED that the companion selected only the station arms
+// - /ap/set_parameters writes only the parameters of the permitted list.
+//   A full save queue gives "Busy, try again"
+// - the RC cut-off ends after 0.5 s of low values
+#ifndef AP_DDS_COMPANION_INTERFACE_VERSION
+#define AP_DDS_COMPANION_INTERFACE_VERSION 3
+#endif
+
 #ifndef AP_DDS_COMPANION_CONTROL_ENABLED
 #define AP_DDS_COMPANION_CONTROL_ENABLED AP_EXTERNAL_CONTROL_ENABLED
 #endif

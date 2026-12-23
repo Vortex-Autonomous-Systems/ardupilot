@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Rover.h"
+#include <AP_ExternalControl/AP_ExternalControl_SegmentLimits.h>
 
 // pre-define ModeRTL so Auto can appear higher in this file
 class ModeRTL;
@@ -265,6 +266,11 @@ public:
     // return if external control is allowed in this mode (Guided or Guided-within-Auto)
     bool in_guided_mode() const override { return _submode == SubMode::Guided || _submode == SubMode::NavScriptTime; }
 
+    // Vortex F-19 (segment fault): the count of the starts of a
+    // NAV_GUIDED_ENABLE item. The authority of the companion for a segment
+    // belongs to one start
+    uint32_t nav_guided_starts() const { return _nav_guided_starts; }
+
     // return heading (in degrees) and cross track error (in meters) for reporting to ground station (NAV_CONTROLLER_OUTPUT message)
     float wp_bearing() const override;
     float nav_bearing() const override;
@@ -326,9 +332,16 @@ protected:
 
 private:
 
+    // Vortex F-19 (segment fault): see nav_guided_starts()
+    uint32_t _nav_guided_starts = 0;
+
+    // Vortex: the companion segment that did not end
+    AP_ExternalControl_SegmentRun nav_guided_segment;
+
     bool check_trigger(void);
     bool start_loiter();
-    void start_guided(const Location& target_loc);
+    // continues: the segment that was interrupted continues with its limits
+    void start_guided(const Location& target_loc, bool continues);
     void start_stop();
     void send_guided_position_target();
 
@@ -573,6 +586,10 @@ public:
     // guided limits
     void limit_set(uint32_t timeout_ms, float horiz_max);
     void limit_clear();
+    // Vortex: AUTO starts with no limits. The limits of an interrupted
+    // segment come back if the mission continues it (limit_start())
+    void limit_interrupt();
+    void limit_start(bool continues);
     void limit_init_time_and_location();
     bool limit_breached() const;
 
@@ -598,6 +615,9 @@ protected:
     // scurves provide path planning and object avoidance but cannot handle fast updates to the destination (for fast updates use position controller input shaping)
     bool use_scurves_for_navigation() const;
 
+    // Vortex F-19: tell the companion control that there is a new target
+    void note_new_target();
+
     SubMode _guided_mode;    // stores which GUIDED mode the vehicle is in
 
     // attitude control
@@ -614,12 +634,16 @@ protected:
     float _strthr_throttle;     // direct throttle input in the range -1 to +1
 
     // limits
-    struct {
+    struct GuidedLimit {
         uint32_t timeout_ms;// timeout from the time that guided is invoked
         float horiz_max;    // horizontal position limit in meters from where guided mode was initiated (0 = no limit)
         uint32_t start_time_ms; // system time in milliseconds that control was handed to the external computer
         Location start_loc; // starting location for checking horiz_max limit
     } limit;
+
+    // Vortex: the limits of a companion segment that a mode change interrupted
+    GuidedLimit limit_interrupted;
+    bool limit_is_interrupted;
 };
 
 

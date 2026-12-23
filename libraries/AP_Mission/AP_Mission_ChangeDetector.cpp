@@ -55,8 +55,10 @@ bool AP_Mission_ChangeDetector::check_for_mission_change()
     mis_change_detect.curr_cmd_index = curr_cmd_idx;
     mis_change_detect.cmd_count = num_cmds;
 
-    // mission has changed if upcoming command contents have changed without the current command index changing
-    return cmds_changed && !curr_cmd_idx_changed;
+    // mission has changed if upcoming command contents have changed without the current command index changing.
+    // Vortex (R4): if both changed since the last check, the vehicle can have started the present command with the
+    // contents from before the change. Then report a change, because a restart of the command is harmless
+    return cmds_changed && (!curr_cmd_idx_changed || update_time_changed);
 }
 
 #endif  // AP_MISSION_ENABLED

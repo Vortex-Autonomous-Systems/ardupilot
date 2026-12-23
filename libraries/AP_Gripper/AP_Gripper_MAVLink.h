@@ -32,6 +32,7 @@
 #if AP_GRIPPER_MAVLINK_ENABLED
 
 #include "AP_Gripper_Backend.h"
+#include "AP_Gripper_Confirm.h"
 
 class AP_Gripper_MAVLink : public AP_Gripper_Backend {
 public:
@@ -72,48 +73,32 @@ protected:
     // type-specific periodic updates: the answer timeout
     void update_gripper() override;
 
+    // GRIP_AUTOCLOSE has no effect: this type never acts by itself, and
+    // an automatic grab would latch the board with no request (F-21, GR-5)
+    bool autoclose_allowed() const override { return false; }
+
+    // the payload board's COMMAND_ACK confirms a release (F-21, GR-1)
+    bool release_needs_confirmation() const override { return true; }
+
 private:
 
     // send MAV_CMD_DO_GRIPPER with this action (GRIPPER_ACTIONS) to the
     // board one time; a MAV_RESULT (ACCEPTED when sent)
     uint8_t send_command(uint8_t action);
 
-    // a grab or release from any source; the MAV_RESULT for a requester
-    uint8_t request(uint8_t action, bool &already);
+    // a grab or release from any source; the MAV_RESULT for a requester.
+    // The command goes to the board also when the state is already the
+    // asked one (F-21, GR-2)
+    uint8_t request(uint8_t action);
 
     // the final COMMAND_ACK to the MAVLink requester, if there is one
     // result_param2: 0, or 2 when a request with no MAVLink requester
     // replaced the waiting one (payload-mcu-mavlink SPEC 8.1)
     void finish(uint8_t result, int32_t result_param2 = 0);
 
-    // the action sent last, and whether its answer is still expected
-    uint8_t pending_action = 0;  // GRIPPER_ACTION_RELEASE
-    bool waiting_for_answer = false;
+    // the commands sent to the board and the pairing of the answers
+    AP_Gripper_Confirm confirm;
 
-    // The commands sent to the board, oldest first, to pair each answer
-    // with its command. The board answers each addressed DO_GRIPPER at
-    // once with one COMMAND_ACK, in the order received, and the ACK does
-    // not echo the action. So the order is the only pairing: an answer
-    // to a replaced or timed-out command must not set the state of the
-    // newer command (payload-mcu-mavlink SPEC 8.1)
-    struct SentCommand {
-        uint32_t seq;       // the command's number (command_seq when sent)
-        uint32_t sent_ms;   // when it was sent
-    };
-    static constexpr uint8_t SENT_MAX = 4;
-    SentCommand sent_commands[SENT_MAX] {};
-    uint8_t sent_count = 0;
-    // a number for each command sent; current_seq is the number of the
-    // command whose answer is expected (valid while waiting_for_answer)
-    uint32_t command_seq = 0;
-    uint32_t current_seq = 0;
-
-    // remove the entries older than GRIPPER_MAVLINK_STALE_MS from the front
-    void expire_sent(uint32_t now_ms);
-    // add an entry at the back; when the list is full, drop the oldest
-    void push_sent(uint32_t seq, uint32_t now_ms);
-    // remove the front entry; false if the list is empty
-    bool pop_sent(SentCommand &entry);
     // the MAVLink channel of the board when the command was sent
     uint8_t command_channel = 0;
     // the MAVLink requester of the command that waits for its answer

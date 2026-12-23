@@ -15,19 +15,26 @@ because most subsystems apply a part of it.
 |---|---|---|---|
 | The pilot's RC transmitter | 1 (highest) | The physical receiver | Nothing in the Vortex code. The pilot always outranks the others |
 | The ground station | 2 | Signed MAVLink, or USB (channel 0) | MAVLink signing |
-| The companion computer | 3 | DDS, and MAVLink on an unsigned port that is declared exempt | Control authority, the watchdog, the companion boundary, the protected parameters |
+| The companion computer | 3 | DDS, and MAVLink on an unsigned port that is declared exempt | The flight mode (it flies only in GUIDED or its segment), the RC cut-off, the watchdog, the lists of permitted items |
 | A payload board | none | MAVLink on an unsigned port in `MAV_PAY_PORTS` | It cannot command the vehicle. The vehicle reads only HEARTBEAT, COMMAND_ACK and STATUSTEXT from it |
 
 Rules that follow from this model:
 
 - The companion is never RC input (S-64). It flies the vehicle only through
   setpoints and guided commands.
-- A higher source always takes the vehicle from a lower one. The companion
-  must ask again for authority. It never gets it back automatically.
-- An unsigned link is restricted. It cannot change the signing key, the
-  protected parameters or the files, and it cannot send the forced,
-  developer or reset commands. It cannot write the fence: the station is
-  the only fence writer (F-11, D-97).
+- The flight mode is the authority (S-122). A higher source always takes
+  the vehicle from a lower one with a mode change. Only the pilot or the
+  station arms, and only they select GUIDED or AUTO in flight (S-123,
+  S-125).
+- The companion has lists of permitted items over MAVLink and DDS (R1).
+  Each other item is refused. It sends no flight command and no setpoint
+  over MAVLink (S-104). The station is the only fence writer (F-11, D-97).
+  [Section 3.2](03-2-mavlink-rules.md#the-access-model) has the table of all
+  sources and rights.
+- An unsigned link that is not a declared port is restricted. It has an
+  allow list (F-18). It cannot fly the vehicle, write a parameter,
+  transfer a file, upload a mission or a fence, or change the signing
+  key.
 - USB (channel 0) is the recovery path. It always accepts unsigned messages.
 - The firmware does not decide if a build is trusted. It reports its build
   identity, and Vortex staff admit it.
@@ -45,7 +52,7 @@ Rules that follow from this model:
 | [3.7](03-7-other-changes.md) | Boot tune, SITL, F-14 fixes, F-12 Aeron frame checks, build system | `libraries/AP_Notify/ToneAlarm.cpp`, `libraries/SITL`, `libraries/AP_HAL_SITL`, `libraries/AP_ExternalAHRS/AP_ExternalAHRS_Aeron_plx.cpp`, `Tools/ardupilotwaf` |
 | [3.8](03-8-ros2-packages.md) | ROS 2 packages | `Tools/ros2` |
 | [3.9](03-9-companion-events.md) | Companion events (F-13) | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `ArduCopter/crash_check.cpp`, `libraries/AP_Parachute/AP_Parachute.cpp` |
-| [3.10](03-10-land-detector.md) | Land detector ground contact (F-16) | `ArduCopter/land_detector.cpp`, `libraries/AC_AttitudeControl/AC_PosControl.cpp`, `libraries/AC_WPNav/AC_Loiter.cpp` |
+| [3.10](03-10-land-detector.md) | Land detector ground contact and the armed ground hold (F-16, F-20) | `ArduCopter/land_detector.cpp`, `ArduCopter/motors.cpp`, `libraries/AC_AttitudeControl/AC_PosControl.cpp` |
 
 ## Compile-time switches
 

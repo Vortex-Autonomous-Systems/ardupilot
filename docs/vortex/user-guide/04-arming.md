@@ -23,9 +23,13 @@ tables show the text with the `PreArm:` prefix.
 | Check | Message | Can a forced arm skip it? | Section |
 |---|---|---|---|
 | Signing exemption on an undeclared port | `PreArm: MAV<n> unsigned, SERIAL<p> not exempt port` or `PreArm: MAV<n> unsigned, NET_P<p> not exempt port` | No | [The signing exemption check](#the-signing-exemption-check) |
+| Companion cut-off channel not set | `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)` | No | [The companion cut-off check](#the-companion-cut-off-check) |
+| Update install in progress (S-150) | `PreArm: Update in progress (<n> s)` | No. The RC arm is also refused | [Chapter 7](07-safety-and-operating-rules.md#priority-of-control) |
 | Cloud arming lock | `PreArm: Cloud: launch not authorised` | Yes, but not from a restricted link | [The cloud arming lock](#the-cloud-arming-lock) |
 | Script checksum pin | `PreArm: Scripting: loaded CRC incorrect want: 0x<value>` | Yes, but not from a restricted link | [The script checksum pin](#the-script-checksum-pin) |
 | Barometer without data at boot | `PreArm: Baro: not healthy` | Yes, but not from a restricted link | [Barometer late calibration](#barometer-late-calibration) |
+| A mode button is high (S-93) | `PreArm: RC<n>: mode button is high` | Yes, but not from a restricted link | [The mode button check](#the-mode-button-check) |
+| The companion selected GUIDED | `Arm: Companion selected GUIDED` | No. The sticks and switches cannot arm. The ground station can | [Arming from the companion](#arming-from-the-companion) |
 
 The script checksum check and the barometer check are upstream checks. The
 Vortex setup pins the script set, and a Vortex commit changes the barometer
@@ -107,6 +111,48 @@ airframe.
   restricted. A link with bit 0 of its `MAVn_OPTIONS` set is restricted.
 - A restricted link cannot set or change the key. The autopilot then sends
   `Signing setup refused on MAV<n>` to all links.
+
+## The companion cut-off check
+
+The RC cut-off switch is the one control of the pilot that the companion
+cannot go around. Thus an aircraft with companion control must have the
+switch (owner ruling S-90).
+
+### What the check does
+
+The check fails when all these conditions are true:
+
+- companion control is on: `DDS_ENABLE` is not 0;
+- `DDS_RC_CUT_CH` is 0: no RC channel is set for the cut-off switch;
+- bit 2 of `DDS_OPTIONS` is clear.
+
+The message is `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)`.
+
+The check is a mandatory check, as the signing exemption check. It applies
+to each arm method: the sticks, the ground station and the companion. A
+forced arm does not skip it. No `ARMING_SKIPCHK` value removes it.
+
+### What to do when the check fails
+
+1. Select a free RC channel for the cut-off switch on the transmitter.
+2. Set `DDS_RC_CUT_CH` to that channel.
+3. Set the switch to off (the channel at 1500 or less).
+4. Make sure that the message does not show.
+5. Set the switch to on (the channel at 1700 or more) and make sure that
+   the control status of the companion shows the cut-off.
+
+On an aircraft with no companion, set `DDS_ENABLE` to 0. The check then
+does not apply.
+
+### An airframe with no RC receiver
+
+Some airframes have no RC receiver by design. They cannot have a cut-off
+switch. For such an airframe, set bit 2 of `DDS_OPTIONS` (value 4, "No RC
+by design"). The check then does not apply (owner ruling S-105).
+
+WARNING: Do not set bit 2 of `DDS_OPTIONS` on an aircraft that has an RC
+receiver. With this bit the pilot has no cut-off switch, and only a mode
+change or the ground station takes the aircraft from the companion.
 
 ## The cloud arming lock
 
@@ -219,24 +265,24 @@ The firmware team recorded these residual risks:
 
 ## The script checksum pin
 
-`SCR_LD_CHECKSUM` contains the XOR of the CRC32 of each loaded script. If a
-script on the microSD card is added, changed or removed, the aircraft does
-not arm:
+`SCR_LD_CHECKSUM` pins the set of Lua scripts. It is the sum of (CRC32 + 1)
+of each script, masked to 23 bits. If a script on the microSD card is added,
+changed or removed, these things occur:
 
-```
-PreArm: Scripting: loaded CRC incorrect want: 0x<value>
-```
+- No script of the microSD card runs. The scripts in the firmware run, the
+  cloud arming lock also. The text is
+  `Lua: SD scripts refused: <found> want <wanted>`.
+- The aircraft does not arm: `PreArm: Scripting: loaded CRC incorrect want:
+  0x<value>`.
+- If you correct the pin while the scripts run, the message is
+  `PreArm: Scripting: SD scripts refused, restart`. Reboot the autopilot.
 
 To clear the failure, do these steps:
 
 1. Make sure that the scripts on the card are the scripts of the admitted
    set.
-2. If the set is correct and changed on purpose, calculate the pin again.
-3. Write the new value to `SCR_LD_CHECKSUM`.
-4. Record the new script checksums in the staff console.
-
-[Chapter 3](03-from-build-to-aircraft.md#the-script-checksum-pin) tells how to
-calculate the pin.
+2. If the set is correct and changed on purpose, approve it
+   ([chapter 3](03-from-build-to-aircraft.md#how-to-approve-a-script)).
 
 ## Barometer late calibration
 
@@ -245,26 +291,64 @@ calibration stays uncalibrated. It is then never healthy, and the aircraft
 does not arm until a reboot. The message is `PreArm: Baro: not healthy`.
 
 In this build, while the aircraft is disarmed, the autopilot calibrates such
-a barometer after one second of healthy data. It then sends
+a barometer from a steady window of healthy data. It then sends
 `Baro<n>: late calibration`. It never calibrates while the aircraft is
 armed. A barometer that is never healthy still stops arming.
+
+The window must meet these rules (BARO-1, F-26):
+
+- It has at least 2 seconds of data and at least 8 samples.
+- The autopilot uses the mean pressure of the window, not one sample.
+- The window starts again on a sample that is not good, or when the
+  pressure changes by more than 50 Pa inside the window. 50 Pa is about 4 m
+  of height. A vehicle at rest on the ground does not move this much.
+- An arm starts the window again.
+
+A barometer with much noise or a moving aircraft thus does not calibrate.
+Keep the aircraft still until `Baro<n>: late calibration` comes.
 
 If `Baro<n>: late calibration` comes, the aircraft can arm when the other
 checks pass. If `PreArm: Baro: not healthy` stays, do not fly. Find the
 cause.
 
+## The mode button check
+
+An `RCn_OPTION` function that selects a flight mode (for example LAND,
+GUIDED or RTL) acts on an edge. When the button is high at the arm, the
+first push does nothing.
+
+The check fails while such a channel is in its HIGH position (more than
+1800 us). The message names the channel:
+
+```
+PreArm: RC9: mode button is high
+```
+
+- The check is part of the RC group of the arming checks. It is not a
+  mandatory check: a forced arm skips it, and the RC bit of
+  `ARMING_SKIPCHK` also skips it.
+- The check does not run when the RC input is not valid. The radio failsafe
+  check reports that case.
+- `FLTMODE_CH` is not a button. The mode switch has no check.
+- A button in the middle position or in the low position does not fail.
+
+To clear the failure, put the button in the low position.
+
 ## Arming from the companion
 
-The companion computer can arm in two ways. Refer to
+The companion computer never arms the aircraft (owner ruling S-125). Only
+the pilot or the ground station arms. Refer to
 [chapter 5](05-companion-control.md).
 
-- Over DDS, it can arm only while it holds control authority.
-- Over its MAVLink link, it can send a normal arm command. A forced arm or a
-  forced disarm from a restricted link gets the answer DENIED.
-- All pre-arm checks apply. With the cloud lock on, an arm from the
-  companion also needs the station's authorisation.
-- An arm that the companion asked for over DDS just before a pilot or
-  station disarm does not occur.
+- The DDS arm service of the companion always fails.
+- On its MAVLink link, the arm command and the forced disarm of the
+  companion get DENIED.
+- The companion can disarm only when the aircraft is on the ground, with
+  the normal disarm checks.
+- On the ground the companion can select GUIDED before the arm. Then only
+  the ground station arms. The sticks and switches get
+  `Arm: Companion selected GUIDED`
+  ([chapter 5](05-companion-control.md#companion-selected-guided)).
 
 ## Stick arm and stick disarm
 

@@ -316,6 +316,10 @@ void Plane::crash_detection_update(void)
 
     } else if ((now_ms - crash_state.debounce_timer_ms >= crash_state.debounce_time_total_ms) && !crash_state.is_crashed) {
         crash_state.is_crashed = true;
+        // Vortex (EV-2): tell the companion (VX_CRASH), one event with cause
+        // 1 for each detected crash. is_crashed goes from false to true one
+        // time for each crash, and CRASH_DETECT 0 never gets here
+        gcs().vortex_crash_event(GCS::VortexCrashCause::CRASH_CHECK);
         if (aparm.crash_detection_enable & CRASH_DETECT_ACTION_BITMASK_DISARM) {
             arming.disarm(AP_Arming::Method::CRASH);
         }

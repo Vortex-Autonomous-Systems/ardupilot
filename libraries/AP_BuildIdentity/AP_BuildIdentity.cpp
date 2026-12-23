@@ -60,7 +60,12 @@ extern const uint8_t __flash_image_end__[] __attribute__((weak));
   (about 2 MB on a Cube Orange+, roughly 0.1 s of CPU at 480 MHz), done
   once per boot in small slices by a lowest-priority thread, so it only
   ever uses time nothing else wants. It waits while the vehicle is armed,
-  so it costs nothing in flight even after an in-flight reboot.
+  so it costs nothing in flight while the vehicle is armed.
+  A reboot in flight leaves the vehicle disarmed: the soft armed flag is
+  false at boot, and Copter does not restore the armed state after a
+  watchdog reset. So after a reboot in flight the thread runs in flight
+  until the next arm (BI-2). It has the lowest priority, so it takes only
+  the time that no other thread wants.
  */
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS
 // bytes hashed between yields on the flight controller (~0.15 ms at 480 MHz)

@@ -47,7 +47,7 @@ of the Cube.
 
 | Aircraft | How to get a USB connection |
 |---|---|
-| SENTINEL | With the canopy closed, the Cube USB port is not available. The SENTINEL record names the maintenance tools on the companion computer (from the companion project) for a firmware load through the Raspberry Pi |
+| SENTINEL | With the canopy closed, the Cube USB port is not available. The companion computer loads the firmware through its MAVLink link (OTA, decision U-5). The companion link can reboot the Cube into the bootloader while the aircraft is disarmed. The tools come from the companion project |
 | Ranger | Use the Cube's own USB port. The MK15 datalink carries only approximately 0.25 KB/s to the aircraft. A firmware load through it takes approximately 2 hours |
 
 CAUTION: Use a USB cable with data lines. On Ranger, a cable without data
@@ -160,22 +160,130 @@ For a telemetry radio, do the
 [radio signing bench checklist](../../../Tools/ros2/companion_setup/radio_signing_bench.md)
 one time for each radio model and radio firmware version.
 
+## The limits of a restricted link
+
+The autopilot gives each link a class. A link that does not check
+signatures is a restricted link.
+
+| Link | The autopilot accepts |
+|---|---|
+| The companion link (`MAV_CC_PORT`, or bit 14 of its `MAVn_OPTIONS`) | Only the items of its permitted list (below) |
+| A link with bit 0 of its `MAVn_OPTIONS` that is not a declared port | Parameter read, message stream requests, mission download, fence download |
+| A payload port | Refer to [chapter 6](06-payload-and-plane-guided.md#the-rules-of-a-payload-port) |
+| The ADS-B port | ADS-B traffic only |
+
+A sender with component ID 191 to 194 has the rules of the companion link
+on each link, USB included.
+
+The companion link has a list of permitted items (owner ruling R1 of
+2026-12-23, built, gate pending). The autopilot refuses each other item.
+[Chapter 5](05-companion-control.md#the-companions-mavlink-link) gives the
+list. The companion link cannot do these things:
+
+- write a parameter that is not permitted, or write while armed (but the
+  value 0 of `DDS_UPD_LOCK`);
+- upload, change, clear or enable the fence;
+- approve a script, or stop or restart the scripts;
+- change the signing key;
+- arm, force a disarm, take off, or send a flight command or a setpoint;
+- replace a mode of the pilot, the ground station or a failsafe;
+- start a motor, or use a switch function, the safety switch, flight
+  termination or the parachute;
+- give RC input.
+
+The companion flies the aircraft through DDS only
+([chapter 5](05-companion-control.md)).
+
+Obey these rules:
+
+- Do not set bit 0 of `MAVn_OPTIONS` on the link of the ground station. A
+  link that had bit 0 stays restricted until the next reboot.
+- Do not use component ID 191 to 194 for a ground station tool.
+- Write parameters and the fence from the signed ground station or over
+  USB.
+
+When a restricted link sends a thing that it may not send, the autopilot
+sends the message `MAV<n>: restricted source, <count> refused`. The
+message comes at most one time in 5 seconds for each link.
+[Chapter 8](08-logs-and-troubleshooting.md#restricted-links) gives the
+remedy.
+
+History: the maintenance window for the companion link (S-100, S-111,
+S-118, S-119) was replaced by S-121 on 2026-12-21. The command
+MAV_CMD_USER_5 and the log message VXMW are not in this build.
+
 ## The script checksum pin
 
-`SCR_LD_CHECKSUM` pins the set of Lua scripts on the aircraft. Its value is
-the XOR of the CRC32 of each loaded script, masked to 23 bits. The set
-includes `vortex_cloud_arm_auth.lua` from the Cube image and the scripts on
-the microSD card. Use `Tools/scripts/crc32.py` for the CRC32 values.
+`SCR_LD_CHECKSUM` pins the set of Lua scripts on the aircraft (owner ruling
+R5, built, gate pending). Its value is the sum of (CRC32 + 1) of each loaded
+script, modulo 2^32, then the lowest 23 bits. The set includes
+`vortex_cloud_arm_auth.lua` from the Cube image and the scripts on the
+microSD card. Older builds used an XOR: each old value is wrong now.
 
-- If a script is added, changed or removed, the aircraft does not arm. The
-  pre-arm message is `PreArm: Scripting: loaded CRC incorrect want: 0x<value>`.
-- Calculate the pin again after each script change, in the image or on the
-  card.
+- With a value that does not agree, no script of the microSD card runs and
+  the aircraft does not arm ([chapter 4](04-arming.md#the-script-checksum-pin)).
+- With `SCR_LD_CHECKSUM` -1 there is no check.
+- With a pin, a script can load modules only from the firmware (ROMFS).
 - Keep `SCR_RUN_CHECKSUM` at -1. Then a script that stops does not block
   arming.
 
-For example, the Ranger file sets `SCR_LD_CHECKSUM` 837031. This is the
-cloud arming lock script of the fleet image XOR batt_soc.lua.
+WARNING: With no pin, a script that the companion copies can run, and a
+script has full vehicle rights. Set the pin before the first flight.
+
+CAUTION: The pin has 23 bits. It finds faults. It is not a signature.
+A signed script list is a later step.
+
+The values of the aircraft for the scripts of this tree are 3762945
+(SENTINEL) and 3877131 (Ranger). They are not final. The release gives the
+final values.
+
+### How to approve a script
+
+Do these steps with the aircraft disarmed:
+
+1. Get the script file. Read it and make sure that it is the admitted file.
+2. Let the companion copy it into the folder /APM/scripts, or copy it from
+   the ground station.
+3. Read the file back from the aircraft.
+4. Calculate the pin from the scripts of the set and from the applet of the
+   firmware:
+
+```bash
+python3 - vortex_cloud_arm_auth.lua script1.lua script2.lua <<'END'
+import sys, zlib
+total = 0
+for name in sys.argv[1:]:
+    data = open(name, 'rb').read()
+    total += (zlib.crc32(data, 0xFFFFFFFF) ^ 0xFFFFFFFF) + 1
+print(total & 0x007FFFFF)
+END
+```
+
+5. Write the value to `SCR_LD_CHECKSUM` from the ground station or over USB.
+   The companion cannot write it.
+6. Reboot the autopilot.
+7. Make sure that no `Lua: SD scripts refused` text comes and that the
+   pre-arm checks pass.
+8. Record the script checksums in the staff console.
+
+Use files with the same line ends as on the aircraft. A change of the line
+ends changes the value.
+
+## After the first installation of this build
+
+A copy of the storage now holds zeros in place of the MAVLink signing key.
+Old flight logs, backups and crash dumps hold the old key. Do these steps
+one time for each aircraft:
+
+1. Set a new MAVLink signing key on the aircraft and on each ground station.
+2. Make sure that the signed link operates.
+3. Delete the old backup files APM/STRG_BAK/*.bak on the microSD card.
+4. Delete APM/crash_dump.bin on the microSD card, if it is there.
+5. Do not give old flight logs to other persons.
+
+A backup file restores the parameters, not the key. A crash dump can hold
+the key. Read it only over USB (`@SYS/crash_dump.bin`). The autopilot does
+not copy it to the microSD card.
 
 ## SENTINEL and Ranger
 
@@ -227,9 +335,9 @@ does these checks in SITL:
 Item F-26 changed this test for an airframe file with script parameters or
 with a battery sensor that SITL cannot simulate, for example the SENTINEL
 file. The test now reads a script parameter after the scripts loaded. It
-replaces the battery monitor type in the simulated vehicle only. This
-change has not run at the date of this book: the next fw-e2e airframe job
-is its first run.
+replaces the battery monitor type in the simulated vehicle only. At the
+date of its commit, this change did not run. Its first run is the fw-e2e
+airframe job.
 
 The test runs in SITL on a generic quad. It does not fly the vehicle. It
 is not a bench test.

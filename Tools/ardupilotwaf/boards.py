@@ -867,8 +867,11 @@ class SITLBoard(Board):
             ]
             env.LINKFLAGS += [
                 "-fsanitize=undefined",
-                "-lubsan",
             ]
+            if 'clang' not in cfg.env.COMPILER_CXX:
+                # Vortex: clang links its own runtime library. With -lubsan
+                # it also gets the library of gcc, a second runtime
+                env.LINKFLAGS += ["-lubsan"]
 
         if cfg.options.ubsan_abort:
             env.CXXFLAGS += [
@@ -880,11 +883,28 @@ class SITLBoard(Board):
                 '-O3',
             ]
 
-        if 'clang++' in cfg.env.COMPILER_CXX and cfg.options.asan:
-            env.CXXFLAGS += [
-                '-fsanitize=address',
-                '-fno-omit-frame-pointer',
-            ]
+        # Vortex: --asan and --tsan operate with gcc and with clang, with
+        # and without --debug. The compile flag and the link flag always
+        # come together. The C sources (the DDS client, Lua, libcanard)
+        # get the flags also
+        if cfg.options.asan and cfg.options.tsan:
+            cfg.fatal("--asan and --tsan cannot be used together")
+        for enabled, sanitizer in ((cfg.options.asan, 'address'), (cfg.options.tsan, 'thread')):
+            if not enabled:
+                continue
+            flags = ['-fsanitize=%s' % sanitizer, '-fno-omit-frame-pointer', '-g']
+            env.CFLAGS += flags
+            # gcc with a sanitizer does not see that a switch has each value
+            # of its enum, and gives a false warning about the end of the function
+            env.CXXFLAGS += flags + ['-Wno-error=return-type']
+            env.LINKFLAGS += ['-fsanitize=%s' % sanitizer]
+            if 'clang' in cfg.env.COMPILER_CXX:
+                # the static runtime library of clang has its own operator
+                # new, and AP_Common/c++.cpp also. The shared library has no
+                # such conflict. gcc uses the shared library by default
+                runtime_dir = cfg.cmd_and_log(cfg.env.CXX + ['-print-file-name=lib/linux'], quiet=Context.BOTH).strip()
+                env.LINKFLAGS += ['-shared-libsan', '-Wl,-rpath,' + runtime_dir]
+            cfg.msg("Sanitizer", sanitizer)
 
         env.LIB += [
             'm',
@@ -894,9 +914,6 @@ class SITLBoard(Board):
         cfg.check_feenableexcept()
 
         env.LINKFLAGS += ['-pthread',]
-
-        if cfg.env.DEBUG and 'clang++' in cfg.env.COMPILER_CXX and cfg.options.asan:
-             env.LINKFLAGS += ['-fsanitize=address']
 
         env.AP_LIBRARIES += [
             'AP_HAL_SITL',
@@ -934,6 +951,12 @@ class SITLBoard(Board):
 
         # include locations.txt so SITL on windows can lookup by name
         env.ROMFS_FILES += [('locations.txt','Tools/autotest/locations.txt')]
+
+        # Vortex: with a script pin (SCR_LD_CHECKSUM) a script loads modules
+        # only from ROMFS. These are the modules of the cloud arming lock, as
+        # in the hwdef of the CubeOrangePlus
+        for f in ('mavlink_msgs.lua', 'mavlink_msg_COMMAND_LONG.lua', 'mavlink_msg_COMMAND_ACK.lua'):
+            env.ROMFS_FILES += [('scripts/modules/MAVLink/'+f, 'libraries/AP_Scripting/modules/MAVLink/'+f)]
 
         if cfg.options.sitl_rgbled:
             env.CXXFLAGS += ['-DWITH_SITL_RGBLED']

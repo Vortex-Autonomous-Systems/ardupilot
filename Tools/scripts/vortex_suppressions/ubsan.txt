@@ -1,0 +1,20 @@
+# Vortex: reports of the undefined behaviour sanitizer that are permitted.
+#
+# Tools/scripts/vortex_run_gtests.py reads this file. The rules:
+#  - one entry for one fault in upstream code that the fleet does not change;
+#  - never an entry for a Vortex file: correct the code;
+#  - the line above the entry is the reason. An entry with no reason stops
+#    the tool;
+#  - the form is <check>:<file or function>, for example
+#    signed-integer-overflow:libraries/AP_Example/AP_Example.cpp
+#
+
+# The table of the scheduler tasks takes the addresses of the members of the
+# vehicle. A unit test has no vehicle, thus the pointer is null at the start of
+# the program. No test runs these tasks. A vehicle always has the object.
+null:libraries/AP_Vehicle/AP_Vehicle.cpp
+
+# The reference to the HAL gets its address at the start of the program, before
+# the constructor of the HAL ran. Only the address is used there. The file is
+# only in the simulator. clang reports it.
+vptr:libraries/AP_HAL_SITL/HAL_SITL_Class.cpp

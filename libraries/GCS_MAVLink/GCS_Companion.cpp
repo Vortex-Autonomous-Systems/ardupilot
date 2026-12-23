@@ -14,26 +14,40 @@
  */
 
 /*
-  Vortex (F-7): the companion boundary over MAVLink.
+  Vortex F-18 (owner rulings S-79, S-101, S-104, S-122 to S-129, and R1
+  to R5 of 2026-12-23): the rules for the MAVLink sources that are not
+  the station.
 
-  The companion flies the vehicle over DDS, or over MAVLink on a link
-  exempt from signing (MAV_CC_PORT). Being unsigned, that link, and any
-  other declared exemption such as a MAVLink 1 ADS-B receiver
-  (MAV_ADSB_PORT), must not be able to undo what signing and the
-  companion rules protect. A restricted message may still command the
-  vehicle as the companion does over DDS, but it may not:
+  A source is restricted if its link is restricted, or if it has an
+  onboard-computer component id (191 to 194) on an unrestricted link.
+  The link parameters, with their values at boot, give the class of a
+  link. The first test that is true gives the class:
 
-  - set up or change the signing key (signing_setup_allowed)
-  - change a protected parameter, by PARAM_SET or by writing @PARAM files.
-    The fence parameters are protected: the station is the only fence
-    writer (owner decision D-97, F-11)
-  - write, create, rename or remove files over MAVLink FTP (scripts
-    included)
-  - upload, change or clear the geofence, armed or disarmed (F-11), or
-    upload mission items carrying a refused command
-  - send the commands in command_refused_from_companion
+  - PAYLOAD: the port is in MAV_PAY_PORTS (GCS_Payload.cpp)
+  - ADSB: the port is MAV_ADSB_PORT
+  - COMPANION: the port is MAV_CC_PORT, or MAVn_OPTIONS has bit 14
+  - UNSIGNED: the link checks no signature: MAVn_OPTIONS has bit 0, or
+    a key is stored but not loaded on this channel (a MAVLink1 port)
+  - UNRESTRICTED: each other link
 
-  Channel 0 (USB) stays the recovery path for every other component id.
+  S-114: a changed value of these parameters acts at the next boot. Until then
+  a pre-arm check fails ("MAVn: port settings changed, reboot").
+
+  Each restricted class has tables of PERMITTED items. The vehicle refuses
+  each item that has no row (R1; for the companion this replaces S-121).
+  A new message, command, parameter or file of a new ArduPilot version is
+  thus refused until somebody adds a row. The tables are in
+  GCS_Companion_Tables.h. libraries/GCS_MAVLink/tests has their test.
+
+  The companion has tables of messages, commands, mission items,
+  parameters and files. It never arms (S-125), it is never RC input, and
+  it flies through DDS only (S-104).
+
+  The forward rules for a restricted source are in MAVLink_routing.cpp.
+
+  Channel 0 (USB) is the recovery path for each component id that is
+  not an onboard computer. The port parameters cannot make it a
+  restricted link. Only bit 14 of its MAVn_OPTIONS (at boot) can.
  */
 
 #include "GCS_config.h"
@@ -41,133 +55,786 @@
 #if HAL_GCS_ENABLED
 
 #include "GCS.h"
+#include "GCS_Companion_Tables.h"
 
 #include <ctype.h>
 #include <string.h>
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Math/AP_Math.h>
 #include <AP_Param/AP_Param.h>
-#include <RC_Channel/RC_Channel.h>
+#include <AP_Logger/AP_Logger.h>
 #include <AC_Fence/AC_Fence_config.h>
 #if AP_FENCE_ENABLED
 #include <AC_Fence/AC_Fence.h>
 #endif
+#include <AP_Scripting/AP_Scripting_config.h>
+#if AP_SCRIPTING_ENABLED
+#include <AP_Scripting/AP_Scripting.h>
+#endif
+#include <AP_ExternalControl/AP_ExternalControl_config.h>
+
+// the companion control over DDS: the RC cut-off and the mode rule
+#ifndef GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+#define GCS_COMPANION_EXTERNAL_CONTROL_ENABLED (AP_EXTERNAL_CONTROL_ENABLED && !defined(HAL_BUILD_AP_PERIPH))
+#endif
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+#include <AP_ExternalControl/AP_ExternalControl.h>
+#include <AP_DDS/AP_DDS_config.h>
+#endif
+
+// the update lock (S-150): AP_DDS has its parameter DDS_UPD_LOCK
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED && AP_DDS_ENABLED && AP_DDS_COMPANION_CONTROL_ENABLED
+#define GCS_COMPANION_UPDATE_LOCK_ENABLED 1
+#else
+#define GCS_COMPANION_UPDATE_LOCK_ENABLED 0
+#endif
 
 extern const AP_HAL::HAL& hal;
 
+// the minimum time between two refusal texts of one link
+#define VORTEX_REFUSAL_TEXT_MS 5000U
+
+// true for an onboard-computer component id (191 to 194)
+static bool onboard_computer_component(uint8_t compid)
+{
+    return compid >= MAV_COMP_ID_ONBOARD_COMPUTER && compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;
+}
+
+int8_t GCS::companion_port_live() const
+{
+#if AP_MAVLINK_SIGNING_ENABLED
+    return mav_cc_port.get();
+#else
+    return -1;
+#endif
+}
+
+int8_t GCS::adsb_port_live() const
+{
+#if AP_MAVLINK_SIGNING_ENABLED
+    return mav_adsb_port.get();
+#else
+    return -1;
+#endif
+}
+
 /*
-  Vortex: the companion computer controls the vehicle only through setpoints
-  and guided commands (owner decision S-64). It must never become RC input:
-  that would mask the RC-loss failsafe and stand in for the pilot's sticks.
-  A message is the companion's if it comes from an onboard-computer
-  component id (191 to 194), or arrives on a link marked as the companion's
-  (MAVn_OPTIONS bit 14), whatever system id it carries.
+  Vortex (F-13): true if this channel is the companion's link: its
+  MAVn_OPTIONS had bit 14 at boot, or its port was MAV_CC_PORT at boot.
+  A payload board's link is never the companion's link.
+ */
+bool GCS_MAVLINK::is_companion_link() const
+{
+    if (is_payload_link()) {
+        return false;
+    }
+    if (boot_option(Option::COMPANION_LINK)) {
+        return true;
+    }
+    const int8_t port = gcs().companion_port();
+    return port >= 0 && uartstate != nullptr && int16_t(uartstate->idx) == port;
+}
+
+/*
+  Vortex F-18 (S-114): the class of this link. A link on the companion's port is
+  restricted with or without bit 14. A link that checks no signature is
+  an unsigned link (unsigned_seen).
+
+  The inputs are the parameter values at boot (MAVn_OPTIONS in
+  boot_options, the ports in GCS::boot_ports), not the values now. The
+  signature check of a link is also set at boot (load_signing_key()), so
+  the class and the check agree. A parameter write does not change the
+  class of a link that operates. A changed value gives a pre-arm failure
+  until the next boot (port_settings_prearm_check()).
+ */
+GCS_MAVLINK::SourceClass GCS_MAVLINK::link_class() const
+{
+    const GCS &g = gcs();
+    return class_from_inputs(chan == MAVLINK_COMM_0,
+                             class_inputs(chan == MAVLINK_COMM_0, port_index(), boot_options,
+                                          g.companion_port(), g.adsb_port(), g.payload_ports()),
+                             unsigned_seen);
+}
+
+// the inputs of the class of a link, as bits
+#define VORTEX_LINK_MARK     (1U << 0)  // MAVn_OPTIONS has bit 14
+#define VORTEX_LINK_UNSIGNED (1U << 1)  // MAVn_OPTIONS has bit 0
+#define VORTEX_LINK_CC       (1U << 2)  // the port is MAV_CC_PORT
+#define VORTEX_LINK_ADSB     (1U << 3)  // the port is MAV_ADSB_PORT
+#define VORTEX_LINK_PAYLOAD  (1U << 4)  // the port is in MAV_PAY_PORTS
+
+/*
+  Vortex F-18: the class of a link from its inputs. The first test that is
+  true gives the class. no_signature is true if the link checks no
+  signature.
+ */
+GCS_MAVLINK::SourceClass GCS_MAVLINK::class_from_inputs(bool channel_0, uint8_t inputs, bool no_signature)
+{
+    if (channel_0) {
+        // channel 0 (USB on a flight controller) is the recovery path.
+        // A wrong port number must not take it away. Only the mark of
+        // the operator (bit 14) makes it the companion's link
+        return (inputs & VORTEX_LINK_MARK) != 0 ? SourceClass::COMPANION : SourceClass::UNRESTRICTED;
+    }
+    if ((inputs & VORTEX_LINK_PAYLOAD) != 0) {
+        return SourceClass::PAYLOAD;
+    }
+    if ((inputs & VORTEX_LINK_ADSB) != 0) {
+        return SourceClass::ADSB;
+    }
+    if ((inputs & (VORTEX_LINK_MARK | VORTEX_LINK_CC)) != 0) {
+        return SourceClass::COMPANION;
+    }
+    if (no_signature || (inputs & VORTEX_LINK_UNSIGNED) != 0) {
+        return SourceClass::UNSIGNED;
+    }
+    return SourceClass::UNRESTRICTED;
+}
+
+/*
+  Vortex F-18: the inputs of the class of a link, as bits, for the port of
+  the link (-1 for none) and the values opts (MAVn_OPTIONS), cc_port,
+  adsb_port and pay_ports. Only bit 14 acts on channel 0.
+ */
+uint8_t GCS_MAVLINK::class_inputs(bool channel_0, int16_t port, uint16_t opts, int8_t cc_port, int8_t adsb_port, uint32_t pay_ports)
+{
+    uint8_t ret = 0;
+    if ((opts & static_cast<uint16_t>(Option::COMPANION_LINK)) != 0) {
+        ret |= VORTEX_LINK_MARK;
+    }
+    if (channel_0) {
+        return ret;
+    }
+    if ((opts & static_cast<uint16_t>(Option::MAVLINK2_SIGNING_DISABLED)) != 0) {
+        ret |= VORTEX_LINK_UNSIGNED;
+    }
+    if (cc_port >= 0 && port == cc_port) {
+        ret |= VORTEX_LINK_CC;
+    }
+    if (adsb_port >= 0 && port == adsb_port) {
+        ret |= VORTEX_LINK_ADSB;
+    }
+    if (port > 0 && port <= 31 && (pay_ports & (1UL << port)) != 0) {
+        ret |= VORTEX_LINK_PAYLOAD;
+    }
+    return ret;
+}
+
+int16_t GCS_MAVLINK::port_index() const
+{
+    return uartstate != nullptr ? int16_t(uartstate->idx) : -1;
+}
+
+/*
+  Vortex F-18: true if a link checks no signature: it accepts unsigned
+  messages (bit 0 of MAVn_OPTIONS), or a key is stored and this link did
+  not load it (a MAVLink1 port).
+ */
+bool GCS_MAVLINK::link_checks_no_signature(bool option_unsigned, bool key_stored, bool key_loaded)
+{
+    return option_unsigned || (key_stored && !key_loaded);
+}
+
+bool GCS_MAVLINK::port_settings_changed() const
+{
+    const GCS &g = gcs();
+    const bool channel_0 = chan == MAVLINK_COMM_0;
+    return class_inputs(channel_0, port_index(), boot_options,
+                        g.companion_port(), g.adsb_port(), g.payload_ports()) !=
+           class_inputs(channel_0, port_index(), uint16_t(options.get()),
+                        g.companion_port_live(), g.adsb_port_live(), g.payload_ports_live());
+}
+
+bool GCS::port_settings_prearm_check(char *failure_msg, uint8_t failure_msg_len) const
+{
+    for (uint8_t i=0; i<_num_gcs; i++) {
+        const GCS_MAVLINK *c = _chan[i];
+        if (c != nullptr && c->port_settings_changed()) {
+            hal.util->snprintf(failure_msg, failure_msg_len, "MAV%u: port settings changed, reboot", unsigned(i+1));
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+  Vortex F-18: the class of the source of msg. On a payload board's link,
+  on the ADS-B receiver's link and on an unsigned link, the link gives
+  the class, for each component id. On the companion's link also. Only on
+  an unrestricted link, channel 0 included, an onboard-computer component
+  id makes the source a companion source.
+ */
+GCS_MAVLINK::SourceClass GCS_MAVLINK::source_class(const mavlink_message_t &msg) const
+{
+    return class_of_source(link_class(), msg.compid);
+}
+
+GCS_MAVLINK::SourceClass GCS_MAVLINK::class_of_source(SourceClass link, uint8_t compid)
+{
+    if (link == SourceClass::UNRESTRICTED && onboard_computer_component(compid)) {
+        return SourceClass::COMPANION;
+    }
+    return link;
+}
+
+bool GCS_MAVLINK::companion_identity_valid(const mavlink_message_t &msg)
+{
+    if (msg.sysid != mavlink_system.sysid) {
+        return false;
+    }
+    return onboard_computer_component(msg.compid) ||
+           msg.compid == MAV_COMP_ID_CAMERA ||
+           msg.compid == MAV_COMP_ID_GIMBAL;
+}
+
+/*
+  Vortex: the companion computer controls the vehicle only through
+  setpoints and guided commands on DDS (owner decisions S-64, S-104). It
+  must never become RC input: that would hide the RC-loss failsafe and
+  replace the pilot's sticks. A message is refused as RC input if it comes
+  from an onboard-computer component id (191 to 194) on any link, or if
+  it arrives on a restricted link, with any system id.
  */
 bool GCS_MAVLINK::is_companion_rc_input(const mavlink_message_t &msg) const
 {
-    if (option_enabled(Option::COMPANION_LINK)) {
+    if (link_class() != SourceClass::UNRESTRICTED) {
         return true;
     }
-    if (is_payload_link()) {
-        // Vortex F-9: a payload board is never RC input either
-        return true;
-    }
-    return msg.compid >= MAV_COMP_ID_ONBOARD_COMPUTER && msg.compid <= MAV_COMP_ID_ONBOARD_COMPUTER + 3;
+    return onboard_computer_component(msg.compid);
 }
 
-bool GCS_MAVLINK::companion_restricted(const mavlink_message_t &msg) const
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+// the mode rule of the companion (R2), for the number of a mode
+static bool companion_mode_permitted(uint32_t mode)
 {
-    if (is_companion_rc_input(msg)) {
-        // an onboard-computer component id, a link marked as the
-        // companion's (MAVn_OPTIONS bit 14), or a payload board's link
-        // (Vortex F-9, MAV_PAY_PORTS)
-        return true;
-    }
-    // a link other than USB that accepts unsigned messages
-    return chan != MAVLINK_COMM_0 && option_enabled(Option::MAVLINK2_SIGNING_DISABLED);
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    return external_control != nullptr &&
+           mode <= UINT8_MAX &&
+           external_control->companion_mode_allowed(uint8_t(mode));
 }
+#endif
 
 /*
-  return true if the companion may never change this parameter, over DDS
-  or MAVLink. Protected are the parameters that limit the companion (DDS_)
-  or decide which links are trusted (MAV, SERIAL, NET_), the pilot's
-  controls (RC, flight mode switch), the failsafes, the fence, arming,
-  battery thresholds, motor outputs, the scripts (and their checksum
-  pins), the cloud arming lock, the attitude and position estimate, board
-  options, the auto-disarm delay and the gripper's setup (Vortex F-9: the
-  companion may command a release, but not change which board releases). Parameter names are not case
-  sensitive, so neither is this.
+  Vortex F-18 (R1): the state that the rules of the companion use. The
+  rules are pure functions of this state, so that a test can give each
+  state.
  */
-bool GCS_MAVLINK::parameter_protected_from_companion(const char *name)
+GCS_MAVLINK::CompanionState GCS_MAVLINK::companion_state()
 {
-    static const char *const prefixes[] {
-        "DDS_", "RC", "FLTMODE", "MODE_CH", "FS_", "FENCE_", "ARMING_", "BRD_", "SERIAL", "NET_", "MAV",
-        "BATT", "SERVO", "SCR_", "VDCA_", "AHRS_", "EK2_", "EK3_", "DISARM_",
-        "GRIP_",
-    };
-    for (const char *prefix : prefixes) {
-        if (strncasecmp(name, prefix, strlen(prefix)) == 0) {
-            return true;
-        }
+    CompanionState state {};
+    state.armed = hal.util->get_soft_armed();
+#if GCS_COMPANION_UPDATE_LOCK_ENABLED
+    state.bootloader_permitted = false;
+#else
+    // this build has no update lock
+    state.bootloader_permitted = true;
+#endif
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr) {
+        state.cut_off = external_control->companion_locked_out();
+        state.safety_mode_permitted = external_control->companion_mode_class_allowed(true);
+        state.mission_permitted = external_control->companion_mission_change_allowed();
+        state.mode_permitted = companion_mode_permitted;
+#if GCS_COMPANION_UPDATE_LOCK_ENABLED
+        state.bootloader_permitted = external_control->update_lock_active();
+#endif
     }
-    // failsafe settings of other subsystems, such as BATT_FS_LOW_ACT and THR_FAILSAFE
-    static const char *const fragments[] { "_FS_", "FAILSAFE" };
-    char upper[AP_MAX_NAME_SIZE + 1] {};
-    for (uint8_t i = 0; i < AP_MAX_NAME_SIZE && name[i] != 0; i++) {
-        upper[i] = toupper(name[i]);
-    }
-    for (const char *fragment : fragments) {
-        if (strstr(upper, fragment) != nullptr) {
+#endif
+    // a vehicle with no companion control has no list of safety modes and
+    // no mission rule: the companion selects no mode and changes no mission
+    return state;
+}
+
+bool GCS_MAVLINK::companion_mission_item_permitted(uint16_t command)
+{
+    for (const auto &row : companion_mission_items) {
+        if (row.command == command) {
             return true;
         }
     }
     return false;
 }
 
-/*
-  return true if a restricted message may not carry this command, sent
-  directly or as a mission item. These are the commands that would undo
-  the protected parameters, skip the arming checks, end a flight outright,
-  stop the cloud arming lock or are only meant for development.
- */
-bool GCS_MAVLINK::command_refused_from_companion(const mavlink_command_int_t &packet)
+// the mission type of a message of the mission protocol
+static uint8_t message_mission_type(const mavlink_message_t &msg)
 {
-    switch (packet.command) {
-    case MAV_CMD_PREFLIGHT_STORAGE:
-        // reset or wipe the parameters
-    case MAV_CMD_FLASH_BOOTLOADER:
-    case MAV_CMD_DO_SET_SAFETY_SWITCH_STATE:
-    case MAV_CMD_SCRIPTING:
-        // stopping the scripts would stop the cloud arming lock
-        return true;
-
-    case MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN:
-        // only a plain reboot while disarmed: not the developer failure
-        // creation or DFU sequences, not the bootloader, not in flight
-        return !is_equal(packet.param1, 1.0f) || hal.util->get_soft_armed();
-
-    case MAV_CMD_COMPONENT_ARM_DISARM:
-        // forcing skips the arming checks, or disarms in flight
-        return is_equal(packet.param2, magic_force_arm_value) ||
-               is_equal(packet.param2, magic_force_arm_disarm_value);
-
-    case MAV_CMD_DO_FLIGHTTERMINATION:
-        return packet.param1 > 0.5f;
-
-    case MAV_CMD_DO_FENCE_ENABLE:
-        // the fence is the operator's limit: the companion may enable it,
-        // as over DDS, but not disable it, wholly or the floor only
-        return !is_equal(packet.param1, 1.0f);
-
-#if AP_RC_CHANNEL_ENABLED && AP_FENCE_ENABLED
-    case MAV_CMD_DO_AUX_FUNCTION:
-        // nor switch it off through the fence auxiliary function
-        return uint16_t(packet.param1) == uint16_t(RC_Channel::AUX_FUNC::FENCE) &&
-               uint8_t(packet.param2) != uint8_t(RC_Channel::AuxSwitchPos::HIGH);
-#endif
-
+    switch (msg.msgid) {
+    case MAVLINK_MSG_ID_MISSION_COUNT:
+        return mavlink_msg_mission_count_get_mission_type(&msg);
+    case MAVLINK_MSG_ID_MISSION_CLEAR_ALL:
+        return mavlink_msg_mission_clear_all_get_mission_type(&msg);
+    case MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST:
+        return mavlink_msg_mission_write_partial_list_get_mission_type(&msg);
+    case MAVLINK_MSG_ID_MISSION_REQUEST_LIST:
+        return mavlink_msg_mission_request_list_get_mission_type(&msg);
+    case MAVLINK_MSG_ID_MISSION_REQUEST_INT:
+        return mavlink_msg_mission_request_int_get_mission_type(&msg);
+    case MAVLINK_MSG_ID_MISSION_ITEM:
+        return mavlink_msg_mission_item_get_mission_type(&msg);
+    case MAVLINK_MSG_ID_MISSION_ITEM_INT:
+        return mavlink_msg_mission_item_int_get_mission_type(&msg);
     default:
+        break;
+    }
+    // no protocol has this type
+    return UINT8_MAX;
+}
+
+/*
+  Vortex F-18 (R1, S-79): the message gate of a restricted source. Each
+  message id that has no row in the table of its class is refused. The
+  commands in COMMAND_LONG and COMMAND_INT have their own tables
+  (restricted_command_gate).
+ */
+GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source, const mavlink_message_t &msg, const CompanionState &state)
+{
+    const MessageRow *rows = nullptr;
+    uint8_t num_rows = 0;
+    switch (source) {
+    case SourceClass::UNRESTRICTED:
+        return GateResult::ALLOW;
+    case SourceClass::COMPANION:
+        rows = companion_messages;
+        num_rows = ARRAY_SIZE(companion_messages);
+        break;
+    case SourceClass::PAYLOAD:
+        rows = payload_messages;
+        num_rows = ARRAY_SIZE(payload_messages);
+        break;
+    case SourceClass::ADSB:
+        rows = adsb_messages;
+        num_rows = ARRAY_SIZE(adsb_messages);
+        break;
+    case SourceClass::UNSIGNED:
+        rows = unsigned_messages;
+        num_rows = ARRAY_SIZE(unsigned_messages);
+        break;
+    }
+
+    const uint32_t msgid = msg.msgid;
+    const MessageRow *row = nullptr;
+    for (uint8_t i = 0; i < num_rows; i++) {
+        if (rows[i].msgid == msgid) {
+            row = &rows[i];
+            break;
+        }
+    }
+    if (row == nullptr) {
+        return GateResult::REFUSE_SILENT;
+    }
+
+    const uint8_t mission_type = message_mission_type(msg);
+    // the fence is operator-only (D-97)
+    const bool mission_or_rally = mission_type == MAV_MISSION_TYPE_MISSION || mission_type == MAV_MISSION_TYPE_RALLY;
+    // R3: the pilot's cut-off stops each write. While a failsafe flies the
+    // mission, a new mission would change its path (R2)
+    const bool write_permitted = !state.cut_off && (mission_type == MAV_MISSION_TYPE_RALLY || state.mission_permitted);
+
+    switch (row->rule) {
+    case MessageRule::PROCESS:
+        return GateResult::ALLOW;
+
+    case MessageRule::FORWARD:
+        return GateResult::FORWARD_ONLY;
+
+    case MessageRule::NEGATIVE_ANSWER:
+        return GateResult::REFUSE_ANSWER;
+
+    case MessageRule::MODE: {
+        mavlink_set_mode_t packet;
+        mavlink_msg_set_mode_decode(&msg, &packet);
+        // only a mode of the vehicle. The safety switch flag is not a mode
+        if ((packet.base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0 ||
+            state.mode_permitted == nullptr ||
+            !state.mode_permitted(packet.custom_mode)) {
+            return GateResult::REFUSE_SILENT;
+        }
+        return GateResult::ALLOW;
+    }
+
+    case MessageRule::MISSION_WRITE:
+        return mission_or_rally && write_permitted ? GateResult::ALLOW : GateResult::REFUSE_ANSWER;
+
+    case MessageRule::MISSION_ITEM: {
+        const bool is_int = msg.msgid == MAVLINK_MSG_ID_MISSION_ITEM_INT;
+        const uint8_t current = is_int ? mavlink_msg_mission_item_int_get_current(&msg) : mavlink_msg_mission_item_get_current(&msg);
+        const uint16_t command = is_int ? mavlink_msg_mission_item_int_get_command(&msg) : mavlink_msg_mission_item_get_command(&msg);
+        // "current" 2 and 3 are guided targets, not mission items: the
+        // companion flies through DDS only (S-104)
+        if (current == 2 || current == 3 || !mission_or_rally) {
+            return GateResult::REFUSE_SILENT;
+        }
+        // the rally protocol accepts only a rally point
+        if (!write_permitted ||
+            (mission_type == MAV_MISSION_TYPE_MISSION && !companion_mission_item_permitted(command))) {
+            return GateResult::REFUSE_ANSWER;
+        }
+        return GateResult::ALLOW;
+    }
+
+    case MessageRule::MISSION_SELECT:
+        return state.cut_off || !state.mission_permitted ? GateResult::REFUSE_SILENT : GateResult::ALLOW;
+
+    case MessageRule::MISSION_READ:
+        return mission_type == MAV_MISSION_TYPE_MISSION || mission_type == MAV_MISSION_TYPE_FENCE ?
+               GateResult::ALLOW : GateResult::REFUSE_SILENT;
+
+    case MessageRule::INTERVAL_REQUEST:
+        // A payload board can ask for its streams with
+        // MAV_CMD_SET_MESSAGE_INTERVAL at an interval (the fitted
+        // lights board does). The vehicle does not obey the request:
+        // the stream rates of a payload port come from the MAVn_
+        // parameters. The request is not a fault of the board, so it
+        // is dropped with no refusal count and no refusal text. The
+        // forward rules do not forward a command of a payload board
+        return mavlink_msg_command_long_get_command(&msg) == MAV_CMD_SET_MESSAGE_INTERVAL ?
+               GateResult::FORWARD_ONLY : GateResult::REFUSE_SILENT;
+    }
+    return GateResult::REFUSE_SILENT;
+}
+
+bool GCS_MAVLINK::companion_parameter_permitted(const char *name_in, float value, bool armed)
+{
+    // AP_Param::find() ignores the case of the letters. This test also
+    // does: it uses the name in capital letters. A name of 16 characters
+    // can have no zero at its end
+    char name[AP_MAX_NAME_SIZE+1] {};
+    for (uint8_t i = 0; i < AP_MAX_NAME_SIZE && name_in[i] != '\0'; i++) {
+        name[i] = toupper((unsigned char)name_in[i]);
+    }
+    for (const auto &row : companion_parameters) {
+        const size_t len = strlen(row.name);
+        if (strncmp(name, row.name, len) != 0) {
+            continue;
+        }
+        // a name ends here, a prefix does not
+        if ((name[len] == '\0') != (row.match == ParameterMatch::NAME)) {
+            continue;
+        }
+        // a value that is not a number is not zero
+        return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));
+    }
+    return false;
+}
+
+/*
+  Check the form of a path, and remove one slash at its start (the file
+  system ignores it) and one slash at its end. len is then the length of
+  the path from start. Each part of the path must have one meaning only:
+  - no empty part, no ".", no ".." and no part that ends with a dot or a
+    space (FAT removes them)
+  - no "~" (a short name of FAT), no backslash (FAT uses it as a slash),
+    no colon (a drive of FAT), and only ASCII characters
+ */
+static bool companion_path_form(const char *path, const char *&start, size_t &len)
+{
+    if (path[0] == '/') {
+        path++;
+    }
+    start = path;
+    len = strlen(path);
+    if (len == 0) {
+        // the root folder
+        return true;
+    }
+    if (len > 1 && path[len-1] == '/') {
+        len--;
+    }
+    size_t part_len = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i == len || path[i] == '/') {
+            if (part_len == 0 || path[i-1] == '.' || path[i-1] == ' ') {
+                return false;
+            }
+            part_len = 0;
+            continue;
+        }
+        const uint8_t c = uint8_t(path[i]);
+        if (c < ' ' || c >= '~' || c == '\\' || c == ':') {
+            return false;
+        }
+        part_len++;
+    }
+    return true;
+}
+
+// true if a companion can read the path, or write it if write is true
+static bool companion_path_permitted(const char *path, bool write)
+{
+    const char *start;
+    size_t len;
+    if (!companion_path_form(path, start, len)) {
         return false;
     }
+    for (const auto &row : companion_file_paths) {
+        if (write && row.rule != PathRule::FOLDER_READ_WRITE) {
+            continue;
+        }
+        // a folder of the table can start with "/" or "./"
+        const char *root = row.path;
+        if (root[0] == '.' && root[1] == '/') {
+            root++;
+        }
+        if (root[0] == '/') {
+            root++;
+        }
+        const size_t root_len = strlen(root);
+        // FAT ignores the case of the letters
+        if (len < root_len || strncasecmp(start, root, root_len) != 0) {
+            continue;
+        }
+        if (row.rule == PathRule::FILE_READ ? len == root_len : (len > root_len + 1 && start[root_len] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GCS_MAVLINK::companion_file_permitted(uint8_t opcode, const uint8_t *data, uint8_t data_len, bool armed)
+{
+    // the path as GCS_FTP reads it: up to the first zero of the complete
+    // data field, and the last byte of the field is always a zero
+    char paths[FTP_DATA_LEN + 1] {};
+    memcpy(paths, data, MIN(data_len, uint8_t(FTP_DATA_LEN)));
+    paths[FTP_DATA_LEN - 1] = '\0';
+
+    for (const auto &row : companion_file_requests) {
+        if (row.opcode != opcode) {
+            continue;
+        }
+        switch (row.rule) {
+        case FileRule::SESSION:
+            return true;
+        case FileRule::SESSION_WRITE:
+            return !armed;
+        case FileRule::LIST: {
+            const char *start;
+            size_t len;
+            return companion_path_form(paths, start, len);
+        }
+        case FileRule::READ:
+            return companion_path_permitted(paths, false);
+        case FileRule::WRITE:
+            return !armed && companion_path_permitted(paths, true);
+        case FileRule::RENAME: {
+            // the second path follows the first one and its zero
+            const size_t first_len = strnlen(paths, FTP_DATA_LEN - 2);
+            return !armed && paths[first_len] == '\0' &&
+                   companion_path_permitted(paths, true) &&
+                   companion_path_permitted(&paths[first_len + 1], true);
+        }
+        }
+        return false;
+    }
+    return false;
+}
+
+/*
+  Vortex F-18 (R1): returns true, with the result, if a restricted source
+  cannot send the command. Returns false if the upstream handler must run.
+ */
+bool GCS_MAVLINK::restricted_command_refused(SourceClass source, const mavlink_command_int_t &packet, const CompanionState &state, MAV_RESULT &result)
+{
+    result = MAV_RESULT_DENIED;
+
+    const CommandRow *rows = nullptr;
+    uint8_t num_rows = 0;
+    switch (source) {
+    case SourceClass::UNRESTRICTED:
+        return false;
+    case SourceClass::COMPANION:
+        rows = companion_commands;
+        num_rows = ARRAY_SIZE(companion_commands);
+        break;
+    case SourceClass::UNSIGNED:
+        rows = unsigned_commands;
+        num_rows = ARRAY_SIZE(unsigned_commands);
+        break;
+    case SourceClass::PAYLOAD:
+    case SourceClass::ADSB:
+        // no command
+        return true;
+    }
+
+    const CommandRow *row = nullptr;
+    for (uint8_t i = 0; i < num_rows; i++) {
+        if (rows[i].command == packet.command) {
+            row = &rows[i];
+            break;
+        }
+    }
+    if (row == nullptr) {
+        return true;
+    }
+
+    switch (row->rule) {
+    case CommandRule::ALWAYS:
+        return false;
+
+    case CommandRule::NOT_CUT_OFF:
+        return state.cut_off;
+
+    case CommandRule::MISSION_SELECT:
+        return state.cut_off || !state.mission_permitted;
+
+    case CommandRule::GRIPPER:
+        // S-101: the pilot's RC switch and the station can always release
+        if (state.cut_off) {
+            result = MAV_RESULT_TEMPORARILY_REJECTED;
+        }
+        return state.cut_off;
+
+    case CommandRule::DISARM:
+        // a disarm has the upstream checks. param2 is the force value. The
+        // cut-off refuses it, as on DDS
+        return state.cut_off || !is_zero(packet.param1) || !is_zero(packet.param2);
+
+    case CommandRule::MODE:
+        if (!isfinite(packet.param1) || !isfinite(packet.param2) ||
+            packet.param1 < 0 || packet.param1 > UINT8_MAX ||
+            packet.param2 < 0 || packet.param2 > UINT8_MAX) {
+            return true;
+        }
+        // only a mode of the vehicle. The safety switch flag is not a mode
+        if ((uint8_t(packet.param1) & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED) == 0) {
+            return true;
+        }
+        return state.mode_permitted == nullptr || !state.mode_permitted(uint32_t(packet.param2));
+
+    case CommandRule::SAFETY_MODE:
+        return !state.safety_mode_permitted;
+
+    case CommandRule::REBOOT: {
+        // each other field has a second meaning: a reboot while armed
+        // (param6), the DFU mode, or a test fault
+        const bool to_bootloader = is_equal(packet.param1, 3.0f);
+        if (state.armed ||
+            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||
+            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||
+            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {
+            return true;
+        }
+        // the lease stops each arm during the install (S-150)
+        return to_bootloader && !state.bootloader_permitted;
+    }
+    }
+    return true;
+}
+
+/*
+  Vortex F-18 (S-88, S-101, R1): the command gate, for COMMAND_LONG and
+  COMMAND_INT. Returns true if the gate gave the result (the command is
+  refused). Returns false if the upstream handler must run.
+ */
+bool GCS_MAVLINK::restricted_command_gate(const mavlink_command_int_t &packet, const mavlink_message_t &msg, MAV_RESULT &result)
+{
+    const SourceClass source = source_class(msg);
+    if (source == SourceClass::UNRESTRICTED ||
+        !restricted_command_refused(source, packet, companion_state(), result)) {
+        return false;
+    }
+    restricted_refusal(msg, false);
+    return true;
+}
+
+/*
+  Vortex F-18: a message from a restricted source that passed the forward
+  rules. Run the gate, then do its result. A script gets the message only
+  if the gate allows it, and never a command.
+ */
+void GCS_MAVLINK::handle_restricted(SourceClass source, const mavlink_status_t &status, const mavlink_message_t &msg)
+{
+    const CompanionState state = source == SourceClass::COMPANION ? companion_state() : CompanionState {};
+    switch (restricted_message_gate(source, msg, state)) {
+    case GateResult::ALLOW:
+        break;
+    case GateResult::FORWARD_ONLY:
+        return;
+    case GateResult::REFUSE_SILENT:
+        restricted_refusal(msg, false);
+        return;
+    case GateResult::REFUSE_ANSWER:
+        restricted_refusal(msg, true);
+        return;
+    }
+
+#if AP_SCRIPTING_ENABLED
+    if (msg.msgid != MAVLINK_MSG_ID_COMMAND_LONG && msg.msgid != MAVLINK_MSG_ID_COMMAND_INT) {
+        AP_Scripting *scripting = AP_Scripting::get_singleton();
+        if (scripting != nullptr) {
+            scripting->handle_message(msg, chan);
+        }
+    }
+#endif
+
+    if (msg.msgid == MAVLINK_MSG_ID_HEARTBEAT) {
+        // the route and the link state are already done. The heartbeat
+        // of a restricted source is never the heartbeat of the station:
+        // it gives no credit to the station failsafe
+        return;
+    }
+    if (!accept_packet(status, msg)) {
+        return;
+    }
+    handle_message(msg);
+}
+
+/*
+  Vortex F-18: count a refusal for the refusal text. If answer is true,
+  send the negative answer of the protocol, so that the sender does not
+  wait: PARAM_SET gets the permission error and the value that did not
+  change, and a mission upload, item or clear gets MISSION_ACK with the
+  result "denied".
+ */
+void GCS_MAVLINK::restricted_refusal(const mavlink_message_t &msg, bool answer)
+{
+    if (restricted_refused_count < UINT16_MAX) {
+        restricted_refused_count++;
+    }
+    if (!answer) {
+        return;
+    }
+    switch (msg.msgid) {
+    case MAVLINK_MSG_ID_PARAM_SET:
+        // handle_param_set() refuses each write of an unsigned link
+        handle_param_set(msg);
+        break;
+    case MAVLINK_MSG_ID_MISSION_COUNT:
+    case MAVLINK_MSG_ID_MISSION_CLEAR_ALL:
+    case MAVLINK_MSG_ID_MISSION_WRITE_PARTIAL_LIST:
+        send_mission_ack(msg, (MAV_MISSION_TYPE)message_mission_type(msg), MAV_MISSION_DENIED);
+        break;
+    case MAVLINK_MSG_ID_MISSION_ITEM:
+        refuse_mission_item(msg, message_mission_type(msg));
+        break;
+    case MAVLINK_MSG_ID_MISSION_ITEM_INT:
+        refuse_mission_item(msg, message_mission_type(msg));
+        break;
+    default:
+        break;
+    }
+}
+
+/*
+  Vortex F-18: tell the operator about the refusals, with one text for
+  each link at most each 5 s. The text gives the number of refusals since
+  the last text. It does not name the messages.
+ */
+void GCS_MAVLINK::restricted_refusal_text()
+{
+    if (restricted_refused_count == 0) {
+        return;
+    }
+    const uint32_t now_ms = AP_HAL::millis();
+    if (restricted_refused_text_ms != 0 && now_ms - restricted_refused_text_ms < VORTEX_REFUSAL_TEXT_MS) {
+        return;
+    }
+    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "MAV%u: restricted source, %u refused",
+                  unsigned(chan) + 1, unsigned(restricted_refused_count));
+    restricted_refused_count = 0;
+    // 0 is the value for "no text sent"
+    restricted_refused_text_ms = (now_ms == 0) ? 1 : now_ms;
 }
 
 #if AP_MAVLINK_SIGNING_ENABLED
@@ -175,14 +842,14 @@ bool GCS_MAVLINK::command_refused_from_companion(const mavlink_command_int_t &pa
   The signing key may be set up or changed over USB (channel 0), or by a
   message the parser has checked against the key: on a channel where
   signing is on, an unsigned SETUP_SIGNING never reaches its handler. The
-  first key may come over any link that is neither restricted nor
-  declared unsigned. A link that accepts unsigned messages cannot change
-  the key: it does not check signatures, so even a message marked signed
-  proves nothing there.
+  first key may come over any link that is not restricted. A restricted
+  link or source cannot change the key (S-121: the signing key is
+  operator-only): such a link does not check signatures, so a message
+  marked signed proves nothing there.
  */
 bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const
 {
-    if (companion_restricted(msg)) {
+    if (link_class() != SourceClass::UNRESTRICTED || source_class(msg) != SourceClass::UNRESTRICTED) {
         return false;
     }
     if (chan == MAVLINK_COMM_0) {
@@ -210,27 +877,6 @@ bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const
 
   Names are NUL-filled to the 10 bytes of the field.
  */
-int8_t GCS::companion_port() const
-{
-#if AP_MAVLINK_SIGNING_ENABLED
-    return mav_cc_port.get();
-#else
-    return -1;
-#endif
-}
-
-bool GCS_MAVLINK::is_companion_link() const
-{
-    if (is_payload_link()) {
-        return false;
-    }
-    if (option_enabled(Option::COMPANION_LINK)) {
-        return true;
-    }
-    const int8_t port = gcs().companion_port();
-    return port >= 0 && uartstate != nullptr && int16_t(uartstate->idx) == port;
-}
-
 void GCS::vortex_crash_event(VortexCrashCause cause)
 {
     WITH_SEMAPHORE(vortex_crash_sem);

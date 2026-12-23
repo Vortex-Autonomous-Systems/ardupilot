@@ -27,10 +27,11 @@ TEST(AP_FWVersion, FWVersion)
     EXPECT_STREQ(AP::fwversion().fw_hash_str, "");
     EXPECT_STREQ(AP::fwversion().fw_short_string, THISFIRMWARE);
     EXPECT_EQ(AP::fwversion().fw_hash, 0u);
-    EXPECT_EQ(AP::fwversion().middleware_name, nullptr);
-    EXPECT_EQ(AP::fwversion().middleware_hash_str, nullptr);
-    EXPECT_EQ(AP::fwversion().os_name, nullptr);
-    EXPECT_EQ(AP::fwversion().os_hash_str, nullptr);
+    // a member of a packed class can have no reference
+    EXPECT_TRUE(AP::fwversion().middleware_name == nullptr);
+    EXPECT_TRUE(AP::fwversion().middleware_hash_str == nullptr);
+    EXPECT_TRUE(AP::fwversion().os_name == nullptr);
+    EXPECT_TRUE(AP::fwversion().os_hash_str == nullptr);
 }
 
 AP_GTEST_MAIN()

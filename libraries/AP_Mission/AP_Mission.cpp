@@ -10,6 +10,7 @@
 #include <AP_Camera/AP_Camera.h>
 #include <AP_Gripper/AP_Gripper_config.h>
 #include "AP_Mission.h"
+#include "AP_Mission_ItemList.h"
 #include <AP_Scripting/AP_Scripting.h>
 #include <AP_ServoRelayEvents/AP_ServoRelayEvents_config.h>
 #include <AP_Terrain/AP_Terrain.h>
@@ -309,8 +310,15 @@ void AP_Mission::truncate(uint16_t index)
 ///     should be called at 10hz or higher
 void AP_Mission::update()
 {
-    // exit immediately if not running or no mission commands
-    if (_flags.state != MISSION_RUNNING || _cmd_total == 0) {
+    // exit immediately if not running
+    if (_flags.state != MISSION_RUNNING) {
+        return;
+    }
+
+    // exit immediately if no mission commands.
+    // Vortex (R4): not while armed. If an upload made the mission empty in flight, the present navigation
+    // command must continue to its end and the mission must then complete. If not, a Plane flies on for ever
+    if (_cmd_total == 0 && !hal.util->get_soft_armed()) {
         return;
     }
 
@@ -536,6 +544,188 @@ bool AP_Mission::replace_cmd(uint16_t index, const Mission_Command& cmd)
     return write_cmd_to_storage(index, cmd);
 }
 
+// Vortex (R4): writes a complete list of items to storage in one step
+bool AP_Mission::replace_items(const AP_Mission_ItemList &list)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    const uint16_t old_total = num_commands();
+    const uint16_t new_total = list.total();
+
+    // refuse a list that does not fit, or that leaves a gap in the mission
+    if (!list.complete() ||
+        new_total > num_commands_max() ||
+        list.end() > new_total ||
+        list.first() > old_total ||
+        (list.end() < new_total && new_total > old_total)) {
+        return false;
+    }
+
+    drop_state_of_changed_items(list);
+
+    // write some items at a time: the HAL marks only the parts of the
+    // storage that change, and a small part is quick to compare
+    const uint16_t items_per_write = 8;
+    for (uint16_t i = MAX(list.first(), uint16_t(AP_MISSION_FIRST_REAL_COMMAND)); i < list.end(); i += items_per_write) {
+        const uint16_t n = MIN(uint16_t(list.end() - i), items_per_write);
+        _storage.write_block(storage_position(i), list.item(i), n * AP_MISSION_EEPROM_COMMAND_SIZE);
+    }
+    if (new_total != old_total || new_total == 0) {
+        // no save of an equal number: many uploads must not fill the queue
+        // of the parameters that wait for a save. The number 0 can be in
+        // memory only (see init())
+        _cmd_total.set_and_save(new_total);
+    }
+    if (old_total == 0 && new_total > 0) {
+        write_home_to_storage();
+    }
+
+    // a landing state that does not agree with the new mission must not stop a failsafe
+    if (_flags.in_landing_sequence && !is_in_sequence(MAV_CMD_DO_LAND_START)) {
+        _flags.in_landing_sequence = false;
+    }
+    if (_flags.in_return_path && !is_in_sequence(MAV_CMD_DO_RETURN_PATH_START)) {
+        _flags.in_return_path = false;
+    }
+
+    // each replacement has a new time, also two in one millisecond
+    const uint32_t now_ms = AP_HAL::millis();
+    _last_change_time_ms = (now_ms == _last_change_time_ms) ? now_ms + 1 : now_ms;
+
+    return true;
+}
+
+// true if the list changes, adds or removes the item with this index
+bool AP_Mission::item_changes(const AP_Mission_ItemList &list, uint16_t index) const
+{
+    if (index == 0) {
+        // home is not a part of a list
+        return false;
+    }
+    if (index >= num_commands() || index >= list.total()) {
+        return true;
+    }
+    const uint8_t *item = list.item(index);
+    if (item == nullptr) {
+        return false;
+    }
+    uint8_t stored[AP_MISSION_EEPROM_COMMAND_SIZE] {};
+    _storage.read_block(stored, storage_position(index), sizeof(stored));
+    return memcmp(stored, item, sizeof(stored)) != 0;
+}
+
+// true if the list changes the "do" commands that wait before the present navigation command
+bool AP_Mission::do_chain_changes(const AP_Mission_ItemList &list) const
+{
+    if (_flags.state != MISSION_RUNNING) {
+        // resume() starts at the index of the "do" command. This index must exist
+        return _do_cmd.index >= list.total();
+    }
+    if (!_flags.do_cmd_loaded && _flags.do_cmd_all_done) {
+        // no command waits
+        return false;
+    }
+    if (_nav_cmd.index == AP_MISSION_CMD_INDEX_NONE || _do_cmd.index > _nav_cmd.index) {
+        // a jump is between the two commands
+        return true;
+    }
+    for (uint16_t i = _do_cmd.index; i < _nav_cmd.index; i++) {
+        if (item_changes(list, i)) {
+            return true;
+        }
+        const uint16_t id = get_command_id(i);
+        if (id == MAV_CMD_DO_JUMP || id == MAV_CMD_DO_JUMP_TAG) {
+            return true;
+        }
+    }
+    // the search for "do" commands stops at a navigation command. If the
+    // present index has no navigation command after the change, the search
+    // goes too far
+    if (_nav_cmd.index >= list.total()) {
+        return true;
+    }
+    const uint8_t *item = list.item(_nav_cmd.index);
+    Mission_Command cmd {};
+    cmd.id = (item != nullptr) ? packed_command_id(item) : get_command_id(_nav_cmd.index);
+    return !is_nav_cmd(cmd);
+}
+
+// drop the state that belongs to items that the list changes. Call this before the list is written
+void AP_Mission::drop_state_of_changed_items(const AP_Mission_ItemList &list)
+{
+    // a jump that changed starts to count again. A search in the array
+    // stops at the first free entry, so there must be no gap
+    uint8_t kept = 0;
+    for (uint8_t i=0; i<AP_MISSION_MAX_NUM_DO_JUMP_COMMANDS; i++) {
+        const jump_tracking_struct jump = _jump_tracking[i];
+        _jump_tracking[i].index = AP_MISSION_CMD_INDEX_NONE;
+        _jump_tracking[i].num_times_run = 0;
+        if (jump.index != AP_MISSION_CMD_INDEX_NONE && !item_changes(list, jump.index)) {
+            _jump_tracking[kept++] = jump;
+        }
+    }
+
+    // "do" commands that wait
+    if (_do_cmd.index != AP_MISSION_CMD_INDEX_NONE && do_chain_changes(list)) {
+        _do_cmd.index = AP_MISSION_CMD_INDEX_NONE;
+        _flags.do_cmd_loaded = false;
+        _flags.do_cmd_all_done = true;
+    }
+
+    // the items that the vehicle flew before: a landing restart and a resume go back to them
+    if (_prev_nav_cmd_index != AP_MISSION_CMD_INDEX_NONE && item_changes(list, _prev_nav_cmd_index)) {
+        _prev_nav_cmd_index = AP_MISSION_CMD_INDEX_NONE;
+    }
+    if (_prev_nav_cmd_wp_index != AP_MISSION_CMD_INDEX_NONE && item_changes(list, _prev_nav_cmd_wp_index)) {
+        _prev_nav_cmd_wp_index = AP_MISSION_CMD_INDEX_NONE;
+    }
+    for (const uint16_t index : _wp_index_history) {
+        if (index != AP_MISSION_CMD_INDEX_NONE && item_changes(list, index)) {
+            reset_wp_history();
+            break;
+        }
+    }
+}
+
+// true if the present item is between an item with this ID and a landing
+bool AP_Mission::is_in_sequence(uint16_t start_id) const
+{
+    if (_nav_cmd.index == AP_MISSION_CMD_INDEX_NONE) {
+        return false;
+    }
+    if (is_landing_type_cmd(_nav_cmd.id)) {
+        // the landing itself continues
+        return true;
+    }
+    const uint16_t count = num_commands();
+    if (_nav_cmd.index >= count) {
+        return false;
+    }
+
+    bool started = false;
+    for (uint16_t i = _nav_cmd.index; i > 0 && !started; i--) {
+        const uint16_t id = get_command_id(i);
+        if (is_takeoff_type_cmd(id)) {
+            return false;
+        }
+        started = (id == start_id);
+    }
+    if (!started) {
+        return false;
+    }
+
+    for (uint16_t i = _nav_cmd.index; i < count; i++) {
+        const uint16_t id = get_command_id(i);
+        if (is_landing_type_cmd(id) || id == MAV_CMD_NAV_RETURN_TO_LAUNCH) {
+            return true;
+        }
+        if (is_takeoff_type_cmd(id)) {
+            return false;
+        }
+    }
+    return false;
+}
+
 /// is_nav_cmd - returns true if the command's id is a "navigation" command, false if "do" or "conditional" command
 bool AP_Mission::is_nav_cmd(const Mission_Command& cmd)
 {
@@ -709,7 +899,25 @@ bool AP_Mission::restart_current_nav_cmd()
         return false;
     }
 
-    return set_current_cmd(_nav_cmd.index);
+    // Vortex (R4): a restart of the present item is not a jump. The "do" commands that wait and the landing
+    // state stay (replace_items() dropped them if they changed)
+    const Mission_Command do_cmd = _do_cmd;
+    const Mission_Flags flags = _flags;
+
+    if (!set_current_cmd(nav_cmd_index)) {
+        return false;
+    }
+
+    if (_nav_cmd.index == nav_cmd_index && _flags.nav_cmd_loaded) {
+        _do_cmd = do_cmd;
+        _flags.do_cmd_loaded = flags.do_cmd_loaded;
+        _flags.do_cmd_all_done = flags.do_cmd_all_done;
+        if (!is_takeoff_type_cmd(_nav_cmd.id)) {
+            _flags.in_landing_sequence |= flags.in_landing_sequence;
+            _flags.in_return_path |= flags.in_return_path;
+        }
+    }
+    return true;
 }
 
 // returns false on any issue at all.
@@ -838,7 +1046,7 @@ bool AP_Mission::read_cmd_from_storage(uint16_t index, Mission_Command& cmd) con
     // Find out proper location in memory by using the start_byte position + the index
     // we can load a command, we don't process it yet
     // read WP position
-    const uint16_t pos_in_storage = 4 + (index * AP_MISSION_EEPROM_COMMAND_SIZE);
+    const uint16_t pos_in_storage = storage_position(index);
 
     PackedContent packed_content {};
 
@@ -941,6 +1149,23 @@ bool AP_Mission::write_cmd_to_storage(uint16_t index, const Mission_Command& cmd
         return false;
     }
 
+    uint8_t packed[AP_MISSION_EEPROM_COMMAND_SIZE];
+    pack_cmd(cmd, packed);
+    _storage.write_block(storage_position(index), packed, sizeof(packed));
+
+    // remember when the mission last changed
+    if (index != 0) {
+        // Update of home location is not a true change
+        _last_change_time_ms = AP_HAL::millis();
+    }
+
+    // return success
+    return true;
+}
+
+/// pack_cmd - converts a command to its storage format of AP_MISSION_EEPROM_COMMAND_SIZE bytes
+void AP_Mission::pack_cmd(const Mission_Command& cmd, uint8_t *dest)
+{
     PackedContent packed {};
     if (stored_in_location(cmd.id)) {
         // Location is not PACKED; field-wise copy it:
@@ -961,14 +1186,13 @@ bool AP_Mission::write_cmd_to_storage(uint16_t index, const Mission_Command& cmd
         memcpy(packed.bytes, &cmd.content, 12);
     }
 
-    // calculate where in storage the command should be placed
-    uint16_t pos_in_storage = 4 + (index * AP_MISSION_EEPROM_COMMAND_SIZE);
+    static_assert(AP_MISSION_EEPROM_COMMAND_SIZE == 15, "pack_cmd writes 15 bytes");
 
     if (cmd.id < 256) {
         // for commands below 256 we store up to 12 bytes
-        _storage.write_byte(pos_in_storage, cmd.id);
-        _storage.write_uint16(pos_in_storage+1, cmd.p1);
-        _storage.write_block(pos_in_storage+3, packed.bytes, 12);
+        dest[0] = cmd.id;
+        memcpy(&dest[1], &cmd.p1, sizeof(cmd.p1));
+        memcpy(&dest[3], packed.bytes, 12);
     } else {
         // if the command ID is above 256 we store a tag byte followed
         // by the 16 bit command ID. The tag byte is 1 for commands
@@ -979,20 +1203,11 @@ bool AP_Mission::write_cmd_to_storage(uint16_t index, const Mission_Command& cmd
         if (cmd.id == MAV_CMD_NAV_SCRIPT_TIME) {
             tag_byte = 1;
         }
-        _storage.write_byte(pos_in_storage, tag_byte);
-        _storage.write_uint16(pos_in_storage+1, cmd.id);
-        _storage.write_uint16(pos_in_storage+3, cmd.p1);
-        _storage.write_block(pos_in_storage+5, packed.bytes, 10);
+        dest[0] = tag_byte;
+        memcpy(&dest[1], &cmd.id, sizeof(cmd.id));
+        memcpy(&dest[3], &cmd.p1, sizeof(cmd.p1));
+        memcpy(&dest[5], packed.bytes, 10);
     }
-
-    // remember when the mission last changed
-    if (index != 0) {
-        // Update of home location is not a true change
-        _last_change_time_ms = AP_HAL::millis();
-    }
-
-    // return success
-    return true;
 }
 
 /// write_home_to_storage - writes the special purpose cmd 0 (home) to storage
@@ -2799,6 +3014,35 @@ bool AP_Mission::is_takeoff_type_cmd(uint16_t id) const
     }
 }
 
+// Vortex (R4): true if the two commands have the same index and the same storage format
+bool AP_Mission::Mission_Command::operator ==(const Mission_Command &b) const
+{
+    if (index != b.index) {
+        return false;
+    }
+    uint8_t packed[AP_MISSION_EEPROM_COMMAND_SIZE];
+    uint8_t packed_b[AP_MISSION_EEPROM_COMMAND_SIZE];
+    pack_cmd(*this, packed);
+    pack_cmd(b, packed_b);
+    return memcmp(packed, packed_b, sizeof(packed)) == 0;
+}
+
+// Vortex (R4): true if the two commands are the same item with the same target. This is for a command with a location
+bool AP_Mission::Mission_Command::is_same_item(const Mission_Command &b) const
+{
+    const Location &loc = content.location;
+    const Location &loc_b = b.content.location;
+    return index == b.index &&
+           id == b.id &&
+           p1 == b.p1 &&
+           type_specific_bits == b.type_specific_bits &&
+           loc.lat == loc_b.lat &&
+           loc.lng == loc_b.lng &&
+           loc.alt == loc_b.alt &&
+           loc.get_alt_frame() == loc_b.get_alt_frame() &&
+           loc.loiter_ccw == loc_b.loiter_ccw;
+}
+
 const char *AP_Mission::Mission_Command::type() const
 {
     switch (id) {
@@ -2951,18 +3195,24 @@ const char *AP_Mission::Mission_Command::type() const
  */
 uint16_t AP_Mission::get_command_id(uint16_t index) const
 {
-    const uint16_t pos_in_storage = 4 + (index * AP_MISSION_EEPROM_COMMAND_SIZE);
     uint8_t b[3] {};
-    if (!_storage.read_block(b, pos_in_storage, sizeof(b))) {
+    if (!_storage.read_block(b, storage_position(index), sizeof(b))) {
         return 0U;
     }
-    uint16_t id = 0;
-    if (b[0] == 0 || b[0] == 1) {
-        memcpy((void*)&id, (void*)&b[1], 2);
-    } else {
-        id = b[0];
+    return packed_command_id(b);
+}
+
+/*
+  get the command ID from the first three bytes of the storage format
+ */
+uint16_t AP_Mission::packed_command_id(const uint8_t *packed)
+{
+    if (packed[0] == 0 || packed[0] == 1) {
+        uint16_t id;
+        memcpy(&id, &packed[1], sizeof(id));
+        return id;
     }
-    return id;
+    return packed[0];
 }
 
 /*

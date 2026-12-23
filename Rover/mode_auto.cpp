@@ -16,8 +16,8 @@ bool ModeAuto::_enter()
     // other initialisation
     auto_triggered = false;
 
-    // clear guided limits
-    rover.mode_guided.limit_clear();
+    // clear guided limits. Vortex: a companion segment that the mission resumes keeps them
+    rover.mode_guided.limit_interrupt();
 
     // initialise submode to stop or loiter
     if (rover.is_boat()) {
@@ -459,13 +459,13 @@ bool ModeAuto::start_loiter()
 }
 
 // hand over control to external navigation controller in AUTO mode
-void ModeAuto::start_guided(const Location& loc)
+void ModeAuto::start_guided(const Location& loc, bool continues)
 {
     if (rover.mode_guided.enter()) {
         _submode = SubMode::Guided;
 
         // initialise guided start time and position as reference for limit checking
-        rover.mode_guided.limit_init_time_and_location();
+        rover.mode_guided.limit_start(continues);
 
         // sanity check target location
         if ((loc.lat != 0) || (loc.lng != 0)) {
@@ -512,6 +512,11 @@ void ModeAuto::send_guided_position_target()
 /********************************************************************************/
 bool ModeAuto::start_command(const AP_Mission::Mission_Command& cmd)
 {
+    // Vortex: a different navigation item ends a companion segment
+    if (AP_Mission::is_nav_cmd(cmd) && cmd.id != MAV_CMD_NAV_GUIDED_ENABLE) {
+        nav_guided_segment.end();
+    }
+
     switch (cmd.id) {
     case MAV_CMD_NAV_WAYPOINT:  // Navigate to Waypoint
         return do_nav_wp(cmd, false);
@@ -791,9 +796,19 @@ void ModeAuto::do_nav_delay(const AP_Mission::Mission_Command& cmd)
 // start guided within auto to allow external navigation system to control vehicle
 void ModeAuto::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
 {
-    if (cmd.p1 > 0) {
-        start_guided(cmd.content.location);
+    // Vortex F-19 (segment fault): each start of the item is a new segment,
+    // also the start of the same item again
+    _nav_guided_starts++;
+    if (cmd.p1 == 0) {
+        nav_guided_segment.end();
+        return;
     }
+
+    // Vortex: the start of the same item continues its segment
+    const AP_ExternalControl_SegmentRun::Item item { cmd.index, cmd.p1, hal.util->get_last_armed_change() };
+    const bool continues = nav_guided_segment.continues(item, rover.arming.is_armed());
+    nav_guided_segment.start(item);
+    start_guided(cmd.content.location, continues);
 }
 
 // do_set_yaw_speed - turn to a specified heading and achieve a given speed
@@ -898,12 +913,26 @@ bool ModeAuto::verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
     // if a location target was set, return true once vehicle is close
     if (guided_target.valid) {
         if (rover.current_loc.get_distance(guided_target.loc) <= g2.wp_nav.get_radius()) {
+            nav_guided_segment.end();
             return true;
         }
     }
 
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex F-19 (R2): the companion has no control in a mission that a failsafe drives
+    if (rover.external_control.companion_segment_refused()) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Guided segment: ended, failsafe");
+        nav_guided_segment.end();
+        return true;
+    }
+#endif
+
     // guided command complete once a limit is breached
-    return rover.mode_guided.limit_breached();
+    if (rover.mode_guided.limit_breached()) {
+        nav_guided_segment.end();
+        return true;
+    }
+    return false;
 }
 
 // verify_yaw - return true if we have reached the desired heading

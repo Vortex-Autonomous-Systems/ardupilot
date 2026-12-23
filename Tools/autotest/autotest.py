@@ -124,7 +124,8 @@ def build_unit_tests(**kwargs):
 def run_unit_test(test):
     """Run unit test file."""
     print("Running (%s)" % test)
-    subprocess.check_call([test])
+    # Vortex: a test that never ends must not hold the job for hours
+    subprocess.check_call([test], timeout=600)
 
 
 def run_unit_tests():
@@ -140,8 +141,8 @@ def run_unit_tests():
         for test in tests:
             try:
                 run_unit_test(test)
-            except subprocess.CalledProcessError:
-                print("Exception running (%s)" % test)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                print("Exception running (%s): %s" % (test, e))
                 fail_list.append(target + '/' + os.path.basename(test))
                 success = False
 
@@ -272,6 +273,7 @@ __bin_names = {
 
     "CopterTests2a": "arducopter",
     "CopterTests2b": "arducopter",
+    "CopterTests3a": "arducopter",
 
     "Plane": "arduplane",
     "PlaneTests1a": "arduplane",
@@ -351,6 +353,7 @@ tester_class_map = {
     "test.CopterTests1e": arducopter.AutoTestCopterTests1e, # 8m32s
     "test.CopterTests2a": arducopter.AutoTestCopterTests2a, # 8m23s
     "test.CopterTests2b": arducopter.AutoTestCopterTests2b, # 8m18s
+    "test.CopterTests3a": arducopter.AutoTestCopterTests3a, # Vortex fault tests (F-24), not timed yet
     "test.Plane": arduplane.AutoTestPlane,
     "test.PlaneTests1a": arduplane.AutoTestPlaneTests1a,
     "test.PlaneTests1b": arduplane.AutoTestPlaneTests1b,
@@ -1133,6 +1136,7 @@ if __name__ == "__main__":
 
         'test.CopterTests2a',
         'test.CopterTests2b',
+        'test.CopterTests3a',
 
         'test.PlaneTests1a',
         'test.PlaneTests1b',
@@ -1168,6 +1172,7 @@ if __name__ == "__main__":
 
         "fly.ArduCopterTests2a": "test.CopterTests2a",
         "fly.ArduCopterTests2b": "test.CopterTests2b",
+        "fly.ArduCopterTests3a": "test.CopterTests3a",
 
     }
 

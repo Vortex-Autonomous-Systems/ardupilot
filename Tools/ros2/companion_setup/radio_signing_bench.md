@@ -44,18 +44,29 @@ reports.
    which is expected. The radio's own on-screen telemetry still works.
 5. **Soak and power cycle.** Run for 30 minutes, then power-cycle the radio
    pair mid-session. Signed control resumes without re-pairing.
-6. **The companion stays inside its limits.** From the companion over PPP
-   (unsigned):
-   - a parameter read works;
-   - `SETUP_SIGNING` is refused ("Signing setup refused on MAVk");
-   - `ARMING_SKIPCHK -1` is refused ("Param write denied (ARMING_SKIPCHK): protected");
-   - `MAV_CMD_DO_FENCE_ENABLE 0` is denied;
-   - the fence reads back, but a fence upload or clear is refused
-     ("Fence change refused"), on the ground and armed: the station is
-     the only fence writer (D-97, F-11);
-   - `FENCE_ALT_MAX 80` is refused ("Param write denied (FENCE_ALT_MAX): protected").
+6. **The companion stays inside its limits.** From the companion through
+   PPP (unsigned). The companion's link is trusted like a station, with a
+   short list of refusals (S-121, F-18). Make sure of each result by the
+   state of the vehicle, not by a text:
+   - a parameter read gives the value;
+   - `SETUP_SIGNING` has no effect: the signed station link continues to
+     operate, and an unsigned message on that link gets no answer;
+   - `ARMING_SKIPCHK -1` is refused: the answer has the value that did not
+     change, and the station reads the same value. `ARMING_*` is on the
+     operator-only list, and the result is the same for each other name on
+     it. A tuning parameter is the positive control: the companion writes it
+     and the station reads the new value (S-121, S-128);
+   - `MAV_CMD_DO_FENCE_ENABLE 0` gets the result DENIED;
+   - the fence reads back, but a fence upload or clear gets the mission
+     result "denied", on the ground and armed. The fence that the station
+     reads back did not change. The station is the only fence writer
+     (D-97, F-11);
+   - `FENCE_ALT_MAX 80` is refused in the same way as each other
+     operator-only parameter.
 
-   The ground station shows each refusal.
+   The vehicle does not send one text for each refusal. For each link the
+   ground station shows one text each 5 s at most, with the number of
+   refusals: "MAV<n>: restricted source, <count> refused".
 7. **ADS-B.** Prefer a receiver on UCP (`ADSB_TYPE 3`, `SERIALn_PROTOCOL 35`),
    which needs no signing exemption. A MAVLink 1 uAvionix receiver needs
    `MAV_ADSB_PORT` and bit 0 on its channel. Check that traffic appears at

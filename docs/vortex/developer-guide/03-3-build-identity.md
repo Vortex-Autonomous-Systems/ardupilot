@@ -59,8 +59,11 @@ The owner asked that the hash is cheap on the flight controller. The design
 - The thread "buildid" has the scripting priority, the lowest.
 - On ChibiOS it reads the image straight from flash, with no copy. It
   hashes 4 KB slices with a 1 ms sleep between them.
-- Before each slice it waits while the vehicle is armed. So the hash never
-  runs in flight, also after a reboot in flight.
+- Before each slice it waits while the vehicle is armed. A reboot in flight
+  leaves the vehicle disarmed: the soft armed flag is false at boot, and
+  Copter does not restore the armed state after a watchdog reset. So after
+  a reboot in flight the hash runs in flight, at the lowest priority, until
+  the next arm (BI-2, F-26).
 - On SITL it hashes `/proc/self/exe` and sets the thread to nice 19
   (`4d3d415d71`).
 - The thread only hashes. The STATUSTEXT and the VBLD message come from the

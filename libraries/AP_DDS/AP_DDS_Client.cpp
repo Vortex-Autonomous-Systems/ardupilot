@@ -13,6 +13,7 @@
 #include <AP_RTC/AP_RTC.h>
 #include <AP_Math/AP_Math.h>
 #include <AP_InertialSensor/AP_InertialSensor.h>
+#include <AP_Logger/AP_Logger.h>
 #include <GCS_MAVLink/GCS.h>
 #include <AP_BattMonitor/AP_BattMonitor.h>
 #include <AP_AHRS/AP_AHRS.h>
@@ -53,6 +54,10 @@
 #include "AP_DDS_Topic_Table.h"
 #include "AP_DDS_Service_Table.h"
 #include "AP_DDS_External_Odom.h"
+#include "AP_DDS_Update_Lock.h"
+#if AP_DDS_PARAMETER_SERVER_ENABLED
+#include "AP_DDS_Param_Value.h"
+#endif // AP_DDS_PARAMETER_SERVER_ENABLED
 
 #define STRCPY(D,S) strncpy(D, S, ARRAY_SIZE(D))
 
@@ -113,9 +118,6 @@ static constexpr uint16_t DELAY_CONTROL_STATUS_CHECK_MS = 20;
 // Define the subscriber data members, which are static class scope.
 // If these are created on the stack in the subscriber,
 // the AP_DDS_Client::on_topic frame size is exceeded.
-#if AP_DDS_JOY_SUB_ENABLED
-sensor_msgs_msg_Joy AP_DDS_Client::rx_joy_topic {};
-#endif // AP_DDS_JOY_SUB_ENABLED
 #if AP_DDS_DYNAMIC_TF_SUB_ENABLED
 tf2_msgs_msg_TFMessage AP_DDS_Client::rx_dynamic_transforms_topic {};
 #endif // AP_DDS_DYNAMIC_TF_SUB_ENABLED
@@ -139,8 +141,15 @@ rcl_interfaces_srv_SetParameters_Request AP_DDS_Client::set_parameter_request {}
 rcl_interfaces_srv_SetParameters_Response AP_DDS_Client::set_parameter_response {};
 rcl_interfaces_srv_GetParameters_Request AP_DDS_Client::get_parameters_request {};
 rcl_interfaces_srv_GetParameters_Response AP_DDS_Client::get_parameters_response {};
-rcl_interfaces_msg_Parameter AP_DDS_Client::param {};
+
+// Vortex F-19: the places of the parameter save queue that the companion
+// leaves free. When the queue is full, a save of the main thread is lost
+// while the vehicle is armed
+static constexpr uint16_t SAVE_QUEUE_RESERVE = 10;
 #endif
+
+// Vortex F-19 (M-5): the shortest time between two texts of one service
+static constexpr uint32_t SERVICE_TEXT_MS = 5000;
 
 const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
@@ -199,14 +208,14 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     // @Param: _OPTIONS
     // @DisplayName: DDS options
-    // @Description: Options for the DDS companion interface. With Implicit authority set, a command from the companion takes control authority without the control_authority service being called, and the companion heartbeat is only enforced once one has been received. With Allow parameter changes set, a companion holding authority may change parameters, apart from those which limit the companion or belong to the pilot's controls, the failsafes, the fence, arming and the links.
-    // @Bitmask: 0:Implicit authority,1:Allow parameter changes
+    // @Description: Options for the DDS companion interface. Bits 0 and 1 are reserved and have no effect: the flight mode is the authority of the companion (GUIDED or its mission segment), and the companion writes only the parameters of its permitted list. Set No RC by design only on an airframe that has no RC receiver: the vehicle then arms with DDS_RC_CUT_CH at 0, and the pilot has no cut-off switch. With External odometry set, the autopilot uses the odometry that the companion sends on the transform topic.
+    // @Bitmask: 0:Reserved,1:Reserved,2:No RC by design,3:External odometry
     // @User: Advanced
     AP_GROUPINFO("_OPTIONS", 10, AP_DDS_Client, options, 0),
 
     // @Param: _SP_TIMEOUT
     // @DisplayName: DDS setpoint timeout
-    // @Description: If the companion is streaming a velocity, acceleration, attitude or rate setpoint and stops for longer than this, the vehicle stops and holds position. The companion keeps control authority and resumes by sending setpoints again. Set to 0 to disable.
+    // @Description: If the companion is streaming a velocity, acceleration, attitude or rate setpoint and stops for longer than this, the vehicle stops and holds position. The companion stays in control and resumes by sending setpoints again. Set to 0 to disable.
     // @Units: ms
     // @Range: 0 10000
     // @Increment: 50
@@ -215,7 +224,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _HB_TIMEOUT
     // @DisplayName: DDS companion heartbeat timeout
-    // @Description: If the companion holds control authority and its heartbeat stops for longer than this, authority is taken away and the action selected by DDS_LOSS_ACT is carried out. Set to 0 to disable.
+    // @Description: If the companion is in control (the vehicle is armed in GUIDED or in a companion segment of a mission) and its heartbeat stops for longer than this, the vehicle does the action selected by DDS_LOSS_ACT. The companion is then not in control until its next heartbeat, a disarm, or a new choice of GUIDED by the pilot or the station. Set to 0 to disable.
     // @Units: ms
     // @Range: 0 30000
     // @Increment: 100
@@ -224,14 +233,14 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _LOSS_ACT
     // @DisplayName: DDS companion loss action
-    // @Description: Action taken when the companion heartbeat is lost while the companion is controlling an armed vehicle in guided mode. Hold stops the vehicle and waits for the pilot. RTL falls back to Land and then Hold if it cannot be started.
+    // @Description: Action taken when the companion heartbeat or the DDS link is lost while the companion is in control (armed, in GUIDED or in its mission segment). Hold stops the vehicle and waits for the pilot. RTL falls back to Land and then Hold if it cannot be started.
     // @Values: 0:Hold,1:RTL,2:Land
     // @User: Standard
     AP_GROUPINFO("_LOSS_ACT", 13, AP_DDS_Client, loss_action, 0),
 
     // @Param: _RC_CUT_CH
     // @DisplayName: DDS companion RC cut-off channel
-    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (above 1700) control authority is taken away from the companion and all of its commands are refused. Set to 0 to disable.
+    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (1700 or above) the companion is not in control, and its setpoints, its commands and its mode changes are refused, over DDS and over MAVLink. The lock-out ends when the channel stays at 1500 or below for 0.5 s with valid RC input. With DDS_ENABLE at 1 and this parameter at 0 the vehicle does not arm, unless DDS_OPTIONS bit 2 (No RC by design) is set.
     // @Range: 0 16
     // @Increment: 1
     // @User: Standard
@@ -266,6 +275,33 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
     // @User: Advanced
     AP_GROUPINFO("_TIME_MS", 17, AP_DDS_Client, time_period_ms, AP_DDS_DELAY_TIME_TOPIC_MS),
 #endif
+
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    // @Param: _ALT_MIN
+    // @DisplayName: DDS companion altitude floor
+    // @Description: The lowest height above home of a position target from the companion. A target below this height is refused. A velocity setpoint is not refused by this parameter, and the parameter does not limit the pilot or a mission. It is not a fence. A value of -1 switches the floor off. The floor does not apply to Rover.
+    // @Units: m
+    // @Range: -1 1000
+    // @Increment: 0.5
+    // @User: Standard
+    AP_GROUPINFO("_ALT_MIN", 19, AP_DDS_Client, alt_min_m, 2.0f),
+
+    // @Param: _IF_VER
+    // @DisplayName: DDS companion interface version
+    // @Description: The version of the companion interface of this firmware (DDS companion control and the MAVLink rules of the companion's link). The firmware sets it at each boot and no link can change it. The companion reads it and does not fly the vehicle with a value that it does not know.
+    // @ReadOnly: True
+    // @User: Advanced
+    AP_GROUPINFO_FLAGS("_IF_VER", 40, AP_DDS_Client, interface_version, AP_DDS_COMPANION_INTERFACE_VERSION, AP_PARAM_FLAG_INTERNAL_USE_ONLY),
+
+    // @Param: _UPD_LOCK
+    // @DisplayName: Update lock
+    // @Description: The lease of an update install (OTA), in seconds. While the value is above 0, the vehicle does not arm, with each method of arming, the RC included. The vehicle counts the value down by 1 each second and does not save each step. Each write starts the count again from the value written and saves it, so the lock also holds after a reboot. At 0 the vehicle saves 0 and sends a text to the station. The companion sets the lease before an install and sets 0 after it. The station can set 0. 0 is off.
+    // @Units: s
+    // @Range: 0 1800
+    // @Increment: 1
+    // @User: Advanced
+    AP_GROUPINFO("_UPD_LOCK", AP_DDS_Update_Lock::PARAM_INDEX, AP_DDS_Client, update_lock_s, 0),
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_DDS_CLOCK_PUB_ENABLED
     // @Param: _CLK_MS
@@ -820,7 +856,7 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_Status& msg)
     msg.flying = vehicle->get_likely_flying();
 #if AP_EXTERNAL_CONTROL_ENABLED
     const auto *external_control = AP::externalcontrol();
-    msg.external_control = external_control != nullptr && external_control->has_authority();
+    msg.external_control = external_control != nullptr && external_control->in_control();
 #else
     msg.external_control = false;
 #endif // AP_EXTERNAL_CONTROL_ENABLED
@@ -879,6 +915,17 @@ bool AP_DDS_Client::start(void)
 {
     AP_Param::setup_object_defaults(this, var_info);
     AP_Param::load_object_from_eeprom(this, var_info);
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    // Vortex S-120: the value of this build, also when a stored value is
+    // different (not saved)
+    interface_version.set(AP_DDS_COMPANION_INTERFACE_VERSION);
+    // Vortex S-150: the update lock counts and stops the arm also when DDS
+    // is off (DDS_ENABLE 0)
+    AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr) {
+        external_control->set_update_lock_param(&update_lock_s);
+    }
+#endif
 
     if (enabled == 0) {
         return true;
@@ -890,6 +937,9 @@ bool AP_DDS_Client::start(void)
         GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Thread create failed", msg_prefix);
         return false;
     }
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    thread_started = true;
+#endif
     return true;
 }
 
@@ -912,66 +962,13 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
     (void) request_id;
     (void) stream_id;
     (void) length;
-    switch (object_id.id) {
-#if AP_DDS_JOY_SUB_ENABLED
-    case topics[to_underlying(TopicIndex::JOY_SUB)].dr_id.id: {
-        const bool success = sensor_msgs_msg_Joy_deserialize_topic(ub, &rx_joy_topic);
-
-        if (success == false) {
-            break;
-        }
-
-        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
-
-#if AP_EXTERNAL_CONTROL_ENABLED
-        // RC overrides replace the pilot's sticks so they need control
-        // authority.  They are a stream, not a deliberate request.
-        if (!AP_DDS_External_Control::command_allowed(false)) {
-            break;
-        }
-#endif // AP_EXTERNAL_CONTROL_ENABLED
-
-        if (rx_joy_topic.axes_size >= 4) {
-            const uint32_t t_now = AP_HAL::millis();
-
-#if AP_EXTERNAL_CONTROL_ENABLED
-            // the overrides are removed again when authority is lost
-            AP::externalcontrol()->note_rc_override();
-#endif // AP_EXTERNAL_CONTROL_ENABLED
-
-            for (uint8_t i = 0; i < MIN(8U, rx_joy_topic.axes_size); i++) {
-                // never override the channels the pilot uses to take control
-                // back: the flight mode switch, the cut-off switch and any
-                // channel with a switch function assigned to it
-                if (i + 1 == rc().flight_mode_channel_number()) {
-                    continue;
-                }
-#if AP_DDS_COMPANION_CONTROL_ENABLED
-                if (i + 1 == rc_cutoff_channel) {
-                    continue;
-                }
-#endif // AP_DDS_COMPANION_CONTROL_ENABLED
-                if (rc().channel(i)->option.get() != 0) {
-                    continue;
-                }
-                // Ignore channel override if NaN.
-                if (std::isnan(rx_joy_topic.axes[i])) {
-                    // Setting the RC override to 0U releases the channel back to the RC.
-                    RC_Channels::set_override(i, 0U, t_now);
-                } else {
-                    const uint16_t mapped_data = static_cast<uint16_t>(
-                                                     linear_interpolate(rc().channel(i)->get_radio_min(),
-                                                             rc().channel(i)->get_radio_max(),
-                                                             rx_joy_topic.axes[i],
-                                                             -1.0, 1.0));
-                    RC_Channels::set_override(i, mapped_data, t_now);
-                }
-            }
-
-        }
-        break;
+    // Vortex F-19 (old message fault): the agent keeps the readers of the
+    // last session and their messages while the link is down. It sends them
+    // in the new session, before create() makes the reader again
+    if (!reader_gate.is_open(object_id.id)) {
+        return;
     }
-#endif // AP_DDS_JOY_SUB_ENABLED
+    switch (object_id.id) {
 #if AP_DDS_DYNAMIC_TF_SUB_ENABLED
     case topics[to_underlying(TopicIndex::DYNAMIC_TRANSFORMS_SUB)].dr_id.id: {
         const bool success = tf2_msgs_msg_TFMessage_deserialize_topic(ub, &rx_dynamic_transforms_topic);
@@ -981,11 +978,24 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
 
         if (rx_dynamic_transforms_topic.transforms_size > 0) {
 #if AP_DDS_VISUALODOM_ENABLED
-            AP_DDS_External_Odom::handle_external_odom(rx_dynamic_transforms_topic);
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+            // Vortex F-19 (decision Q-9): odometry from the companion goes
+            // into the position estimate. It is off unless the operator
+            // sets the option
+            const bool odometry_enabled = (uint32_t(options.get()) & uint32_t(Option::EXTERNAL_ODOMETRY)) != 0;
+#else
+            const bool odometry_enabled = true;
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+            if (odometry_enabled) {
+                AP_DDS_External_Odom::handle_external_odom(rx_dynamic_transforms_topic);
+            }
 #endif // AP_DDS_VISUALODOM_ENABLED
 
         } else {
-            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Received tf2_msgs/TFMessage: TF is empty", msg_prefix);
+            const char *text_end = service_text_end(ServiceText::TRANSFORM);
+            if (text_end != nullptr) {
+                GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Received tf2_msgs/TFMessage: TF is empty%s", msg_prefix, text_end);
+            }
         }
         break;
     }
@@ -1025,7 +1035,7 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
         if (success == false) {
             break;
         }
-        AP_DDS_External_Control::handle_heartbeat();
+        AP_DDS_External_Control::handle_heartbeat(rx_companion_heartbeat_topic.counter);
         break;
     }
     case topics[to_underlying(TopicIndex::TRAJECTORY_SUB)].dr_id.id: {
@@ -1081,11 +1091,22 @@ void AP_DDS_Client::send_reply(uxrSession* uxr_session, uxrObjectId replier_id, 
             pending.length = length;
             pending.queued_ms = AP_HAL::millis();
             memcpy(pending.data, buffer, length);
-            GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "%s service reply delayed", msg_prefix);
+            const char *text_end = service_text_end(ServiceText::REPLY_DELAYED);
+            if (text_end != nullptr) {
+                GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "%s service reply delayed%s", msg_prefix, text_end);
+            }
             return;
         }
     }
-    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s service reply dropped", msg_prefix);
+    reply_dropped_text();
+}
+
+void AP_DDS_Client::reply_dropped_text()
+{
+    const char *text_end = service_text_end(ServiceText::REPLY_DROPPED);
+    if (text_end != nullptr) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s service reply dropped%s", msg_prefix, text_end);
+    }
 }
 
 void AP_DDS_Client::send_pending_replies()
@@ -1099,15 +1120,125 @@ void AP_DDS_Client::send_pending_replies()
             pending.waiting = false;
         } else if (now_ms - pending.queued_ms > REPLY_RETRY_TIMEOUT_MS) {
             pending.waiting = false;
-            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s service reply dropped", msg_prefix);
+            reply_dropped_text();
         }
     }
 }
+
+/*
+  Vortex F-19 (M-5): the limit of the texts of a service. Returns nullptr
+  if no text can go out now. Else it returns the end of the text: the
+  number of the texts that did not go out, or an empty string.
+ */
+const char *AP_DDS_Client::service_text_end(ServiceText service)
+{
+    uint16_t not_sent;
+    if (!service_text_limit[uint8_t(service)].allow(AP_HAL::millis(), SERVICE_TEXT_MS, not_sent)) {
+        return nullptr;
+    }
+    service_text_count[0] = '\0';
+    if (not_sent > 0) {
+        hal.util->snprintf(service_text_count, sizeof(service_text_count), " (+%u)", unsigned(not_sent));
+    }
+    return service_text_count;
+}
+
+#if AP_DDS_PARAMETER_SERVER_ENABLED
+/*
+  Vortex F-19 (R1): write one parameter for the companion. The one list of
+  the permitted parameters is in GCS_MAVLink, for DDS and MAVLink. The
+  value goes into the parameter as with a PARAM_SET of MAVLink. This
+  function never waits while it holds the scheduler semaphore: when the
+  save queue has too few free places, it changes nothing and the companion
+  tries again.
+ */
+bool AP_DDS_Client::set_parameter(const rcl_interfaces_msg_Parameter &request, const char *&reason)
+{
+    char param_key[AP_MAX_NAME_SIZE + 1];
+    strncpy(param_key, (const char *)request.name, AP_MAX_NAME_SIZE);
+    param_key[AP_MAX_NAME_SIZE] = 0;
+
+    // Currently only integer and double value types can be set.
+    // The following parameter value types are not handled:
+    // bool, string, byte_array, bool_array, integer_array, double_array and string_array
+    float value = 0.0f;
+    bool value_valid = false;
+    switch (request.value.type) {
+    case ParameterType::PARAMETER_INTEGER:
+        value_valid = AP_DDS_Param_Value::to_float(double(request.value.integer_value), value);
+        break;
+    case ParameterType::PARAMETER_DOUBLE:
+        value_valid = AP_DDS_Param_Value::to_float(request.value.double_value, value);
+        break;
+    default:
+        break;
+    }
+
+    float new_value;
+    {
+        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+
+#if HAL_GCS_ENABLED
+        // a value that has no valid conversion is 0 here. It is refused below
+        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(param_key, value, hal.util->get_soft_armed());
+#else
+        // the list is in GCS_MAVLink. With no list nothing is permitted
+        const bool permitted = false;
+#endif // HAL_GCS_ENABLED
+        if (!permitted) {
+            reason = "Parameter is operator-only";
+            return false;
+        }
+
+        enum ap_var_type var_type;
+        uint16_t parameter_flags = 0;
+        AP_Param *vp = AP_Param::find(param_key, &var_type, &parameter_flags);
+        if (vp == nullptr || !value_valid || !AP_DDS_Param_Value::type_supported(var_type)) {
+            reason = "Parameter not found";
+            return false;
+        }
+        if (!vp->allow_set_via_mavlink(parameter_flags)) {
+            reason = "Parameter is read only";
+            return false;
+        }
+        if (AP_Param::save_queue_space() <= SAVE_QUEUE_RESERVE) {
+            reason = "Busy, try again";
+            return false;
+        }
+
+        // Set and save the value if it changed
+        const float old_value = vp->cast_to_float(var_type);
+        AP_DDS_Param_Value::set(*vp, var_type, value);
+        new_value = vp->cast_to_float(var_type);
+        reason = "Parameter accepted";
+        if (is_equal(new_value, old_value)) {
+            return true;
+        }
+        vp->save(true);
+        if (parameter_flags & AP_PARAM_FLAG_ENABLE) {
+            AP_Param::invalidate_count();
+        }
+    }
+
+#if HAL_LOGGING_ENABLED
+    AP_Logger *logger = AP_Logger::get_singleton();
+    if (logger != nullptr) {
+        logger->Write_Parameter(param_key, new_value);
+    }
+#endif
+    return true;
+}
+#endif // AP_DDS_PARAMETER_SERVER_ENABLED
 
 void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, uint16_t request_id, SampleIdentity* sample_id, ucdrBuffer* ub, uint16_t length)
 {
     (void) request_id;
     (void) length;
+    // Vortex F-19 (old message fault): a request from before a loss of the
+    // link must not run after it. See on_topic()
+    if (!replier_gate.is_open(object_id.id)) {
+        return;
+    }
     switch (object_id.id) {
 #if AP_DDS_ARM_SERVER_ENABLED
     case services[to_underlying(ServiceIndex::ARMING_MOTORS)].rep_id: {
@@ -1118,10 +1249,12 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for %sing received", msg_prefix, arm_motors_request.arm ? "arm" : "disarm");
+        // no external control: no companion disarm
+        arm_motors_response.result = false;
 #if AP_EXTERNAL_CONTROL_ENABLED
-        const bool do_checks = true;
-        arm_motors_response.result = arm_motors_request.arm ? AP_DDS_External_Control::arm(AP_Arming::Method::DDS, do_checks) : AP_DDS_External_Control::disarm(AP_Arming::Method::DDS, do_checks);
+        // Vortex F-19 (S-125): the arm is always refused. The disarm is
+        // accepted only when the vehicle is on the ground
+        arm_motors_response.result = arm_motors_request.arm ? AP_DDS_External_Control::arm() : AP_DDS_External_Control::disarm();
         if (!arm_motors_response.result) {
             // TODO #23430 handle arm failure through rosout, throttled.
         }
@@ -1142,7 +1275,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Arming/Disarming : %s", msg_prefix, arm_motors_response.result ? "SUCCESS" : "FAIL");
+        const char *text_end = service_text_end(ServiceText::ARM);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for %s : %s%s", msg_prefix, arm_motors_request.arm ? "Arming" : "Disarming",
+                          arm_motors_response.result ? "SUCCESS" : "FAIL", text_end);
+        }
         break;
     }
 #endif // AP_DDS_ARM_SERVER_ENABLED
@@ -1157,7 +1294,9 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 #if AP_EXTERNAL_CONTROL_ENABLED
         mode_switch_response.status = AP_DDS_External_Control::set_mode(mode_switch_request.mode);
 #else
-        mode_switch_response.status = AP::vehicle()->set_mode(mode_switch_request.mode, ModeReason::DDS_COMMAND);
+        // Vortex F-19: the mode rule is in AP_ExternalControl. With no rule
+        // the companion selects no mode
+        mode_switch_response.status = false;
 #endif // AP_EXTERNAL_CONTROL_ENABLED
         mode_switch_response.curr_mode = AP::vehicle()->get_mode();
 
@@ -1176,7 +1315,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Mode Switch : %s", msg_prefix, mode_switch_response.status ? "SUCCESS" : "FAIL");
+        const char *text_end = service_text_end(ServiceText::MODE);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Mode Switch : %s%s", msg_prefix, mode_switch_response.status ? "SUCCESS" : "FAIL", text_end);
+        }
         break;
     }
 #endif // AP_DDS_MODE_SWITCH_SERVER_ENABLED
@@ -1209,7 +1351,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Takeoff : %s", msg_prefix, takeoff_response.status ? "SUCCESS" : "FAIL");
+        const char *text_end = service_text_end(ServiceText::TAKEOFF);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Request for Takeoff : %s%s", msg_prefix, takeoff_response.status ? "SUCCESS" : "FAIL", text_end);
+        }
         break;
     }
 #endif // AP_DDS_VTOL_TAKEOFF_SERVER_ENABLED
@@ -1257,6 +1402,7 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             .type = UXR_REPLIER_ID
         };
 
+        // the response has two bytes
         uint8_t reply_buffer[8] {};
         ucdrBuffer reply_ub;
 
@@ -1267,7 +1413,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Control authority %s : %s", msg_prefix, authority_request.acquire ? "request" : "release", authority_response.granted ? "HELD" : "NOT HELD");
+        const char *text_end = service_text_end(ServiceText::CONTROL);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Control request : %s%s", msg_prefix, authority_response.result == 0 ? "SENT" : "TOO SOON", text_end);
+        }
         break;
     }
     case services[to_underlying(ServiceIndex::VEHICLE_COMMAND)].rep_id: {
@@ -1294,7 +1443,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         }
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Command %u : %s (%u)", msg_prefix, unsigned(command_request.command), command_response.accepted ? "ACCEPTED" : "REFUSED", unsigned(command_response.result));
+        const char *text_end = service_text_end(ServiceText::COMMAND);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Command %u : %s (%u)%s", msg_prefix, unsigned(command_request.command), command_response.accepted ? "ACCEPTED" : "REFUSED", unsigned(command_response.result), text_end);
+        }
         break;
     }
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
@@ -1302,7 +1454,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
     case services[to_underlying(ServiceIndex::SET_PARAMETERS)].rep_id: {
         const bool deserialize_success = rcl_interfaces_srv_SetParameters_Request_deserialize_topic(ub, &set_parameter_request);
         if (deserialize_success == false) {
-            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Set Parameters Request : Failed to deserialize request.", msg_prefix);
+            const char *text_end = service_text_end(ServiceText::SET_PARAMETERS);
+            if (text_end != nullptr) {
+                GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Set Parameters Request : Failed to deserialize request.%s", msg_prefix, text_end);
+            }
             break;
         }
 
@@ -1310,109 +1465,12 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             break;
         }
 
-        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
-
-#if AP_DDS_COMPANION_CONTROL_ENABLED
-        // The operator decides whether the companion may change parameters
-        // at all.  Changing them changes how the vehicle flies, so it also
-        // needs control authority.
-        const bool set_enabled = (uint32_t(options.get()) & uint32_t(Option::ALLOW_PARAMETER_SET)) != 0;
-        const bool set_allowed = set_enabled && AP_DDS_External_Control::command_allowed();
-        const char *refusal = set_enabled ? "No control authority" : "Not enabled, see DDS_OPTIONS";
-#else
-        const bool set_allowed = true;
-        const char *refusal = "";
-#endif // AP_DDS_COMPANION_CONTROL_ENABLED
-
         // Set parameters and responses for each one requested
         set_parameter_response.results_size = set_parameter_request.parameters_size;
         for (size_t i = 0; i < set_parameter_request.parameters_size; i++) {
-            param = set_parameter_request.parameters[i];
-
-            if (!set_allowed) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, refusal, sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
-
-            enum ap_var_type var_type;
-
-            // set parameter
-            AP_Param *vp;
-            char param_key[AP_MAX_NAME_SIZE + 1];
-            strncpy(param_key, (char *)param.name, AP_MAX_NAME_SIZE);
-            param_key[AP_MAX_NAME_SIZE] = 0;
-
-            // Currently only integer and double value types can be set.
-            // The following parameter value types are not handled:
-            // bool, string, byte_array, bool_array, integer_array, double_array and string_array
-            bool param_isnan = true;
-            bool param_isinf = true;
-            float param_value = 0.0f;
-            switch (param.value.type) {
-            case ParameterType::PARAMETER_INTEGER: {
-                param_isnan = isnan(param.value.integer_value);
-                param_isinf = isinf(param.value.integer_value);
-                param_value = float(param.value.integer_value);
-                break;
-            }
-            case ParameterType::PARAMETER_DOUBLE: {
-                param_isnan = isnan(param.value.double_value);
-                param_isinf = isinf(param.value.double_value);
-                param_value = float(param.value.double_value);
-                break;
-            }
-            default: {
-                break;
-            }
-            }
-
-#if AP_DDS_COMPANION_CONTROL_ENABLED
-            // Some parameters decide what the companion is allowed to do
-            // and how the pilot takes the vehicle back, so the companion
-            // may not change them itself, as over MAVLink. The fence
-            // parameters are among them: the station is the only fence
-            // writer (Vortex F-11, owner decision D-97).
-            if (GCS_MAVLINK::parameter_protected_from_companion(param_key)) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, "Parameter is protected", sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
-#endif // AP_DDS_COMPANION_CONTROL_ENABLED
-
-            // find existing param to get the old value
-            uint16_t parameter_flags = 0;
-            vp = AP_Param::find(param_key, &var_type, &parameter_flags);
-            if (vp == nullptr || param_isnan || param_isinf) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, "Parameter not found", sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
-
-            // Add existing parameter checks used in GCS_Param.cpp
-            if (parameter_flags & AP_PARAM_FLAG_INTERNAL_USE_ONLY) {
-                // The user can set BRD_OPTIONS to enable set of internal
-                // parameters, for developer testing or unusual use cases
-                if (AP_BoardConfig::allow_set_internal_parameters()) {
-                    parameter_flags &= ~AP_PARAM_FLAG_INTERNAL_USE_ONLY;
-                }
-            }
-
-            if ((parameter_flags & AP_PARAM_FLAG_INTERNAL_USE_ONLY) || vp->is_read_only()) {
-                set_parameter_response.results[i].successful = false;
-                strncpy(set_parameter_response.results[i].reason, "Parameter is read only",sizeof(set_parameter_response.results[i].reason));
-                continue;
-            }
-
-            // Set and save the value if it changed
-            bool force_save = vp->set_and_save_by_name_ifchanged(param_key, param_value);
-
-            if (force_save && (parameter_flags & AP_PARAM_FLAG_ENABLE)) {
-                AP_Param::invalidate_count();
-            }
-
-            set_parameter_response.results[i].successful = true;
-            strncpy(set_parameter_response.results[i].reason, "Parameter accepted", sizeof(set_parameter_response.results[i].reason));
+            const char *reason;
+            set_parameter_response.results[i].successful = set_parameter(set_parameter_request.parameters[i], reason);
+            strncpy(set_parameter_response.results[i].reason, reason, sizeof(set_parameter_response.results[i].reason));
         }
 
         const uxrObjectId replier_id = {
@@ -1437,13 +1495,19 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             // Check that all the parameters were set successfully
             successful_params &= set_parameter_response.results[i].successful;
         }
-        GCS_SEND_TEXT(successful_params ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Set Parameters Request : %s", msg_prefix, successful_params ? "SUCCESSFUL" : "ONE OR MORE PARAMS FAILED" );
+        const char *text_end = service_text_end(ServiceText::SET_PARAMETERS);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(successful_params ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Set Parameters Request : %s%s", msg_prefix, successful_params ? "SUCCESSFUL" : "ONE OR MORE PARAMS FAILED", text_end);
+        }
         break;
     }
     case services[to_underlying(ServiceIndex::GET_PARAMETERS)].rep_id: {
         const bool deserialize_success = rcl_interfaces_srv_GetParameters_Request_deserialize_topic(ub, &get_parameters_request);
         if (deserialize_success == false) {
-            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Get Parameters Request : Failed to deserialize request.", msg_prefix);
+            const char *text_end = service_text_end(ServiceText::GET_PARAMETERS);
+            if (text_end != nullptr) {
+                GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s Get Parameters Request : Failed to deserialize request.%s", msg_prefix, text_end);
+            }
             break;
         }
 
@@ -1460,6 +1524,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
             char param_key[AP_MAX_NAME_SIZE + 1];
             strncpy(param_key, (char *)get_parameters_request.names[i], AP_MAX_NAME_SIZE);
             param_key[AP_MAX_NAME_SIZE] = 0;
+
+            // Vortex F-19 (EC-20): the main thread and a script can change
+            // the parameter tables. The semaphore is held for one name
+            WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
             vp = AP_Param::find(param_key, &var_type);
             if (vp == nullptr) {
@@ -1519,7 +1587,10 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 
         send_reply(uxr_session, replier_id, sample_id, reply_buffer, ucdr_buffer_length(&reply_ub));
 
-        GCS_SEND_TEXT(successful_read ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Get Parameters Request : %s", msg_prefix, successful_read ? "SUCCESSFUL" : "ONE OR MORE PARAM NOT FOUND");
+        const char *text_end = service_text_end(ServiceText::GET_PARAMETERS);
+        if (text_end != nullptr) {
+            GCS_SEND_TEXT(successful_read ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING, "%s Get Parameters Request : %s%s", msg_prefix, successful_read ? "SUCCESSFUL" : "ONE OR MORE PARAM NOT FOUND", text_end);
+        }
         break;
     }
 #endif // AP_DDS_PARAMETER_SERVER_ENABLED
@@ -1621,10 +1692,21 @@ void AP_DDS_Client::main_loop(void)
                 had_ping_reply = false;
             }
 
-            if (num_pings_missed > 2) {
+            // Vortex F-19 (stopped stream fault): an agent that answers the
+            // pings but not the stream is lost also. No data can go to it
+            const bool no_ping = num_pings_missed > 2;
+            if (no_ping || stream_watch.lost()) {
                 GCS_SEND_TEXT(MAV_SEVERITY_ERROR,
-                              "%s No ping response, disconnecting", msg_prefix);
+                              "%s %s, disconnecting", msg_prefix, no_ping ? "No ping response" : "No acknowledge");
                 connected = false;
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+                // Vortex F-19 (S-122): the link to the companion stopped.
+                // This call only sets a flag. The main thread acts on it
+                auto *external_control = AP::externalcontrol();
+                if (external_control != nullptr) {
+                    external_control->note_link_lost();
+                }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
             }
         }
 
@@ -1671,6 +1753,12 @@ bool AP_DDS_Client::init_session()
         pending.waiting = false;
     }
 
+    // Vortex F-19 (old message fault): this session has no reader and no
+    // replier until create() makes them
+    reader_gate.close_all();
+    replier_gate.close_all();
+    stream_watch.reset();
+
     // Register topic callbacks
     uxr_set_topic_callback(&session, AP_DDS_Client::on_topic_trampoline, this);
 
@@ -1705,6 +1793,9 @@ bool AP_DDS_Client::init_session()
 
 bool AP_DDS_Client::create()
 {
+    static_assert(ARRAY_SIZE(topics) <= AP_DDS_Entity_Gate::MAX_ENTITIES, "too many topics for the entity gate");
+    static_assert(ARRAY_SIZE(services) <= AP_DDS_Entity_Gate::MAX_ENTITIES, "too many services for the entity gate");
+
     WITH_SEMAPHORE(csem);
 
     // Participant
@@ -1815,6 +1906,7 @@ bool AP_DDS_Client::create()
                 return false;
             } else {
                 GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Topic/Sub/Reader session pass for index '%u'", msg_prefix, i);
+                reader_gate.open(topics[i].dr_id.id);
                 uxr_buffer_request_data(&session, reliable_out, topics[i].dr_id, reliable_in, &delivery_control);
             }
         }
@@ -1853,6 +1945,7 @@ bool AP_DDS_Client::create()
                 return false;
             } else {
                 GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Service/Replier session pass for index '%u'", msg_prefix, i);
+                replier_gate.open(rep_id.id);
                 uxr_buffer_request_data(&session, reliable_out, rep_id, reliable_in, &delivery_control);
             }
 
@@ -2107,7 +2200,9 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_ControlStatus& msg)
     external_control->get_status(status);
 
     update_topic(msg.header.stamp);
-    msg.authority = uint8_t(status.state);
+    msg.in_control = status.in_control;
+    msg.mode = status.mode;
+    msg.segment = status.segment;
     msg.reason = uint8_t(status.reason);
     msg.setpoint_type = uint8_t(status.setpoint_type);
     msg.last_result = uint8_t(status.last_result);
@@ -2122,7 +2217,7 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_ControlStatus& msg)
     msg.heartbeat_timeout_ms = uint16_t(MAX(heartbeat_timeout_ms.get(), 0));
     msg.loss_action = uint8_t(loss_action.get());
 
-    // publish straight away when the authority state changes
+    // publish straight away at each change of the control state
     const auto cur_time_ms = AP_HAL::millis64();
     const bool changed = !control_status_published || status.change_count != last_control_status_change_count;
     if (!changed && cur_time_ms - last_control_status_time_ms < DELAY_CONTROL_STATUS_TOPIC_MS) {
@@ -2147,6 +2242,28 @@ void AP_DDS_Client::write_control_status_topic()
             control_status_published = false;
         }
     }
+}
+
+/*
+  Vortex S-150: read the saved lease from storage. The DDS client does not
+  exist yet at that time, so the parameter has no object: the key and the
+  two index numbers find it, as for an old parameter in a conversion.
+ */
+int16_t AP_DDS_Update_Lock::saved_lease_s()
+{
+    uint16_t vehicle_key;
+    if (!AP_Param::find_top_level_key_by_pointer(AP::vehicle(), vehicle_key)) {
+        return 0;
+    }
+    const AP_Param::ConversionInfo info {
+        vehicle_key, AP_GROUP_ELEM_IDX(DDS_GROUP_INDEX, PARAM_INDEX), AP_PARAM_INT16, nullptr
+    };
+    AP_Int16 lease_s;
+    if (!AP_Param::find_old_parameter(&info, &lease_s)) {
+        // not saved: the default is 0
+        return 0;
+    }
+    return lease_s.get();
 }
 
 /*
@@ -2177,8 +2294,15 @@ void AP_DDS_Client::update_control_config()
         .setpoint_timeout_ms = uint16_t(constrain_int16(setpoint_timeout_ms.get(), 0, 10000)),
         .heartbeat_timeout_ms = uint16_t(constrain_int16(heartbeat_timeout_ms.get(), 0, 30000)),
         .loss_action = action,
-        .implicit_authority = (uint32_t(options.get()) & uint32_t(Option::IMPLICIT_AUTHORITY)) != 0,
         .rc_cutoff_channel = uint8_t(constrain_int16(rc_cutoff_channel.get(), 0, 16)),
+        // Vortex F-19 (S-90): companion control is on when the DDS thread
+        // runs, and when DDS_ENABLE is set for the next boot
+        .companion_enabled = thread_started || enabled.get() != 0,
+        // Vortex F-19 (lock-out fault, S-101): the lock-out applies only
+        // while the DDS thread runs
+        .companion_running = thread_started,
+        .no_rc_by_design = (uint32_t(options.get()) & uint32_t(Option::NO_RC_BY_DESIGN)) != 0,
+        .alt_min_m = alt_min_m.get(),
     };
     external_control->set_config(config);
 }
@@ -2301,7 +2425,27 @@ void AP_DDS_Client::update()
     }
 #endif // AP_DDS_STATUS_PUB_ENABLED
 
+    check_output_stream();
     status_ok = uxr_run_session_time(&session, 1);
+}
+
+/*
+  Vortex F-19 (stopped stream fault): ask the agent for an acknowledge. The
+  library sends the heartbeat of a stream at next_heartbeat_timestamp. It
+  moves that time 200 ms ahead in each call, and update() calls it each
+  2 to 3 ms. So the heartbeat never goes out, and a stream whose messages are
+  all lost stays stopped. A time in the past makes the next call send it.
+  The agent then answers which messages are missing, and the library sends
+  them again.
+ */
+void AP_DDS_Client::check_output_stream()
+{
+    uxrOutputReliableStream &stream = session.streams.output_reliable[reliable_out.index];
+    if (!stream_watch.ask(AP_HAL::millis(), stream.last_sent, stream.last_acknown)) {
+        return;
+    }
+    stream.next_heartbeat_tries = 1;
+    stream.next_heartbeat_timestamp = 0;
 }
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS

@@ -1,0 +1,7 @@
+# Vortex: reports of the thread sanitizer that are permitted.
+#
+# Tools/scripts/vortex_run_gtests.py reads this file. The rules are the same
+# as in ubsan.txt. The form is <type>:<function or file>, for example
+# race:HALSITL::Scheduler::example
+#
+# The list is empty: no report is known.

@@ -1,366 +1,681 @@
 # Companion control over DDS
 
-This document describes how a companion computer takes control of the vehicle
-over DDS, what it can command, and what the autopilot does when the companion
-misbehaves or goes silent.
+This document is the interface contract between the autopilot and the
+companion computer. It applies to Copter, Rover and Plane (QuadPlane
+included). The companion can be any computer with ROS 2.
+`Tools/ros2/companion_setup/README.md` tells you how to set up a Raspberry
+Pi 5 or an NVIDIA Jetson.
 
-It applies to Copter, Rover and Plane (including QuadPlane). The companion can
-be any computer running ROS 2; setting up a Raspberry Pi 5 or an NVIDIA Jetson
-is covered in `Tools/ros2/companion_setup/README.md`.
+The model is simple, as in upstream ArduPilot, PX4 and DJI: **the flight
+mode is the authority.** There is no grant, session number, latch or
+request state. The control request is only a text to the station (S-126).
+The owner rulings are S-122 to S-129 and the rulings of 2026-12-23. The
+interface version is `DDS_IF_VER` 3 (DDS control 0.3.x and MAVLink profile
+0.6.x). The rules of 2026-12-23 are built, gate pending.
+
+History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
+write ban (S-89) and the DDS authority protocol (S-81, S-112: request,
+grant, session, waiting request, trust latch) were replaced by S-121..S-126
+on 2026-12-21.
 
 ## Who is in control
 
-Three sources can command the vehicle. They are ranked, and a higher ranked
-source always takes the vehicle from a lower one:
+The pilot's RC transmitter has the highest rank. The ground station is
+second. The companion is third. A ground station is the sender with the
+system ID `MAV_GCS_SYSID`.
 
-1. the pilot's RC transmitter
-2. the ground station
-3. the companion computer
+The companion flies the vehicle (it is **in control**) while all these
+conditions are true:
 
-The companion must hold **control authority** before the autopilot accepts
-anything from it. Telemetry is always published, with or without authority.
+- the vehicle is armed;
+- the vehicle is in GUIDED, or in a companion segment of a mission
+  (`MAV_CMD_NAV_GUIDED_ENABLE` in AUTO, S-116);
+- no failsafe or fence action selected that mode, and no failsafe flies that
+  mission (R2);
+- the pilot's RC cut-off switch is off;
+- the companion is not "lost" (refer to [The watchdog](#the-watchdog)).
 
-| Event | Effect on the companion |
+On a Plane or a QuadPlane, `FENCE_ACTION` 6 or 7 returns the aircraft in
+GUIDED. If the aircraft was in GUIDED before the breach, it stays in GUIDED
+when the station sets the fence to off. The companion is not in control in
+that GUIDED. It gets control when the pilot or the station selects GUIDED
+again. While the fence is on and its return is active, that selection has no
+effect: the pilot or the station must select a different mode first.
+
+The autopilot publishes telemetry at all times. The field `in_control` of
+`/ap/control_status` and the field `external_control` of `/ap/status` show
+the state.
+
+### How the companion gets control
+
+| Case | What occurs |
 |---|---|
-| Companion calls `/ap/control_authority` with `acquire: true` | Authority granted, unless the RC cut-off switch is on |
-| Pilot changes flight mode with the mode switch or an aux switch | Authority removed |
-| Ground station changes flight mode | Authority removed |
-| Ground station directs the vehicle in guided mode (a position, velocity or attitude target, "fly to here", reposition, take-off, yaw, pause, or a guided speed, altitude or heading change) | Authority removed, vehicle holds and then follows the ground station |
-| Pilot disarms (sticks or an RC switch) or the ground station disarms over MAVLink | Authority removed; an arm the companion asked for just before is refused |
-| A failsafe changes flight mode | Authority removed |
-| The autopilot changes flight mode by itself, for example at the end of a mission | Authority removed |
-| Pilot turns the RC cut-off switch on (`DDS_RC_CUT_CH`) | Authority removed, vehicle holds, requests refused until it is off |
-| Companion heartbeat stops for `DDS_HB_TIMEOUT` | Authority removed, `DDS_LOSS_ACT` carried out |
-| Companion calls `/ap/control_authority` with `acquire: false` | Authority given up, vehicle holds |
+| On the ground | The companion selects GUIDED itself (the mode service). The station arms the vehicle. The companion is then in control and takes off. The pilot cannot arm with the sticks or a switch in that GUIDED ("Arm: Companion selected GUIDED"). When the pilot or the station selects a mode, also GUIDED again, the pilot can arm |
+| In flight, in a mode of the pilot or the station | The companion calls `/ap/control_authority` with `acquire: true`. The vehicle sends the text `Companion requests control` to the station, at most one time in 10 s (S-126). The pilot or the station selects GUIDED. The companion is then in control |
+| In a mission | The station uploads a mission with a `MAV_CMD_NAV_GUIDED_ENABLE` item. The companion is in control in that item only. The companion can also upload that mission, also in flight (S-127), under the mission rule of its MAVLink link (below) |
 
-Changing into guided mode does not remove authority, and neither does a mode
-change the companion makes itself through `/ap/mode_switch` or
-`/ap/vehicle_command`. Once authority has been removed the companion has to
-request it again; it is never handed back automatically.
+The companion can never select GUIDED or AUTO in flight (S-123). Each
+takeover in flight needs a mode choice of the station or the pilot.
 
-**When authority is removed the vehicle stops doing what the companion asked
-for.** If it is armed in guided mode and following anything the companion
-commanded (a setpoint stream, a position target on its way, a take-off), it
-stops and holds position. A mode change by the pilot or the ground station needs no
-hold: the vehicle is already in their mode.
+### How control ends
 
-Without authority the autopilot refuses the companion's setpoints, arming and
-disarming, mode changes, take-off, vehicle commands and parameter changes.
+Control ends when one condition above stops. The field `reason` of
+`/ap/control_status` gives the cause:
 
-The companion is never RC input (owner decision S-64): it flies the vehicle
-only through setpoints and guided commands. The Vortex build does not
-subscribe to `/ap/joy` (`AP_DDS_JOY_SUB_ENABLED` 0), and MAVLink
-`RC_CHANNELS_OVERRIDE` and `MANUAL_CONTROL` are refused from an
-onboard-computer component id (191 to 194) and on a link marked as the
-companion's (`MAVn_OPTIONS` bit 14), so the RC-loss failsafe and the pilot's
-sticks always see the real receiver.
+| `reason` | Value | Cause |
+|---|---|---|
+| `REASON_NONE` | 0 | No change since the boot |
+| `REASON_PILOT_MODE_CHANGE` | 1 | The pilot or the station selected a different mode |
+| `REASON_CUT_OFF` | 2 | The pilot set the RC cut-off switch. The vehicle holds if it obeyed the companion |
+| `REASON_LINK_LOST` | 3 | The DDS link stopped. The vehicle did `DDS_LOSS_ACT` |
+| `REASON_HEARTBEAT_LOST` | 4 | The companion heartbeat stopped. The vehicle did `DDS_LOSS_ACT` |
+| `REASON_SETPOINT_TIMEOUT` | 5 | A setpoint stream stopped. The vehicle holds. **The companion stays in control** |
+| `REASON_DISARMED` | 6 | The vehicle disarmed |
+| `REASON_FAILSAFE` | 7 | A failsafe of the vehicle selected a mode, or it took the GUIDED mode or the mission of the companion |
+| `REASON_COMPANION_MODE_CHANGE` | 8 | The companion selected a different mode (land, return) |
+| `REASON_SEGMENT_END` | 9 | The companion segment of the mission ended |
+| `REASON_OTHER_MODE_CHANGE` | 10 | The autopilot or a script selected a different mode |
 
-A ground station is recognised by its MAVLink system ID (`MAV_GCS_SYSID`). A
-companion that also sends MAVLink guided commands under the ground station's
-system ID takes authority away from itself.
+Control does not come back by itself after a mode change. The station or
+the pilot selects GUIDED again.
+
+The companion is never RC input (owner decision S-64). The firmware has no
+subscription to a joystick topic (`AP_DDS_JOY_SUB_ENABLED` is 0). The
+RC-loss failsafe and the pilot's sticks always use the real receiver.
+
+## The mode rule
+
+One rule applies to each mode change of the companion, over DDS and over
+MAVLink (owner ruling 2026-12-23). The function is
+`AP_ExternalControl::companion_mode_rule()`.
+
+| State | Modes that the companion can select |
+|---|---|
+| The RC cut-off switch is on | None (`RESULT_CUT_OFF`) |
+| Disarmed (on the ground) | GUIDED and the safety modes below |
+| Armed (in flight), in control | The safety modes |
+| Armed, in a safety mode that the companion selected in this flight | The safety modes |
+| Armed, each other state | None: the mode belongs to the pilot, the station or a failsafe |
+
+Each other mode gives `RESULT_DENIED`. The present mode is also refused: a
+repeat would change the owner of the mode. The commands `CMD_LAND` and
+`CMD_RTL` have no mode number: a repeat of them is accepted.
+
+A safety mode of the companion belongs to a failsafe when a radio, battery,
+station or EKF failsafe is active. It belongs to the pilot or the station
+when they select the same mode again. The companion cannot leave it then.
+
+| Vehicle | Safety modes |
+|---|---|
+| Copter | LAND, RTL, SMART_RTL, BRAKE, LOITER |
+| Plane and QuadPlane | QLAND, QRTL, RTL, LOITER, QLOITER |
+| Rover | HOLD, RTL, SMART_RTL |
+
+GUIDED and AUTO are never safety modes.
+
+## The RC cut-off switch
+
+`DDS_RC_CUT_CH` gives the RC channel of the pilot's cut-off switch.
+
+- The switch is on at once at 1700 or more. It goes off only after 0.5 s of
+  800 to 1500 with valid RC input and no break. Between 1500 and 1700 the
+  state does not change, and the 0.5 s starts again.
+- When the RC input stops, the state stays. A switch that was on stays on.
+- The autopilot reads the raw receiver input. No override can hide the
+  switch.
+- While the switch is on, the autopilot refuses each setpoint, command and
+  mode change of the companion, over DDS and over MAVLink. The gripper
+  command of the companion gets `MAV_RESULT_TEMPORARILY_REJECTED` (S-101).
+- When the switch goes off and the vehicle is still armed in GUIDED or in
+  a companion segment, the companion is in control again.
+- The vehicle does not arm with companion control on and `DDS_RC_CUT_CH`
+  0: "Companion cut-off not set (DDS_RC_CUT_CH)". It also does not arm
+  when the receiver gives no value on the channel: "Companion cut-off
+  channel has no input". This check applies to each arm method (S-90,
+  S-105). An airframe with no RC receiver by design sets `DDS_OPTIONS`
+  bit 2.
+
+While the DDS client does not run (`DDS_ENABLE` 0, or the client did not
+start), the cut-off has no effect.
 
 ## The watchdog
 
-Two stages protect the vehicle from a companion that stops talking.
+The watchdog acts only while the companion is in control. It operates in
+the main loop, not in the DDS thread. Thus it also operates when the DDS
+link or the DDS thread stops.
 
-**Stage 1, setpoint timeout.** Velocity, acceleration, attitude and body-rate
-setpoints are streaming setpoints: they must be refreshed. If the stream stops
-for longer than `DDS_SP_TIMEOUT` (default 500 ms) while the vehicle is armed in
-guided mode, the vehicle stops, stops turning, and holds position. The
-companion keeps authority and resumes simply by sending setpoints again. A
-position target is not a streaming setpoint: it is sent once and flown to
-completion.
+**Setpoint timeout.** Velocity, acceleration, attitude and body-rate
+setpoints are streams: send them again and again. If a stream stops for
+longer than `DDS_SP_TIMEOUT`, the vehicle holds. The companion stays in
+control. It continues when it sends setpoints again. A position target is
+not a stream. When the station or a script gives a newer guided target, the
+stream has ended: the vehicle keeps the newer target and does not hold. The
+next setpoint of the companion takes the target again. The RC cut-off also
+does not stop a newer target of the station.
 
-**Stage 2, heartbeat timeout.** While it holds authority the companion must
-publish `/ap/companion_heartbeat`. If the heartbeat stops for longer than
-`DDS_HB_TIMEOUT` (default 5000 ms) authority is removed. If the vehicle is
-armed in guided mode at that moment, `DDS_LOSS_ACT` is carried out:
+**Companion lost.** The companion publishes `/ap/companion_heartbeat`
+more often than `DDS_HB_TIMEOUT`. The vehicle counts a heartbeat only when
+its `counter` is different from the last counted one. The time limit
+starts at the start of control, at the first accepted setpoint of a
+companion with no heartbeat, or at the last heartbeat. The DDS link is
+lost after three pings with no answer (about 2 s). This time does not
+change with `DDS_HB_TIMEOUT`. The link is also lost when the agent answers
+the pings but acknowledges no message for 2.2 s. The vehicle then sends
+"DDS: No acknowledge, disconnecting". After a shorter loss the session
+stays, and the topics and the service answers come again.
+
+In GUIDED, a companion that did not show itself cannot be lost. It shows
+itself with a heartbeat, or with a setpoint or a command that the vehicle
+accepts. Thus the loss action does not stop a target of the station when
+there is no companion. In a companion segment only the companion flies: the
+loss action also occurs when the companion never came.
+
+When the heartbeat or the link stops, the vehicle does the loss action one
+time:
 
 | `DDS_LOSS_ACT` | Action |
 |---|---|
-| 0 (default) | Hold position and wait for the pilot |
-| 1 | Return to launch (SmartRTL first on Copter and Rover). Falls back to Land, then Hold |
-| 2 | Land. Falls back to Hold |
+| 0 (default) | Hold the position and wait for the pilot |
+| 1 | Return to launch (SmartRTL first where the vehicle has it). If that fails: land. If that fails: hold |
+| 2 | Land. If that fails: hold |
 
-If the vehicle is not in guided mode, for example because the companion
-started an AUTO mission, the heartbeat loss removes authority and the mission
-carries on.
+The companion is then "lost": it is not in control. The lost state ends at
+the next heartbeat, at a disarm, or at a new entry into GUIDED or into a
+companion segment.
 
-The watchdog runs in the autopilot's main loop, not in the DDS thread, so it
-keeps working if the DDS link or the DDS thread stops. It also follows changes
-to its parameters with the DDS link down.
+**Messages from before a loss of the link.** After a loss of the DDS link the
+vehicle makes a new session. A topic message or a service request that the
+agent kept from the session before it has no effect: the vehicle does not
+count it and gives no result. Thus an old setpoint does not fly the vehicle
+when the link comes back. Send the setpoint again.
+
+**Script items.** A `MAV_CMD_NAV_SCRIPT_TIME` item of a mission is not a
+companion segment: a Lua script flies the vehicle there. While the vehicle
+is armed in such an item, each setpoint and each command of the companion
+gets `RESULT_NOT_READY`, and the watchdog does not act.
+
+The autopilot sends these texts:
+
+```
+ExtCtrl: setpoint timeout, holding
+ExtCtrl: setpoint timeout, hold failed
+ExtCtrl: companion lost, holding
+ExtCtrl: companion lost, returning
+ExtCtrl: companion lost, landing
+ExtCtrl: companion lost, hold failed
+ExtCtrl: hold failed
+Companion requests control
+```
+
+`ExtCtrl: hold failed` comes when the RC cut-off ended control and the
+hold did not start.
 
 ## Topics
 
-Names are as seen from ROS 2.
+The names are as ROS 2 shows them.
 
 ### Published by the autopilot
 
 | Topic | Type | Notes |
 |---|---|---|
-| `/ap/control_status` | `ardupilot_msgs/msg/ControlStatus` | Authority state and the reason it last changed, watchdog ages, accepted and refused counts, result of the last command. 5 Hz, and immediately on a change |
-| `/ap/status` | `ardupilot_msgs/msg/Status` | `external_control` is true while the companion holds authority |
+| `/ap/control_status` | `ardupilot_msgs/msg/ControlStatus` | The control state, the mode, the reason of the last change, the watchdog ages, the counts and the last result. 5 Hz, and at once at a change |
+| `/ap/status` | `ardupilot_msgs/msg/Status` | `external_control` is true while the companion is in control |
 
 ### Subscribed by the autopilot
 
 | Topic | Type | Notes |
 |---|---|---|
-| `/ap/companion_heartbeat` | `ardupilot_msgs/msg/CompanionHeartbeat` | Proof of life. Publish at 5 Hz or faster |
-| `/ap/cmd_traj` | `ardupilot_msgs/msg/TrajectorySetpoint` | Position, velocity and acceleration in any combination, with optional heading or yaw rate. NED or ENU. NaN marks a group as not commanded |
+| `/ap/companion_heartbeat` | `ardupilot_msgs/msg/CompanionHeartbeat` | Proof of life. Publish at 5 Hz or faster, with a new `counter` in each message |
+| `/ap/cmd_traj` | `ardupilot_msgs/msg/TrajectorySetpoint` | Position, velocity and acceleration in each combination, with an optional heading or yaw rate. NED or ENU. NaN in all three values of a group means "not commanded" |
 | `/ap/cmd_attitude` | `ardupilot_msgs/msg/AttitudeSetpoint` | Attitude or body rates, with thrust or climb rate. NED/FRD or ENU/FLU. Copter only |
 | `/ap/cmd_vel` | `geometry_msgs/msg/TwistStamped` | Velocity in `map` (ENU) or `base_link` (forward, left, up) |
 | `/ap/cmd_gps_pose` | `ardupilot_msgs/msg/GlobalPosition` | Global position target |
+| `/ap/tf` | `tf2_msgs/msg/TFMessage` | External odometry. Used only with `DDS_OPTIONS` bit 3 (default: off) |
 
 What each vehicle accepts on `/ap/cmd_traj`:
 
 | Setpoint | Copter | Rover | Plane / QuadPlane |
 |---|---|---|---|
-| Position | yes | yes (horizontal) | yes, see below |
+| Position | yes | yes (horizontal) | yes, refer to [QuadPlane](#quadplane) |
 | Velocity | yes | yes (horizontal, with heading or turn rate) | no |
 | Position with velocity and acceleration | yes | no | no |
 | Acceleration | yes | no | no |
 
-A setpoint the vehicle cannot follow is refused and counted in
-`/ap/control_status`; it never reaches the flight code. A position target
-outside an enabled fence is refused.
+### Input checks
+
+The autopilot makes the checks in this sequence. The first check that
+fails gives the result.
+
+1. **Values.** `RESULT_INVALID` if a value is not finite or very large
+   (more than 1000 km, 1000 m/s, 1000 m/s/s or 100 rad/s), if a group has
+   one or two NaN values, if the frame is not known, if the message
+   commands nothing, if the thrust is not in 0 to 1, if the attitude is not
+   a rotation, or if a global position is 0, 0, 0.
+2. **Limits of the vehicle.** `RESULT_INVALID` more than 2 % above a limit:
+   Copter `WP_SPD`, `WP_SPD_UP`, `WP_SPD_DN`, `WP_ACC`, `WP_ACC_Z`, the lean
+   angle limit `ATC_ANGLE_MAX`, the rate limits `ATC_RATE_R_MAX`,
+   `ATC_RATE_P_MAX` and `ATC_RATE_Y_MAX` (180, 180 and 90 deg/s at 0), a
+   thrust between half of the hover thrust and 0.8. Rover `WP_SPEED`.
+3. **Altitude floor.** `RESULT_INVALID` for a position target below
+   `DDS_ALT_MIN` above home (S-102). Not on Rover. It is not a fence. If
+   home is not known, the result is `RESULT_NOT_READY`.
+4. **Control.** `RESULT_CUT_OFF` while the RC cut-off is on.
+   `RESULT_NOT_READY` while the companion is not in control.
+5. **Position target.** `RESULT_DENIED` for a target outside a fence that
+   is on, and for a local target with no EKF origin.
+6. **The vehicle.** `RESULT_NOT_READY` for an attitude setpoint while the
+   Copter is on the ground. `RESULT_DENIED` if the vehicle refuses.
+
+More rules:
+
+- A `base_link` velocity turns to the earth frame with the yaw angle only.
+  Thus a forward speed gives no climb and no descent.
+- A quaternion with a length from 0.9 to 1.1 is made a unit quaternion.
+- A refused setpoint is not a refresh of the stream.
+- With a body-rate setpoint the Copter goes level when its lean angle is
+  more than the lean angle limit.
 
 ### QuadPlane
 
-Plane's guided mode takes position targets, and an airspeed command
-(`/ap/cmd_vel` in `base_link` with only `linear.x` set), so a QuadPlane is
-flown with take-off, position targets, hold, return and land.
+The guided mode of Plane accepts position targets and an airspeed command
+(`/ap/cmd_vel` in `base_link` with only `linear.x` set).
 
-- **Position target.** With `Q_GUIDED_MODE` 0 (the default) the aircraft flies
-  to the target as a fixed wing, transitioning to forward flight if it was
-  hovering, and circles the target. This is how the companion takes it into
-  forward flight. With `Q_GUIDED_MODE` 1 it arrives and hovers at the target.
-- **Hold.** An aircraft that is hovering keeps hovering where it is, whatever
-  `Q_GUIDED_MODE` is; a hold never starts a transition. An aircraft in forward
-  flight circles where it is.
-- **Return to launch.** In VTOL flight the aircraft returns in QRTL. In
-  forward flight it returns in RTL, and what happens at home is decided by
-  `Q_RTL_MODE`.
-- **Land.** QLAND, a vertical landing where the aircraft is. From forward
-  flight the aircraft slows to a hover first.
+- **Position target.** With `Q_GUIDED_MODE` 0 (default) the aircraft flies
+  to the target as a fixed wing and circles it. With 1 it hovers at the
+  target.
+- **Hold.** An aircraft that hovers stays where it is. An aircraft in forward
+  flight circles where it is. A hold never starts a transition.
+- **Return.** QRTL in VTOL flight. RTL in forward flight (`Q_RTL_MODE`
+  applies).
+- **Land.** QLAND where the aircraft is.
 
-### Companion segments in AUTO
+## Companion segments in AUTO
 
-A mission can give control to the companion for one part of the flight,
-then take it back. The item `MAV_CMD_DO_GUIDED_LIMITS` sets the limits, and
-the item `MAV_CMD_NAV_GUIDED_ENABLE` (param1 1) after it starts the segment.
-In the segment the vehicle stays in AUTO, and it accepts the companion's
-setpoints as in guided mode. It holds its position until the first
-setpoint arrives. When a limit trips, the segment ends and AUTO continues
-with the next item. The companion can also end the segment with
-`MAV_CMD_DO_SET_MISSION_CURRENT`.
+A mission can give control to the companion for one part of the flight.
+The item `MAV_CMD_DO_GUIDED_LIMITS` sets the limits. The item
+`MAV_CMD_NAV_GUIDED_ENABLE` (param1 1) after it starts the segment. The
+vehicle stays in AUTO and accepts the setpoints of the companion. It holds
+until the first setpoint. When a limit trips, the segment ends and AUTO
+continues with the next item.
 
-| Limit (`DO_GUIDED_LIMITS`) | Meaning |
+| Limit (`DO_GUIDED_LIMITS`) | Description |
 |---|---|
-| param1 | time in seconds from the start of the segment |
-| param2, param3 | lowest and highest height in metres above the EKF origin |
-| param4 | largest horizontal distance in metres from the start of the segment |
+| param1 | Time in seconds from the start of the segment |
+| param2, param3 | Lowest and highest height in metres above the EKF origin |
+| param4 | Largest horizontal distance in metres from the start of the segment |
 
-A zero disables a limit. AUTO clears the limits each time it starts. On
-Plane and QuadPlane, a segment that AUTO resumes (for example after a fence
-return) keeps its limits, its start time and its start position.
+- A zero disables a height limit or the distance limit.
+- On Plane and QuadPlane a time limit of zero gives 60 s (S-106), with the
+  text "Guided segment: default time limit 60 s". On Copter a zero
+  disables the time limit (upstream).
+- Each segment item is a new start of control: the watchdog starts again.
+- When AUTO continues at the same item after a different mode, the segment
+  keeps its limits, its start time and its start position.
+- When a failsafe flies the mission, the companion gets no control. The
+  vehicle then ends the segment ("Guided segment: ended, failsafe") and the
+  mission continues.
+- The companion ends its segment early with `CMD_END_SEGMENT` (7) on Plane
+  and QuadPlane. The mission continues with its next item. The text is
+  "Guided segment: ended by companion". With no active segment, and on
+  Copter and Rover, the result is `RESULT_NOT_READY`.
+- In a segment the companion can select a safety mode (the mode rule).
 
-- **Copter** uses the upstream behaviour: the AUTO submode NAVGUIDED.
-- **Plane and QuadPlane** (Vortex F-10) have the same items and the same
-  limit meanings. A segment keeps the flight type of its start: a plane in
-  forward flight loiters at the companion's target, and a QuadPlane that
-  hovers stays a VTOL and flies to each target in VTOL flight. In a
-  segment, `MAV_CMD_DO_VTOL_TRANSITION` is refused, and `Q_GUIDED_MODE`
-  does not change a forward flight segment into a VTOL loiter. Position
-  targets, hold, a station `MAV_CMD_DO_REPOSITION` (the vehicle stays in
-  AUTO) and the altitude of `SET_POSITION_TARGET_GLOBAL_INT` work in a
-  segment. The guided slews (`MAV_CMD_GUIDED_CHANGE_SPEED`,
-  `MAV_CMD_GUIDED_CHANGE_ALTITUDE`, `MAV_CMD_GUIDED_CHANGE_HEADING`), the
-  airspeed setpoint and `SET_ATTITUDE_TARGET` work only in
-  GUIDED mode. A segment uses `WP_LOITER_RAD`, not the radius of a
-  reposition.
-
-### Input checks
-
-Every setpoint is checked before it is used. It is refused if any value is
-infinite or absurdly large (beyond 1000 km, 1000 m/s, 1000 m/s/s or
-100 rad/s), if a required value is NaN, if the frame is unknown, if nothing is
-commanded, if thrust is outside 0 to 1, or if the attitude is not a rotation.
-A refused setpoint does not count as a refresh, so a stream of bad setpoints
-ends in a hold exactly as silence does.
+Plane and QuadPlane (F-10, F-22): a segment keeps the flight type of its
+start. `MAV_CMD_DO_VTOL_TRANSITION` is refused in a segment. Position
+targets, hold, a station `MAV_CMD_DO_REPOSITION` and the altitude of
+`SET_POSITION_TARGET_GLOBAL_INT` operate in a segment. The guided slews,
+the airspeed setpoint and `SET_ATTITUDE_TARGET` operate only in GUIDED. A
+segment uses `WP_LOITER_RAD`.
 
 ## Services
 
 | Service | Type | Notes |
 |---|---|---|
-| `/ap/control_authority` | `ardupilot_msgs/srv/ControlAuthority` | Request or give up authority |
-| `/ap/vehicle_command` | `ardupilot_msgs/srv/VehicleCommand` | Hold, land, return to launch, set home, enable fences, set a servo. Returns a result code |
-| `/ap/arm_motors` | `ardupilot_msgs/srv/ArmMotors` | Needs authority |
-| `/ap/mode_switch` | `ardupilot_msgs/srv/ModeSwitch` | Needs authority |
-| `/ap/experimental/takeoff` | `ardupilot_msgs/srv/Takeoff` | Needs authority |
-| `/ap/set_parameters` | `rcl_interfaces/srv/SetParameters` | Off unless `DDS_OPTIONS` bit 1 is set; then needs authority. Protected parameters are always refused |
+| `/ap/control_authority` | `ardupilot_msgs/srv/ControlAuthority` | Ask the station for control (S-126). It changes no state |
+| `/ap/vehicle_command` | `ardupilot_msgs/srv/VehicleCommand` | Hold, land, return, set a servo, end a segment. The response gives a result code |
+| `/ap/mode_switch` | `ardupilot_msgs/srv/ModeSwitch` | Select a mode, with the mode rule |
+| `/ap/experimental/takeoff` | `ardupilot_msgs/srv/Takeoff` | Take off. Needs control |
+| `/ap/arm_motors` | `ardupilot_msgs/srv/ArmMotors` | The arm always fails (S-125). The disarm operates on the ground only |
+| `/ap/set_parameters` | `rcl_interfaces/srv/SetParameters` | Write the parameters of the permitted list |
 | `/ap/get_parameters` | `rcl_interfaces/srv/GetParameters` | Upstream: read parameters |
-| `/ap/prearm_check` | `std_srvs/srv/Trigger` | Upstream: whether the pre-arm checks pass |
+| `/ap/prearm_check` | `std_srvs/srv/Trigger` | Upstream: the result of the pre-arm checks |
 
-Result codes are listed in `ControlStatus.msg`: accepted, no authority, not
-ready (not armed or not in guided mode), invalid, unsupported, denied.
+The result codes (field `result` of the vehicle command response, and
+`last_result` of `/ap/control_status`):
 
-The services are answered through Fast DDS. **A ROS 2 node that calls them must
-use `rmw_fastrtps_cpp`**: with `rmw_cyclonedds_cpp` the topics arrive but
-service calls are never answered, because the DDS vendors do not share a
-request/reply format. On a system that uses CycloneDDS elsewhere, start the
-node that talks to the autopilot with `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`.
+| Code | Value | Description |
+|---|---|---|
+| `RESULT_ACCEPTED` | 0 | Done |
+| `RESULT_CUT_OFF` | 1 | The pilot's RC cut-off switch is on |
+| `RESULT_NOT_READY` | 2 | Not in control now: not armed, not in GUIDED or its segment, a script item, or the companion was lost. Try again when the state changes |
+| `RESULT_INVALID` | 3 | A value is not finite, out of range, above a limit of the vehicle or below the altitude floor |
+| `RESULT_UNSUPPORTED` | 4 | This vehicle or this firmware does not have the function |
+| `RESULT_DENIED` | 5 | The vehicle refused: the arm, a mode that the mode rule refuses, a fence, or a rule of the vehicle |
 
-Every service can safely be called again. If a call gets no answer, repeat
-it; `/ap/control_status` and `/ap/status` show what the vehicle actually did.
-Make one call at a time on each service: with several calls to the same
-service in flight at once, an rclpy client was seen to lose about one response
-in 150 on its own side, although the autopilot had answered every request.
+The services `/ap/arm_motors`, `/ap/mode_switch` and
+`/ap/experimental/takeoff` give only true or false. The result code is
+then in `last_result` of `/ap/control_status`.
 
-The set servo command only drives channels allowed by `DDS_SERVO_MASK`
-(default none), never a channel assigned to a motor, control surface or
-steering, and limits the PWM to the channel's configured range.
+### The control request
 
-The fence command only switches the configured fences on. The fence is the
-operator's limit on where the vehicle may go, so the companion cannot switch
-it off.
+With `acquire: true` the vehicle sends `Companion requests control` to each
+station, at most one time in 10 s. The response is `RESULT_ACCEPTED` (0)
+when the text went out, and `RESULT_TEMPORARILY_REJECTED` (1) inside the
+10 s. With `acquire: false` the call has no effect. `in_control` in the
+response gives the state now.
 
-The companion can never change the parameters that limit it or that the pilot
-and the operator rely on: `DDS_*`, `RC*`, `FLTMODE*`, `MODE_CH`, `FS_*` and
-any other failsafe parameter, `FENCE_*`, `ARMING_*`, `BRD_*`, `SERIAL*`,
-`NET_*`, `MAV*`, `BATT*`, `SERVO*`, `SCR_*`, `VDCA_*` (the cloud
-arming lock), `AHRS_*`, `EK2_*`, `EK3_*`, `DISARM_*` and `GRIP_*` (the
-gripper's setup; the companion may still command a release). Parameter names are
-not case sensitive.
+The companion gives control back with a safety mode (RTL, LAND, LOITER and
+the others), or it stops its setpoints.
+
+### Arm and disarm
+
+- **Arm.** Always false (`RESULT_DENIED`). Only the pilot or the station
+  arms (S-125).
+- **Disarm.** Only when the vehicle is on the ground, with the disarm
+  checks. Never forced. In flight: `RESULT_DENIED`. With the RC cut-off on:
+  `RESULT_CUT_OFF`.
+
+### Take-off
+
+`/ap/experimental/takeoff` needs control: the vehicle is armed in GUIDED
+and on the ground.
+
+| State | Result |
+|---|---|
+| The height is not a positive number | `RESULT_INVALID` |
+| Not in control | `RESULT_NOT_READY` (or `RESULT_CUT_OFF`) |
+| The vehicle flies | `RESULT_DENIED` |
+| The end point of the take-off is outside a fence that is on | `RESULT_DENIED` |
+
+The height is above home. On a Copter that uses a rangefinder for the
+terrain, it is above the ground if the rangefinder can measure that height.
+On a QuadPlane it is above the vehicle. The fence check uses the real end
+point in each case.
+
+### Vehicle commands
+
+| Command | Value | Rules |
+|---|---|---|
+| `CMD_HOLD` | 1 | Stop and hold. Needs control |
+| `CMD_LAND` | 2 | Land. The mode rule (a safety mode) |
+| `CMD_RTL` | 3 | Return to launch. param1 1: go back along the path where the vehicle can. The mode rule |
+| `CMD_SET_HOME` | 4 | Refused in each state (`RESULT_DENIED`): only the station and the pilot set home. A location out of range gives `RESULT_INVALID` |
+| `CMD_FENCE_ENABLE` | 5 | Refused for each value (`RESULT_DENIED`): only the station writes the fence |
+| `CMD_SET_SERVO` | 6 | param1: output channel from 1. param2: PWM. Only a channel in `DDS_SERVO_MASK`, never a motor, a control surface or the steering |
+| `CMD_END_SEGMENT` | 7 | End the active companion segment (Plane and QuadPlane). Needs control |
+
+A command number that is not in this table gives `RESULT_UNSUPPORTED`. A
+parameter that is not finite gives `RESULT_INVALID`. The checks of the
+request come before the checks of the state.
+
+### Parameters over DDS
+
+The companion writes only the parameters of a permitted list, and only
+while the vehicle is disarmed. The value 0 of `DDS_UPD_LOCK` is permitted at
+all times. The list is `GCS_MAVLINK::companion_parameter_permitted()`, for DDS and MAVLink.
+A read-only parameter, for example `DDS_IF_VER`, stays read only.
+
+| `reason` | Description |
+|---|---|
+| `Parameter accepted` | The value is set and saved |
+| `Parameter is operator-only` | The parameter is not on the permitted list, or the vehicle is armed |
+| `Parameter not found` | An unknown name, a value that is not finite or too large for a float, or a type that is not integer or double |
+| `Parameter is read only` | The parameter is read only |
+| `Busy, try again` | The save queue of the autopilot is almost full. Nothing changed. Send the item again |
+
+A value outside the range of an integer parameter becomes the limit of its
+range, as with a PARAM_SET of MAVLink.
+
+### Texts of the services
+
+The autopilot sends a text to the stations for the result of a service. Each
+service has at most one text in 5 s. The end of the next text, for example
+`(+12)`, gives the number of the texts that did not go out.
+
+### Notes for the client
+
+**A ROS 2 node that calls the services must use `rmw_fastrtps_cpp`.** With
+`rmw_cyclonedds_cpp` the topics arrive, but the service calls get no
+answer. Start the node with `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`.
+
+You can call each service again. If a call gets no answer, call again.
+Make one call at a time on each service.
+
+## Message definitions
+
+These are the definitions in `Tools/ros2/ardupilot_msgs`. The IDL files in
+`libraries/AP_DDS/Idl/ardupilot_msgs` have the same fields in the same
+sequence. DDS control 0.2.x is a MAJOR change: ControlStatus has new
+fields and new reason values. Update the companion and the firmware
+together.
+
+```
+# ardupilot_msgs/msg/ControlStatus
+std_msgs/Header header
+bool in_control
+bool rc_cutoff
+uint8 mode
+bool segment
+uint8 REASON_NONE = 0
+uint8 REASON_PILOT_MODE_CHANGE = 1
+uint8 REASON_CUT_OFF = 2
+uint8 REASON_LINK_LOST = 3
+uint8 REASON_HEARTBEAT_LOST = 4
+uint8 REASON_SETPOINT_TIMEOUT = 5
+uint8 REASON_DISARMED = 6
+uint8 REASON_FAILSAFE = 7
+uint8 REASON_COMPANION_MODE_CHANGE = 8
+uint8 REASON_SEGMENT_END = 9
+uint8 REASON_OTHER_MODE_CHANGE = 10
+uint8 reason
+uint8 SETPOINT_NONE = 0
+uint8 SETPOINT_VELOCITY = 1
+uint8 SETPOINT_GLOBAL_POSITION = 2
+uint8 SETPOINT_LOCAL_POSITION = 3
+uint8 SETPOINT_TRAJECTORY = 4
+uint8 SETPOINT_ACCELERATION = 5
+uint8 SETPOINT_ATTITUDE = 6
+uint8 SETPOINT_BODY_RATE = 7
+uint8 SETPOINT_AIRSPEED = 8
+uint8 setpoint_type
+uint8 RESULT_ACCEPTED = 0
+uint8 RESULT_CUT_OFF = 1
+uint8 RESULT_NOT_READY = 2
+uint8 RESULT_INVALID = 3
+uint8 RESULT_UNSUPPORTED = 4
+uint8 RESULT_DENIED = 5
+uint8 last_result
+bool heartbeat_seen
+uint32 AGE_NONE = 4294967295
+uint32 setpoint_age_ms
+uint32 heartbeat_age_ms
+uint32 accepted_count
+uint32 rejected_count
+uint16 change_count
+uint16 setpoint_timeout_ms
+uint16 heartbeat_timeout_ms
+uint8 loss_action
+
+# ardupilot_msgs/msg/CompanionHeartbeat
+uint32 counter
+
+# ardupilot_msgs/srv/ControlAuthority
+bool acquire
+---
+uint8 RESULT_ACCEPTED = 0
+uint8 RESULT_TEMPORARILY_REJECTED = 1
+uint8 result
+bool in_control
+
+# ardupilot_msgs/srv/VehicleCommand
+uint8 CMD_HOLD = 1
+uint8 CMD_LAND = 2
+uint8 CMD_RTL = 3
+uint8 CMD_SET_HOME = 4
+uint8 CMD_FENCE_ENABLE = 5
+uint8 CMD_SET_SERVO = 6
+uint8 CMD_END_SEGMENT = 7
+uint8 command
+float32 param1
+float32 param2
+float64 latitude
+float64 longitude
+float32 altitude
+---
+bool accepted
+uint8 result
+```
+
+Notes on the fields:
+
+- `mode` is the flight mode number of the vehicle. `segment` is true while
+  a companion segment runs.
+- `reason` is the cause of the last end of control, or the last setpoint
+  timeout.
+- `rejected_count` counts each refused setpoint and command since the
+  boot. `accepted_count` counts each accepted setpoint.
+- `change_count` increases at each change of `in_control`, `rc_cutoff`,
+  `mode`, `segment` or `reason`.
 
 ## Parameters
 
-| Parameter | Default | Meaning |
-|---|---|---|
-| `DDS_OPTIONS` | 0 | Bit 0: implicit authority, for older clients (below). Bit 1: allow the companion to change parameters |
-| `DDS_SP_TIMEOUT` | 500 ms | Stage 1 timeout. 0 disables |
-| `DDS_HB_TIMEOUT` | 5000 ms | Stage 2 timeout. 0 disables |
-| `DDS_LOSS_ACT` | 0 | Stage 2 action: 0 Hold, 1 RTL (SmartRTL first where the vehicle has it), 2 Land |
-| `DDS_RC_CUT_CH` | 0 | RC channel of the pilot's cut-off switch. High (above 1700) locks the companion out. 0 disables |
-| `DDS_SERVO_MASK` | 0 | Output channels the companion may drive |
-| `DDS_IMU_MS` | 100 ms | Period of `/ap/imu/experimental/data` (upstream 5 ms). Never shorter than 5 ms |
-| `DDS_TIME_MS` | 100 ms | Period of `/ap/time` (upstream 10 ms). Never shorter than 10 ms |
-| `DDS_CLK_MS` | 100 ms | Period of `/ap/clock` (upstream 10 ms). Never shorter than 10 ms |
+| Parameter | Default | Range | Description |
+|---|---|---|---|
+| `DDS_OPTIONS` | 0 | bit mask | Bits 0 and 1: reserved, no effect. Bit 2: this airframe has no RC receiver by design (the cut-off arming check does not apply). Bit 3: use external odometry from `/ap/tf` |
+| `DDS_SP_TIMEOUT` | 500 ms | 0 to 10000 | Setpoint timeout. 0 disables it |
+| `DDS_HB_TIMEOUT` | 5000 ms | 0 to 30000 | Heartbeat time limit. 0 disables it |
+| `DDS_LOSS_ACT` | 0 | 0 to 2 | Loss action: 0 hold, 1 return, 2 land |
+| `DDS_RC_CUT_CH` | 0 | 0 to 16 | RC channel of the pilot's cut-off switch. 0: no switch, and the vehicle does not arm while companion control is on |
+| `DDS_ALT_MIN` | 2 m | -1 to 1000 | Altitude floor of the companion's position targets, above home. A negative value disables it |
+| `DDS_SERVO_MASK` | 0 | bit mask | Output channels that the companion can drive |
+| `DDS_IF_VER` | 3 | read only | The companion interface version (S-120). 3 = DDS control 0.3.x and MAVLink profile 0.6.x. The firmware sets it at each boot. The companion does not fly the vehicle with a value that it does not know |
+| `DDS_UPD_LOCK` | 0 s | 0 to 1800 | The update lock (S-150): the lease of an update install. Above 0, the vehicle does not arm, with each method of arming, the RC included. Refer to "The update lock" below |
+| `DDS_IMU_MS` | 100 ms | | Period of `/ap/imu/experimental/data` (upstream 5 ms). Never shorter than 5 ms |
+| `DDS_TIME_MS` | 100 ms | | Period of `/ap/time` (upstream 10 ms). Never shorter than 10 ms |
+| `DDS_CLK_MS` | 100 ms | | Period of `/ap/clock` (upstream 10 ms). Never shorter than 10 ms |
 
-The watchdog and topic period parameters take effect at once, without a
-reboot. The companion can never change any `DDS_` parameter itself.
+These parameters have an effect at once, with no boot. The topic periods
+are from owner decision D-50: at the upstream rates DDS used 59 of the
+92 KB/s of a 921600 baud PPP link.
 
-The topic periods follow owner decision D-50: at upstream's 200 Hz IMU and
-100 Hz time and clock, DDS alone used 59 of the 92 KB/s a 921600 baud PPP
-link carries; at 10 Hz the whole link (DDS and MAVLink) ran at 21 %. The
-other topics keep upstream's rates: pose, twist and geopose about 30 Hz,
-control status 5 Hz and at once on a change, RC 10 Hz, status only when
-it changes, NavSatFix at the GPS rate, battery and GPS origin 1 Hz.
+### The update lock (S-150)
 
-Set `DDS_RC_CUT_CH` on a vehicle that flies. After the pilot or the ground
-station has taken the vehicle, a companion can ask for authority again and
-switch back to guided mode; the cut-off switch is the one thing it cannot get
-past.
+The companion installs an update (OTA) only with a lease. Before the
+install, it writes the time of the install in seconds to `DDS_UPD_LOCK`,
+over DDS or MAVLink. After the install, it writes 0. The companion starts a
+lease only while the vehicle is disarmed. It can write 0 at all times. The
+station can also write it, for example 0.
 
-**Implicit authority** (`DDS_OPTIONS` bit 0) is for clients written before the
-handshake existed. A command takes authority without a request, and the
-heartbeat is only enforced once one has been received. After authority has
-been taken away by the pilot, the ground station, the cut-off switch or the
-watchdog, a setpoint stream that simply carries on does not take it back; a
-service call does. Leave it off on a vehicle that flies.
+- While the value is above 0, the pre-arm check fails with
+  "Update in progress (<n> s)". This is a mandatory check: it applies to
+  each method of arming (RC, station, forced arm) and also with DDS off.
+- The turtle mode, the motor test, the motor compass calibration and the ESC
+  calibration at the boot do not start. A test that runs stops.
+- The vehicle counts the value down by 1 each second, in RAM. It does not
+  save each step.
+- Each write starts the count again from the value written, and saves it.
+  After a reboot, the saved value thus stops the arm from the boot, and the
+  count starts again from it.
+- At 0 by time, the vehicle saves 0 and sends "Update lock expired". A
+  write of 0 sends "Update lock cleared".
+- A watchdog reset in flight clears the lease at the boot ("Update lock
+  cleared"). The motors stay stopped until the station arms the vehicle
+  again, and the lease must not refuse that arm.
+- The longest lease is 1800 s. A larger value is 1800.
+
+The logic is in `AP_ExternalControl` (`update_lock_update()`,
+`prearm_check()`). The parameter is in `AP_DDS_Client`.
+`AP_DDS_Update_Lock.h` reads the saved value before the DDS client starts.
 
 ## A minimal session
 
 ```bash
-# take authority and keep the heartbeat going
-ros2 service call /ap/control_authority ardupilot_msgs/srv/ControlAuthority "{acquire: true}"
-ros2 topic pub -r 10 /ap/companion_heartbeat ardupilot_msgs/msg/CompanionHeartbeat "{counter: 0}" &
+# the companion heartbeat: a real client increases the counter in each
+# message. This line sends the same counter, so only the first one counts
+ros2 topic pub -r 10 /ap/companion_heartbeat ardupilot_msgs/msg/CompanionHeartbeat "{counter: 1}" &
 
-# guided mode (4 on Copter), arm, take off to 10 m
+# on the ground: select GUIDED (4 on Copter)
 ros2 service call /ap/mode_switch ardupilot_msgs/srv/ModeSwitch "{mode: 4}"
-ros2 service call /ap/arm_motors ardupilot_msgs/srv/ArmMotors "{arm: true}"
+
+# the pilot or the station arms the vehicle. Then take off to 10 m
 ros2 service call /ap/experimental/takeoff ardupilot_msgs/srv/Takeoff "{alt: 10.0}"
 
-# fly east at 2 m/s; stop publishing and the vehicle holds
+# fly east at 2 m/s. Stop the publisher, and the vehicle holds
 ros2 topic pub -r 20 /ap/cmd_traj ardupilot_msgs/msg/TrajectorySetpoint \
   "{frame: 2, position: {x: .nan, y: .nan, z: .nan}, velocity: {x: 2.0, y: 0.0, z: 0.0}, acceleration: {x: .nan, y: .nan, z: .nan}, yaw: .nan, yaw_rate: .nan}"
 
-# watch who is in control
+# give control back: return to launch
+ros2 service call /ap/vehicle_command ardupilot_msgs/srv/VehicleCommand "{command: 3}"
+
+# in flight, ask the station for control
+ros2 service call /ap/control_authority ardupilot_msgs/srv/ControlAuthority "{acquire: true}"
+
+# see the state
 ros2 topic echo /ap/control_status
 ```
 
 ## The link to the companion
 
-DDS reaches the companion in one of three ways. All three are flown by the
-companion control tests.
-
 | Link | Autopilot | Companion |
 |---|---|---|
-| PPP over a serial port | `SERIALn_PROTOCOL 48`, `NET_ENABLE 1`, `DDS_IP0..3` | `pppd`, agent on UDP |
+| PPP on a serial port | `SERIALn_PROTOCOL 48`, `NET_ENABLE 1`, `DDS_IP0..3` | `pppd`, agent on UDP |
 | Serial | `SERIALn_PROTOCOL 45` | agent on the serial device |
 | Ethernet | `NET_ENABLE 1`, `DDS_IP0..3` | agent on UDP |
 
-**PPP is the one to use with a single cable**, because MAVLink travels over the
-same link: missions, logs, file transfer and a ground station connection stay
-on MAVLink, on UDP port 14550 of the companion. PPP is compiled into the Cube
-Orange+ firmware; DDS has to be enabled at build time
-(`./waf configure --board CubeOrangePlus --enable-DDS`).
+**Use PPP when there is one cable.** MAVLink then uses the same link, on
+UDP port 14550 of the companion. DDS must be enabled when the firmware is
+built (`./waf configure --board CubeOrangePlus --enable-DDS`).
+`Tools/ros2/companion_setup` sets up `pppd` and the DDS agent as services.
+Its file `cube_orange_plus_ppp.parm` has `DDS_RC_CUT_CH` 0: set the channel
+of the cut-off switch, or the vehicle does not arm.
 
-`Tools/ros2/companion_setup` sets up a Raspberry Pi 5 or a Jetson for this:
-the serial port, `pppd` as a service that brings the link back by itself, and
-the DDS agent as a service. `cube_orange_plus_ppp.parm` there has the
-autopilot's side.
+In simulation the PPP link carries a full Copter flight with MAVLink. Do a
+bench test with a real cable on a Cube Orange+, with the propellers off,
+before a flight.
 
 ### The companion's MAVLink link
 
-The companion's MAVLink link stays unsigned once the station's links are
-signed: declare its port in `MAV_CC_PORT` and set bits 0 and 14 of its
-`MAVn_OPTIONS` (16385; `NET_P1` is port 21). Like DDS, that link can fly the
-vehicle but cannot cross the companion boundary. A message is restricted when
-it comes from an onboard-computer component id (191 to 194) on any link, from
-a link marked as the companion's (bit 14), or from a link other than USB that
-accepts unsigned messages (bit 0, so a MAVLink 1 ADS-B receiver too). A
-restricted message cannot:
+Give its port in `MAV_CC_PORT`, and set bits 0 and 14 of its
+`MAVn_OPTIONS` (16385; `NET_P1` is port 21). The link stays unsigned when
+the links of the station are signed.
 
-- set up or change the signing key
-- change a parameter protected from the companion (the same list DDS uses).
-  The fence parameters are protected without exception: the station is the
-  only fence writer (owner decision D-97, F-11)
-- write, create, rename or remove files over MAVLink FTP, so neither scripts
-  nor `@PARAM` files; reading is allowed
-- upload, change or clear the fence, armed or disarmed (it may read the
-  fence back to check it, F-11), or put a refused command into a
-  mission
-- reset parameters, force arming or disarming, disable the fence (directly
-  or by the fence auxiliary function), terminate the flight, set the safety
-  switch, stop or restart the scripts (which run the cloud arming lock),
-  flash the bootloader, or reboot while armed, into the bootloader or with
-  the developer failure-creation sequences
+The companion has a list of permitted items (owner ruling 2026-12-23).
+Each other parameter, command, message, mission item and file operation is
+refused. The lists are tables in `libraries/GCS_MAVLink` (`GCS_Companion`).
+The parameter list is the same for `/ap/set_parameters`.
 
-Refusals are announced to every link. USB (channel 0) stays the recovery path
-for every other component id, and the station's signed link may rotate the
-key.
+| Item | Rule |
+|---|---|
+| Parameters | Write: the permitted list, and only while disarmed. The value 0 of `DDS_UPD_LOCK` at all times. Read: each parameter |
+| Missions | The companion makes and changes missions, also in flight. Not while the RC cut-off is on, and not while a failsafe flies the mission (AUTO or AUTO RTL of a failsafe, RTL_AUTOLAND, a landing sequence that a failsafe continues). Some items are refused. No fence |
+| Arm | No arm and no forced disarm (S-125). A normal disarm has the upstream checks |
+| Mode | The mode rule (SET_MODE and MAV_CMD_DO_SET_MODE). NAV_RETURN_TO_LAUNCH, NAV_LAND and NAV_VTOL_LAND count as safety modes. MISSION_START, DO_LAND_START and DO_RETURN_PATH_START are always refused |
+| Flight | The companion flies through DDS only (S-104): no RC input, no setpoint message and no flight command over MAVLink |
+| Station heartbeat | A heartbeat on the companion's link gives no credit to the station failsafe |
 
-In simulation the PPP link carries the whole Copter flight with MAVLink
-alongside, and recovers by itself from the connector being pulled in flight
-and from `pppd` being restarted. It has not yet been run on a Cube Orange+
-with a real cable: do that on the bench, with the propellers off, before
-flying.
+The vehicle answers a refused command with `MAV_RESULT_DENIED`. A refused
+parameter write gets the permission error and the value that did not
+change. For each link the vehicle sends one text each 5 s at most, with
+the number of refusals: `MAV<n>: restricted source, <count> refused`.
+
+A script runs with full vehicle rights. The companion copies a script only
+while disarmed. The station approves the script set with `SCR_LD_CHECKSUM`,
+which the companion cannot write.
+
+The full rules are in the
+[developer guide, chapter 3.2](../../docs/vortex/developer-guide/03-2-mavlink-rules.md#the-access-model).
 
 ## Tests
 
-- `libraries/AP_ExternalControl/tests/test_authority.cpp`: the authority state
-  machine and watchdog, with a fake vehicle and a clock the test drives
-  (through `AP_ExternalControl::now_ms()`, so it runs the same on every
-  board). The fake vehicle is a temporary exception: it goes once these cases
-  run as real-SITL scenarios in CI.
-- `libraries/AP_DDS/tests/test_ap_dds_frames.cpp`: ROS to ArduPilot axis
-  conversions, both directions, from `AP_DDS_Frames.h`. It does not need DDS,
-  so it is built and run on every board, DDS enabled or not.
-- `Tools/ros2/companion_control_tests`: simulated flights of Copter, Rover and
-  QuadPlane driven over DDS, including every way control is taken away, every
-  watchdog stage, and each kind of link.
-- `VortexPlaneNavGuided` (`Tools/autotest/arduplane.py`) and
-  `VortexQuadPlaneNavGuided` (`Tools/autotest/quadplane.py`): companion
-  segments in AUTO over MAVLink. They trip each limit, hand control back with
-  `MAV_CMD_DO_SET_MISSION_CURRENT`, and run each kind of item after a
-  segment. The QuadPlane test also refuses a VTOL transition in a segment.
+- `libraries/AP_ExternalControl/tests/test_authority.cpp`: the control
+  model, the watchdog, the mode rule, the input checks and the update lock,
+  with a fake vehicle and a clock that the test drives.
+- `libraries/AP_DDS/tests/test_ap_dds_frames.cpp`: the axis conversions.
+- `libraries/AP_DDS/tests/test_ap_dds_params.cpp`: the value of a parameter
+  write and the limit of the texts.
+- `libraries/AP_DDS/tests/test_ap_dds_external_control.cpp`: each setpoint
+  message, from the DDS message to a fake vehicle.
+- `Tools/ros2/companion_control_tests`: simulated flights of Copter, Rover
+  and QuadPlane through DDS, over UDP, serial and PPP.
+- The SITL autotests of the companion's MAVLink link (developer guide,
+  chapter 4).

@@ -3678,6 +3678,11 @@ function arming:set_aux_auth_passed(auth_id) end
 ---@param auth_id integer
 function arming:set_aux_auth_pilot_exempt(auth_id) end
 
+-- Vortex: a time limit for the passed state of this authoriser. Without a new set_aux_auth_passed in this time, arming waits for the authorisation again. 0 is no limit, the default
+---@param auth_id integer
+---@param timeout_ms integer
+function arming:set_aux_auth_timeout(auth_id, timeout_ms) end
+
 -- Vortex: like get_aux_auth_id, but when no id is free it returns nil without refusing every arm
 ---@return integer|nil
 function arming:get_aux_auth_id_if_free() end

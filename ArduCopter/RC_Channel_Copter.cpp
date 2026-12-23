@@ -154,6 +154,78 @@ void RC_Channel_Copter::init_aux_function(const AUX_FUNC ch_option, const AuxSwi
     }
 }
 
+// aux_function_selects_mode - true if the aux function selects a flight
+// mode when its switch goes high. Keep this list in step with the
+// functions that call do_aux_function_change_mode (and FLIP).
+bool RC_Channel_Copter::aux_function_selects_mode(const AUX_FUNC ch_option) const
+{
+    switch (ch_option) {
+    case AUX_FUNC::ALTHOLD:
+    case AUX_FUNC::FLIP:
+    case AUX_FUNC::GUIDED:
+    case AUX_FUNC::LAND:
+    case AUX_FUNC::LOITER:
+    case AUX_FUNC::FOLLOW:
+    case AUX_FUNC::STABILIZE:
+        return true;
+#if MODE_RTL_ENABLED
+    case AUX_FUNC::RTL:
+        return true;
+#endif
+#if MODE_AUTO_ENABLED
+    case AUX_FUNC::AUTO:
+    case AUX_FUNC::AUTO_RTL:
+        return true;
+#endif
+#if MODE_ACRO_ENABLED
+    case AUX_FUNC::ACRO:
+        return true;
+#endif
+#if AUTOTUNE_ENABLED
+    case AUX_FUNC::AUTOTUNE_MODE:
+        return true;
+#endif
+#if MODE_BRAKE_ENABLED
+    case AUX_FUNC::BRAKE:
+        return true;
+#endif
+#if MODE_THROW_ENABLED
+    case AUX_FUNC::THROW:
+        return true;
+#endif
+#if MODE_SMARTRTL_ENABLED
+    case AUX_FUNC::SMART_RTL:
+        return true;
+#endif
+#if MODE_ZIGZAG_ENABLED
+    case AUX_FUNC::ZIGZAG:
+        return true;
+#endif
+#if MODE_POSHOLD_ENABLED
+    case AUX_FUNC::POSHOLD:
+        return true;
+#endif
+#if MODE_FLOWHOLD_ENABLED
+    case AUX_FUNC::FLOWHOLD:
+        return true;
+#endif
+#if MODE_CIRCLE_ENABLED
+    case AUX_FUNC::CIRCLE:
+        return true;
+#endif
+#if MODE_DRIFT_ENABLED
+    case AUX_FUNC::DRIFT:
+        return true;
+#endif
+#if MODE_TURTLE_ENABLED
+    case AUX_FUNC::TURTLE:
+        return true;
+#endif
+    default:
+        return false;
+    }
+}
+
 // do_aux_function_change_mode - change mode based on an aux switch
 // being moved
 void RC_Channel_Copter::do_aux_function_change_mode(const Mode::Number mode,

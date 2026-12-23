@@ -1,0 +1,25 @@
+# Vortex: findings of the static analysis that are not a fault.
+#
+# Tools/scripts/vortex_static_analysis.py reads this file. The rules:
+#  - correct the code if you can. An entry is the last choice;
+#  - the lines directly above the entry are the reason. An entry with no
+#    reason stops the tool, and an entry with no finding is an error;
+#  - the form is <tool>:<check>:<file>, then optionally a space and a part of
+#    the text of the finding. The tool prints the first part of each entry
+#    after the word SUPPRESS. Give a part of the text, so that the entry
+#    does not hide a second finding of the same check in the file.
+#
+# The checks of clang-tidy that are off for all files are in the script
+# (TIDY_OFF), with their reasons.
+
+# A file of the flight controllers. The analysis uses the SITL build. The
+# workflow "test chibios" compiles it with the warnings of the build.
+build:not-in-the-build:libraries/AP_HAL_ChibiOS/Storage.cpp
+
+# cppcheck cannot read the #if blocks inside the long upstream switch of this
+# file. gcc and clang-tidy read the complete file.
+cppcheck:not-analysed:libraries/RC_Channel/RC_Channel.cpp
+
+# A note of cppcheck about its limit of 12 configurations. It names no file.
+# gcc and clang-tidy read the configuration of the build.
+cppcheck:toomanyconfigs:nofile

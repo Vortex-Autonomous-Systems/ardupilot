@@ -37,6 +37,12 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   and after the aux auth state for it is set. The station confirms the lock
   with `VDCA_STATE` 1 (it can read it again; a STATUSTEXT can be lost)
   before it treats a session as locked or sends a 3001.
+- Each "passed" answer of the script is valid for 2 seconds, and the script
+  repeats it every 100 ms (`arming:set_aux_auth_timeout()`, Vortex fork). If
+  the script stops, arming is refused with "Waiting for auxiliary
+  authorisation", also while `VDCA_ENABLE` is 0. The sticks and an RC switch
+  still arm.
+- One run of the script reads at most 8 messages.
 - A Lua error does not stop the script: it refuses arming while
   `VDCA_ENABLE` is not 0, allows it again once `VDCA_ENABLE` is 0, and
   carries on.
@@ -45,9 +51,9 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
 
 ## What it never blocks
 
-- With `VDCA_ENABLE` 0 every arming method works exactly as without the
-  script: GCS (MAVLink) arm, DDS arm from the companion, stick (rudder) arm
-  and switch arm.
+- With `VDCA_ENABLE` 0, and while the script runs, every arming method works
+  exactly as without the script: GCS (MAVLink) arm, stick (rudder) arm and
+  switch arm. The companion never arms.
 - At boot the script clears `VDCA_ENABLE` to 0: a cloud session never
   survives a reboot, so a lock left on by a power loss cannot keep the pilot
   from arming. A cloud launch after a reboot needs the station to apply the
@@ -80,7 +86,11 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   received messages go to one buffer that all scripts share.
 - Parameter table key 75 (`VDCA_`). Airframe scripts must not use it.
 - Pin `SCR_LD_CHECKSUM` to the airframe's script set (this script plus its
-  SD-card scripts), so an added or changed script fails the pre-arm checks.
+  SD-card scripts). With an added, changed or missing script no script of the
+  SD card runs, and the pre-arm check fails. This script is in ROMFS and
+  runs. The value is the sum of (CRC32 + 1) of each script, masked to 23 bits
+  (`AP_Scripting_checksum.h`). With a pin, a script can load a module only
+  from ROMFS.
   `SCR_RUN_CHECKSUM` stays -1 (vortex-contracts `scripting_checksums.json`
   and the per-airframe pins).
 - A MAVLink force-arm from the signed ground station (or USB) skips every
@@ -93,8 +103,7 @@ modules it uses in ROMFS. It runs when `SCR_ENABLE` is 1.
   5 s, and an arm within 100 ms of `VDCA_ENABLE` going 0 to 1 (before
   "Cloud: arming lock on") is not yet refused. Recorded residual risks.
 - Only the signed ground station or USB can stop scripting: `MAV_CMD_SCRIPTING`
-  from the companion or an unsigned link is refused. If scripting is stopped,
-  the last answer stays
-  until scripting restarts or the vehicle reboots: a refusal keeps GCS and
-  DDS arming refused even if `VDCA_ENABLE` is then written 0. Sticks still
-  arm. Restart scripting or reboot to clear it.
+  from the companion or an unsigned link is refused. If scripting is
+  stopped, GCS arming is refused until scripting restarts or the vehicle
+  reboots, also if `VDCA_ENABLE` is then written 0. Sticks still arm. Restart
+  scripting or reboot to clear it.

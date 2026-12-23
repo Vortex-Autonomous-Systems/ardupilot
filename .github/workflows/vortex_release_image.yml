@@ -7,9 +7,10 @@ name: vortex release image
 # What is pinned:
 #   - the build container, by its digest;
 #   - Micro-XRCE-DDS-Gen, by its commit;
-#   - the ArduPilot submodules, by the commit that is built.
-# What is not pinned: the versions of the GitHub actions, and the packages
-# that the build of Micro-XRCE-DDS-Gen (gradle) gets from the network.
+#   - the ArduPilot submodules, by the commit that is built;
+#   - the GitHub actions, by their commit.
+# What is not pinned: the packages that the build of Micro-XRCE-DDS-Gen
+# (gradle) gets from the network.
 #
 # The build uses no ccache and no cache action. It runs "./waf" directly and
 # not Tools/scripts/build_ci.sh: build_ci.sh puts placeholder values for the
@@ -23,8 +24,13 @@ name: vortex release image
 # The image has no build date (no --build-dates).
 #
 # Each build keeps arducopter.apj, arducopter.abin, arducopter.bin,
-# SHA256SUMS and BUILD_INFO.txt as the artifact
+# firmware-part.json, SHA256SUMS and BUILD_INFO.txt as the artifact
 # vortex-cube-orange-plus-release-<a|b> for 90 days.
+#
+# firmware-part.json is the FC part descriptor ("vortex.fc-part/1") of the
+# OTA update system (decisions U-1, U-4, 2026-12-21). The release pipeline
+# puts it into the signed update manifest. Tools/scripts/vortex_fc_part.py
+# writes it. It has no date, thus the compare job compares it as well.
 #
 # This is a gate workflow (Tools/scripts/vortex_gate_workflows.json). The
 # gate record names its run and its artifacts. A green run is not a release
@@ -67,7 +73,7 @@ jobs:
       # flag of the image
       OUT: /tmp/vortex_release
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           submodules: 'recursive'
 
@@ -83,7 +89,9 @@ jobs:
             echo "::error::Micro-XRCE-DDS-Gen $GENERATOR_TAG is $found, not the pinned commit $GENERATOR_COMMIT"
             exit 1
           fi
-          ./gradlew assemble
+          # A server of the dependencies can fail for a short time (502). Only this
+          # installation has 3 tries. A test has one
+          ./gradlew assemble || { sleep 30; ./gradlew assemble; } || { sleep 60; ./gradlew assemble; }
 
       - name: Build Copter with DDS for the Cube Orange+
         shell: bash
@@ -124,14 +132,18 @@ jobs:
           # the same checks as the target dds-cube of build_ci.sh
           Tools/scripts/vortex_check_cube_image.sh "$image"
 
-      - name: Write SHA256SUMS and BUILD_INFO.txt
+      - name: Write firmware-part.json, SHA256SUMS and BUILD_INFO.txt
         shell: bash
         run: |
           set -e
           mkdir -p "$OUT"
           cp build/CubeOrangePlus/bin/arducopter.apj build/CubeOrangePlus/bin/arducopter.abin build/CubeOrangePlus/bin/arducopter.bin "$OUT/"
+          # the FC part descriptor of the OTA update system
+          python3 Tools/scripts/vortex_fc_part.py --root . --board CubeOrangePlus --vehicle copter \
+            --build-dir build/CubeOrangePlus --files-dir "$OUT" --source-sha "$GITHUB_SHA" \
+            --out "$OUT/firmware-part.json"
           cd "$OUT"
-          sha256sum arducopter.apj arducopter.abin arducopter.bin | tee SHA256SUMS
+          sha256sum arducopter.apj arducopter.abin arducopter.bin firmware-part.json | tee SHA256SUMS
           {
             echo "commit: $GITHUB_SHA"
             echo "container: $CONTAINER_IMAGE"
@@ -150,7 +162,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the images
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
           name: vortex-cube-orange-plus-release-${{ matrix.copy }}
           path: /tmp/vortex_release
@@ -162,7 +174,7 @@ jobs:
     needs: build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           pattern: vortex-cube-orange-plus-release-*
           path: images
@@ -176,7 +188,7 @@ jobs:
           (cd "$a" && sha256sum -c SHA256SUMS)
           (cd "$b" && sha256sum -c SHA256SUMS)
           different=0
-          for f in arducopter.bin arducopter.apj arducopter.abin; do
+          for f in arducopter.bin arducopter.apj arducopter.abin firmware-part.json; do
             if cmp -s "$a/$f" "$b/$f"; then
               echo "the same: $f"
             else
@@ -195,5 +207,9 @@ jobs:
             echo "The two builds are the same, byte for byte."
             echo '```'
             cat "$a/BUILD_INFO.txt" "$a/SHA256SUMS"
+            echo '```'
+            echo "FC part descriptor:"
+            echo '```json'
+            cat "$a/firmware-part.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

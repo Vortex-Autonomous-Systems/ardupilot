@@ -9,11 +9,14 @@ aircraft. It is ArduPilot `Copter-4.7.3` plus the Vortex commits. The branch
 is `vortex/fleet-4.7`. GitHub and GitLab always show the same commit of this
 branch.
 
-This book describes the step 1 candidate of the branch `vortex/fleet-4.7`:
-fleet commit 810072ac39 plus the merged topics F-17, F-23, F-11 and the
-test part of F-26. Fleet commit 810072ac39 contains the items F-8, F-9,
-F-9b, F-10, F-12, F-13, F-14 and F-16. This build is not a release, and its
-gate did not run before this text was written. Refer to
+This book describes step 3 of the branch `vortex/fleet-4.7`: the items F-20,
+F-21, F-26 and the fault tests of F-24 (with the companion failsafe flight),
+on step 2 (the items F-18, F-19 and F-22). Step 1 (fleet commit abf4282edf)
+is fleet commit 810072ac39 plus F-17, F-23, F-11, the test part of F-26, F-29
+and F-30. Fleet commit 810072ac39 contains the items F-8, F-9, F-9b, F-10,
+F-12, F-13, F-14 and F-16. This build is not a release. This tree is step 3
+on step 2. The fleet branch takes it only after its gate record is GREEN and
+the owner approves. Its gate record is not in this book. Refer to
 [chapter 10](10-limits-and-pending-changes.md).
 
 Most aircraft models fly the same fleet build. The setup of each model goes
@@ -57,17 +60,20 @@ differences.
 The Vortex commits add these functions to ArduPilot `Copter-4.7.3`:
 
 - **Companion computer control over DDS.** A companion computer can fly the
-  vehicle with setpoints and guided commands. It must hold control authority.
+  vehicle with setpoints and guided commands, only in GUIDED or in its
+  mission segment. Only a person arms and selects GUIDED in flight.
   The pilot and the ground station always have priority. The companion is
   never RC input. Refer to [chapter 5](05-companion-control.md).
 - **Signing exemptions only on declared ports.** With a MAVLink signing key,
   a port that accepts unsigned MAVLink must be a declared port. If not, the
   autopilot does not arm. Refer to [chapter 4](04-arming.md).
-- **The companion boundary over MAVLink.** A restricted MAVLink link can fly
-  the vehicle. It cannot change the signing key, protected parameters or
-  files. It cannot write the fence: the signed ground station is the only
-  fence writer (item F-11, owner decision D-97). Refer to
-  [chapter 5](05-companion-control.md).
+- **Rules for restricted MAVLink links** (item F-18). The companion has a
+  list of permitted items. The autopilot refuses each other item. The
+  companion cannot fly the vehicle over MAVLink. The signed ground station
+  is the only fence writer (item F-11, owner decision D-97). An unsigned
+  link that is not declared has a short list of the things that it can do.
+  Refer to
+  [chapter 3](03-from-build-to-aircraft.md#the-limits-of-a-restricted-link).
 - **Payload boards on a restricted port.** A payload board (lights, drop
   release) gets a port with strict rules. A new gripper type sends
   `MAV_CMD_DO_GRIPPER` to the board. The autopilot pairs each answer of the
@@ -102,8 +108,8 @@ The Vortex commits add these functions to ArduPilot `Copter-4.7.3`:
   is out of range (item F-12). The log list shows only the logs that exist.
 
 The full list of commits of the fleet code is in the output of
-`git log --first-parent Copter-4.7.3..9e8e22ea3a`. The step 1 candidate
-adds the merges of F-17, F-23, F-26 and F-11.
+`git log --first-parent Copter-4.7.3..9e8e22ea3a`. Step 1 adds F-17, F-23,
+F-26, F-11, F-29 and F-30. Steps 2 and 3 add the merges of their items.
 
 ## What is not in this build
 
@@ -116,10 +122,9 @@ adds the merges of F-17, F-23, F-26 and F-11.
 - **No airframe scripts in the image.** Only the cloud arming lock script
   and its MAVLink modules are in the Cube Orange+ image. The airframe scripts
   stay on the microSD card.
-- **No fix of the open items.** The items F-18 to F-22 and F-24 are not in
-  this build. The owner rulings of 2026-12-18 and 2026-12-19 for later
-  builds are not in this build. The proposed item F-15 has no branch. Refer
-  to [chapter 10](10-limits-and-pending-changes.md).
+- **No later items.** The items F-27 and F-28 are not in this build. The
+  proposed item F-15 has no branch. Refer to
+  [chapter 10](10-limits-and-pending-changes.md).
 - **No airframe models in simulation.** The simulator flies a generic quad,
   not a SENTINEL or a Ranger model.
 

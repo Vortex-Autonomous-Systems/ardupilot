@@ -76,6 +76,27 @@ cat BUILD_INFO.txt
 5. Record the SHA-256 of the `.bin` file. The image hash that the aircraft
    reports must be the same value.
 
+### The FC part descriptor
+
+Each build of `vortex release image` also keeps the file
+`firmware-part.json`. This is the FC part descriptor of the OTA update
+system (decisions of 2026-12-21). The signed update manifest names it. The
+GCS and the companion use it to find the firmware files and to check the
+aircraft after an update.
+
+The descriptor is one JSON object with the schema `"vortex.fc-part/1"`. It
+gives the board (`CubeOrangePlus`, board id 1063), the vehicle, the
+firmware version, the full commit (`source_sha`), the dirty flag (always
+`false`), the companion interface version (`dds_if_ver`), the SHA-256 and
+size of each file, and `image_sha256`. The value of `image_sha256` is the
+SHA-256 of the `.bin` file.
+
+After an FC update, the aircraft runs the released image only if
+`@SYS/build.json` shows `image_hash_state` `"done"`, `dirty` `false`, and
+the `source_sha` and `image_sha256` of the descriptor. The section
+[How to identify the build on an aircraft](#how-to-identify-the-build-on-an-aircraft)
+gives the procedure.
+
 ## The build identity
 
 The build identity tells you which source made the firmware and which image
@@ -104,7 +125,9 @@ use that build on an aircraft.
 - The autopilot calculates the hash one time at each boot, at low priority.
 - It calculates the hash only while the aircraft is disarmed. If you arm
   before the end, the calculation waits. It continues after you disarm.
-- It never calculates the hash in flight, also after a reboot in flight.
+- It does not calculate the hash while the aircraft is armed. After a reboot
+  in flight, the aircraft is disarmed. Then the calculation runs in flight
+  at low priority, until you arm again.
 - On a Cube Orange+, the calculation takes approximately one second. This
   is an estimate. Nobody measured it on hardware at the date of this book.
 

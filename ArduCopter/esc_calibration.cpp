@@ -1,4 +1,5 @@
 #include "Copter.h"
+#include <AP_DDS/AP_DDS_Update_Lock.h>
 
 /*****************************************************************************
 * Functions to check and perform ESC calibration
@@ -15,6 +16,18 @@ void Copter::esc_calibration_startup_check()
     }
 
 #if FRAME_CONFIG != HELI_FRAME
+    // Vortex S-150: no motor starts while the companion installs an update,
+    // also not after the reboot of the update. The parameters of the DDS
+    // client are not loaded yet: read the saved lease. The request is
+    // cleared, so that no later boot starts the motors with no person there
+    if (AP_DDS_Update_Lock::saved_lease_s() > 0) {
+        if ((g.esc_calibrate != ESCCalibrationModes::ESCCAL_NONE) && (g.esc_calibrate != ESCCalibrationModes::ESCCAL_DISABLED)) {
+            gcs().send_text(MAV_SEVERITY_CRITICAL, "ESC calibration: Update in progress");
+            g.esc_calibrate.set_and_save(ESCCalibrationModes::ESCCAL_NONE);
+        }
+        return;
+    }
+
     // delay up to 2 second for first radio input
     uint8_t i = 0;
     while ((i++ < 100) && (last_radio_update_ms == 0)) {

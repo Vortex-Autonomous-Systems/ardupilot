@@ -258,6 +258,24 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
         if ((reason != control_mode_reason) && (reason != ModeReason::INITIALISED)) {
             AP_Notify::events.user_mode_change = 1;
         }
+        // Vortex F-19: a pilot, a station or a failsafe that selects the
+        // mode of the companion again is the new owner of the mode. The fence
+        // is always the new owner: its return in GUIDED can start while the
+        // vehicle is already in GUIDED, and the companion must not replace it
+        if (reason == ModeReason::FENCE_BREACHED && control_mode_reason != ModeReason::FENCE_BREACHED) {
+            // the mode to go back to when the fence is set to off
+            previous_mode = control_mode;
+            previous_mode_reason = control_mode_reason;
+        }
+        bool new_owner = mode_reason_is_companion(control_mode_reason) || reason == ModeReason::FENCE_BREACHED;
+#if AP_EXTERNAL_CONTROL_ENABLED
+        // The fence is off and the vehicle stayed in the GUIDED of its
+        // return: a selection of GUIDED gives the companion control (S-123)
+        new_owner |= AP_ExternalControl::person_takes_mode_of_fence(control_mode_reason, reason);
+#endif
+        if (new_owner) {
+            control_mode_reason = reason;
+        }
         return true;
     }
 
@@ -299,7 +317,8 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
 #endif
 
     // Check if GCS mode change is disabled via parameter
-    if ((reason == ModeReason::GCS_COMMAND) && !gcs_mode_enabled(new_mode.mode_number())) {
+    // Vortex F-18: the block also applies to the companion on MAVLink
+    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && !gcs_mode_enabled(new_mode.mode_number())) {
         gcs().send_text(MAV_SEVERITY_NOTICE,"Mode change to %s denied, GCS entry disabled (FLTMODE_GCSBLOCK)", new_mode.name());
         return false;
     }

@@ -128,4 +128,115 @@ bool AP_ExternalControl_Plane::in_external_control_mode() const
     return plane.control_mode == &plane.mode_guided || plane.nav_guided_active();
 }
 
+/*
+  Vortex F-19, F-22 (owner ruling S-106): the early end of a companion
+  segment. The vehicle refuses when no segment is active. It selects no
+  mission item and it changes no flight mode.
+ */
+bool AP_ExternalControl_Plane::end_segment()
+{
+    return plane.nav_guided_end_segment();
+}
+
+/*
+  Vortex F-19 (owner ruling S-112 with S-106): a NAV_GUIDED_ENABLE segment
+  of the mission runs in AUTO
+ */
+bool AP_ExternalControl_Plane::in_companion_segment() const
+{
+    return plane.nav_guided_active();
+}
+
+/*
+  Vortex F-19 (segment fault): the count of the new segment starts. It
+  follows the segment of F-22: a restart of the item of the active segment
+  (a resume of AUTO, a new selection of the same item) continues the same
+  segment and does not count. Each other start counts, also a start of the
+  same item after its end (a DO_JUMP). The mission index does not see that
+ */
+uint32_t AP_ExternalControl_Plane::companion_segment_id() const
+{
+    return plane.nav_guided.starts;
+}
+
+/*
+  Vortex F-19 (script item fault): a NAV_SCRIPT_TIME item of the mission
+  runs in AUTO. A Lua script flies the vehicle. in_external_control_mode()
+  is already false there. This check also refuses the commands
+ */
+bool AP_ExternalControl_Plane::in_script_control() const
+{
+    return plane.control_mode == &plane.mode_auto &&
+           plane.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
+}
+
+// Vortex F-18: AUTO, and an RTL that goes to AUTO with the landing sequence
+// or the return path of the mission (RTL_AUTOLAND)
+bool AP_ExternalControl_Plane::flies_mission(bool &landing_sequence) const
+{
+    if (plane.control_mode == &plane.mode_auto) {
+        landing_sequence = plane.failsafe_in_landing_sequence() ||
+                           plane.mission.get_in_return_path_flag();
+        return true;
+    }
+    if (plane.control_mode != &plane.mode_rtl || plane.auto_state.checked_for_autoland) {
+        return false;
+    }
+    switch (RtlAutoland(plane.g.rtl_autoland.get())) {
+    case RtlAutoland::RTL_THEN_DO_LAND_START:
+    case RtlAutoland::RTL_IMMEDIATE_DO_LAND_START:
+    case RtlAutoland::DO_RETURN_PATH_START:
+        landing_sequence = true;
+        return true;
+    case RtlAutoland::RTL_DISABLE:
+    case RtlAutoland::NO_RTL_GO_AROUND:
+        break;
+    }
+    return false;
+}
+
+// the guided mode, where the companion takes off
+bool AP_ExternalControl_Plane::companion_mode(uint8_t &mode) const
+{
+    mode = uint8_t(Mode::Number::GUIDED);
+    return true;
+}
+
+// a companion disarm is accepted only when the vehicle does not fly
+bool AP_ExternalControl_Plane::landed() const
+{
+    return !plane.is_flying();
+}
+
+// Vortex F-19 (EC-02): the end point of QuadPlane::do_user_takeoff()
+bool AP_ExternalControl_Plane::takeoff_target(float alt_m, Location &loc) const
+{
+    // no takeoff with no position
+    if (!get_current_location(loc)) {
+        return false;
+    }
+    loc = plane.current_loc;
+    loc.offset_up_m(alt_m);
+    return true;
+}
+
+// Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can
+// select in flight
+bool AP_ExternalControl_Plane::companion_safety_mode(uint8_t mode) const
+{
+    switch (Mode::Number(mode)) {
+    case Mode::Number::RTL:
+    case Mode::Number::LOITER:
+#if HAL_QUADPLANE_ENABLED
+    case Mode::Number::QLAND:
+    case Mode::Number::QRTL:
+    case Mode::Number::QLOITER:
+#endif
+        return true;
+    default:
+        break;
+    }
+    return false;
+}
+
 #endif // AP_EXTERNAL_CONTROL_ENABLED

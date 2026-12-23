@@ -35,8 +35,9 @@ HAL_Semaphore lua_scripts::error_msg_buf_sem;
 uint8_t lua_scripts::print_error_count;
 uint32_t lua_scripts::last_print_ms;
 
-uint32_t lua_scripts::loaded_checksum;
-uint32_t lua_scripts::running_checksum;
+AP_Scripting_Checksum lua_scripts::loaded_checksum;
+AP_Scripting_Checksum lua_scripts::running_checksum;
+bool lua_scripts::sdcard_scripts_refused;
 HAL_Semaphore lua_scripts::crc_sem;
 
 // return string error message for error object at top of stack
@@ -162,6 +163,10 @@ void lua_scripts::update_stats(const char *name, uint32_t run_time, int total_me
 bool lua_scripts::load_script(lua_State *L, script_info *new_script) {
     const char *filename = new_script->name;
 
+    // Get checksum of file
+    uint32_t crc = 0;
+    const bool crc_ok = AP::FS().crc32(filename, crc);
+
     if (int error = luaL_loadfile(L, filename)) {
         switch (error) {
             case LUA_ERRSYNTAX:
@@ -183,6 +188,15 @@ bool lua_scripts::load_script(lua_State *L, script_info *new_script) {
         }
     }
 
+    // Vortex: a script that has no checksum, or that changed while it was
+    // loaded, does not run. The checksum would not be the one of the script
+    uint32_t crc_after = 0;
+    if (!crc_ok || !AP::FS().crc32(filename, crc_after) || crc != crc_after) {
+        set_and_print_new_error_message(MAV_SEVERITY_CRITICAL, "No stable checksum of %s", filename);
+        lua_pop(L, lua_gettop(L));
+        return false;
+    }
+
     const int loadMem = lua_gc(L, LUA_GCCOUNT, 0) * 1024 + lua_gc(L, LUA_GCCOUNTB, 0);
     const uint32_t loadStart = AP_HAL::micros();
 
@@ -199,17 +213,14 @@ bool lua_scripts::load_script(lua_State *L, script_info *new_script) {
     new_script->run_ref = luaL_ref(L, LUA_REGISTRYINDEX); // store reference to function to run
     new_script->next_run_ms = AP_HAL::millis64() - 1; // force the script to be stale
 
-    // Get checksum of file
-    uint32_t crc = 0;
-    if (AP::FS().crc32(filename, crc)) {
-        // Record crc of this script
-        new_script->crc = crc;
-        {
-            // Apply crc to checksum of all scripts
-            WITH_SEMAPHORE(crc_sem);
-            loaded_checksum ^= crc;
-            running_checksum ^= crc;
-        }
+    // Record crc of this script
+    new_script->crc = crc;
+    new_script->in_checksum = true;
+    {
+        // Apply crc to checksum of all scripts
+        WITH_SEMAPHORE(crc_sem);
+        loaded_checksum.add(crc);
+        running_checksum.add(crc);
     }
 
     return true;
@@ -286,7 +297,8 @@ void lua_scripts::load_all_scripts_in_dir(lua_State *L, const char *dirname) {
         // if there is an uncaught Lua error during loading
         script->env_ref = LUA_NOREF;
         script->run_ref = LUA_NOREF;
-        script->crc = 0; // ensure removing it has no effect on the CRC
+        script->crc = 0;
+        script->in_checksum = false; // ensure removing it has no effect on the CRC
         script->name = filename;
         script->next = scripts;
         scripts = script;
@@ -418,10 +430,10 @@ void lua_scripts::remove_script(lua_State *L, script_info *script) {
         }
     }
 
-    {
+    if (script->in_checksum) {
         // Remove from running checksum
         WITH_SEMAPHORE(crc_sem);
-        running_checksum ^= script->crc;
+        running_checksum.remove(script->crc);
     }
     
     if (L != nullptr) {
@@ -431,6 +443,22 @@ void lua_scripts::remove_script(lua_State *L, script_info *script) {
     }
     _heap.deallocate(script->name);
     _heap.deallocate(script);
+}
+
+// Vortex: the engine calls this after it loaded all scripts and before it
+// runs the first one. The loaded checksum does not change: it tells what is
+// on the microSD
+void lua_scripts::remove_sdcard_scripts(lua_State *L) {
+    script_info *script = scripts;
+    while (script != nullptr) {
+        script_info *next = script->next;
+        if (strncmp(script->name, "@ROMFS/", 7) != 0) {
+            remove_script(L, script);
+        }
+        script = next;
+    }
+    // the removed scripts give their memory back
+    lua_gc(L, LUA_GCCOLLECT, 0);
 }
 
 void lua_scripts::reschedule_script(script_info *script) {
@@ -537,22 +565,48 @@ int lua_scripts::run_engine(lua_State *L) {
         GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "Lua: State memory usage: %i\n", loaded_mem);
     }
 
+    {
+        // Vortex: each start of the engine loads all scripts again
+        WITH_SEMAPHORE(crc_sem);
+        loaded_checksum.clear();
+        running_checksum.clear();
+        sdcard_scripts_refused = false;
+    }
+
     // Scan the filesystem in an appropriate manner and autostart scripts
     // Skip those directores disabled with SCR_DIR_DISABLE param
     uint16_t dir_disable = AP_Scripting::get_singleton()->get_disabled_dir();
     bool loaded = false;
-    if ((dir_disable & uint16_t(AP_Scripting::SCR_DIR::SCRIPTS)) == 0) {
-        load_all_scripts_in_dir(L, SCRIPTING_DIRECTORY);
-        loaded = true;
-    }
+    // Vortex (R5): the scripts in ROMFS are the first. Large scripts on the
+    // microSD can then not take the memory that they need
 #ifdef HAL_HAVE_AP_ROMFS_EMBEDDED_LUA
     if ((dir_disable & uint16_t(AP_Scripting::SCR_DIR::ROMFS)) == 0) {
         load_all_scripts_in_dir(L, "@ROMFS/scripts");
         loaded = true;
     }
 #endif
+    if ((dir_disable & uint16_t(AP_Scripting::SCR_DIR::SCRIPTS)) == 0) {
+        load_all_scripts_in_dir(L, SCRIPTING_DIRECTORY);
+        loaded = true;
+    }
     if (!loaded) {
         GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "Lua: All directory's disabled see SCR_DIR_DISABLE");
+    }
+
+    // Vortex: with a pin of the script set, a wrong set runs no script of
+    // the microSD. The scripts in ROMFS are a part of the firmware and run
+    const int32_t pin = AP_Scripting::get_singleton()->get_required_loaded_checksum();
+    const uint32_t found = get_loaded_checksum();
+    if (!AP_Scripting_Checksum::agrees(pin, found)) {
+        {
+            WITH_SEMAPHORE(crc_sem);
+            sdcard_scripts_refused = true;
+        }
+        remove_sdcard_scripts(L);
+        // not an error message of a script: the pre-arm check has its own
+        // text for the checksum
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "Lua: SD scripts refused: %u want %u",
+                      unsigned(found), unsigned(uint32_t(pin) & AP_Scripting_Checksum::PARAM_MASK));
     }
 
     uint32_t expansion_size = 0;
@@ -651,13 +705,19 @@ int lua_scripts::run_engine(lua_State *L) {
 uint32_t lua_scripts::get_loaded_checksum()
 {
     WITH_SEMAPHORE(crc_sem);
-    return loaded_checksum;
+    return loaded_checksum.param_value();
 }
 
 uint32_t lua_scripts::get_running_checksum()
 {
     WITH_SEMAPHORE(crc_sem);
-    return running_checksum;
+    return running_checksum.param_value();
+}
+
+bool lua_scripts::get_sdcard_scripts_refused()
+{
+    WITH_SEMAPHORE(crc_sem);
+    return sdcard_scripts_refused;
 }
 
 #endif  // AP_SCRIPTING_ENABLED

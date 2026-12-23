@@ -12,8 +12,21 @@ name: vortex fleet gate
 #   error     the tool gave no verdict
 # The fleet branch can have this context as a required status check.
 #
-# A person starts this workflow. Start it on the default branch: the tool
-# comes from the branch that you select, not from the gated commit.
+# A person starts this workflow. The tool comes from the branch that you
+# select, not from the gated commit. The job thus refuses each branch that is
+# not a fleet branch: vortex/fleet-<version>, or vortex/fleet-<version>-rc for
+# a candidate that adds a workflow file.
+#
+# CAUTION: The refusal stops a mistake, not an attack. A person who can push a
+# branch can change this file on that branch, and each workflow with
+# "statuses: write" can post the same status. These GitHub settings are
+# necessary for more:
+#   - a ruleset for "vortex/fleet-*": a pull request with a review for each
+#     change, and no force push;
+#   - a GitHub App that posts the status, with its key in an environment that
+#     only "vortex/fleet-*" can use, and that App as the only source of the
+#     required status check.
+#
 # The runs of this workflow do not count for the gate
 # (Tools/scripts/vortex_gate_workflows.json, "not_expected").
 #
@@ -78,6 +91,14 @@ jobs:
       RECORD_BRANCH: gate-records
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Refuse a branch that is not a fleet branch
+        shell: bash
+        run: |
+          if ! [[ "$GITHUB_REF" =~ ^refs/heads/vortex/fleet-[0-9]+\.[0-9]+(-rc)?$ ]]; then
+            echo "::error::Start this workflow on a fleet branch, not on $GITHUB_REF: the gate tool comes from that branch"
+            exit 1
+          fi
+
       - name: Check the inputs
         shell: bash
         run: |
@@ -96,7 +117,7 @@ jobs:
               ;;
           esac
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           fetch-depth: 0
 
@@ -113,12 +134,35 @@ jobs:
         shell: bash
         run: python3 Tools/scripts/vortex_fleet_gate.py --self-test
 
+      # GREEN needs the SHA-256 of the release image. The tool calculates it
+      # from the artifact of the release image run. If this step finds no
+      # artifact, the AWS record must have the values, else the tool gives RED
+      - name: Get the release image of the commit
+        shell: bash
+        run: |
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow vortex_release_image.yml --commit "$SHA" \
+                --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ -z "$run" ]; then
+            echo "::warning::The commit has no green run of the workflow vortex release image"
+            exit 0
+          fi
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" \
+            --name vortex-cube-orange-plus-release-a --dir "$RUNNER_TEMP/release_image" || {
+            echo "::warning::The artifact of run $run is not available"
+            rm -rf "$RUNNER_TEMP/release_image"
+            exit 0
+          }
+          (cd "$RUNNER_TEMP/release_image" && sha256sum -c SHA256SUMS)
+
       - name: Make the gate record
         id: gate
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/gate"
           args=(--sha "$SHA" --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/gate/$SHA.json")
+          if [ -d "$RUNNER_TEMP/release_image" ]; then
+            args+=(--release-image-dir "$RUNNER_TEMP/release_image")
+          fi
           if [ "$GITHUB_ONLY" = "true" ]; then
             args+=(--github-only)
           fi
@@ -143,7 +187,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the gate record
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
           name: vortex-gate-record-${{ steps.gate.outputs.sha10 }}
           path: ${{ runner.temp }}/gate

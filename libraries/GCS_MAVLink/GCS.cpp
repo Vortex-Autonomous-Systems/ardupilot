@@ -77,14 +77,14 @@ const AP_Param::GroupInfo GCS::var_info[] {
 #if AP_MAVLINK_SIGNING_ENABLED
     // @Param: _CC_PORT
     // @DisplayName: Companion computer port, signing exempt
-    // @Description: The port the companion computer's MAVLink link uses. With a signing key provisioned, only this port, MAV_ADSB_PORT and the ports in MAV_PAY_PORTS may have their MAVLink channel accept unsigned messages (MAVn_OPTIONS bit 0); any other channel doing so fails the pre-arm checks. Naming the port, not the MAVLink channel, catches a channel renumbering after a SERIALx_PROTOCOL or NET_Px_PROTOCOL change. The check only gates arming; it never acts while armed. To clear the failure, connect over channel 0 and set this parameter (or MAV_ADSB_PORT) to the right port, clear the misplaced bit 0, or remove the signing key. Channel 0 always accepts unsigned messages and is not checked: on a flight controller it is USB, so physical access gives unsigned control; on a board where SERIAL0 is not USB it is an unchecked unsigned link. A channel accepting unsigned messages, like a link marked as the companion's (MAVn_OPTIONS bit 14), may fly the vehicle but cannot set up or change the signing key, change the parameters protected from the companion (the fence parameters included: the station is the only fence writer), write files over MAVLink FTP, upload or clear the fence (armed or disarmed), force arming or disarming, disable the fence, reset parameters, stop the scripts, terminate the flight, or reboot while armed or into the bootloader.
+    // @Description: The port that the MAVLink link of the companion computer uses. The companion rules apply to the link on this port, with or without bit 14 of its MAVn_OPTIONS. The companion can use only the permitted messages, commands, mission items, parameters and files (GCS_Companion_Tables.h). The vehicle refuses each other item. The companion does not arm. It selects a mode only while it has control or on the ground, and it flies through DDS. With a signing key provisioned, only this port, MAV_ADSB_PORT and the ports in MAV_PAY_PORTS may have a MAVLink channel that accepts unsigned messages (MAVn_OPTIONS bit 0). A different channel that accepts unsigned messages fails the pre-arm checks, and it is a restricted link until the next boot. The port is named, not the MAVLink channel, because a SERIALx_PROTOCOL or NET_Px_PROTOCOL change gives new channel numbers. The check only stops an arm. It does nothing while the vehicle is armed. To clear the failure, connect on channel 0 and set this parameter (or MAV_ADSB_PORT) to the correct port, clear the wrong bit 0, or remove the signing key. Channel 0 always accepts unsigned messages and is not checked: on a flight controller it is USB, thus a person with access to the connector has unsigned control. This parameter does not change channel 0.
     // @Values: -1:None,1:SERIAL1,2:SERIAL2,3:SERIAL3,4:SERIAL4,5:SERIAL5,6:SERIAL6,7:SERIAL7,8:SERIAL8,9:SERIAL9,21:NET_P1,22:NET_P2,23:NET_P3,24:NET_P4
     // @User: Advanced
     AP_GROUPINFO("_CC_PORT",    9,      GCS, mav_cc_port, -1),
 
     // @Param: _ADSB_PORT
     // @DisplayName: ADS-B receiver port, signing exempt
-    // @Description: The port of a MAVLink 1 ADS-B receiver, which cannot sign. With a signing key provisioned, its MAVLink channel may accept unsigned messages (MAVn_OPTIONS bit 0) without failing the pre-arm checks. A device on this port can send unsigned commands, within the limits described for MAV_CC_PORT: declare it only for a receiver wired inside the airframe.
+    // @Description: The port of a MAVLink 1 ADS-B receiver, which cannot sign. The link on this port is a restricted link: the vehicle accepts from it only HEARTBEAT, ADSB_VEHICLE and the health report of the transceiver. It accepts no command and no parameter message, and it forwards nothing to this link and nothing from it. With a signing key provisioned, the MAVLink channel of this port may accept unsigned messages (MAVn_OPTIONS bit 0) and the pre-arm checks still pass. Set this parameter only for a receiver that is installed in the airframe. This parameter does not change channel 0.
     // @Values: -1:None,1:SERIAL1,2:SERIAL2,3:SERIAL3,4:SERIAL4,5:SERIAL5,6:SERIAL6,7:SERIAL7,8:SERIAL8,9:SERIAL9,21:NET_P1,22:NET_P2,23:NET_P3,24:NET_P4
     // @User: Advanced
     AP_GROUPINFO("_ADSB_PORT",    10,     GCS, mav_adsb_port, -1),
@@ -92,7 +92,7 @@ const AP_Param::GroupInfo GCS::var_info[] {
 
     // @Param: _PAY_PORTS
     // @DisplayName: Payload board ports
-    // @Description: The ports of the payload boards (for example a lights controller or a drop release), which send MAVLink from a component id from 25 to 99 with this vehicle's system id. A payload board cannot sign, so with a signing key provisioned its MAVLink channel may accept unsigned messages (MAVn_OPTIONS bit 0) without failing the pre-arm checks. A payload board's link is restricted more than the companion's: frames with another system id or a component id outside 25 to 99 are dropped; the vehicle itself processes only HEARTBEAT, COMMAND_ACK and STATUSTEXT from it; other messages are only forwarded, and to the payload board the vehicle forwards only heartbeats and frames addressed to a component on that link. SERIAL0 is never a payload port.
+    // @Description: The ports of the payload boards (for example a lights controller or a drop release), which send MAVLink from a component id from 25 to 99 with the system id of this vehicle. A payload board cannot sign, so with a signing key provisioned its MAVLink channel may accept unsigned messages (MAVn_OPTIONS bit 0) and the pre-arm checks still pass. The link of a payload board is a restricted link: the vehicle drops each frame with a different system id or with a component id that is not from 25 to 99. The vehicle processes only HEARTBEAT, COMMAND_ACK and STATUSTEXT from the board. It forwards only NAMED_VALUE_INT, PARAM_VALUE, FILE_TRANSFER_PROTOCOL and AUTOPILOT_VERSION, to the ground station and the companion. It refuses each other message. To the payload board the vehicle forwards only heartbeats and frames addressed to a component on that link. SERIAL0 is never a payload port.
     // @Bitmask: 1:SERIAL1,2:SERIAL2,3:SERIAL3,4:SERIAL4,5:SERIAL5,6:SERIAL6,7:SERIAL7,8:SERIAL8,9:SERIAL9,21:NET_P1,22:NET_P2,23:NET_P3,24:NET_P4
     // @User: Advanced
     AP_GROUPINFO("_PAY_PORTS",    43,     GCS, mav_pay_ports, 0),
@@ -285,6 +285,13 @@ MissionItemProtocol *GCS::missionitemprotocols[3];
 void GCS::init()
 {
     mavlink_system.sysid = sysid_this_mav();
+
+    // Vortex F-18 (S-114): the port parameters that give the class of a link are
+    // read one time, at boot, before the links start
+    // (GCS_Companion.cpp). A change takes effect at the next boot
+    boot_ports.cc_port = companion_port_live();
+    boot_ports.adsb_port = adsb_port_live();
+    boot_ports.pay_ports = payload_ports_live();
 }
 
 /*

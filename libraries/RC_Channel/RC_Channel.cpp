@@ -2121,6 +2121,26 @@ RC_Channel *RC_Channels::find_channel_for_option(const RC_Channel::AUX_FUNC opti
     return nullptr;
 }
 
+// find_high_mode_button - return the first channel with a mode-selecting
+// aux function that is in the HIGH position. Return nullptr if none.
+// A mode button that is high at arming makes its first push do nothing.
+const RC_Channel *RC_Channels::find_high_mode_button()
+{
+    for (uint8_t i=0; i<NUM_RC_CHANNELS; i++) {
+        const RC_Channel *c = channel(i);
+        if (c == nullptr) {
+            continue;
+        }
+        if (!c->aux_function_selects_mode((RC_Channel::AUX_FUNC)c->option.get())) {
+            continue;
+        }
+        if (c->get_aux_switch_pos() == RC_Channel::AuxSwitchPos::HIGH) {
+            return c;
+        }
+    }
+    return nullptr;
+}
+
 // duplicate_options_exist - returns true if any options are duplicated
 bool RC_Channels::duplicate_options_exist()
 {

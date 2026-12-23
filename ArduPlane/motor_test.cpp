@@ -18,6 +18,12 @@ void QuadPlane::motor_test_output()
         return;
     }
 
+    // Vortex S-150: an update started. Each motor stops
+    if (AP_Arming::update_lock_active()) {
+        motor_test_stop();
+        return;
+    }
+
     // check for test timeout
     uint32_t now = AP_HAL::millis();
     if ((now - motor_test.start_ms) >= motor_test.timeout_ms) {
@@ -90,6 +96,12 @@ MAV_RESULT QuadPlane::mavlink_motor_test_start(mavlink_channel_t chan, uint8_t m
     // Must be disarmed to start a motor test but allow changes during a test
     if (!motor_test.running && motors->armed()) {
         gcs().send_text(MAV_SEVERITY_INFO, "Must be disarmed for motor test");
+        return MAV_RESULT_FAILED;
+    }
+
+    // Vortex S-150: no motor starts while the companion installs an update
+    if (AP_Arming::update_lock_active()) {
+        gcs().send_text(MAV_SEVERITY_CRITICAL, "Motor Test: Update in progress");
         return MAV_RESULT_FAILED;
     }
 

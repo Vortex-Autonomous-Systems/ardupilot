@@ -7,16 +7,23 @@
 > test on the owner's PC (decision M-50). The commands in this chapter show
 > what CI and the AWS job run.
 
+> **CAUTION:** The rules of 2026-12-23 (R1 to R7) are built, gate pending. This
+> page does not give the result of a run: the gate record of a commit gives
+> it. The rule for each change is in [section 4.9](#49-a-test-for-each-rule-r7).
+
 ## 4.1 The test layers
 
 | Layer | What | Where it runs | Gate weight |
 |---|---|---|---|
-| Unit tests (GTest) | `AP_ExternalControl`, `AP_DDS` frames, SHA-256 | GitHub CI, `test unit tests and sitl building` | Merge gate (CI) |
-| SITL autotests | Upstream tests and the Vortex autotests | GitHub CI, `test copter`, `test plane`, others | Merge gate (CI) |
+| Unit tests (GTest) | The access model, the companion rules, mission upload, scripts, storage copy, gripper, baro, land detector, SHA-256 | GitHub CI, `test unit tests and sitl building` and `vortex gtest sanitizers` | Merge gate (CI) |
+| Static analysis | gcc warnings, clang-tidy and cppcheck on the Vortex code | GitHub CI, `vortex static analysis` | Merge gate (CI) |
+| Mutation check | One wrong rule at a time must make a GTest fail | GitHub CI, `vortex mutation check` | Merge gate (CI) |
+| SITL autotests | Upstream tests and the Vortex autotests | GitHub CI, `test copter`, `test plane`, others. The Vortex autotests that need DDS: `test dds` (`sitltest`) | Merge gate (CI) |
 | ROS 2 DDS tests | `ardupilot_dds_tests` | GitHub CI, `colcon build/test` | Merge gate (CI) |
 | Image checks | Cube image fits, no failure creation, byte-identical after SITL-only changes | GitHub CI, `test dds` (`cube`), `vortex sim-only check` | Merge gate (CI) |
 | Release image | Two builds of the Cube Orange+ image in a pinned container, with a byte compare (F-23, S-83) | GitHub CI, `vortex release image` | Merge gate (CI) |
 | Docs check | Each book page against the code | GitHub CI, `vortex docs check` | Merge gate (CI) |
+| Companion flights in CI | The same 13 end-to-end flights as fw-e2e, on each push | GitHub CI, `vortex companion flights` | Merge gate (CI) |
 | Companion flights (fw-e2e) | The end-to-end flights over UDP, serial and PPP | vortex-sim AWS account | Merge gate for flight code |
 | Item tests | The tests that the item gate names | GitHub CI or AWS | Merge gate for the item |
 | Gate record | The verdict from every run on the gated commit and from the AWS record (F-23) | `Tools/scripts/vortex_fleet_gate.py` ([chapter 5](05-change-workflow.md)) | The merge gate |
@@ -27,6 +34,10 @@ for a generic quad only (S-77).
 
 ## 4.2 The Vortex autotests
 
+The tests of the access model and of two faults are in
+[their own table](#tests-of-the-access-model-and-of-two-faults). The gate
+record of a commit gives their result: built, gate pending.
+
 These are all the tests with a name that starts with "Vortex" in
 `Tools/autotest`. The docs check requires that each name in this list is a
 real test.
@@ -35,38 +46,214 @@ real test.
 |---|---|---|---|
 | `VortexAirframeParameters` | `arducopter.py` | Copter | F-8: an airframe parameter file loads with no unknown or refused parameter, pins the identity and the script checksum, passes pre-arm with signing, and arms and disarms with the sticks under the cloud lock. F-26: it reads the parameters that a script makes after the scripts loaded |
 | `VortexCloudArmAuthRestartInFlight` | `arducopter.py` | Copter | A restart of the arm-auth script in flight clears `VDCA_ENABLE` and does not affect the flight |
-| `VortexCompanionFenceMask` | `arducopter.py` | Copter | F-13: VX_FENCE reaches only the companion's link, at 1 Hz in each state and within 1 s of a change, with sends at least 100 ms apart |
+| `VortexCompanionFenceMask` | `arducopter.py` | Copter | F-13: VX_FENCE reaches only the companion's link, at 1 Hz in each state and within 1 s of a change, with sends at least 100 ms apart. F-18 (S-114): each change of the companion's port or bit 14 has a reboot after it |
 | `VortexCompanionCrashEvent` | `arducopter.py` | Copter | F-13: a crash-check disarm gives one VX_CRASH event (cause 1, count 1) three times at 1 Hz, then every 10 s, only on the companion's link. No event with the crash check off. It proves the emission only, not the crash detection |
 | `VortexCompanionParachuteEvent` | `arducopter.py` | Copter | F-13: a parachute release gives cause 2, count 1. A later crash-check disarm in the same boot gives cause 1, count 2 |
+| `VortexCompanionParachuteTwoReleases` | `arducopter.py` | Copter | F-26 D (EV-1): two release calls at once give one VX_CRASH event; a release after the first one ended gives cause 2, count 2 |
+| `VortexPlaneCrashEvent` | `arduplane.py` | Plane | F-26 E (EV-2): with `CRASH_DETECT` 0 no event; with `CRASH_DETECT` 1 one event with cause 1 after "Crash detected". The trigger is a glide to the ground with `THR_MAX` 0. It does not cover QuadPlane |
+| `VortexModeButtonPreArm` | `arducopter.py` | Copter | F-26 A (S-93): a mode button that is high fails pre-arm with the channel name and refuses the arm. The middle and low positions arm. With no RC input only the failsafe text comes. It does not reach the RC-valid guard alone, because the radio failsafe check fails first |
 | `VortexLandDetectorGroundWindup` | `arducopter.py` | Copter | F-16: after a fast touchdown while the vehicle moves, the land detector detects the landing in LOITER, POSHOLD and LAND, and the vehicle disarms by itself. The stick disarm and the forced disarm also stop it |
 | `VortexLandDetectorNoFalseGroundContact` | `arducopter.py` | Copter | F-16: the ground-contact relax does not act in the air in four cases with the motors near the lower limit. No GROUND_CONTACT_MAYBE above 2 m |
+| `VortexLandDetectorAllPositionModes` | `arducopter.py` | Copter | F-20: after a touchdown while the horizontal target moves away, the land detector detects the landing and the vehicle disarms, in GUIDED (velocity target, position target below the ground), CIRCLE, RTL and AUTO (a waypoint below the ground) |
+| `VortexLandDetectorUpdraftHold` | `arducopter.py` | Copter | F-20: a vehicle that holds its altitude in an updraft that puts the motors at the lower limit gives no GROUND_CONTACT_MAYBE above 2 m, in LOITER, GUIDED and LAND. The log proves that the other signs were true |
+| `VortexGuidedLandHold` | `arducopter.py` | Copter | F-20 (S-82): the armed time of `GUID_LAND_HOLD` after a touchdown in GUIDED, a new takeoff in this time, the disarm at its end, a mode change and a disarm command in this time, and the default 0 |
 | `VortexBaroLateCalibration` | `arduplane.py` | Plane | F-14: a baro with no data at boot is calibrated later, only while disarmed. A baro that is never healthy still blocks arming |
+| `VortexBaroLateCalibrationSpread` | `arduplane.py` | Plane | F-26 B (BARO-1): noise of 50 m (`SIM_BAR2_RND`) keeps the late calibration away for 15 s. After the noise goes, the calibration comes at least 2 s later, one time. It does not prove the minimum of 8 samples, or the restart on a sample that is not healthy |
 | `VortexPlaneNavGuided` | `arduplane.py` | Plane | F-10: companion segments in AUTO |
 | `VortexQuadPlaneNavGuided` | `quadplane.py` | QuadPlane | F-10: segments in hover, no transition in a segment |
 | `VortexSimJSONRpmAndMag` | `vehicle_test_suite.py` | Copter | F-6: JSON motor rpm and the external magnetic field |
 | `VortexSimImuSaturation` | `vehicle_test_suite.py` | Copter | F-6: IMU saturation per instance, and the clip count |
 | `VortexSimGpsFixType` | `vehicle_test_suite.py` | Copter | F-6: the simulated GPS fix type |
-| `VortexSigningExemption` | `vehicle_test_suite.py` | Copter | F-5: only the declared ports may accept unsigned MAVLink. A wrong exemption fails pre-arm, forced arming too |
-| `VortexCompanionLinkRestricted` | `vehicle_test_suite.py` | Copter | F-7: the companion boundary over MAVLink. F-11: a restricted source cannot upload or clear the fence or write a fence parameter, disarmed or armed. The signed station can |
+| `VortexSigningExemption` | `vehicle_test_suite.py` | Copter | F-5: only the declared ports may accept unsigned MAVLink. A wrong exemption fails pre-arm, forced arming too. F-18 (S-114): each change of bit 0 or `MAV_ADSB_PORT` has a reboot after it |
+| `VortexCompanionLinkRestricted` | `vehicle_test_suite.py` | Copter | F-18 (S-125, S-127, R1, R3, R5): the companion's link and each onboard-computer component id have the permitted list. The companion writes a tuning parameter, uploads and clears the mission and the rally points (also armed), reads files, writes a file in the scripts folder and restarts the vehicle. It cannot write a different parameter, change the fence or the signing key, arm, or send a fence, home, reset, switch or motor command. The signed station can (F-11) |
+| `VortexCompanionProtectedParameters` | `vehicle_test_suite.py` | Copter, Plane | F-18, F-19 (R1): the companion cannot write a dangerous parameter (failsafes, fence, arming checks, ports, outputs, RC switches, motors, scripts). The value, the outputs and the armed state stay. While disarmed it writes a tuning parameter (positive control). While armed that write is refused also |
+| `VortexOperatorOnlyList` | `vehicle_test_suite.py` | Copter | CR-0003 (R1): the parameters that the companion can write are exactly the permitted list. It writes each parameter of the vehicle with its present value. While armed the vehicle accepts only `DDS_UPD_LOCK` (a build with DDS), and nothing with no DDS |
+| `VortexParamErrorLink` | `vehicle_test_suite.py` | Copter | F-18: the PARAM_ERROR for a parameter that does not exist goes only to the link that asked. The test asks on two links |
+| `VortexUpdateLock` | `vehicle_test_suite.py` | Copter, in `test dds` only | S-150: while `DDS_UPD_LOCK` is above 0, no source arms, the RC included. The companion writes the lease. A write of 0 ends it, it ends by time, and it stays after a reboot. U-19: the companion cannot write a DDS control |
+| `VortexCompanionPortWithoutBit14` | `vehicle_test_suite.py` | Copter | F-18 (S-79, R1): the link on `MAV_CC_PORT` is the companion's link with no bit 14. No RC input, only a tuning parameter is written, and no station failsafe credit |
+| `VortexRestrictedMessages` | `vehicle_test_suite.py` | Copter | F-18 (S-104, R1, R2): the refused messages (RC input, setpoints, a guided target, a fence point, the signing key, a SET_MODE that the mode rule refuses) have no effect and get no answer. One refusal text each 5 s at most. A permitted message is processed |
+| `VortexRestrictedFlightRefused` | `vehicle_test_suite.py` | Copter | F-18 (S-104, S-123, S-125, R2): no flight command and no setpoint on the companion's MAVLink link. No arm, forced disarm or take-off. On the ground only a safety mode or GUIDED. In flight a safety mode in GUIDED, and a second one from its own safety mode |
+| `VortexUnsignedLinkRestricted` | `vehicle_test_suite.py` | Copter | F-18 (S-79): a link with bit 0 that is not a declared port has the short allow list of an unsigned link, also for a station's ids. It stays restricted after the bit is cleared, until the next boot |
+| `VortexLinkClassAtBoot` | `vehicle_test_suite.py` | Copter | F-18 (S-114): the class of a link comes from its settings at boot. A write on the live station link keeps the class and gives the pre-arm text until the reboot. After the reboot bit 0 gives an unsigned link and bit 14 the companion's link (R1) |
+| `VortexAdsbPortRestricted` | `vehicle_test_suite.py` | Copter | F-18: the list for the link of the ADS-B receiver |
+| `VortexRouteTableLimit` | `vehicle_test_suite.py` | Copter | F-18: the limit of routes that a restricted link can make |
+| `VortexCompanionForward` | `vehicle_test_suite.py` | Copter | F-18: the forward rules for frames of the companion |
+| `VortexCompanionGripper` | `vehicle_test_suite.py` | Copter | F-18: the gripper command of the companion (S-101; the refusal with the cut-off is a companion scenario). The ids 1/191 on an unsigned link get DENIED and the gripper does not move |
 | `VortexSignedOverRadioBridge` | `vehicle_test_suite.py` | Copter (speedup 1) | F-7: signed MAVLink through a transparent radio at 57600 baud, with lost chunks |
 | `VortexCloudArmAuth` | `vehicle_test_suite.py` | Copter, Plane, QuadPlane | A cloud launch arms only after a valid 3001 from a signed link |
-| `VortexCompanionIsNeverRCInput` | `vehicle_test_suite.py` | Copter | S-64: RC_CHANNELS_OVERRIDE and MANUAL_CONTROL from the companion are refused |
-| `VortexPayloadPort` | `vehicle_test_suite.py` | Copter | F-9: the source check and the rules for forwarded frames of the payload port |
+| `VortexCompanionIsNeverRCInput` | `vehicle_test_suite.py` | Copter | S-64: RC_CHANNELS_OVERRIDE and MANUAL_CONTROL from the companion are refused. F-18 (S-114): the vehicle reboots after bit 14 is set |
+| `VortexPayloadPort` | `vehicle_test_suite.py` | Copter | F-9, F-18: the port accepts only this system id and a component id from 25 to 99, the vehicle acts on no command of the board, and the forward lists apply |
 | `VortexPayloadPortSigning` | `vehicle_test_suite.py` | Copter | F-9 with signing, and the S-59 emergency functions |
 | `VortexPayloadGripper` | `vehicle_test_suite.py` | Copter | F-9: one DO_GRIPPER for each command, never by itself |
 | `VortexPayloadGripperLua` | `vehicle_test_suite.py` | Copter | F-9: a script release reaches the board one time |
 | `VortexPayloadSignedForward` | `vehicle_test_suite.py` | Copter | F-9: the board's forwarded frames are signed again for a signed station |
-| `VortexPayloadGripperAcks` | `vehicle_test_suite.py` | Copter | F-9: the long-running DO_GRIPPER and its COMMAND_ACK results |
+| `VortexPayloadGripperAcks` | `vehicle_test_suite.py` | Copter | F-9: the long-running DO_GRIPPER and its COMMAND_ACK results. F-21: a request in the asked state goes to the board |
 | `VortexPayloadGripperResults` | `vehicle_test_suite.py` | Copter | F-9: the no-link, link-busy and replaced results. F-9b: the pairing of each board answer with its command, in the answer orders (a) to (e) |
+| `VortexPayloadGripperLostAnswers` | `vehicle_test_suite.py` | Copter | F-21 (GR-3, GR-4): a lost board answer and a retry of the same action, a lost answer and then the other action (no false state), a retry after 5 s, five commands in 4 s |
+| `VortexPayloadPlaceRelease` | `vortex_fault_tests.py` | Copter | F-21 (R6): see the table of the access model and of two faults |
 | `VortexCloudArmAuthPilotOnly` | `vehicle_test_suite.py` | Copter, Plane | Only the physical receiver outranks the cloud lock |
-| `VortexCloudArmAuthChecksum` | `vehicle_test_suite.py` | Copter, Plane | An extra SD script fails pre-arm when the checksums are pinned |
+| `VortexCloudArmAuthChecksum` | `vehicle_test_suite.py` | Copter, Plane | R5: with the script pins, an extra SD script does not run and the vehicle does not arm. In SITL the cloud lock is an SD script also, so it does not run |
 | `VortexCloudArmAuthFailOpen` | `vehicle_test_suite.py` | Copter, Plane | A script that cannot start does not affect arming |
+| `VortexCloudArmAuthCompanion` | `vehicle_test_suite.py` | Copter, Plane | CR-0003: the companion cannot write `VDCA_ENABLE` (refused) and `MAV_CMD_SCRIPTING` gets DENIED. The lock stays. The station removes it |
 | `VortexCloudArmAuthPilotScope` | `vehicle_test_suite.py` | Copter, Plane | The sticks skip only the cloud lock |
+| `VortexFaultRCLoss` | `arducopter.py` | Copter | F-24: an RC loss with the fleet FS_OPTIONS 24 gives RTL in GUIDED and in AUTO, keeps RTL in RTL, and continues a landing in LAND. A returned RC link does not change the mode |
+| `VortexFaultBattery` | `arducopter.py` | Copter | F-24: a low battery gives RTL and a critical battery gives LAND, in LOITER and in GUIDED. In a landing, both stages leave the landing in progress |
+| `VortexFaultGPSLoss` | `arducopter.py` | Copter | F-24: a GPS loss in LOITER and in GUIDED gives the EKF failsafe and ALT_HOLD (FS_EKF_ACTION 2). A GPS glitch gives its two texts and a small position change |
+| `VortexFaultDeadReckoning` | `arducopter.py` | Copter | F-24: with the EKF drag model, a GPS loss gives the dead-reckoning action (SMART_RTL), the timeout after FS_DR_TIMEOUT, and then the EKF failsafe (ALT_HOLD) |
+| `VortexFaultSensors` | `arducopter.py` | Copter | F-24: one failed compass, barometer or IMU gives no failsafe and no mode change in LOITER. The altitude and the position hold |
+| `VortexFaultVibration` | `arducopter.py` | Copter | F-24: an accelerometer bias starts the vibration compensation. The vehicle does not fall to the ground and does not fly away |
+| `VortexFaultWind` | `arducopter.py` | Copter | F-24: a wind with gusts holds LOITER within 3 m (horizontal) and 1.5 m (vertical). The limits come from the SITL model |
+| `VortexFaultMotor` | `arducopter.py` | Copter | F-24: a motor at 50% thrust gives "Potential Thrust Loss". A motor with no thrust gives no failsafe, one crash-check disarm and one VX_CRASH event |
+| `VortexFaultFence` | `arducopter.py` | Copter | F-24: a GUIDED target outside the fence is refused. A velocity setpoint breaches the fence and the vehicle changes to RTL |
 
-The test groups: the Copter tests are in `tests2b` of `arducopter.py` (CI
-job `sitltest-copter-tests2b`). The Plane tests are in `tests1b` of
+### Tests of the access model and of two faults
+
+The files are in `Tools/autotest`. `vortex_access_tests.py`,
+`vortex_fault_tests.py` and `vortex_mission_tests.py` are mixins of the
+vehicle suites. The CI jobs are these:
+
+| Short name | Job |
+|---|---|
+| T3a | `test copter`, job `sitltest-copter-tests3a` |
+| P1b | `test plane`, job `sitltest-plane-tests1b` |
+| QP | `test plane`, job `sitltest-quadplane` |
+| R | `test rover` |
+| DDS | `test dds`, config `sitltest`, part CopterDDS (a build with DDS) |
+| Lock | `test dds`, config `sitltest`, part CopterLock (the cloud lock in ROMFS) |
+
+The lists of `vortex_access_tests.py` are copies of the tables in
+`libraries/GCS_MAVLink/GCS_Companion_Tables.h`. A change of a table thus
+fails a test until the copy changes. No test of these tables proves a result
+on hardware: the vehicle is a generic quad in SITL (S-77).
+
+| Test | File | Vehicle, job | Rule | What it proves | What it does not prove |
+|---|---|---|---|---|---|
+| `VortexAccessCommands` | access | Copter, T3a | R1 | Each command off the list gets DENIED, as COMMAND_LONG and COMMAND_INT, disarmed and in flight. Dangerous values have no effect. The station moves an output and home | DDS commands |
+| `VortexAccessReboot` | access | Copter, T3a and CopterDDS | R1 | Each reboot with a second meaning, and each reboot while armed, gets DENIED. The plain reboot is accepted. In CopterDDS: the bootloader only with the update lease | The bootloader of a real flight controller |
+| `VortexAccessMessageList` | access | Copter, T3a | R1 | Each message id of the dialect off the list gives a refusal. The listed ones give none | The effect of each message |
+| `VortexAccessMessageEffects` | access | Copter, T3a | R1 | The serial lock, a device write, a GPS position, the time and the log erase have no effect from the companion | Real CAN or device buses |
+| `VortexAccessMissionItems` | access | Copter, T3a | R3 | The writable mission items are exactly the list. A refused item leaves the old mission | The flight of each permitted item |
+| `VortexAccessMissionFlight` | access | Copter, T3a | R3 | The companion replaces a mission and selects an item in flight. A refused item changes nothing | A change at each moment of a leg |
+| `VortexAccessMissionRestart` | access | Copter, T3a | R2 | A mission restart of the companion or the station in an RTL does not change the flight. In AUTO it starts the mission again | Plane and Rover |
+| `VortexAccessUploadStation` | access | Copter, T3a | R3, R4 | The station takes over an upload that the companion did not complete. The companion cannot stop an upload of the station | A rally or fence upload at the same time |
+| `VortexAccessMissionFailsafe` | access | Copter, T3a | R2, R3 | While an RC loss flies the landing part of the mission, the companion changes no mission, item or mode | The other failsafes in a mission, and a restored mode |
+| `VortexAccessModesGround` | access | Copter, T3a | R2 | On the ground only safety modes and GUIDED. In its GUIDED the sticks, an RC switch and an aux function do not arm, and the station does | Toy mode, a button, the automatic arm of a Rover |
+| `VortexAccessModesFlight` | access | Copter, T3a | R2 | In flight a safety mode from GUIDED or from its own safety mode only. A mode from before the arm is not its own | DDS mode requests |
+| `VortexAccessModesFailsafe` | access | Copter, T3a | R2 | The companion does not stop an RC loss, a low or critical battery or a fence action | The EKF and station failsafes |
+| `VortexAccessFiles` | access | Copter, T3a | R1, R5 | The readable and writable paths, the refused path forms, the NAK "file protected". USB reads the storage | The FAT rules of the microSD: SITL uses the file system of the computer |
+| `VortexAccessSigningKey` | access | Copter, T3a | F-18 | The key is not in `@SYS/storage.bin` or in the log. SETUP_SIGNING does not go to the companion | The boot backup and the crash dump of a flight controller |
+| `VortexAccessScriptPin` | access | Copter, T3a | R5 | A changed SD script does not run and stops the arm. The companion cannot write a SCR_ parameter. A new pin from the station runs it | A file with a selected CRC32 |
+| `VortexAccessScriptPinLock` | access | Copter, Lock | R5 | With a wrong pin the lock in ROMFS runs and stops the arm | The Cube Orange+ image |
+| `VortexAccessLockStopped` | access | Copter, T3a | CR-0003 | With the scripts stopped, the permission ends after 2 s: the station cannot arm, the sticks can | A script that hangs without a stop |
+| `VortexAccessUpdateLockSources` | access | Copter, DDS | S-150 | With the lease no source starts a motor, also the motor test, the turtle mode, the motor compass calibration and the ESC calibration | Plane and Rover |
+| `VortexAccessLeaseInFlight` | access | Copter, DDS | S-150, R1 | In flight the companion cannot set the update lock. It can write 0, and the vehicle arms after the landing | Plane and Rover |
+| `VortexAccessLeaseWatchdog` | access | Copter, DDS | S-150 | A watchdog reset in flight clears a saved update lock, and the forced arm of the station starts the motors. After a reset on the ground the lock stays | An arm of an aircraft that falls: SITL starts again on the ground |
+| `VortexFaultSegmentFailsafe` | fault | Copter, DDS | R2, F-24 | A failsafe that flies the mission ends the companion segment, and the mission continues to the landing | Plane and Rover |
+| `VortexAccessCutOff` | access | Copter, DDS | R2, R3, S-101 | With the cut-off on, no gripper, mode, mission write, item selection, turn or disarm of the companion | The DDS refusals |
+| `VortexAccessRover` | access | Rover, R | R1, R2 | The mode rule and the command list on a Rover | Rover failsafes other than RC loss |
+| `VortexAccessPlane` | access | Plane, P1b | R1, R2 | The mode rule and the command list on a Plane | RTL_AUTOLAND |
+| `VortexAccessQuadPlane` | access | QuadPlane, QP | R2 | The VTOL safety modes, and no replacement of a mode of the station | Forward flight |
+| `VortexPayloadPlaceRelease` | fault | Copter, T3a | F-21, R6 | A confirmed release goes on. After a touchdown with no release the aircraft stays on the ground. In the air it climbs and holds | A real board, and uneven ground |
+| `VortexFaultPlaceLink` | fault | Copter, T3a | R6 | With no board link, or a link lost after the release, the aircraft stays on the ground | A link that returns |
+| `VortexFaultPlaceHold` | fault | Copter, T3a | R6, F-24 | In the hold, an RC loss or a low battery gives RTL, a landing and a disarm. No gripper command | Other second faults in the hold |
+| `VortexFaultPlaceDelay` | fault | Copter, T3a | F-21 | With a release that ends late, the aircraft waits on the ground, then climbs and continues the mission | A real board |
+| `VortexFaultPlaceManualRelease` | fault | Copter, T3a | R6 | A manual release before the touchdown detection, then a refused release: the aircraft stays on the ground | A release by an RC switch |
+| `VortexFaultSegmentResume` | fault | Copter, T3a | F-22 | A segment keeps its time and distance limits after LOITER and AUTO | Rover and Plane, and the height limits |
+| `VortexFaultGPSLossAndBattery` | fault | Copter, T3a | F-24 | GPS loss and low battery in each sequence. It shows the limit: ALT_HOLD until the critical stage or the pilot | The battery of the aircraft |
+| `VortexFaultFenceRecovery` | fault | Copter, T3a | F-19 (M-16) | A mode change of the companion in a fence breach does not start the manual recovery. A mode change of the station starts it | Plane and Rover, which have the same condition |
+| `VortexFaultFenceInSegment` | fault | Copter, T3a | F-24, F-19 | A fence breach in a companion segment gives RTL, and the companion cannot stop it | DDS setpoints: the station sends the velocity |
+| `VortexFaultFenceType` | fault | Copter, T3a | F-24 | A ceiling that the station adds in flight is active: the breach comes, and the aircraft returns. After a command, the RC switch or the disarm (`FENCE_AUTOENABLE` 3) switched the fence off, a new type does not start it, also through type 0. A write of `FENCE_AUTOENABLE` in flight does not start it too. `FENCE_ENABLE` 2 and `FENCE_AUTOENABLE` -1 are one change each | The disable at an automatic landing, the floor, Rover and Sub |
+| `VortexFaultFenceMarginText` | fault | Copter, T3a | F-24 | The station removes a fence type in its margin, with the margin texts on: one text, with the correct fence name, and the flight goes on | Two margins at the same time |
+| `VortexFaultLandingFence` | fault | Copter, T3a | F-24 | With `FS_OPTIONS` bit 3, a circle breach in LAND, in the LAND of a critical battery and in the landing item of a mission does not stop the landing, with `FENCE_ACTION` 1, 3 and 4. Without bit 3 it gives RTL | A breach by a movement (`VortexFaultLandingZone` has it), a breach of more than 100 m, `FENCE_OPTIONS` bit 0 |
+| `VortexFaultLandingZone` | fault | Copter, T3a | F-24 | With `FS_OPTIONS` bit 3 and a good battery, the pilot moves a landing into an exclusion zone with the stick. The breach comes, LAND continues with `FENCE_ACTION` 4 and 1, and the vehicle disarms in the zone. Without bit 3, or in LOITER, `FENCE_ACTION` 4 gives BRAKE | A movement by the wind, an inclusion polygon, `FENCE_OPTIONS` bit 0, a landing of a failsafe in the zone |
+| `VortexFaultLandingDeadReckoning` | fault | Copter, T3a | F-24 | Dead reckoning in the landing part of RTL gives LAND with bit 3, and the descent continues after `FS_DR_TIMEOUT`. Without bit 3 it gives SMART_RTL | The touchdown with no position, and a real EKF set-up |
+| `VortexFaultLandingTerrain` | fault | Copter, T3a | F-24 | Missing terrain data in the landing item of a mission gives LAND with bit 3. Without bit 3, or not in the landing, it gives RTL | The landing part of RTL |
+| `VortexFaultLandingFailsafes` | fault | Copter, T3a | F-24 | RC loss, station loss and a low battery in one landing: the landing continues with `FS_OPTIONS` 10. Each gives RTL with 2 | Two failures at the same time |
+| `VortexFaultPlaneFenceType` | fault | Plane, P1b | F-24 | From the default type 4, the added ceiling is active: the climb gives a breach and RTL, and the plane flies below the ceiling again | A type that the station removes in the fence return |
+| `VortexFaultCutOffInReturn` | fault | Copter, DDS | F-19, F-24 | The cut-off on and off in a battery RTL does not stop the return | Other failsafes |
+| `VortexFaultCompanionAndRCLoss` | fault | Copter, DDS | F-19, F-24 | The companion and the RC link are lost in each sequence, in a segment | A real companion: no heartbeat comes over DDS here |
+| `VortexMissionUploadStopped` | mission | Copter, T3a | R4 | A stopped upload leaves the old mission, and the flight goes on | A power loss |
+| `VortexMissionUploadNewPath` | mission | Copter, T3a | R4 | A complete upload changes the path ahead | Each item type |
+| `VortexMissionAppendCutJoin` | mission | Copter, T3a | R3, R4 | Append, cut, join and select items in flight | Jumps in each sequence |
+| `VortexMissionUploadBadItem` | mission | Copter, T3a | R4 | A wrong item or jump target, too many items or a second source change nothing | No memory for the upload (a GTest has it) |
+| `VortexMissionUploadFile` | mission | Copter, T3a | R4 | A mission file over FTP is all or nothing | A file from a real station |
+| `VortexMissionUploadLarge` | mission | Copter, T3a | R4 | An upload of 250 items gives no long loop in SITL | The loop time on a Cube (`PM.MaxT`, open) |
+| `VortexMissionUploadPlane` | mission | Plane, P1b | R4 | The same on Plane, and an empty mission gives RTL | QuadPlane |
+
+The fw-e2e flight `copter` also has the scenario
+`station_target_stays_when_the_stream_ends`: after the stream of the
+companion stops, a newer target of the station stays. It proves this in SITL
+on Copter only. It does not prove the case with the RC cut-off.
+
+In the file column, "access" is `vortex_access_tests.py`, "fault" is
+`vortex_fault_tests.py` and "mission" is `vortex_mission_tests.py`.
+
+The test groups: the Copter tests of the main table are in `tests2b` of `arducopter.py` (CI
+job `sitltest-copter-tests2b`), but the VortexFault tests (F-24, section
+[4.8](#48-fault-tests-in-sitl-f-24)) are in `tests3a` (CI job
+`sitltest-copter-tests3a`). The Plane tests are in `tests1b` of
 `arduplane.py` (CI job `sitltest-plane-tests1b`). The QuadPlane tests are
 in `quadplane.py` (CI job `sitltest-quadplane`).
+
+History: the maintenance window (S-100, S-111, S-118, S-119), the
+parameter write ban (S-89) and the DDS authority protocol (S-81, S-112:
+request, grant, session, waiting request, trust latch) were replaced by
+S-121..S-126 on 2026-12-21. The MAVLink commit `da78b6122a` removed the
+test of the window and added `VortexCompanionProtectedParameters`. The
+companion link tests of that date proved the trusted companion with its short
+operator-only list. R1 replaced that model on 2026-12-23, and the tests
+changed with it.
+
+Rules for a Vortex test that uses a second MAVLink link (F-18, CI run
+50779629679):
+
+- Open a second link with `vortex_link()` or `vortex_station_link()`.
+  These give the link the idle hook `vortex_service_own_link()`: a wait
+  on the second link reads the SITL output and sends the autotest's
+  heartbeats, as a wait on the autotest's own link does. At speedup 100,
+  3 s of wall time is 300 s of vehicle time.
+- Do not prove "no answer" with a blind wait. Use
+  `vortex_assert_no_answer()`: a message hook records each answer, and
+  the positive control (`vortex_assert_answers()`) shows that the vehicle
+  processed the frames before it. The old FTP waits of 1.5 s to 3 s were
+  followed by a positive control with no answer in
+  `VortexUnsignedLinkRestricted` and `VortexCompanionLinkRestricted`.
+- A route comes from the first frame of a link. The vehicle reads channel
+  0 before the other links in each pass. Prove the route (a positive
+  control on the new link) before a frame for it is sent
+  (`VortexRouteTableLimit`). A loop with a limit in vehicle time and a
+  blocking read of 0.5 s of wall time gets only one try at speedup 100.
+- A change of `MAVn_OPTIONS` bit 0 or bit 14, `MAV_CC_PORT`,
+  `MAV_ADSB_PORT` or `MAV_PAY_PORTS` acts after a reboot only (S-114).
+
+Known gaps of the F-18 autotests:
+
+- Review finding F4 (a MAVLink1 port with a stored key is UNSIGNED) has
+  no SITL test. The SITL tests have no MAVLink1 port. The lead engineer
+  accepted the gap.
+- The S-101 refusal with the RC cut-off on has no autotest (no DDS in the
+  SITL autotest build). A fw-e2e scenario proves it.
+- No autotest proves that the gripper command of the companion stays open
+  on an airframe with DDS off (F-19, lock-out fault). The unit tests prove
+  `companion_locked_out()`.
+- MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN of the companion (U-5) has the
+  upstream rule. No Vortex autotest sends it.
+
+Attempts (owner ruling S-115):
+
+- Each Vortex test has attempts=1. A Vortex test that fails one time
+  fails.
+- Upstream tests keep their upstream internal attempts. S-32 applies at
+  the workflow level: a flaky result is a failure, and a CI re-run that
+  passes does not count for a merge.
+- The upstream tests with attempts > 1 today:
+
+| Test | File | Attempts |
+|---|---|---|
+| GyroFFTHarmonic | `arducopter.py` | 4 |
+| GyroFFTContinuousAveraging | `arducopter.py` | 4 |
+
+Update this table when an upstream merge changes the attempts of a test.
 
 Other tests that the Vortex work added or changed, without the "Vortex" name:
 
@@ -83,8 +270,9 @@ Other tests that the Vortex work added or changed, without the "Vortex" name:
 
 ### `VortexAirframeParameters` needs inputs
 
-In GitHub CI this test only prints that `VORTEX_AIRFRAME_PARM` is not set,
-and passes. The airframe files are not in this repository. They are in the
+In GitHub CI, `VORTEX_AIRFRAME_PARM` is not set. Then the test group skips
+this test and reports the skip. It is not a pass. A run of the test by its
+name fails. The airframe files are not in this repository. They are in the
 drone-setup repository, a private repository on GitLab only (owner rulings
 S-84 and S-95). The fw-e2e airframe job on AWS sets these environment
 variables:
@@ -124,8 +312,8 @@ F-26 (`9a923eea1d`) changed two parts of the test:
   `BATT_MONITOR` 4, with a text. The load check still reads the airframe
   value.
 
-The F-26 change has not run at the date of this text. The fw-e2e airframe
-job on AWS is its first run ([chapter 8](08-open-work.md)).
+At the date of its commit, the F-26 change did not run. Its first run is
+the fw-e2e airframe job on AWS ([chapter 8](08-open-work.md)).
 
 ### How CI runs an autotest
 
@@ -134,6 +322,28 @@ Tools/autotest/autotest.py build.Copter test.Copter.VortexCompanionLinkRestricte
 Tools/autotest/autotest.py build.Plane test.Plane.VortexPlaneNavGuided
 Tools/autotest/autotest.py build.Plane test.QuadPlane.VortexQuadPlaneNavGuided
 ```
+
+Some tests need a special build. `disabled_tests()` skips them in the
+suites, with the reason:
+
+| Tests | Build | Where they run |
+|---|---|---|
+| `VortexUpdateLock`, `VortexAccessUpdateLockSources`, `VortexAccessLeaseInFlight`, `VortexAccessLeaseWatchdog`, `VortexAccessCutOff`, `VortexFaultCutOffInReturn`, `VortexFaultSegmentFailsafe`, `VortexFaultCompanionAndRCLoss` | DDS | `test dds`, part CopterDDS |
+| `VortexAccessScriptPinLock` | The cloud lock in ROMFS (`--embed-vortex_cloud_arm_auth`) | `test dds`, part CopterLock |
+
+The `sitltest` config of `test dds` (`test_dds.yml`) uses the image
+`ardupilot-dev-ros` with `microxrceddsgen`, and the target `dds-sitltest` of
+`Tools/scripts/build_ci.sh`. The part CopterDDS also runs
+`VortexCompanionProtectedParameters` and `VortexOperatorOnlyList`. These two
+run in `test copter` also, with no DDS. A run by name does not skip a
+disabled test:
+
+```bash
+Tools/autotest/autotest.py --waf-configure-args=--enable-DDS build.Copter test.Copter.VortexUpdateLock,VortexAccessCutOff
+```
+
+`test dds` ignores a change only in `Tools/autotest/**` (upstream
+`paths-ignore`). Start it with workflow_dispatch after such a change.
 
 To run one test on CI, trigger the workflow on your topic branch. To run one
 test on AWS, ask the vortex-sim session for an autotest job on your head.
@@ -146,6 +356,81 @@ test on AWS, ask the vortex-sim session for an autotest job on your head.
 | `libraries/AP_DDS/tests/test_ap_dds_frames.cpp` | `test unit tests and sitl building` (on every board, DDS or not) |
 | `libraries/AP_BuildIdentity/tests/test_sha256.cpp` | `test unit tests and sitl building` |
 | `libraries/AP_BuildIdentity/tests/test_sha256_differential.cpp` | `test unit tests and sitl building` |
+| `libraries/GCS_MAVLink/tests/test_access_model.cpp` | the same |
+| `libraries/AP_ExternalControl/tests/test_segment_limits.cpp` | the same |
+| `libraries/AP_ExternalControl/tests/test_vtol_ground.cpp` | the same |
+| `libraries/AP_DDS/tests/test_ap_dds_params.cpp` | the same |
+| `libraries/AP_DDS/tests/test_ap_dds_external_control.cpp` | `vortex gtest sanitizers` (the DDS job) |
+| `libraries/AP_Mission/tests/test_mission_upload.cpp` | `test unit tests and sitl building` |
+| `libraries/AP_Scripting/tests/test_script_checksum.cpp` | the same |
+| `libraries/StorageManager/tests/test_key_area.cpp` | the same |
+| `libraries/AP_Filesystem/tests/test_sys_storage.cpp` | the same |
+| `libraries/AP_Gripper/tests/test_gripper_confirm.cpp` | the same |
+| `libraries/AP_Gripper/tests/test_gripper_place.cpp` | the same |
+| `libraries/AP_Arming/tests/test_aux_auth_timeout.cpp` | the same |
+| `libraries/AP_Baro/tests/test_baro_late_cal.cpp` | the same |
+| `libraries/AC_AttitudeControl/tests/test_ground_contact_relax.cpp` | the same |
+| `libraries/AC_Fence/tests/test_fence_type_change.cpp` | the same |
+| `libraries/AC_Fence/tests/test_fence_names.cpp` | the same |
+
+`Tools/scripts/vortex_run_gtests.py` finds each GTest by its path. A new
+test needs no change there.
+
+`test_authority.cpp` tests `AP_ExternalControl` with a fake vehicle and a
+clock that the test drives (through `AP_ExternalControl::now_ms()`, so it
+operates the same on each board). The fake vehicle is a temporary
+exception (S-57).
+
+The tests follow the model of S-122 to S-126 and the rules R1 to R3
+([section 3.1](03-1-companion-control.md)):
+
+| Group | What it proves |
+|---|---|
+| Control | The companion is in control only while the vehicle is armed, in GUIDED or in a companion segment, the RC cut-off is off and the companion is not lost. Each end of control gives its reason. A new segment item is a new start of control. A script item is never control |
+| Mode rule | R2: the cut-off refuses each mode. Disarmed: GUIDED and the safety modes. Armed: a safety mode, only with control or from an own safety mode |
+| Mission rule and arm rule | R3: the cases that refuse a mission change. R2: no arm by the pilot in a GUIDED that the companion selected |
+| Request | S-126: the text at most one time in 10 s, and no change of the state |
+| Watchdog | The setpoint timeout holds and the companion stays in control. A heartbeat or link loss does the loss action one time. The lost state ends at the next heartbeat, a disarm, or a new entry into GUIDED or a segment |
+| Cut-off | The hysteresis, the state with no RC input, the arming check and the input on the channel, no lock-out while the DDS client does not run |
+| Arm | S-125: the arm is always DENIED. The disarm only on the ground, never forced, in the main thread, with the request number |
+| Front door | Each value check, each limit of the vehicle, the altitude floor, the fence, the take-off and the commands |
+
+`test_authority.cpp` has 151 test cases (2026-12-23). Each test name says what it proves:
+
+| Fixture | Count | Tests |
+|---|---|---|
+| `CompanionControl` | 89 | `InControlWhenArmedInGuided`, `NotInControlWhenDisarmed`, `NotInControlOutsideGuidedOrASegment`, `NotInControlWhileCutOff`, `NoVehicleMeansNoControl`, `PilotModeChangeEndsControl`, `ModeChangeIsSeenByTheNextCommand`, `EachPersonReasonIsAPilotModeChange`, `FailsafeEndsControl`, `AutopilotModeChangeIsOtherModeChange`, `DisarmEndsControl`, `CompanionModeChangeEndsControlWithItsOwnReason`, `StationOrPilotSelectsGuidedAgain`, `CompanionSelectsOnlyASafetyModeInFlight`, `CompanionReplacesOnlyItsOwnSafetyMode`, `GuidedOfAFailsafeIsNotReplaced`, `ActiveFailsafeOwnsTheSafetyModeOfTheCompanion`, `ModeRuleReadsTheVehicleNow`, `LostCompanionSelectsNoMode`, `LossActionIsNotReplaced`, `OnTheGroundOnlySafetyModesAndGuided`, `PresentModeIsRefusedAndKeepsItsOwner`, `ModeFromBeforeTheArmIsNotTheModeOfTheCompanion`, `ModeRuleFollowsTheCutoffFilter`, `MissionOfAFailsafeIsNotChanged`, `MissionThatAFailsafeContinues`, `CutoffRefusesEachMissionChange`, `PilotDoesNotArmInGuidedOfTheCompanion`, `CompanionModeIsCutOffWhileCutOff`, `CompanionNeverArms`, `ArmRequestOfAThreadIsDenied`, `CompanionDisarmOnlyWhenLanded`, `CompanionDisarmIsCutOffWhileCutOff`, `DisarmRequestOfAThreadIsCarriedOut`, `OnlyOneArmRequestAtATime`, `AbandonedArmRequestIsNotCarriedOut`, `ArmResultGoesOnlyToItsOwnRequest`, `SlowDisarmDoesNotTripTheHeartbeatWatchdog`, `SlowDisarmKeepsAHeartbeatThatCameInIt`, `RequestTextAtMostEachTenSeconds`, `StaleStreamHoldsAndTheCompanionKeepsControl`, `FailedHoldIsCommandedOneTime`, `FreshSetpointsKeepTheWatchdogQuiet`, `GoToTargetNeverTimesOut`, `GoToTargetAfterAStreamStopsTheWatchdog`, `SetpointWatchdogDisabled`, `SetpointWatchdogActsOnlyInControl`, `StreamStartedOnTheGroundIsWatchedOnceArmed`, `OldStreamDoesNotTripTheWatchdogAfterRearming`, `ConfigChangeTakesEffectWhileRunning`, `RejectedSetpointsDoNotFeedTheWatchdog`, `HeartbeatLossHoldsByDefault`, `CompanionThatNeverSendsAHeartbeatLosesControl`, `NoLossActionWithNoCompanion`, `NoLossActionWhenTheCompanionStoppedBeforeGuided`, `CommandWithNoHeartbeatIsWatched`, `HeartbeatLossRtl`, `HeartbeatLossRtlFallsBackToLand`, `HeartbeatLossRtlFallsBackToHoldWhenNothingElseWorks`, `HeartbeatLossLand`, `HeartbeatLossLandFallsBackToHold`, `LossActionIsTakenOnce`, `HeartbeatLossAfterASetpointTimeout`, `NewEntryIntoGuidedEndsTheLoss`, `DisarmEndsTheLoss`, `LinkLostEndsControl`, `LinkLostWithoutControlDoesNothing`, `HeartbeatLossOutsideControlDoesNothing`, `HeartbeatWithSameCounterDoesNotFeed`, `HeartbeatWatchdogDisabled`, `HeartbeatKeepsControl`, `CutoffEndsControlAndHoldsAStream`, `CutoffHoldsOnlyWhenTheVehicleFollowsTheCompanion`, `CutoffWhileDisarmedDoesNotHold`, `CutoffRefusesEachCompanionCommand`, `CutoffThreshold`, `CutoffHysteresis`, `CutoffKeepsItsStateWithoutRcInput`, `ShortLowValuesDoNotEndTheCutoff`, `CutoffChannelZeroDisables`, `NoRcInputIsNotACutoff`, `PrearmNeedsTheCutoffChannel`, `PrearmNeedsInputOnTheCutoffChannel`, `PrearmPassesWithNoRcByDesign`, `PrearmPassesWhenCompanionIsOff`, `NoLockOutWhenTheDdsClientDoesNotRun`, `StatusReportsAgesAndCounters`, `ChangeCountFollowsEachChange`, `SurvivesMillisecondCounterWrap` |
+| `ModeRule` | 1 | `CompleteTable` |
+| `MissionRule` | 1 | `CompleteTable` |
+| `ArmMethodRule` | 1 | `CompleteTable` |
+| `FenceMode` | 1 | `OnlyAPersonTakesTheModeAfterTheFenceIsOff` |
+| `CutoffFilterTest` | 3 | `OnAtOnceOffAfterTheTime`, `EachBreakStartsTheTimeAgain`, `MillisecondCounterWrap` |
+| `CutoffInOneCycle` | 3 | `HeartbeatLoss`, `LinkLoss`, `CutoffAlone` |
+| `CounterWrap` | 5 | `Heartbeat`, `Setpoint`, `Lease`, `RequestText`, `Cutoff` |
+| `CompanionThreads` | 1 | `CountsAndStatesAgree` |
+| `MissionSegment` | 8 | `SetpointsAreAcceptedInTheSegment`, `SegmentEndGivesSegmentEnd`, `NewSegmentRestartsTheWatchdog`, `PilotModeChangeInTheSegment`, `CompanionCommandsInTheSegment`, `TakeoffIsNotReadyInASegment`, `NoCompanionInTheSegmentDoesTheLossAction`, `HeartbeatLossInTheSegmentDoesTheLossAction` |
+| `MissionScriptItem` | 4 | `SetpointsAndFlightCommandsAreNotReady`, `SafetyModesAreDenied`, `NoLossActionInAScriptItem`, `RuleAppliesOnlyWhileArmed` |
+| `FrontDoor` | 25 | `AcceptedSetpointsReachTheVehicleAndAreRecorded`, `StreamedVelocityIsWatched`, `VelocityAboveTheLimitIsInvalid`, `ClimbAboveTheLimitIsInvalid`, `AccelerationAboveTheLimitIsInvalid`, `LeanAboveTheLimitIsInvalid`, `RateAboveTheLimitIsInvalid`, `ThrustOutsideTheBandIsInvalid`, `AttitudeWhileLandedIsNotReady`, `QuaternionThatIsNotARotationIsInvalid`, `PositionBelowTheFloorIsInvalid`, `FloorCanBeSwitchedOffAndDoesNotApplyToARover`, `PositionOutsideTheFenceIsDenied`, `PositionOutsideTheFenceIsNotReadyWhenNotInControl`, `ValuesThatAreNotFiniteAreInvalid`, `MalformedSetpointIsRecordedAlsoWhenNotInControl`, `ValuesThatAreNotCommandedReachTheVehicleAsZero`, `YawIsWrapped`, `VehicleRefusalIsNotReadyOrDenied`, `BodyVelocityIsTurnedByTheYawOfTheVehicle`, `TakeoffNeedsArmedLandedGuided`, `LandReturnAndHoldCommands`, `HoldDoesNotTakeTheVehicleFromAMission`, `EndSegmentNeedsAnActiveSegment`, `GlobalPositionThatIsAllZeroIsInvalid` |
+| `HeadingFrame` | 1 | `HeadingFrameToNedUsesYawOnly` |
+| `UpdateLock` | 8 | `LeaseStopsTheArm`, `CountsDownOneSecondAtATimeInRam`, `ExpiryClearsAndReports`, `WriteOfZeroClears`, `WriteStartsTheCountAgain`, `LeaseHoldsAfterAReboot`, `LeaseHasALimit`, `NoLeaseWithNoParameter` |
+
+`test_vtol_ground.cpp` tests the rule for a QuadPlane that waits in GUIDED on
+the ground. `test_authority.cpp` tests who takes the mode of a fence action.
+The unit tests do not compile `quadplane.cpp`, `system.cpp` and `fence.cpp` of
+ArduPlane. Only the flights `quadplane` and `quadplane_fw` prove that Plane
+uses the two rules. No test proves the end of the throttle passthrough
+(`FENCE_ACTION` 7).
+
+`test_fence_type_change.cpp` tests the rules for a change of `FENCE_TYPE`
+([section 3.7](03-7-other-changes.md#a-change-of-the-fence-type-ac_fence)).
+It uses the class `AC_Fence_TypeChange` and a copy of the steps of
+`AC_Fence::update_type()` and `AC_Fence::enable()`. It does not compile
+`AC_Fence.cpp`: only the SITL tests prove that code.
+
+`test_access_model.cpp` tests the access model of
+[section 3.2](03-2-mavlink-rules.md#the-access-model): each table, each row,
+the near misses of names and paths, each source class, the forward rules and
+random inputs.
 
 ## 4.4 ROS 2 tests
 
@@ -153,17 +438,196 @@ The `colcon build/test` workflow builds the ROS 2 workspace from
 `Tools/ros2/ros2.repos` and runs `ardupilot_dds_tests`. Each test has 300 s.
 The test step has 20 minutes. See [section 3.8](03-8-ros2-packages.md).
 
+`test_parameter_service.py` was changed by design (R1). It writes
+`ATC_INPUT_TC`, a permitted tuning parameter. It checks that `FENCE_ENABLE`,
+`DDS_HB_TIMEOUT` and `LOIT_SPEED_MS` are refused with the reason
+"operator-only", and that each value stays. It does not check the refusal
+while the vehicle is armed.
+
 ## 4.5 The fw-e2e job on AWS
 
 The vortex-sim session runs
 `Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh` on the vortex-sim AWS
-account. It is the end-to-end gate for flight code.
+account. It is the end-to-end gate for flight code. The workflow
+[vortex companion flights](#vortex-companion-flights) flies the same flights
+on each push, so that a fault shows before the gate. It does not replace
+this job.
 
 | Phase | Flights |
 |---|---|
-| companion | `copter`, `copter_implicit`, `rover`, `quadplane`, `quadplane_fw`, `copter_serial`, `rover_serial` |
-| ppp | `copter_ppp`, `rover_ppp`, `quadplane_ppp` (DDS and MAVLink on one PPP link; needs root and a separate PPP build) |
+| companion | The Copter, Rover and QuadPlane flights over UDP and serial |
+| ppp | The Copter, Rover and QuadPlane flights with DDS and MAVLink on one PPP link. It needs root and a separate PPP build |
 | vdca | The Copter scenarios with `vortex_cloud_arm_auth.lua` installed and `VDCA_ENABLE` 0 (`aws/vdca_flight.py`) |
+
+The list of the flights is in three places that must agree:
+`COMPANION_FLIGHTS` in `fw_e2e_job.sh`, the flight table in `run.py`, and
+`AWS_PHASE_SETS` in `Tools/scripts/vortex_fleet_gate.py`. The example record
+`Tools/scripts/vortex_gate_aws_record.example.json` has each flight too.
+The matrix of the workflow `vortex companion flights` also names each
+flight. Its last job compares the results with `AWS_PHASE_SETS`.
+
+### The companion scenarios
+
+Each flight gives one result for each scenario and one for the stall check
+(`harness_never_stalled`). The vdca flight gives one more result for its
+script check. `python3 run.py --list` prints the names. Use it, not a
+table in a book, as the reference for a gate run.
+
+The scenarios follow the model of S-122 to S-126 and the rules R1 to R3
+([section 3.1](03-1-companion-control.md)). They test these rules in SITL:
+
+- The companion is in control only in GUIDED or in a companion segment,
+  armed, with the RC cut-off off. It selects GUIDED on the ground, the
+  station arms, and the companion takes off.
+- In flight the companion selects only a safety mode, with control or from
+  its own safety mode. It does not replace a mode of the pilot, the station,
+  a failsafe or the loss action. It cannot select GUIDED or AUTO.
+- On the ground it selects a safety mode or GUIDED. The sticks do not arm in
+  that GUIDED. The control request gives the text to the station, and a
+  mode choice of the station gives control.
+- The arm service always fails. The disarm operates on the ground only.
+- The setpoint timeout holds, and the companion stays in control. A
+  heartbeat or link loss gives the loss action, and the next heartbeat
+  ends the lost state.
+- A failsafe of the vehicle takes the vehicle from the companion (F-24).
+  The flight `copter_failsafe` proves this for the RC loss, the GPS loss,
+  the EKF failsafe, a breach of the circle fence, a low battery and a
+  critical battery. See "The failsafe flight" below.
+- The input checks, the vehicle limits, the altitude floor and the fence.
+- The RC cut-off refuses each command, also the gripper command on the
+  companion's MAVLink link (S-101).
+- The companion writes a tuning parameter while disarmed and no parameter
+  off the permitted list, over DDS and MAVLink (R1).
+- A companion segment ends at its limit or with `CMD_END_SEGMENT`. In a
+  `MAV_CMD_NAV_SCRIPT_TIME` item each command gets NOT_READY.
+
+A new scenario must follow these rules, or it can fail or pass with no
+proof ([lesson 7.22](07-debug-lessons.md#722-the-control-status-is-a-state-not-an-answer)):
+
+- The control status is up to 200 ms old. Read the count of refusals before
+  a request with `refusals_before()`, not with `rejected()`.
+- `last_result` has only the last result. Stop the stream before you check
+  the result of a different request.
+- A text (MAVLink) and the status (DDS) come on two links. Wait for the
+  value in the status after the text.
+- The vehicle must be stopped before its speed is the proof of a stream.
+
+The scenarios `cable_unplugged_in_flight_and_plugged_back` and
+`pppd_restarts_in_flight` also prove that no setpoint from before the loss of
+the link flies the vehicle after it. The unit test of `AP_DDS_Entity_Gate`
+(`test_ap_dds_params.cpp`) has the rule. Only these flights have the path
+through the DDS client.
+
+The scenario `short_link_loss_bounds_an_old_setpoint` has a loss of 0.9 s.
+The session stays, because the vehicle ends it 1.5 s to 2.0 s after the last
+answer. The agent then sends the setpoints of the loss, and the vehicle flies
+them. The scenario proves for a velocity setpoint that `DDS_SP_TIMEOUT`
+bounds the time, the speed and the distance. It does not test a position
+target, which has no time limit, or a service request. It also proves that
+the control status comes again in 1 s. The unit tests of
+`AP_DDS_Stream_Watch` have the decision, and only this flight has the path
+through the client library.
+
+The counts below include the stall result of each flight. They are the
+counts of this tree (R1 to R3):
+
+| Phase | Flight | Results |
+|---|---|---|
+| companion | `copter` | 59 |
+| companion | `copter_implicit` | 10 |
+| companion | `copter_latch` | 6 |
+| companion | `copter_failsafe` | 11 |
+| companion | `rover` | 17 |
+| companion | `quadplane` | 14 |
+| companion | `quadplane_fw` | 12 |
+| companion | `copter_serial` | 57 |
+| companion | `rover_serial` | 17 |
+| ppp | `copter_ppp` | 68 |
+| ppp | `rover_ppp` | 17 |
+| ppp | `quadplane_ppp` | 14 |
+| vdca | `copter_vdca` | 58 |
+
+The phase totals are companion 203, ppp 99 and vdca 58. The total is 360.
+Without the 13 stall results, the total is 347. Before the rulings of
+2026-12-23 the total was 341. The old flight names did not change. The flight
+`copter_latch` keeps its name, but it has no latch now: it proves the
+failsafe and crash cases.
+
+In the QuadPlane flights:
+
+- The take-off command comes 6 s after the arm, because the upstream landing
+  detector has a limit of 5 s.
+- After the fence return in GUIDED and the fence off, the aircraft stays in
+  GUIDED with no control of the companion. GUIDED of the station then gives
+  control.
+- A scenario that needs a disarmed aircraft or forward flight makes that state
+  itself. Thus a failure of an earlier scenario does not cause its failure.
+
+#### The failsafe flight (F-24)
+
+The flight `copter_failsafe` (`scenarios_copter_failsafe.py`) has its own
+parameter set, because its scenarios change the state of the vehicle. The
+set has the failsafe values of both aircraft (the files `sentinel-cube.parm`
+and `ranger-cube.parm` in the drone-setup repository): `FS_OPTIONS` 24,
+`FS_EKF_ACTION` 2, `FS_DR_ENABLE` 4, `FS_DR_TIMEOUT` 30,
+`BATT_FS_LOW_ACT` 2 and `BATT_FS_CRT_ACT` 1. The battery limits are the
+RANGER values with the scale 0.5, because a SITL battery has 12.6 V at most
+(S-77): `BATT_LOW_VOLT` 10.0 and `BATT_CRT_VOLT` 9.5.
+
+In each scenario the companion is in control in GUIDED and streams a
+velocity setpoint. The scenario starts the failsafe and checks these points:
+
+1. The mode of the failsafe wins over GUIDED.
+2. The control status shows that the companion is not in control, with the
+   reason FAILSAFE.
+3. 30 setpoints of the stream get the result NOT_READY.
+4. The cause goes away. The companion stays out of control for 3 s.
+5. The mode service of the companion refuses GUIDED and each safety mode
+   (DENIED, R2), and a control request gives no control.
+6. The station selects GUIDED. The companion is in control again and flies
+   the vehicle.
+
+| Scenario | Cause and how the test starts it | Mode that the test expects | Source of the expected value |
+|---|---|---|---|
+| `rc_loss_takes_the_vehicle_from_the_companion` | `SIM_RC_FAIL` 1 with `FS_THR_ENABLE` 1 | RTL, SMART_RTL or LAND | `FS_THR_ENABLE` 1 is RTL. Bit 2 of `FS_OPTIONS` (continue in GUIDED) is not set in 24 |
+| `gps_loss_takes_the_vehicle_from_the_companion` | `SIM_GPS1_ENABLE` 0 | ALT_HOLD, or LAND if ALT_HOLD is not possible | `FS_EKF_ACTION` 2. `failsafe_ekf_event` in `ArduCopter/ekf_check.cpp` |
+| `ekf_failsafe_takes_the_vehicle_from_the_companion` | `FS_EKF_THRESH` 0.001 | ALT_HOLD, and the text "EKF Failsafe" | `FS_EKF_ACTION` 2. The threshold is far below the variance of a steady hover, so the check fails after 10 iterations at 10 Hz |
+| `circle_fence_breach_takes_the_vehicle_from_the_companion` | The vehicle is 40 m from home. `FENCE_RADIUS` 30, `FENCE_ACTION` 1, then the fence is enabled | RTL, SMART_RTL or LAND | `FENCE_ACTION` 1 is RTL or land. 40 m is more than 30 m plus `FENCE_MARGIN` 2 m |
+| `battery_low_takes_the_vehicle_from_the_companion` | `SIM_BATT_VOLTAGE` 9.8 | RTL, SMART_RTL or LAND, and the text "Battery 1 is low" | `BATT_FS_LOW_ACT` 2. 9.8 V is below 10.0 V and above 9.5 V. The failsafe waits `BATT_LOW_TIMER` (10 s) |
+| `battery_critical_lands_the_vehicle_and_ends_the_companion_control` | `SIM_BATT_VOLTAGE` 9.2 | LAND, and the text "Battery 1 is critical". The landing continues and the vehicle disarms | `BATT_FS_CRT_ACT` 1. 9.2 V is below 9.5 V |
+
+Three more scenarios have two faults:
+
+| Scenario | What it expects |
+|---|---|
+| `dds_link_loss_in_the_takeoff_climb_holds` | The DDS agent stops in the take-off climb. The climb stops and the vehicle holds in GUIDED |
+| `companion_loss_then_rc_loss_returns` | The companion stops, and the vehicle holds. Then an RC loss gives the return. The companion that comes back gets no control |
+| `rc_loss_then_companion_loss_keeps_the_return` | An RC loss gives the return. Then the companion stops. The return goes on with no loss action |
+
+The last scenario is the landing: the voltage returns to 12.5 V, and the
+companion still cannot stop the landing with GUIDED. The time of the flight
+is not measured yet. An estimate from the wait limits: 8 minutes, with the
+start of the SITL.
+
+The flight does not test these things:
+
+- The dead-reckoning action (`FS_DR_ENABLE`). The autotest
+  `VortexFaultDeadReckoning` has it.
+- An RC loss in AUTO, in RTL or in LAND. These cases are autotest cases
+  (item F-24, part A), not companion cases.
+- The fence breach with the altitude fence. The flight `copter_latch` has it
+  (`fence_action_ends_control_with_failsafe`).
+- A failsafe in a companion segment of a mission. The autotests
+  `VortexFaultFenceInSegment` and `VortexFaultCompanionAndRCLoss` have two
+  such cases.
+
+The expected values of this flight come from the code and the parameters
+named in the table. The flight was not built and not run when the item was
+made. The first AWS run can show a time limit that is too short. Do not
+widen a limit without a physical reason with numbers.
+
+A scenario that must now fail by design is changed to expect the refusal,
+and marked "inverted by design" with the ruling id.
 
 Inputs, as environment variables: `RESULTS` (default `/results`), `WS`
 (default `/ws`), `AP`, PPP_BUILD (default `/opt/build_ppp`) and `PHASES`
@@ -243,11 +707,12 @@ python3 run.py --list
 python3 run.py --list copter rover
 ```
 
-> **CAUTION:** The suite total is 235 from the step 1 candidate, not 224:
-> companion 129, ppp 68 and vdca 38. Each of the 11 flights has one more
-> result. No scenario and no time limit changed. A run of a head without
-> F-23 has the total 224: companion 122, ppp 65 and vdca 37. Use the total
-> that applies to the head of the run.
+> **CAUTION:** The suite total of this tree is in section 4.5, with the
+> scenarios. Step 1 (`abf4282edf`) has 235: companion 129, ppp 68
+> and vdca 38. F-23 gave each of the 11 flights one more result, with no
+> change of a scenario or a time limit. A run of a head without F-23 has
+> the total 224: companion 122, ppp 65 and vdca 37. Use the total that
+> applies to the head of the run.
 
 A gate run is green only when all these are true:
 
@@ -267,24 +732,29 @@ STM32 host checks for the payload board. Their scripts are in vortex-sim,
 not here.
 
 At the date of the F-23 commits, the F-23 changes to this job and to the
-flights did not run. The AWS job of the next gate must prove them.
+flights did not run. The gate of step 1 (`abf4282edf`) had an AWS run with
+them.
 
 ## 4.6 The GitHub workflows
 
 | Workflow (name) | File | Why it matters to Vortex |
 |---|---|---|
-| test copter | `test_sitl_copter.yml` | Most Vortex autotests (`sitltest-copter-tests2b`) |
+| test copter | `test_sitl_copter.yml` | Most Vortex autotests (`sitltest-copter-tests2b`) and the fault tests (`sitltest-copter-tests3a`) |
 | test plane | `test_sitl_plane.yml` | Plane and QuadPlane Vortex tests, F-14 tests |
 | test rover, test sub, test blimp, test tracker | `test_sitl_rover.yml`, `test_sitl_sub.yml`, `test_sitl_blimp.yml`, `test_sitl_tracker.yml` | Upstream tests on the shared code |
 | test ap_periph | `test_sitl_periph.yml` | DroneCAN and AP_Periph. CANGPSCopterMission found the SITL CAN race |
 | test unit tests and sitl building | `test_unit_tests.yml` | Unit tests, SITL builds |
-| test dds | `test_dds.yml` | DDS builds. The Vortex `cube` job proves that the Cube Orange+ image builds, fits the flash and has no failure-creation code. It keeps no image (F-23) |
+| test dds | `test_dds.yml` | DDS builds. The Vortex `cube` job proves that the Cube Orange+ image builds, fits the flash and has no failure-creation code. It keeps no image (F-23). The Vortex `sitltest` job runs `VortexUpdateLock`, `VortexCompanionProtectedParameters` and `VortexOperatorOnlyList` on a Copter SITL build with DDS (S-150, U-19) |
 | colcon build/test | `colcon.yml` | ROS 2 DDS tests, with Vortex time limits |
 | test chibios | `test_chibios.yml` | Flight controller builds |
 | test scripting | `test_scripting.yml` | Lua checks |
 | test scripts | `test_scripts.yml` | Python checks of `Tools` |
 | test size | `test_size.yml` | Image size |
+| vortex companion flights | `vortex_companion_flights.yml` | The 13 end-to-end companion flights on each push to `vortex/**`. See [below](#vortex-companion-flights) |
 | vortex docs check | `vortex_docs.yml` | The docs check ([chapter 6](06-docs-check.md)). Each push to `vortex/**` and each pull request |
+| vortex gtest sanitizers | `vortex_sanitizers.yml` | R7: each GTest with the sanitizers ([section 4.9](#49-a-test-for-each-rule-r7)) |
+| vortex static analysis | `vortex_static.yml` | R7: zero findings on the Vortex code |
+| vortex mutation check | `vortex_mutation.yml` | R7: each rule has a test that fails when the rule changes |
 | vortex sim-only check | `vortex_sim_only.yml` | The flown image is byte-identical after SITL-only changes, and a one-byte flight code change is caught |
 | vortex release image | `vortex_release_image.yml` | F-23: two builds of the Cube Orange+ image in a pinned container, a byte compare, and the image artifacts. Each push to `vortex/**` |
 | vortex fleet gate | `vortex_gate.yml` | F-23: makes the gate record and the commit status of one commit. workflow_dispatch only ([chapter 5](05-change-workflow.md)) |
@@ -294,13 +764,96 @@ Many workflows have path filters. A push that changes only some paths
 starts only some workflows. For a gate, each expected workflow must have a
 run on the gated commit itself, so a person starts the others with
 workflow_dispatch ([chapter 5](05-change-workflow.md)).
-`Tools/scripts/vortex_gate_workflows.json` has the list of the 23 expected
+`Tools/scripts/vortex_gate_workflows.json` has the list of the 27 expected
 workflows. The workflow `test size` is not in that list: it starts only
 for a pull request or with workflow_dispatch.
 
 The workflow `vortex docs check` has a second job since F-23, "gate tool
-self test". It runs the self test of the gate record tool and a syntax
-check of `aws/fw_e2e_verdict.py` on each push.
+self test". It runs the self test of the gate record tool, a syntax
+check of `aws/fw_e2e_verdict.py` and the self test of `ci/flight_report.py`
+on each push. A third job, "source checks",
+needs no build. It compares the lists of the aux functions that select a
+mode (S-93). It checks the security rules of the workflows. It runs the self
+tests of the static analysis and mutation tools. It compares the mutant list
+with the code.
+
+### `vortex companion flights`
+
+The workflow `.github/workflows/vortex_companion_flights.yml` flies the 13
+flights of the fw-e2e job on each push to a `vortex/**` branch. A push that
+changes only `.md` files does not start it. Before this workflow, only the
+AWS job at the gate flew them.
+
+| Job | What it does |
+|---|---|
+| build dds | The DDS agent and `ardupilot_msgs`, and Copter, Plane and Rover SITL with DDS |
+| build ppp | Copter, Plane and Rover SITL with DDS and PPP |
+| flights copter | `copter` |
+| flights copter-failsafe | `copter_implicit`, `copter_latch`, `copter_failsafe` |
+| flights copter-serial | `copter_serial` |
+| flights rover | `rover`, `rover_serial` |
+| flights quadplane | `quadplane`, `quadplane_fw` |
+| flights copter-vdca | `copter_vdca` |
+| flights copter-ppp | `copter_ppp`, in a privileged container |
+| flights rover-quadplane-ppp | `rover_ppp`, `quadplane_ppp`, in a privileged container |
+| all flights | It reads the results of all the flight jobs |
+
+No flight is left out. `pppd` operates on the runner in a privileged
+container: the Rover autotest NetworkingWebServerPPP does the same in
+`test rover`.
+
+Each flight job uses `ci/run_flights.sh`. The job is green only when all
+these are true:
+
+- the phase has the exit code 0. The flights of a job have 30 minutes. At
+  that limit the exit code is 124;
+- `aws/fw_e2e_verdict.py` gives "pass": each flight has passed equal to
+  total, and each `stalls.log` is empty;
+- `ci/flight_report.py` finds a result for each flight, and each is PASS.
+
+`ci/flight_report.py` writes each result that is not PASS to the log, with
+its name and text. It writes a table to the summary of the job. The job
+"all flights" does this for all the flights together. It needs a result for
+each flight of `AWS_PHASE_SETS`. A flight that is not in the matrix, or a job
+that did not start, thus gives a failure.
+
+Each flight job keeps its text logs and `flight.csv` for 14 days. It keeps no
+`.BIN` log.
+
+The differences to the AWS job:
+
+| | GitHub | AWS |
+|---|---|---|
+| ROS 2 | Humble, Python 3.10, in the container of `colcon build/test` | Jazzy, Python 3.12 |
+| Processors | 4 for one flight | 16 for one flight |
+| Sequence | 8 jobs at the same time | One flight after the other |
+
+#### The time limits on a slow runner
+
+The simulator runs in real time (`SIM_SPEEDUP` 1). Two clocks are in a
+flight:
+
+- The clock of the runner: each wait limit and each hold time of the
+  harness, the heartbeats (10 Hz) and the setpoint stream (20 Hz).
+- The clock of the simulator: the watchdogs of the vehicle
+  (`DDS_SP_TIMEOUT`, `DDS_HB_TIMEOUT`), the failsafes, the topic rates and
+  the movement.
+
+`ci/flight_report.py` compares the two clocks with `flight.csv`. It gives a
+warning if the simulator ran below 0.9 of real time in 5 s. The warning
+changes no result. These limits are the first at risk:
+
+| Limit | Value on AWS (2026-12-23) | What a slow runner does |
+|---|---|---|
+| The harness never stops for more than 1.5 s (`harness_never_stalled`) | No stall | A stop of the runner fails the flight |
+| The setpoint stream has no gap above `DDS_SP_TIMEOUT` (0.5 s) | Not measured | A gap makes the vehicle hold in the middle of a scenario |
+| `published_topic_rates`: 8 Hz to 11 Hz, and 20 Hz to 35 Hz | 9.6 Hz and 26.8 Hz | A simulator below 0.83 of real time fails it |
+| The loss of the companion 1.6 s to 3.2 s after the last heartbeat | 2.0 s | A simulator below 0.63 of real time fails it |
+| The hold text in 2.0 s after the stream stops | 0.50 s to 0.55 s | A simulator below 0.28 of real time fails it |
+
+Do not change a limit without a physical reason with numbers. If the report
+gives a clock warning in a failed flight, find the cause of the slow runner
+first.
 
 ### The `cube` job of `test dds`
 
@@ -340,22 +893,65 @@ path:
   0, and that the full commit is in the image. Thus the image carries the
   real commit hash.
 - They run the image checks of `Tools/scripts/vortex_check_cube_image.sh`.
-- They write `SHA256SUMS` and `BUILD_INFO.txt` (the commit, the container
-  digest, the compiler and the generator commit).
+- They write the FC part descriptor `firmware-part.json` with
+  `Tools/scripts/vortex_fc_part.py`.
+- They write `SHA256SUMS` (it includes `firmware-part.json`) and
+  `BUILD_INFO.txt` (the commit, the container digest, the compiler and the
+  generator commit).
 
 Each job keeps `arducopter.apj`, `arducopter.abin`, `arducopter.bin`,
-`SHA256SUMS` and `BUILD_INFO.txt` for 90 days. The artifacts are
-`vortex-cube-orange-plus-release-a` and `vortex-cube-orange-plus-release-b`.
+`firmware-part.json`, `SHA256SUMS` and `BUILD_INFO.txt` for 90 days. The
+artifacts are `vortex-cube-orange-plus-release-a` and
+`vortex-cube-orange-plus-release-b`.
 
-A third job, compare, compares the `.bin`, `.apj` and `.abin` files of the
-two builds byte for byte. A difference fails the job, and then the images
-must not be used.
+A third job, compare, compares the `.bin`, `.apj`, `.abin` and
+`firmware-part.json` files of the two builds byte for byte. A difference
+fails the job, and then the images must not be used.
 
 ```bash
 gh run download <run id> -R Vortex-Autonomous-Systems/ardupilot -n vortex-cube-orange-plus-release-a
 sha256sum -c SHA256SUMS
-cat BUILD_INFO.txt
+cat BUILD_INFO.txt firmware-part.json
 ```
+
+#### The FC part descriptor `firmware-part.json`
+
+The OTA update system (decisions U-1 and U-4 of 2026-12-21) has one part
+for the autopilot firmware. The release pipeline puts the SHA-256 of
+`firmware-part.json` into the signed update manifest. The GCS and the
+companion read the descriptor to find the files and to check the aircraft
+after the flash.
+
+`Tools/scripts/vortex_fc_part.py` writes the descriptor. It gets each value
+from the tree or from the build, and it does not write the file if a check
+fails:
+
+| Field | Value | Source |
+|---|---|---|
+| `schema` | `"vortex.fc-part/1"` | Constant |
+| `part` | `"fc-firmware"` | Constant |
+| `board` | `"CubeOrangePlus"` | `--board` |
+| `board_id` | `1063` | `APJ_BOARD_ID` of the board `hwdef.dat` and `Tools/AP_Bootloader/board_types.txt`. It must be the `board_id` of the `.apj` |
+| `vehicle` | `"copter"` | `--vehicle` |
+| `version` | `"4.7.3"` | `FW_MAJOR`, `FW_MINOR`, `FW_PATCH` of `ArduCopter/version.h`. The `.apj` field `version` is always `0.1` and is not used |
+| `source_sha` | 40 lowercase hex | `GIT_VERSION_FULL` of the build `ap_version.h`. It must be `GITHUB_SHA` |
+| `flight_custom_version` | The first 8 hex of `source_sha` | As in `AUTOPILOT_VERSION` |
+| `dirty` | `false` | `GIT_VERSION_DIRTY` must be 0, else the tool stops |
+| `dds_if_ver` | `3` at this time | `AP_DDS_COMPANION_INTERFACE_VERSION` of `libraries/AP_DDS/AP_DDS_config.h`, 0 if it is not there. The parameter `DDS_IF_VER` reports it |
+| `embedded_scripts` | `{"vortex_cloud_arm_auth.lua": "0x22a34504"}` at this time | Each `ROMFS scripts/<name>.lua` line of the hwdef, with the CRC32 of the source file (start value 0, no final XOR, as `Tools/scripts/crc32.py`). A module in `scripts/modules/` is not a loaded script and is not in the list. `SCR_LD_CHECKSUM` includes these values: it is the sum of (CRC32 + 1) of each script (S-60) |
+| `files` | `sha256` and `size` of `arducopter.apj`, `arducopter.bin`, `arducopter.abin` | The released files |
+| `image_sha256` | The `sha256` of `arducopter.bin` | The value that `@SYS/build.json` reports |
+| `verify` | A short text | The check on the aircraft |
+
+The check on the aircraft after an FC update: read `@SYS/build.json`
+([chapter 3.3](03-3-build-identity.md)), wait for `image_hash_state`
+`"done"`, then require `dirty` false, the `source_sha` of the descriptor
+and the `image_sha256` of the descriptor. Do not use `AUTOPILOT_VERSION`
+for this check: it has only 8 hex and no dirty flag.
+
+The descriptor has no date and no path. Thus the two builds give the same
+descriptor, byte for byte. The job "gate tool self test" of the workflow
+`vortex docs check` runs `Tools/scripts/vortex_fc_part.py --self-test`.
 
 Limits of this workflow:
 
@@ -376,9 +972,21 @@ topic head, was green, and the two builds were the same.
 
 `Tools/scripts/vortex_check_sim_only.sh` builds Cube Orange+ Copter twice
 from the same commit with `--consistent-builds`: once as it is, and once
-with the SITL-only paths put back to the merge base with
-`origin/vortex/fleet-4.7`. The two images must be identical. Exit status 0:
-identical. 1: different. 2: the check could not run.
+with the SITL-only paths put back to a comparison base. The two images must
+be identical. The build has the configuration of the release image: the
+same container, the same Micro-XRCE-DDS-Gen and `--enable-DDS` (F-26 F,
+CI-1). Exit status 0: identical. 1: different. 2: the check could not run.
+3: nothing was compared.
+
+The comparison base is the merge base with `origin/vortex/fleet-4.7`. On the
+fleet branch itself the merge base is HEAD, so nothing differs. A topic branch
+without a SITL change has the same problem. In these cases the script uses the
+tag `Copter-4.7.3` (`FALLBACK_BASE`). This tag always gives a real
+comparison, because it covers all the SITL changes of the fleet. The previous
+fleet head and the first parent are not used: a merge of other work often has
+no SITL change against them, and a push of several commits has no single
+previous head. If the tag also gives no difference, the script prints
+"NOTHING WAS COMPARED", exits with 3, and the step fails. That is not a pass.
 
 The workflow then makes a one-byte change in `AP_Arming.cpp`, gives it to
 the script as if it were SITL-only (the variable EXTRA_SIM_ONLY), and requires exit
@@ -459,3 +1067,151 @@ is then marked "fixed by <sha>".
 The gate record tool (F-23) has no exception for this list. A red attempt 1
 of a GitHub run gives the verdict RED ([chapter 5](05-change-workflow.md)).
 Ask the coordination session before you use this list for a gate.
+
+## 4.8 Fault tests in SITL (F-24)
+
+CR-0015 rule 11 asks for tests of the firmware reaction to a fault. This
+section is the coverage table: each fault, what the firmware must do, the
+test that exists today and the gap. The new tests are in the Copter group
+`tests3a` of `arducopter.py` (CI job `sitltest-copter-tests3a`). Their names
+start with "VortexFault".
+
+The group is a part of the workflow "test copter". A red result blocks a
+merge, as for each other Copter group. The row "SIL fault tests, HIL, bench
+and flight" in section [4.1](#41-the-test-layers) is the later end-to-end
+gate. It is not this group.
+
+The values are the failsafe values of both fleet aircraft (the files
+`sentinel-cube.parm` and `ranger-cube.parm` in `autopilot-setup/params` of
+the drone-setup repository): FS_OPTIONS 24, FS_EKF_ACTION 2, FS_DR_ENABLE 4,
+FS_DR_TIMEOUT 30, FS_THR_ENABLE 1, BATT_FS_LOW_ACT 2 and BATT_FS_CRT_ACT 1.
+The battery voltage limits are the `ranger-cube.parm` values times 0.5,
+because the SITL battery has 12.6 V at most (S-77).
+
+> **CAUTION:** The result is evidence for a generic quad only (S-77). The
+> SITL quad is not a fleet aircraft. These tests did not run when they were
+> written (rule M-50). The first CI run of `sitltest-copter-tests3a` is the
+> first proof. A failure of a new test can be a fault of the test or a fault
+> of the flight code. Read the source comment of the expected value first.
+
+### The coverage table
+
+In the column "Present test", a name without "Vortex" is an upstream test.
+
+| Fault | What the firmware must do | Present test | Gap | New test |
+|---|---|---|---|---|
+| RC loss in GUIDED | Mode RTL. Bit 2 of FS_OPTIONS (continue in GUIDED) is clear in 24 | `ThrottleFailsafe` (GUIDED only with FS_OPTIONS 4, "continue") | GUIDED with the fleet value 24 | `VortexFaultRCLoss` |
+| RC loss in AUTO | Mode RTL. Bit 0 (continue in AUTO) is clear | `ThrottleFailsafe` (FS_OPTIONS 0 gives RTL, 1 continues), `AutoContinueOnRCFailsafe` | Only the value 24 is new: a short check | `VortexFaultRCLoss` |
+| RC loss in RTL | RTL continues, no mode change | None | All | `VortexFaultRCLoss` |
+| RC loss in LAND | The landing continues ("Continuing Landing") | `BatteryFailsafe` (an RC loss after a critical battery, FS_OPTIONS 0) | An RC loss alone, with FS_OPTIONS bit 3 | `VortexFaultRCLoss` |
+| The RC link returns | The failsafe mode stays | `ThrottleFailsafe` (changes the mode after the return, does not check that it stays) | The mode stays | `VortexFaultRCLoss` |
+| Battery low, then critical, in LOITER and GUIDED | Low: RTL. Critical: LAND | `BatteryFailsafe` (starts in ALT_HOLD) | LOITER, GUIDED, the fleet voltage limits | `VortexFaultBattery` |
+| Battery low and critical in a landing | The landing continues | `BatteryFailsafe` (low stage only, FS_OPTIONS 8) | The critical stage, FS_OPTIONS 24, the landing ends | `VortexFaultBattery` |
+| GPS loss in LOITER and GUIDED | EKF failsafe, mode ALT_HOLD (FS_EKF_ACTION 2), the mode stays when the GPS returns | None. `ThrottleFailsafe` loses the GPS to test the RC action. `DeadReckoningInWind` sets FS_EKF_ACTION 0 | All | `VortexFaultGPSLoss` |
+| EKF failsafe with FS_EKF_ACTION 2 | Mode ALT_HOLD, the text "EKF Failsafe: changed to ..." | None | All | `VortexFaultGPSLoss` |
+| Dead reckoning | First the FS_DR_ENABLE action (SmartRTL), after FS_DR_TIMEOUT the EKF action | None. `DeadReckoningInWind` sets FS_DR_ENABLE 0 and checks only the EKF attitude | The action, the timeout and the change to the EKF action | `VortexFaultDeadReckoning` |
+| GPS glitch and its return | The texts "GPS Glitch or Compass error" and "Glitch cleared". LOITER holds its position | `GPSGlitchLoiter`, `GPSGlitchLoiter2`, `GPSGlitchAuto` (position and attitude limits, no texts) | The texts and the return | `VortexFaultGPSLoss` |
+| One compass of several | The EKF changes the compass. No failsafe | `MagFail` (CIRCLE, the switch text only) | LOITER, no failsafe, hold limits | `VortexFaultSensors` |
+| One barometer of several | The flight continues. No failsafe | `SensorErrorFlags` (the log only), `AltEstimation` (both barometers) | The flight with one barometer | `VortexFaultSensors` |
+| One IMU | The EKF changes the lane. No failsafe | `GuidedEKFLaneChange` (GUIDED, its own set-up) | LOITER, no failsafe | `VortexFaultSensors` |
+| High vibration | The compensation starts. No ground contact and no fly-away | `VibrationFailsafe` (changes to LAND by hand), `VibrationCompensationThrottle` (the throttle only) | An altitude limit in LOITER | `VortexFaultVibration` |
+| Wind and gusts | The LOITER hold error stays small | `BaroWindCorrection` (the barometer), `DeadReckoningInWind` (the EKF only) | The LOITER hold accuracy | `VortexFaultWind` |
+| One motor with part of its thrust | The text "Potential Thrust Loss (n)". The flight continues | `GripperReleaseOnThrustLoss` (the detection, seen through the gripper) | The text and the flight after the fault | `VortexFaultMotor` |
+| A motor with no thrust | No failsafe action. The crash check disarms. The VX_CRASH event | `MotorFail` (octa only), `VortexCompanionCrashEvent` (the event, on the ground, 4 motors) | A quad in flight | `VortexFaultMotor` |
+| Fence breach in GUIDED | The fence action (RTL) | `HorizontalFence` (LOITER with sticks) and the other fence tests | GUIDED | `VortexFaultFence` |
+| Fence breach in a landing | The landing continues in LAND with FS_OPTIONS bit 3 | None | All | `VortexFaultLandingFence`, `VortexFaultLandingZone` |
+| Dead reckoning in the landing part of RTL | The landing continues in LAND with bit 3 | None | All | `VortexFaultLandingDeadReckoning` |
+| Terrain data missing in a landing | The landing continues in LAND with bit 3 | `TerrainFailsafe` (AUTO, not in a landing) | The landing item | `VortexFaultLandingTerrain` |
+| RC loss, station loss and battery low in one landing | The landing continues with FS_OPTIONS 10 | `GCSFailsafe` (FS_OPTIONS 8) | The value 10 | `VortexFaultLandingFailsafes` |
+| A GUIDED target outside the fence | The target is refused (MAV_RESULT_FAILED) | None | All | `VortexFaultFence` |
+
+Upstream has no test of the EKF failsafe and of the dead-reckoning failsafe
+of Copter. A search for "EKF Failsafe" and
+for `FS_DR_ENABLE` in `Tools/autotest` finds only `DeadReckoningInWind`, which
+switches both off.
+
+### The new tests
+
+| Test | Expected simulated time | What the test proves |
+|---|---|---|
+| `VortexFaultRCLoss` | 480 s, 4 reboots | An RC loss in GUIDED and in AUTO gives RTL. In RTL the mode stays RTL. In LAND the landing continues and the vehicle disarms. A returned RC link does not change the mode |
+| `VortexFaultBattery` | 420 s, 3 reboots | A low battery gives RTL and a critical battery gives LAND, in LOITER and in GUIDED. In a landing, both stages leave the landing in progress and the vehicle disarms |
+| `VortexFaultGPSLoss` | 520 s, 3 reboots | A GPS loss gives the EKF failsafe and mode ALT_HOLD in LOITER and in GUIDED. The mode stays when the GPS returns. A short GPS glitch gives the two texts and moves the vehicle less than 5 m |
+| `VortexFaultDeadReckoning` | 230 s, 2 reboots | With the EKF drag model, a GPS loss starts dead reckoning, the mode SMART_RTL, the timeout after 30 s, and then the EKF failsafe (ALT_HOLD) |
+| `VortexFaultSensors` | 180 s | The loss of one compass, one barometer or one IMU gives no failsafe and no mode change. The altitude holds within 2 m and the position within 5 m |
+| `VortexFaultVibration` | 130 s | The compensation starts. The true altitude stays from 50 m to 85 m for 45 s, from a start at 60 m |
+| `VortexFaultWind` | 130 s | A 5 m/s wind with a gust of 1 m/s holds LOITER within 3 m (horizontal) and 1.5 m (vertical) for 60 s |
+| `VortexFaultMotor` | 250 s, 3 reboots | A motor at 50% thrust gives "Potential Thrust Loss (2)". A motor at 0% gives no failsafe, one crash-check disarm and one VX_CRASH event |
+| `VortexFaultFence` | 160 s | A GUIDED target outside the fence gets MAV_RESULT_FAILED. A velocity setpoint breaches the circle fence at 300 m and the vehicle changes to RTL |
+
+The times are the estimate of the author. They are the vehicle time, with
+the simulator speed up of the autotest. The group needs one CI job of its
+own, because the other Copter groups take about 8 minutes each and
+`tests1c` takes 5 minutes. The tests need about 2500 s of vehicle time and
+about 30 reboots. The first CI run gives the real time.
+
+The expected values and their limits have a source in the docstring of each
+test: a code line, a parameter or a calculation. The wind limit comes from
+the drag of the SITL quad and the gains of the position controller. The
+vibration test proves only that the vehicle does not fall to the ground and
+does not fly away. The first CI run had a limit of 5 m. Its calculation used
+a detection after 1.1 s, which was wrong: the velocity variance of the EKF
+must first go over its limit. The test prints the altitude for each second.
+The present limits (50 m to 85 m) come from the trace of the second CI run.
+
+An altitude check uses the true altitude of the simulator (SIM_STATE). A
+sensor fault makes the estimate of the vehicle wrong.
+
+### What these tests do not prove
+
+- The RC receiver, the SBUS failsafe output and the G20 link. The SITL has
+  no receiver. SIM_RC_FAIL stops the pulses.
+- The voltage source of the battery failsafe. The aircraft use
+  `BATT_FS_VOLTSRC` 1 (sag compensated). The SITL battery has a fixed
+  voltage, so the tests use the raw voltage. The mAh limits are not tested.
+  The SITL pack has 3300 mAh and the aircraft packs have 39000 and 30000 mAh.
+- The dead-reckoning action on the aircraft. The test uses the values of
+  the SITL model.
+- The compass set-up of the aircraft. The aircraft use one compass
+  (`COMPASS_USE2` and `COMPASS_USE3` are 0). The test uses the 3 SITL
+  compasses.
+- The fence avoidance (`AVOID_ENABLE`, stop at the fence). It is the first
+  line on the aircraft. `VortexFaultFence` switches it off to test the fence
+  action.
+- Real vibration spectra, real wind and the aircraft lean limit.
+- The effect of the EKF in a full motor loss. `VortexFaultMotor` uses the
+  true attitude of the simulator (`AHRS_EKF_TYPE` 10) and holds the frame on
+  its tail at the ground, as `VortexCompanionCrashEvent` does.
+- A GUIDED setpoint stream of the companion. Companion flights are the
+  fw-e2e scenarios.
+
+## 4.9 A test for each rule (R7)
+
+Owner ruling R7: each rule needs a test that fails when somebody changes the
+rule. The test has a positive case and a negative case.
+
+Three workflows run on each push to `vortex/**` and on each pull request. A
+change of only Markdown files does not start them. They are built, gate
+pending.
+
+| Workflow | What it does |
+|---|---|
+| `vortex gtest sanitizers` | Each GTest with the address and undefined behaviour sanitizers, with clang, and with DDS and gcc. The GTests with threads also with the thread sanitizer, with gcc |
+| `vortex static analysis` | gcc with more warnings, clang-tidy and cppcheck on new files and changed lines. Zero findings |
+| `vortex mutation check` | It makes one wrong rule at a time. A GTest must fail. For a table between VORTEX-TABLE-BEGIN and VORTEX-TABLE-END, it removes one row at a time |
+
+To add a rule, do these steps:
+
+1. Write the rule as a function of its inputs, the time also.
+2. Write its GTest.
+3. Add a mutant to `Tools/scripts/vortex_mutants.json`, or a row to a table.
+4. Run `Tools/scripts/vortex_mutation_check.py --check`. It needs no build.
+
+A permitted report of a sanitizer or of the static analysis goes into
+`Tools/scripts/vortex_suppressions`, with its reason. Do not add an entry
+that hides a fault of Vortex code. The static analysis has three entries: the
+ChibiOS `Storage.cpp` is not in the SITL build, cppcheck cannot read
+`libraries/RC_Channel/RC_Channel.cpp`, and one cppcheck note names no file.
+
+The mutation check runs the full list each Saturday and on request. A push
+runs the rules of the changed directories.

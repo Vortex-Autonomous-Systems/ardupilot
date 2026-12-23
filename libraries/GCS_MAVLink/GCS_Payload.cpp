@@ -27,17 +27,19 @@
     from MAV_COMP_ID_USER1 (25) to MAV_COMP_ID_USER75 (99); every other
     frame is dropped before the vehicle learns a route from it
   - the vehicle processes only HEARTBEAT, COMMAND_ACK and STATUSTEXT from
-    the board; every other message is only forwarded (to the station and
-    the companion), so the board cannot arm, fly, change a mode, a
-    mission, the fence or a parameter, write a file, reboot the vehicle
-    or give RC input
+    the board. It only forwards NAMED_VALUE_INT, PARAM_VALUE,
+    FILE_TRANSFER_PROTOCOL and AUTOPILOT_VERSION, to the station and the
+    companion. It refuses each other message (Vortex F-18, the allow
+    list in GCS_Companion.cpp). So the board cannot arm, fly, change a
+    mode, a mission, the fence or a parameter, write a file, reboot the
+    vehicle or give RC input
   - to the board the vehicle forwards only heartbeats and frames
     addressed to a component on its link (MAVLink_routing.cpp)
 
   The frames of the station that the vehicle forwards to the board keep
   their signature, but the board cannot check it: the vehicle checks the
-  station's signature, and the companion boundary (GCS_Companion.cpp)
-  limits what the companion can send.
+  station's signature, and the forward rules for a restricted source
+  (MAVLink_routing.cpp) limit what the companion can send to the board.
  */
 
 #include "GCS_config.h"
@@ -66,18 +68,6 @@ bool GCS_MAVLINK::payload_source_valid(const mavlink_message_t &msg)
     return msg.sysid == mavlink_system.sysid &&
            msg.compid >= MAV_COMP_ID_USER1 &&
            msg.compid <= MAV_COMP_ID_USER75;
-}
-
-bool GCS_MAVLINK::payload_message_processed_locally(uint32_t msgid)
-{
-    switch (msgid) {
-    case MAVLINK_MSG_ID_HEARTBEAT:
-    case MAVLINK_MSG_ID_COMMAND_ACK:
-    case MAVLINK_MSG_ID_STATUSTEXT:
-        return true;
-    default:
-        return false;
-    }
 }
 
 #endif  // HAL_GCS_ENABLED

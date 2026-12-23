@@ -76,8 +76,93 @@ bool AP_ExternalControl_Copter::set_attitude(const AttitudeSetpoint &sp)
         attitude.zero();
     }
 
-    copter.mode_guided.set_angle(attitude, sp.body_rates_rads, sp.use_thrust ? sp.thrust : sp.climb_rate_ms, sp.use_thrust);
+    // Vortex F-19 (EC-09): a body-rate stream of the companion has the
+    // lean angle limit
+    const bool limit_lean = true;
+    copter.mode_guided.set_angle(attitude, sp.body_rates_rads, sp.use_thrust ? sp.thrust : sp.climb_rate_ms, sp.use_thrust, limit_lean);
     return true;
+}
+
+/*
+  Vortex F-19 (EC-09, EC-14, decision Q-8): the limits of a companion
+  setpoint. They are the limits of the vehicle's own guided flight.
+ */
+bool AP_ExternalControl_Copter::get_limits(Limits &limits) const
+{
+    limits.speed_ne_ms = copter.wp_nav->get_default_speed_NE_ms();
+    limits.speed_up_ms = copter.wp_nav->get_default_speed_up_ms();
+    limits.speed_down_ms = copter.wp_nav->get_default_speed_down_ms();
+    limits.accel_ne_mss = copter.wp_nav->get_wp_acceleration_mss();
+    limits.accel_d_mss = copter.wp_nav->get_accel_D_mss();
+    limits.lean_max_rad = copter.attitude_control->lean_angle_max_rad();
+
+    // a rate limit parameter of zero means "no limit" to the attitude
+    // controller. The companion then gets these fixed limits
+    limits.rate_max_rads.x = copter.attitude_control->get_ang_vel_roll_max_rads();
+    limits.rate_max_rads.y = copter.attitude_control->get_ang_vel_pitch_max_rads();
+    limits.rate_max_rads.z = copter.attitude_control->get_ang_vel_yaw_max_rads();
+    if (!is_positive(limits.rate_max_rads.x)) {
+        limits.rate_max_rads.x = radians(180.0f);
+    }
+    if (!is_positive(limits.rate_max_rads.y)) {
+        limits.rate_max_rads.y = radians(180.0f);
+    }
+    if (!is_positive(limits.rate_max_rads.z)) {
+        limits.rate_max_rads.z = radians(90.0f);
+    }
+
+    // from a thrust that does not lift the vehicle to the thrust at which
+    // the attitude controller starts to limit the lean angle
+    limits.thrust_min = copter.get_non_takeoff_throttle();
+    limits.thrust_max = AC_ATTITUDE_CONTROL_ANGLE_LIMIT_THROTTLE_MAX;
+    limits.altitude_floor = true;
+    return true;
+}
+
+// the guided mode, where the companion takes off
+bool AP_ExternalControl_Copter::companion_mode(uint8_t &mode) const
+{
+    mode = uint8_t(Mode::Number::GUIDED);
+    return true;
+}
+
+bool AP_ExternalControl_Copter::landed() const
+{
+    return copter.ap.land_complete;
+}
+
+// Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can
+// select in flight
+bool AP_ExternalControl_Copter::companion_safety_mode(uint8_t mode) const
+{
+    switch (Mode::Number(mode)) {
+    case Mode::Number::LAND:
+    case Mode::Number::RTL:
+    case Mode::Number::SMART_RTL:
+    case Mode::Number::BRAKE:
+    case Mode::Number::LOITER:
+        return true;
+    default:
+        break;
+    }
+    return false;
+}
+
+/*
+  Vortex F-19 (EC-02): the takeoff of the companion has the checks of a
+  takeoff command from the station: armed, landed, not downwards, motor
+  interlock. The front door made the mode check.
+ */
+bool AP_ExternalControl_Copter::start_takeoff(float alt_m)
+{
+    const bool must_navigate = true;
+    return copter.flightmode->do_user_takeoff_U_m(alt_m, must_navigate);
+}
+
+bool AP_ExternalControl_Copter::takeoff_target(float alt_m, Location &loc) const
+{
+    // no takeoff with no position
+    return get_current_location(loc) && copter.mode_guided.get_takeoff_target(alt_m, loc);
 }
 
 bool AP_ExternalControl_Copter::hold()
@@ -126,33 +211,84 @@ bool AP_ExternalControl_Copter::return_to_launch(bool smart, ModeReason reason)
 /*
   the modes the companion flies. AVOID_ADSB, FOLLOW and the scripted guided
   modes are built on Guided and share its targets, but they belong to ADS-B
-  avoidance, the follow library and scripts: entering one takes authority
-  away (check_mode_change) and the companion's setpoints are refused there.
+  avoidance, the follow library and scripts: entering one ends the control
+  of the companion, and the companion's setpoints are refused there.
+  Vortex F-19 (script item fault): in AUTO only a companion segment. The
+  guided sub-mode of a NAV_SCRIPT_TIME item belongs to the script
  */
 bool AP_ExternalControl_Copter::in_external_control_mode() const
 {
-    const Mode *mode = copter.flightmode;
-#if MODE_GUIDED_NOGPS_ENABLED
-    if (mode == &copter.mode_guided_nogps) {
-        return true;
-    }
-#endif
-    return mode == static_cast<const Mode *>(&copter.mode_guided) || in_position_control_mode();
+    // GUIDED_NOGPS is not one of them (S-122): only GUIDED and a companion segment
+    return in_position_control_mode();
 }
 
-// Guided itself, or an Auto mission handing control over (NAV_GUIDED_ENABLE)
+/*
+  Vortex F-19 (owner ruling S-112 with S-106): a NAV_GUIDED_ENABLE item of
+  the mission runs in AUTO. A NAV_SCRIPT_TIME item is not a companion segment
+ */
+bool AP_ExternalControl_Copter::in_companion_segment() const
+{
+#if MODE_AUTO_ENABLED
+    const Mode *mode = copter.flightmode;
+    return mode == static_cast<const Mode *>(&copter.mode_auto) && mode->in_guided_mode() &&
+           copter.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_GUIDED_ENABLE;
+#else
+    return false;
+#endif
+}
+
+/*
+  Vortex F-19 (segment fault): the count of the starts of a
+  NAV_GUIDED_ENABLE item. It is a better identity than the mission index:
+  a DO_JUMP can start the same item again with no other navigation item
+  between, and the index then does not change
+ */
+uint32_t AP_ExternalControl_Copter::companion_segment_id() const
+{
+#if MODE_AUTO_ENABLED
+    return copter.mode_auto.nav_guided_starts();
+#else
+    return 0;
+#endif
+}
+
+/*
+  Vortex F-19 (script item fault): a NAV_SCRIPT_TIME item of the mission
+  runs in AUTO. A Lua script flies the vehicle
+ */
+bool AP_ExternalControl_Copter::in_script_control() const
+{
+#if MODE_AUTO_ENABLED
+    return copter.flightmode == static_cast<const Mode *>(&copter.mode_auto) &&
+           copter.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
+#else
+    return false;
+#endif
+}
+
+// Vortex F-18: AUTO, also as AUTO RTL. The other returns do not use the mission
+bool AP_ExternalControl_Copter::flies_mission(bool &landing_sequence) const
+{
+#if MODE_AUTO_ENABLED
+    if (copter.flightmode != static_cast<const Mode *>(&copter.mode_auto)) {
+        return false;
+    }
+    landing_sequence = copter.flightmode->mode_number() == Mode::Number::AUTO_RTL ||
+                       copter.mode_auto.mission.get_in_landing_sequence_flag() ||
+                       copter.mode_auto.mission.get_in_return_path_flag();
+    return true;
+#else
+    return false;
+#endif
+}
+
+// Guided itself, or a companion segment of an Auto mission (NAV_GUIDED_ENABLE)
 bool AP_ExternalControl_Copter::in_position_control_mode() const
 {
-    const Mode *mode = copter.flightmode;
-    if (mode == static_cast<const Mode *>(&copter.mode_guided)) {
+    if (copter.flightmode == static_cast<const Mode *>(&copter.mode_guided)) {
         return true;
     }
-#if MODE_AUTO_ENABLED
-    if (mode == static_cast<const Mode *>(&copter.mode_auto)) {
-        return mode->in_guided_mode();
-    }
-#endif
-    return false;
+    return in_companion_segment();
 }
 
 bool AP_ExternalControl_Copter::ready_for_external_control()

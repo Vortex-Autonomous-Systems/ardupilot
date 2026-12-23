@@ -7,22 +7,17 @@
 module ardupilot_msgs {
   module msg {
     module ControlStatus_Constants {
-      const uint8 AUTHORITY_RELEASED = 0;
-      const uint8 AUTHORITY_ACTIVE = 1;
-      const uint8 AUTHORITY_HOLD = 2;
       const uint8 REASON_NONE = 0;
-      const uint8 REASON_GRANTED = 1;
-      const uint8 REASON_RELEASED_BY_COMPANION = 2;
-      const uint8 REASON_PILOT_MODE_CHANGE = 3;
-      const uint8 REASON_GCS_MODE_CHANGE = 4;
-      const uint8 REASON_FAILSAFE_MODE_CHANGE = 5;
-      const uint8 REASON_RC_CUTOFF = 6;
-      const uint8 REASON_GCS_OVERRIDE = 7;
-      const uint8 REASON_SETPOINT_TIMEOUT = 8;
-      const uint8 REASON_SETPOINT_RESUMED = 9;
-      const uint8 REASON_HEARTBEAT_TIMEOUT = 10;
-      const uint8 REASON_PILOT_DISARM = 11;
-      const uint8 REASON_GCS_DISARM = 12;
+      const uint8 REASON_PILOT_MODE_CHANGE = 1;
+      const uint8 REASON_CUT_OFF = 2;
+      const uint8 REASON_LINK_LOST = 3;
+      const uint8 REASON_HEARTBEAT_LOST = 4;
+      const uint8 REASON_SETPOINT_TIMEOUT = 5;
+      const uint8 REASON_DISARMED = 6;
+      const uint8 REASON_FAILSAFE = 7;
+      const uint8 REASON_COMPANION_MODE_CHANGE = 8;
+      const uint8 REASON_SEGMENT_END = 9;
+      const uint8 REASON_OTHER_MODE_CHANGE = 10;
       const uint8 SETPOINT_NONE = 0;
       const uint8 SETPOINT_VELOCITY = 1;
       const uint8 SETPOINT_GLOBAL_POSITION = 2;
@@ -33,7 +28,7 @@ module ardupilot_msgs {
       const uint8 SETPOINT_BODY_RATE = 7;
       const uint8 SETPOINT_AIRSPEED = 8;
       const uint8 RESULT_ACCEPTED = 0;
-      const uint8 RESULT_NO_AUTHORITY = 1;
+      const uint8 RESULT_CUT_OFF = 1;
       const uint8 RESULT_NOT_READY = 2;
       const uint8 RESULT_INVALID = 3;
       const uint8 RESULT_UNSUPPORTED = 4;
@@ -42,11 +37,13 @@ module ardupilot_msgs {
     };
     struct ControlStatus {
       std_msgs::msg::Header header;
-      uint8 authority;
+      boolean in_control;
+      boolean rc_cutoff;
+      uint8 mode;
+      boolean segment;
       uint8 reason;
       uint8 setpoint_type;
       uint8 last_result;
-      boolean rc_cutoff;
       boolean heartbeat_seen;
       uint32 setpoint_age_ms;
       uint32 heartbeat_age_ms;

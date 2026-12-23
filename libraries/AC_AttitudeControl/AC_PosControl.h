@@ -14,6 +14,7 @@
 #include "AC_AttitudeControl.h"     // Attitude control library
 
 #include <AP_Logger/LogStructure.h>
+#include "AC_GroundContactRelax.h"
 
 // position controller default definitions
 #define POSCONTROL_ACCEL_NE_MSS                 1.0f    // default horizontal acceleration in m/s². This is overwritten by waypoint and loiter controllers
@@ -134,17 +135,16 @@ public:
     // Used to make descent behavior more stable near ground contact.
     void NE_soften_for_landing();
 
-    // Vortex: relaxes the NE controller on suspected ground contact. As
-    // NE_soften_for_landing() (the position target moves to the vehicle,
-    // so the P term goes), and it also decays the NE velocity I term to
-    // zero. On the ground the vehicle cannot move, so a position error
-    // stays and the I term winds up; the lean demand that results blocks
-    // the land detector. See Copter::update_land_detector().
-    void NE_relax_for_ground_contact();
-
-    // Vortex: time constant (s) of the NE velocity I-term decay in
-    // NE_relax_for_ground_contact()
-    static constexpr float POSCONTROL_GROUND_CONTACT_I_TC = 0.5f;
+    // Vortex F-20: tells the NE controller that the vehicle is possibly on
+    // the ground. The vehicle sets this in each loop. On the ground the
+    // vehicle cannot move, so a position or velocity error stays and the I
+    // term winds up. The lean demand that results blocks the land detector.
+    // While the contact is true, NE_update_controller() replaces the demand
+    // with a small velocity damping, for each caller and each type of
+    // target. The change is smooth in the two directions. The default is
+    // false: then the controller is the upstream controller.
+    // See Copter::update_land_detector().
+    void NE_set_ground_contact(bool contact) { _ne_ground_contact = contact; }
 
     // Fully initializes the NE controller with current position, velocity, acceleration, and attitude.
     // Intended for normal startup when the full state is known.
@@ -705,6 +705,10 @@ protected:
     // Updates NE offsets by gradually moving them toward their targets.
     void NE_update_offsets();
 
+    // Vortex F-20: applies the ground-contact relax to the NE acceleration
+    // target. See NE_set_ground_contact()
+    void NE_apply_ground_contact();
+
     // Updates vertical (D) offsets by gradually moving them toward their targets.
     void D_update_offsets();
 
@@ -768,6 +772,10 @@ protected:
     Vector3f    _accel_target_ned_mss;      // acceleration target in NED m/s²
     // todo: seperate the limit vector into ne and u. ne is based on acceleration while u is set +-1 based on throttle saturation. Together they don't form a direction vector because the units are different.
     Vector3f    _limit_vector_ned;          // the direction that the position controller is limited, zero when not limited
+
+    // Vortex F-20: ground-contact relax, see NE_set_ground_contact()
+    bool        _ne_ground_contact = false;         // true while the vehicle is possibly on the ground
+    AC_GroundContactRelax _ne_ground_relax;         // the scale of the NE acceleration demand
 
     // terrain handling variables
     float    _pos_terrain_target_d_m;   // position terrain target in m relative to the EKF origin in NED frame

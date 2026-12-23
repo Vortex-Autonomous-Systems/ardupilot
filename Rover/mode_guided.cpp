@@ -303,6 +303,15 @@ bool ModeGuided::get_desired_location(Location& destination) const
     return false;
 }
 
+// Vortex F-19: each function that sets a guided target calls this. A target of the station, a script or
+// the companion replaces the one of before (AP_ExternalControl::note_guided_target())
+void ModeGuided::note_new_target()
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    rover.external_control.note_guided_target();
+#endif
+}
+
 // set desired location
 bool ModeGuided::set_desired_location(const Location &destination, Location next_destination)
 {
@@ -325,6 +334,7 @@ bool ModeGuided::set_desired_location(const Location &destination, Location next
 #if HAL_LOGGING_ENABLED
     rover.Log_Write_GuidedTarget((uint8_t)_guided_mode, Vector3f(destination.lat, destination.lng, 0), Vector3f(g2.wp_nav.get_speed_max(), 0.0f, 0.0f));
 #endif
+    note_new_target();
     return true;
 }
 
@@ -344,6 +354,7 @@ void ModeGuided::set_desired_heading_and_speed(float yaw_angle_cd, float target_
     // log new target
     rover.Log_Write_GuidedTarget((uint8_t)_guided_mode, Vector3f(_desired_yaw_cd, 0.0f, 0.0f), Vector3f(_desired_speed, 0.0f, 0.0f));
 #endif
+    note_new_target();
 }
 
 void ModeGuided::set_desired_heading_delta_and_speed(float yaw_delta_cd, float target_speed)
@@ -372,6 +383,7 @@ void ModeGuided::set_desired_turn_rate_and_speed(float turn_rate_cds, float targ
     // log new target
     rover.Log_Write_GuidedTarget((uint8_t)_guided_mode, Vector3f(_desired_yaw_rate_cds, 0.0f, 0.0f), Vector3f(_desired_speed, 0.0f, 0.0f));
 #endif
+    note_new_target();
 }
 
 // set steering and throttle (both in the range -1 to +1)
@@ -382,6 +394,7 @@ void ModeGuided::set_steering_and_throttle(float steering, float throttle)
     _strthr_steering = constrain_float(steering, -1.0f, 1.0f);
     _strthr_throttle = constrain_float(throttle, -1.0f, 1.0f);
     _have_strthr = true;
+    note_new_target();
 }
 
 bool ModeGuided::start_loiter()
@@ -414,8 +427,31 @@ void ModeGuided::limit_clear()
     limit.horiz_max = 0.0f;
 }
 
+// Vortex: AUTO starts: keep the limits of the segment, then clear them. A second start of AUTO before
+// the mission runs keeps the first copy
+void ModeGuided::limit_interrupt()
+{
+    if (!limit_is_interrupted) {
+        limit_interrupted = limit;
+        limit_is_interrupted = true;
+    }
+    limit_clear();
+}
+
+// Vortex: a companion segment starts. A segment that continues keeps its limits, its start time and
+// its start position
+void ModeGuided::limit_start(bool continues)
+{
+    if (!continues) {
+        limit_init_time_and_location();
+    } else if (limit_is_interrupted) {
+        limit = limit_interrupted;
+    }
+    limit_is_interrupted = false;
+}
+
 // initialise guided start time and location as reference for limit checking
-//  only called from AUTO mode's start_guided method
+//  only called from limit_start()
 void ModeGuided::limit_init_time_and_location()
 {
     limit.start_time_ms = AP_HAL::millis();

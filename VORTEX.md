@@ -100,13 +100,14 @@ Release signing is deferred and will be added to this process later.
 
 ## What the Vortex commits change
 
-- Companion computer control over DDS, with explicit authority rules
+- Companion computer control over DDS: the flight mode is the authority
+  (S-122)
   (`libraries/AP_DDS/COMPANION_CONTROL.md`). The companion flies only through
   setpoints (position, velocity, acceleration, attitude) and guided
   commands. It is never RC input:
   `/ap/joy` is not built, and MAVLink RC overrides and manual control are
-  refused from onboard-computer component ids and from links marked with
-  `MAVn_OPTIONS` bit 14.
+  refused from onboard-computer component ids and from each restricted
+  link.
 - Build identity: a SHA-256 of the flash image, worked out at low priority
   and only while disarmed (`libraries/AP_BuildIdentity/README.md`).
 - MAVLink signing exemptions only on declared ports: with a signing key
@@ -118,21 +119,50 @@ Release signing is deferred and will be added to this process later.
   always accepts unsigned messages, as upstream: physical USB access means
   unsigned control, and on a board whose SERIAL0 is not USB, channel 0 is an
   unchecked unsigned link.
-- The companion boundary over MAVLink: a restricted message (the companion's
-  component ids or link, or any link other than USB accepting unsigned
-  messages) can fly the vehicle but cannot change the signing key, protected
-  parameters or files, write the fence (armed or disarmed: the station is the
-  only fence writer, owner decision D-97, F-11), nor force arming, reset
-  parameters, stop the scripts or use the developer reboot sequences
-  (`libraries/AP_DDS/COMPANION_CONTROL.md`, `GCS_Companion.cpp`). DDS uses
-  the same protected-parameter list.
+- The MAVLink rules for the sources that are not the station (F-18,
+  owner rulings S-79, S-104, S-122 to S-129 and R1 to R7 of 2026-12-23
+  (built, gate pending);
+  `libraries/GCS_MAVLink/GCS_Companion.cpp`,
+  `docs/vortex/developer-guide/03-2-mavlink-rules.md`):
+  - The companion (component ids 191 to 194, or the companion's link:
+    `MAV_CC_PORT`, or `MAVn_OPTIONS` bit 14) has tables of permitted
+    messages, commands, mission items, parameters and files
+    (`libraries/GCS_MAVLink/GCS_Companion_Tables.h`). Each other item is
+    refused. The parameter table is the same for DDS.
+  - It changes missions in flight, but not while the RC cut-off is on or
+    while a failsafe flies the mission. A mission upload of each source is
+    all or nothing.
+  - It copies a script only while disarmed. The station approves the script
+    set with `SCR_LD_CHECKSUM`. With a wrong value no script of the microSD
+    card runs.
+  - It cannot arm or force a disarm (S-125). In flight it selects a safety
+    mode only when it has control, or from its own safety mode. It never
+    selects GUIDED or AUTO in flight (S-123). In a GUIDED that it selected,
+    only the station arms. It gives no RC input and flies through DDS only
+    (S-104).
+  - A payload board's link, the ADS-B receiver's link and a link other
+    than USB that accepts unsigned messages have an allow list.
+  - The forward rules limit the frames that go from a restricted link to a
+    different link (`libraries/GCS_MAVLink/MAVLink_routing.cpp`).
+  - The operator gets one text for a link at most each 5 s:
+    "MAV3: restricted source, 12 refused".
+- The maintenance window (S-100), the parameter write ban (S-89) and the DDS
+  authority protocol (request, grant, session, trust latch) were removed on
+  2026-12-21 (S-121 to S-126). The flight mode is the authority now.
+- The gripper lock-out (F-18, owner ruling S-101): the vehicle refuses
+  `MAV_CMD_DO_GRIPPER` from the companion while
+  `AP_ExternalControl::companion_locked_out()` is true (the RC cut-off is
+  on).
 - Payload boards (F-9, owner decision D-135): a port in `MAV_PAY_PORTS` is
   a payload board's. Its frames must carry this vehicle's system id and a
   component id from 25 to 99, or they are dropped before a route is
   learned. The vehicle processes only HEARTBEAT, COMMAND_ACK and
-  STATUSTEXT from it, forwards its other messages, and forwards to it only
-  heartbeats and frames addressed to a component on that link
-  (`GCS_Payload.cpp`). `GRIP_TYPE` 3 (MAVLink) sends `MAV_CMD_DO_GRIPPER`
+  STATUSTEXT from it. It forwards only 7 messages of the board to the
+  station and the companion, and never to a different system (F-18). It
+  forwards to the board only heartbeats and frames addressed to a
+  component on that link, and from the companion only the light, status
+  and install commands and the file transfer of a board update
+  (`GCS_Payload.cpp`, `MAVLink_routing.cpp`). `GRIP_TYPE` 3 (MAVLink) sends `MAV_CMD_DO_GRIPPER`
   to the board (`GRIP_MAV_COMPID`) once for each grab or release, and
   never by itself (`libraries/AP_Gripper/AP_Gripper_MAVLink.h`). A
   MAVLink requester gets `MAV_RESULT_IN_PROGRESS` at once and one final
@@ -151,12 +181,13 @@ Release signing is deferred and will be added to this process later.
     (`AC_Fence::present()`), as `FENCE_TYPE` bits; 0 with no fence. It is
     sent at 1 Hz always, and at once when the value changes, with at least
     100 ms between two sends.
-  - `VX_CRASH`: `(cause << 24) | count`. Cause 1 is a crash-check disarm,
-    2 a parachute release, 3 other (reserved). The count is 0 at boot and
+  - `VX_CRASH`: `(cause << 24) | count`. Cause 1 is a crash-check disarm
+    (Copter) or a crash that the Plane crash detection found, 2 a parachute
+    release (one event for each release), 3 other (reserved). The count is 0 at boot and
     the first event has count 1. `time_boot_ms` is the time of the event.
     Each event is sent three times at 1 Hz, then every 10 s until the next
     boot, with the same value and `time_boot_ms`. With the crash check off
-    (`FS_CRASH_CHECK` 0) a crash gives no event. The `Crash: Disarming`
+    (`FS_CRASH_CHECK` 0, or `CRASH_DETECT` 0 on a Plane) a crash gives no event. The `Crash: Disarming`
     text does not change.
 
   Both names are NUL-filled to the 10 bytes of the field.
@@ -172,8 +203,9 @@ Release signing is deferred and will be added to this process later.
   to every airframe and to SITL. At upstream's rates DDS alone used 59 of the
   92 KB/s a 921600 baud PPP link carries; at 10 Hz the whole link ran at
   21 %. `DDS_IMU_MS`, `DDS_TIME_MS` and `DDS_CLK_MS` change the periods per
-  airframe without a separate build, never faster than upstream, and the
-  companion cannot change them. The other topics keep upstream's rates.
+  airframe without a separate build, never faster than upstream. These
+  parameters are not on the permitted list of the companion (R1). The other
+  topics keep upstream's rates.
   The Cube Orange+ Copter image with DDS, as flown, is built by the CI
   workflow "vortex release image", which keeps the images and their
   SHA-256 for 90 days. The `cube` job of the `test dds` workflow proves
@@ -190,7 +222,8 @@ Release signing is deferred and will be added to this process later.
   embedded in ROMFS, so they are part of the build identity.
 - End-to-end companion flight tests
   (`Tools/ros2/companion_control_tests/README.md`), plus the SITL autotests
-  named `Vortex*`.
+  named `Vortex*`. The workflow "vortex companion flights" flies them on
+  each push, and the fw-e2e job on AWS flies them at the gate.
 - Gate tools (item F-23, owner rulings S-78, S-83 and S-87): the gate
   record tool `Tools/scripts/vortex_fleet_gate.py`, the workflows "vortex
   fleet gate" and "vortex release image", and the verdict of the fw-e2e

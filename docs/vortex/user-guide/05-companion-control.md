@@ -3,236 +3,315 @@
 [Contents](README.md) | Previous: [4. Arming](04-arming.md) |
 Next: [6. Payload, gripper and Plane guided segments](06-payload-and-plane-guided.md)
 
-A companion computer can fly the aircraft through DDS (ROS 2) or through its
-own MAVLink link. This chapter tells the pilot and the operator what the
-companion can do, what it cannot do, and how to get control from it. The
-full interface is in
+A companion computer can fly the aircraft through DDS (ROS 2). This chapter
+tells the pilot and the operator when the companion flies, how to take
+control from it, and what it can and cannot do. The full interface is in
 [COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md).
+
+> **CAUTION:** The rules of 2026-12-23 in this chapter are built, gate
+> pending. No flight test proves them at the date of this book.
 
 At the date of this book, only SENTINEL has a companion computer: a
 Raspberry Pi 5 on TELEM2. Ranger has no companion (`DDS_ENABLE` 0).
 
-## Who controls the aircraft
+The rules are simple, as in upstream ArduPilot, PX4 and DJI: **the flight
+mode decides who flies.**
 
-Three sources can command the aircraft. A higher source always takes the
-aircraft from a lower source:
+History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
+write ban (S-89) and the DDS authority protocol (S-81, S-112: request,
+grant, session, waiting request, trust latch) were replaced by S-121..S-126
+on 2026-12-21.
+
+## Who controls the aircraft
 
 1. The pilot's RC transmitter. The physical sticks and switches always have
    priority.
-2. The ground station, over signed MAVLink.
-3. The companion computer, over DDS or over its own MAVLink link.
+2. The ground station, through signed MAVLink. The ground station is the
+   sender with the system ID `MAV_GCS_SYSID`.
+3. The companion computer, through DDS.
 
-The ground station is the sender with the system ID `MAV_GCS_SYSID`.
+## When the companion flies the aircraft
 
-## Control authority
+The companion flies the aircraft only while all these conditions are true:
 
-The companion must hold control authority before the autopilot accepts a
-command from it. It asks for authority with the DDS service
-`/ap/control_authority`. The autopilot always publishes telemetry, with or
-without authority.
+- the aircraft is armed;
+- the aircraft is in GUIDED, or in a companion segment of a mission
+  ([chapter 6](06-payload-and-plane-guided.md));
+- the RC cut-off switch is off;
+- the companion is not lost (refer to [The watchdog](#the-watchdog)).
 
-Without authority, the autopilot does not accept these from the companion:
-setpoints, arm and disarm, mode changes, take-off, vehicle commands and
-parameter changes.
+In each other mode, the companion does not fly the aircraft. It also does
+not fly it in a GUIDED that a failsafe or the fence selected, or in a mission
+that a failsafe flies. A companion segment there ends with
+`Guided segment: ended, failsafe`, and the mission continues.
 
-### What removes the authority
+### How the companion gets control
 
-| Event | Result | Reason code |
-|---|---|---|
-| The companion releases the authority | The vehicle holds | 2 |
-| The pilot changes the flight mode with the mode switch or an RC switch | Authority removed | 3 |
-| The ground station changes the flight mode | Authority removed | 4 |
-| A failsafe changes the flight mode | Authority removed | 5 |
-| The pilot sets the RC cut-off switch (`DDS_RC_CUT_CH`) | Authority removed, the vehicle holds, the companion cannot get authority again until the switch is off | 6 |
-| The ground station sends a guided target | Authority removed, the vehicle holds, then follows the ground station | 7 |
-| The companion heartbeat stops for `DDS_HB_TIMEOUT` | Authority removed, `DDS_LOSS_ACT` occurs | 10 |
-| The pilot disarms with the sticks or an RC switch | Authority removed | 11 |
-| The ground station disarms | Authority removed | 12 |
+| Case | What to do |
+|---|---|
+| Take-off by the companion | On the ground, the companion selects GUIDED. The ground station arms the aircraft. The companion takes off |
+| In flight | The companion asks for control. The ground station shows `Companion requests control` (at most one time in 10 s). To give control, select GUIDED on the ground station or with the mode switch |
+| A mission | Put a companion segment in the mission. The companion flies in that segment only |
 
-When the autopilot changes the flight mode by itself, for example at the end
-of a mission, the authority is also removed. A change into GUIDED does not
-remove the authority. A mode change that the companion makes itself does not
-remove it.
+The companion can never arm the aircraft. In flight, it can never select
+GUIDED or AUTO itself. A person always gives control.
 
-When the authority is removed, the autopilot sends
-`ExtCtrl: companion authority released (<n>)`. The number is the reason code
-from the table. The code is also in the DDS topic `/ap/control_status`.
+### "Companion selected GUIDED"
 
-The autopilot never gives the authority back by itself. The companion must
-ask again. Only the RC cut-off switch stops the companion from a new request.
+When the companion selects GUIDED on the ground, an arm gives the aircraft
+to the companion. Thus the pilot cannot arm in this GUIDED. The sticks, the
+RC switches and buttons, and each arm with no person get
+`Arm: Companion selected GUIDED`. The ground station can arm.
 
-### Ground station commands that take the authority
+The pilot does one of these steps:
 
-A ground station guided target takes the authority from the companion. These
-messages and commands from the ground station system ID do this:
+- To fly the aircraft, move the flight mode switch to a flight mode that is
+  not GUIDED. Then arm with the sticks.
+- To let the companion fly, ask the station operator to arm. Stand clear of
+  the aircraft first.
 
-- `SET_POSITION_TARGET_LOCAL_NED`, `SET_POSITION_TARGET_GLOBAL_INT` and
-  `SET_ATTITUDE_TARGET`;
-- `MAV_CMD_DO_REPOSITION`, `MAV_CMD_NAV_TAKEOFF`, `MAV_CMD_NAV_VTOL_TAKEOFF`,
-  `MAV_CMD_CONDITION_YAW`, `MAV_CMD_DO_PAUSE_CONTINUE`;
-- `MAV_CMD_GUIDED_CHANGE_SPEED`, `MAV_CMD_GUIDED_CHANGE_ALTITUDE` and
-  `MAV_CMD_GUIDED_CHANGE_HEADING`;
-- a "fly to here" or "change altitude" mission item in guided mode.
-
-CAUTION: If the companion sends MAVLink guided commands with the ground
-station system ID, it removes its own authority.
+A mode selection of the pilot or the station ends this rule, also a new
+selection of GUIDED.
 
 ## How the pilot gets control
 
 To get control from the companion, do one of these steps:
 
 - Move the flight mode switch to a different position. On SENTINEL, each
-  position selects LOITER. The mode changes from GUIDED to LOITER.
+  position selects LOITER.
 - Set the RC cut-off switch. On SENTINEL, this is the G20 button B1 on the
-  back (`DDS_RC_CUT_CH` 9). The switch is on when the channel is above 1700.
+  back (`DDS_RC_CUT_CH` 9).
+- Select a different mode on the ground station.
 
-When the cut-off switch removes the authority, the vehicle stays in GUIDED
-and holds position. To fly the aircraft, also move the flight mode switch.
+The cut-off switch is on at once when the channel is at 1700 or more. It
+goes off after 0.5 s with the channel at 1500 or less with valid RC input.
+If the RC input stops while the switch is on, the switch stays on. When the cut-off switch
+ends the control, the aircraft stays in GUIDED and holds its position. To
+fly the aircraft, also move the flight mode switch.
 
-After the mode change, the companion can ask for authority again. It can
-then select GUIDED again. To keep the companion out, keep the cut-off switch
-on.
+While the cut-off switch is on, the autopilot refuses each command and
+each mode change of the companion, over DDS and over MAVLink. To keep the
+companion out, keep the cut-off switch on.
 
-WARNING: The cut-off switch is the only control that the companion cannot
-pass. Set `DDS_RC_CUT_CH` on each aircraft that has a companion.
+CAUTION: Before you set the cut-off switch to off, select a mode that is
+not GUIDED. If the aircraft is still in GUIDED when the switch goes off,
+the companion flies the aircraft again.
+
+WARNING: The cut-off switch is the one control of the pilot that the
+companion cannot go around. The aircraft does not arm when companion
+control is on and `DDS_RC_CUT_CH` is 0. Refer to
+[chapter 4](04-arming.md#the-companion-cut-off-check).
+
+### What ends the control
+
+The DDS topic `/ap/control_status` gives the reason in the field `reason`:
+
+| Reason | Value | Event |
+|---|---|---|
+| Pilot mode change | 1 | The pilot or the ground station selected a different mode |
+| Cut-off | 2 | The pilot set the RC cut-off switch |
+| Link lost | 3 | The DDS link stopped. `DDS_LOSS_ACT` occurred |
+| Heartbeat lost | 4 | The companion heartbeat stopped. `DDS_LOSS_ACT` occurred |
+| Setpoint timeout | 5 | The setpoints stopped. The aircraft holds. The companion stays in control |
+| Disarmed | 6 | The aircraft disarmed |
+| Failsafe | 7 | A failsafe of the aircraft selected a mode |
+| Companion mode change | 8 | The companion selected a safety mode (land, return, hold) |
+| Segment end | 9 | The companion segment of the mission ended |
+| Other mode change | 10 | The autopilot or a script selected a different mode |
+
+Control does not come back by itself. A person selects GUIDED again.
+
+## The safety modes of the companion
+
+The companion selects a mode under one rule, over DDS and over MAVLink:
+
+| State of the aircraft | What the companion can select |
+|---|---|
+| The cut-off switch is on | No mode |
+| On the ground, disarmed | GUIDED and the safety modes |
+| In flight, the companion has control | A safety mode |
+| In flight, in a safety mode that the companion selected, with no failsafe | A safety mode |
+| In flight, each other state | No mode |
+
+Thus the companion never replaces a mode that the pilot, the ground station
+or a failsafe selected.
+
+| Aircraft | Safety modes |
+|---|---|
+| Copter (SENTINEL, Ranger) | LAND, RTL, SMART_RTL, BRAKE, LOITER |
+| Plane and QuadPlane | QLAND, QRTL, RTL, LOITER, QLOITER |
+| Rover | HOLD, RTL, SMART_RTL |
 
 ## The watchdog
 
-The watchdog protects the aircraft from a companion that stops. It runs in
-the main loop of the autopilot. Thus it operates also when the DDS link
-stops.
+The watchdog protects the aircraft from a companion that stops. It acts
+only while the companion flies the aircraft. It operates in the main loop
+of the autopilot, so it operates also when the DDS link stops.
 
-**Stage 1, setpoint timeout.** Velocity, acceleration, attitude and
-body-rate setpoints must come again and again. If they stop for
-`DDS_SP_TIMEOUT` while the aircraft is armed in GUIDED, the vehicle stops
-and holds position. The companion keeps the authority. When setpoints come
-again, the vehicle follows them. A position target is not a stream. The
-vehicle flies to it.
+**Setpoint timeout.** Velocity, acceleration, attitude and body-rate
+setpoints must come again and again. If they stop for `DDS_SP_TIMEOUT`, the
+aircraft stops and holds its position. The companion stays in control.
+When setpoints come again, the aircraft obeys them. A position target is
+not a stream: the aircraft flies to it.
 
-**Stage 2, heartbeat timeout.** While it holds authority, the companion must
-send its heartbeat. If the heartbeat stops for `DDS_HB_TIMEOUT`, the
-authority is removed. If the aircraft is armed in GUIDED at that time,
-`DDS_LOSS_ACT` occurs:
+When the ground station gives a new target after the last setpoint of the
+companion, the aircraft keeps that target. It does not replace it with a
+hold.
+
+**Companion lost.** If the companion heartbeat stops for `DDS_HB_TIMEOUT`,
+or the DDS link stops for about 2 s, the aircraft does `DDS_LOSS_ACT` one
+time:
 
 | `DDS_LOSS_ACT` | Action |
 |---|---|
-| 0 (default) | Hold position and wait for the pilot |
+| 0 (default) | Hold the position and wait for the pilot |
 | 1 | Return to launch: SMART_RTL first, then RTL. If not possible, land. If not possible, hold |
 | 2 | Land. If not possible, hold |
 
-If the aircraft is not in GUIDED, for example in an AUTO mission that the
-companion started, the authority is removed and the mission continues.
+In GUIDED, a companion that did not show itself cannot be lost. It shows
+itself with a heartbeat, or with a setpoint or a command that the vehicle
+accepts. Thus the loss action does not stop a target of the station when
+there is no companion. In a companion segment only the companion flies: the
+loss action also occurs when the companion never came.
 
-On SENTINEL, `DDS_LOSS_ACT` is 0 (hold).
+On SENTINEL, `DDS_LOSS_ACT` is 0 (hold). After the loss action the
+companion does not fly the aircraft. It flies again after its next
+heartbeat, if the aircraft is still in GUIDED or in its segment. A disarm,
+or a new selection of GUIDED, also ends the lost state.
 
 ### Watchdog messages
 
 | Message | Description | Pilot action |
 |---|---|---|
-| `ExtCtrl: setpoint timeout, holding` | Stage 1. The vehicle holds position in GUIDED | Monitor. Take control if the hold continues |
-| `ExtCtrl: setpoint timeout, hold failed` | Stage 1. The hold did not start | Take control at once |
-| `ExtCtrl: companion lost, holding` | Stage 2. The vehicle holds position | Take control |
-| `ExtCtrl: companion lost, returning` | Stage 2. The vehicle returns to launch | Monitor the return. Take control if necessary |
-| `ExtCtrl: companion lost, landing` | Stage 2. The vehicle lands | Monitor the landing. Take control if necessary |
-| `ExtCtrl: companion lost, hold failed` | Stage 2. No action started | Take control at once |
-| `ExtCtrl: companion heartbeat lost` | The heartbeat stopped while the companion did not fly the vehicle | Nothing. Tell the companion operator |
-| `ExtCtrl: hold failed` | The vehicle could not hold after a loss of authority | Take control at once |
+| `ExtCtrl: setpoint timeout, holding` | The aircraft holds its position in GUIDED | Monitor. Take control if the hold continues |
+| `ExtCtrl: setpoint timeout, hold failed` | The hold did not start | Take control immediately |
+| `ExtCtrl: companion lost, holding` | Heartbeat or link loss. The aircraft holds its position | Take control |
+| `ExtCtrl: companion lost, returning` | Heartbeat or link loss. The aircraft returns to launch | Monitor the return. Take control if necessary |
+| `ExtCtrl: companion lost, landing` | Heartbeat or link loss. The aircraft lands | Monitor the landing. Take control if necessary |
+| `ExtCtrl: companion lost, hold failed` | No action started | Take control immediately |
+| `ExtCtrl: hold failed` | The cut-off switch ended the control and the hold did not start | Take control immediately |
 
 ## What the companion can do
 
-With authority, the companion can:
+While it flies the aircraft, the companion can:
 
 - send position, velocity, acceleration and attitude setpoints;
-- arm and disarm, change the flight mode, and take off;
-- command a hold, a landing, a return to launch, a new home, or the start
-  of the configured fences;
+- take off, only when the aircraft is armed, on the ground and in GUIDED;
+- command a hold;
+- end its segment of a mission before a limit trips
+  ([chapter 6](06-payload-and-plane-guided.md)).
+
+While the cut-off switch is off, the companion can also:
+
+- select a safety mode, under the rule above;
+- disarm, only on the ground;
 - drive a servo output in `DDS_SERVO_MASK`. It cannot drive a motor, a
   control surface or the steering;
-- change a parameter, only if `DDS_OPTIONS` bit 1 is set and the parameter
-  is not protected;
-- start a companion segment of a mission. Refer to
-  [chapter 6](06-payload-and-plane-guided.md).
+- write the [permitted parameters](#permitted-parameters), only while the
+  aircraft is disarmed;
+- make and change missions and rally points, also in flight. Refer to
+  [How to change a mission in flight](07-safety-and-operating-rules.md#how-to-change-a-mission-in-flight).
 
-The autopilot checks each setpoint before use. It does not accept a setpoint
-with an infinite value, a very large value, a value that is not given, or an unknown
-frame. It does not accept a position target outside an enabled fence.
+The autopilot checks each setpoint before use. It does not accept:
+
+- a value that is not a number, or a value that is very large;
+- a group of values where only some are given;
+- a velocity or an acceleration above the limits of the aircraft (`WP_SPD`,
+  `WP_SPD_UP`, `WP_SPD_DN`, `WP_ACC` and `WP_ACC_Z` on Copter);
+- an attitude setpoint above the lean angle limit, the rate limits or the
+  thrust limits of the aircraft, or while the aircraft is on the ground;
+- a position target below the altitude floor `DDS_ALT_MIN` (default 2 m
+  above home);
+- a position target outside a fence that is on;
+- a take-off with an end point outside a fence that is on.
+
+The altitude floor applies only to the position targets of the companion.
+It is not a fence. It does not act on the pilot or on the ground station.
 
 ## What the companion can never do
 
+- Arm the aircraft, or force a disarm (S-125).
+- Set the home position, on each link (owner ruling, 2026-12-23).
+- Select GUIDED or AUTO in flight (S-123), or replace a mode of the pilot.
+- Give RC input (S-64).
+- Change the fence, the failsafes, the arming checks, the links or the
+  signing key.
+- Approve a script.
+
 ### Never RC input
 
-The companion is never RC input (owner decision S-64). The RC-loss failsafe
-and the pilot's sticks always see the real RC receiver.
+The RC-loss failsafe and the pilot's sticks always use the real RC
+receiver.
 
 - The DDS joystick topic `/ap/joy` is not in the build.
 - The autopilot ignores `RC_CHANNELS_OVERRIDE` and `MANUAL_CONTROL` from an
   onboard-computer component ID (191 to 194).
-- It ignores them also on a link marked as the companion's (bit 14 of
-  `MAVn_OPTIONS`), and on a payload board's link.
+- It ignores them also on the companion link (bit 14 of `MAVn_OPTIONS`)
+  and on the link of a payload board.
 
-### The restricted MAVLink link
+### The companion's MAVLink link
 
-A MAVLink message is restricted when one of these conditions is true:
+The companion has a list of permitted items (R1). Each item that is not on
+the list is refused. With this list the companion can:
 
-- it comes from a component ID 191 to 194, on any link;
-- it comes on a link with bit 14 of `MAVn_OPTIONS` set (the companion's
-  link);
-- it comes on a payload board's link (`MAV_PAY_PORTS`);
-- it comes on a link other than USB that accepts unsigned messages (bit 0 of
-  `MAVn_OPTIONS`).
+- read each parameter, and write the permitted parameters while disarmed;
+- upload and clear missions and rally points, and select a mission item,
+  under the mission rule;
+- download logs;
+- read the logs, the scripts folder and public files. Copy a script into the
+  scripts folder while disarmed. The station approves it
+  ([chapter 3](03-from-build-to-aircraft.md#the-script-checksum-pin));
+- operate the camera and the gimbal, and the gripper;
+- disarm with no force, under the upstream checks;
+- select a mode under the rule above;
+- reboot the autopilot while it is disarmed. It can start the bootloader for
+  a firmware update only while the update lock is active (U-5, S-150).
 
-A restricted message can fly the vehicle. It cannot do these things:
+It cannot arm, take off, send a setpoint or give RC input. It cannot use the
+parachute, a motor test, a switch function, a servo or a relay over MAVLink.
+While the cut-off switch is on, it cannot change a mission, operate the
+gripper or turn the aircraft with a region of interest (S-101).
 
-| Action | What the operator sees |
+The autopilot does not send one text for each refused message. For each
+link it sends one text each 5 s at most:
+`MAV<n>: restricted source, <count> refused`.
+
+CAUTION: A Lua script has full vehicle rights. The script can set each
+parameter, arm and change the mode. The list does not apply to it. Set
+`SCR_LD_CHECKSUM`, or a script that the companion copies can run.
+
+### Permitted parameters
+
+The companion writes only these parameters, and only while the aircraft is
+disarmed (R1). The ground station and USB write all parameters.
+
+| Parameters | What they set |
 |---|---|
-| Set or change the signing key | `Signing setup refused on MAV<n>` |
-| Change a protected parameter | `Param write denied (<name>): protected` |
-| Write, make, rename or delete a file over MAVLink FTP | The FTP request fails. Read access stays |
-| Upload, change or clear the fence, armed or disarmed | `Fence change refused on MAV<n>` |
-| Put a refused command into a mission | `Mission item <n> refused on MAV<n>` |
-| Reset the parameters, flash the bootloader, set the safety switch, or stop or start the scripts | The command gets DENIED |
-| Force an arm or a disarm | The command gets DENIED |
-| Terminate the flight | The command gets DENIED |
-| Disable the fence, also through the fence RC function | The command gets DENIED |
-| Reboot while armed, into the bootloader, or with a special sequence | The command gets DENIED |
+| The angle, acceleration, input, throttle mix and rate values of the attitude controller (`ATC_ANG_RLL_P`, `ATC_INPUT_TC`, `ATC_RAT_RLL_P` and the others) | Attitude tune |
+| The position and velocity values of the position controller | Position and altitude tune |
+| Gyro and accelerometer filters, harmonic notches, FFT | Filters |
+| `AUTOTUNE_*`, `INS_LOG_BAT_*` | Settings of the autotune and of the vibration log |
+| `MOT_THST_HOVER`, `MOT_THST_EXPO`, `MOT_HOVER_LEARN` | Thrust |
+| `DDS_UPD_LOCK` | The update lock. While armed, only the value 0 |
 
-The autopilot sends each refusal message to all links. USB (channel 0)
-stays the recovery path for each other component ID.
-
-### Protected parameters
-
-The companion can never change these parameters, over DDS or over MAVLink.
-The names are not case sensitive.
-
-- `DDS_` (the limits of the companion), `MAV` (signing and links), `SERIAL`
-  and `NET_` (ports);
-- `RC`, `FLTMODE` and `MODE_CH` (the pilot's controls);
-- `FS_` and each name that contains `_FS_` or `FAILSAFE` (failsafes);
-- `FENCE_`, `ARMING_`, `DISARM_`, `BRD_`, `BATT`, `SERVO`;
-- `SCR_` (scripts and their checksums) and `VDCA_` (the cloud arming lock);
-- `AHRS_`, `EK2_`, `EK3_` (the position estimate);
-- `GRIP_` (the gripper setup). The companion can still command a release.
-
-The full list is `parameter_protected_from_companion()` in
-`libraries/GCS_MAVLink/GCS_Companion.cpp`.
+The developer guide gives each name
+([chapter 3.2](../developer-guide/03-2-mavlink-rules.md#the-permitted-parameters-r1)).
+The permitted tune values have only their upstream limits.
 
 ### The fence
 
-The fence is the operator's limit. The signed ground station is the only
-fence writer (owner decision D-97, item F-11). The companion can enable the
-configured fences. It can never disable a fence, and it can never write a
-fence.
+The fence is the limit of the operator. The signed ground station is the
+only fence writer (owner decision D-97, item F-11).
 
-In this build, a restricted message cannot do these things, armed or
-disarmed:
+- The companion can set a fence neither to on nor to off.
+- The companion cannot upload, change or clear the fence, and it cannot
+  change a fence parameter.
+- The autopilot refuses a position target of the companion that is outside
+  a fence that is on, on Copter, Plane and Rover.
+- When a fence action selects a mode, the companion does not fly the
+  aircraft.
 
-- change a fence parameter (each name that starts with `FENCE_`), over
-  MAVLink or over DDS;
-- upload, change or clear the fence.
-
-A restricted message can read the fence. For a refused change, the
-operator sees `Param write denied (<name>): protected` or
-`Fence change refused on MAV<n>`.
+The companion can read the fence.
 
 CAUTION: A build without item F-11, for example fleet commit 810072ac39,
 has one more right for the companion on the ground (owner decision D-49).
@@ -275,7 +354,7 @@ circle and polygon fences are present and enabled.
 
 | Item | Description |
 |---|---|
-| Value, bits 24 to 30 | The cause: 1 is a disarm by the crash check, 2 is a parachute release, 3 is reserved (no source sends it) |
+| Value, bits 24 to 30 | The cause: 1 is a disarm by the crash check (Copter) or a crash that the crash detection found (Plane), 2 is a parachute release, 3 is reserved (no source sends it) |
 | Value, bits 0 to 23 | The count of crash events since boot. The first event has the count 1 |
 | `time_boot_ms` | The time of the event, not the time of the message |
 | Rate | Three times at 1 Hz. Then the last event again every 10 seconds until the next boot |
@@ -286,22 +365,26 @@ circle and polygon fences are present and enabled.
 - A companion that starts after the event still gets it from the 10-second
   messages.
 - With `FS_CRASH_CHECK` 0, the crash check does not operate. Thus there is
-  no crash-check event.
+  no crash-check event. On a Plane, `CRASH_DETECT` 0 has the same effect.
+- Each parachute release gives one event. A new release after the first one
+  ended gives a new event with the next count.
 - The text `Crash: Disarming` to the ground station does not change.
 
 ## What the pilot sees
 
-The autopilot sends these messages about the companion:
-
 | Message | Description |
 |---|---|
-| `ExtCtrl: companion authority granted` | The companion has authority |
-| `ExtCtrl: companion authority released (<n>)` | The companion lost the authority. Refer to the reason codes above |
-| `DDS: Control authority request : HELD` | The companion asked for authority and has it |
-| `DDS: Control authority request : NOT HELD` | The companion asked for authority. The autopilot did not give it |
-| `DDS: Control authority release : NOT HELD` | The companion released the authority |
+| `Companion requests control` | The companion asks for control. To give it, select GUIDED. To refuse, do nothing |
+| `DDS: Control request : SENT` | The companion called the request service. The text went out |
+| `DDS: Control request : TOO SOON` | The companion called the request service again within 10 s. No new text |
 | `DDS: Command <n> : ACCEPTED (<r>)` or `DDS: Command <n> : REFUSED (<r>)` | The result of a DDS vehicle command |
 | `DDS: service reply dropped` | A DDS service answer was lost. The companion can call the service again |
+| `Arm: Companion selected GUIDED` | Refer to ["Companion selected GUIDED"](#companion-selected-guided) |
+
+Each DDS service sends at most one text in 5 s. The end of the next text,
+for example `(+12)`, gives the number of texts that did not go out.
+
+The watchdog messages are in [The watchdog](#the-watchdog).
 
 ## DDS topic rates
 
@@ -310,7 +393,6 @@ Upstream ArduPilot uses 200, 100 and 100 Hz. At the upstream rates, DDS
 alone used 59 of the 92 KB/s of a 921600 baud PPP link. At 10 Hz, the full
 link ran at 21 %. `DDS_IMU_MS`, `DDS_TIME_MS` and `DDS_CLK_MS` set the
 periods. The autopilot never uses a period shorter than the upstream one.
-The companion cannot change these parameters.
 
 ## The companion link
 

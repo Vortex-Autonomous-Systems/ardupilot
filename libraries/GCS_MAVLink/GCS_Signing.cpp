@@ -123,8 +123,8 @@ bool GCS_MAVLINK::signing_key_provisioned()
     if (key.timestamp != 0) {
         return true;
     }
-    for (uint8_t i=0; i<sizeof(key.secret_key); i++) {
-        if (key.secret_key[i] != 0) {
+    for (const uint8_t b : key.secret_key) {
+        if (b != 0) {
             return true;
         }
     }
@@ -162,8 +162,9 @@ bool GCS::signing_exemption_prearm_check(char *failure_msg, uint8_t failure_msg_
         if (port >= 0 && (port == mav_cc_port.get() || port == mav_adsb_port.get())) {
             continue;
         }
-        if (c->is_payload_link()) {
-            // Vortex F-9
+        if (port > 0 && port <= 31 && (payload_ports_live() & (1UL << port)) != 0) {
+            // Vortex F-9. F-18: the value now, as for the other two
+            // ports: this check tells the state at the next boot
             continue;
         }
         if (port >= 20) {
@@ -174,6 +175,32 @@ bool GCS::signing_exemption_prearm_check(char *failure_msg, uint8_t failure_msg_
         return false;
     }
     return true;
+}
+
+/*
+  Vortex F-18: with no signing key, each radio that knows the system id
+  can command the vehicle. A vehicle with a companion port is a fleet
+  vehicle and must have a key.
+ */
+bool GCS_MAVLINK::signing_key_warning_due(int8_t cc_port, bool station_seen, bool key_stored)
+{
+    return cc_port >= 0 && station_seen && !key_stored;
+}
+
+/*
+  The check runs one time after boot, when the first station is there: a
+  text before that reaches nobody. The text does not depend on the pre-arm
+  checks and does not stop an arm.
+ */
+void GCS::signing_key_warning()
+{
+    if (signing_key_checked || companion_port() < 0 || sysid_mygcs_last_seen_time_ms() == 0) {
+        return;
+    }
+    signing_key_checked = true;
+    if (GCS_MAVLINK::signing_key_warning_due(companion_port(), true, GCS_MAVLINK::signing_key_provisioned())) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "No MAVLink signing key: links are not protected");
+    }
 }
 
 /*
@@ -208,7 +235,15 @@ static bool accept_unsigned_callback(const mavlink_status_t *status, uint32_t ms
 void GCS_MAVLINK::load_signing_key(void)
 {
     struct SigningKey key;
-    if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED) || !signing_key_load(key)) {
+    if (option_enabled(Option::MAVLINK2_SIGNING_DISABLED)) {
+        // Vortex F-18: this link does not check signatures. It is an
+        // unsigned link until the next boot (GCS_Companion.cpp). The
+        // class and the signature check agree: both change only here
+        // and at boot
+        unsigned_seen = true;
+        return;
+    }
+    if (!signing_key_load(key)) {
         return;
     }
     memcpy(signing.secret_key, key.secret_key, 32);

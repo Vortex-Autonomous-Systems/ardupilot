@@ -281,22 +281,30 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
         send_param_error(msg, packet, MAV_PARAM_ERROR_DOES_NOT_EXIST);
         return;
     }
+    // Vortex F-18 (R1): the companion writes only the parameters of its
+    // table. A source on an unsigned link writes none. The sender gets
+    // the permission error and the value, which did not change
+    // (GCS_Companion.cpp)
+    const SourceClass source = source_class(msg);
+    if (source == SourceClass::COMPANION && !companion_parameter_permitted(key, packet.param_value, hal.util->get_soft_armed())) {
+        // the refusal counts in the refusal text
+        restricted_refusal(msg, false);
+        send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
+        send_parameter_value(key, var_type, vp->cast_to_float(var_type));
+        return;
+    }
+    if (source != SourceClass::UNRESTRICTED && source != SourceClass::COMPANION) {
+        send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
+        send_parameter_value(key, var_type, vp->cast_to_float(var_type));
+        return;
+    }
+
     if (isnan(packet.param_value) || isinf(packet.param_value)) {
         send_param_error(msg, packet, MAV_PARAM_ERROR_VALUE_OUT_OF_RANGE);
         return;
     }
 
     float old_value = vp->cast_to_float(var_type);
-
-    // Vortex (F-7, F-11): the companion, or a link accepting unsigned
-    // messages, may not change a protected parameter. The fence parameters
-    // are protected too: the station is the only fence writer (D-97)
-    if (companion_restricted(msg) && parameter_protected_from_companion(key)) {
-        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Param write denied (%s): protected", key);
-        send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
-        send_parameter_value(key, var_type, old_value);
-        return;
-    }
 
     if (!vp->allow_set_via_mavlink(parameter_flags)) {
         // don't warn the user about this failure if we are dropping
@@ -460,13 +468,16 @@ void GCS_MAVLINK::send_param_error(const mavlink_message_t &msg, const mavlink_p
  */
 void GCS_MAVLINK::send_param_error(const GCS_MAVLINK::pending_param_reply &reply, MAV_PARAM_ERROR error)
 {
-    if (!HAVE_PAYLOAD_SPACE(chan, PARAM_ERROR)) {
-        return;
-    }
+    // Vortex: all links share the reply queue, and the link that empties it
+    // can be a different link. The error goes to the link of the request, as
+    // the PARAM_VALUE does. If that link has no space, the send layer drops
+    // the message (comm_send_lock()) and the requester asks again. A reply
+    // must not wait for that link here: it would block the replies of all
+    // links
     char param_id[MAVLINK_MSG_PARAM_ERROR_FIELD_PARAM_ID_LEN] {};
     strncpy_noterm(param_id, reply.param_name, ARRAY_SIZE(param_id));
     mavlink_msg_param_error_send(
-        chan,
+        reply.chan,
         reply.src_system_id,
         reply.src_component_id,
         param_id,

@@ -58,7 +58,7 @@ bool GCS_FTP::init(void)
 /*
   handle a FILE_TRANSFER_PROTOCOL message
  */
-void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool read_only)
+void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlink_channel_t chan, bool companion)
 {
 #if !defined(HAL_BUILD_AP_PERIPH)
     // check if ftp is disabled for memory savings
@@ -90,7 +90,7 @@ void GCS_FTP::handle_file_transfer_protocol(const mavlink_message_t &msg, mavlin
         request.offset = le32toh_ptr(&packet.payload[8]);
         request.sysid = msg.sysid;
         request.compid = msg.compid;
-        request.read_only = read_only;
+        request.companion = companion;
         memcpy(request.data, &packet.payload[12], sizeof(packet.payload) - 12);
 
         // if the push fails we drop the message
@@ -319,25 +319,6 @@ bool GCS_FTP::Session::handle_request(Transaction &request, Transaction &reply)
     }
 
     const uint32_t now = AP_HAL::millis();
-
-    // Vortex (F-7): a restricted message may read, never write: no
-    // scripts, no parameter files (@PARAM), nothing else
-    if (request.read_only) {
-        switch (request.opcode) {
-        case FTP_OP::CreateFile:
-        case FTP_OP::OpenFileWO:
-        case FTP_OP::WriteFile:
-        case FTP_OP::RemoveFile:
-        case FTP_OP::CreateDirectory:
-        case FTP_OP::RemoveDirectory:
-        case FTP_OP::TruncateFile:
-        case FTP_OP::Rename:
-            GCS_FTP::error(reply, FTP_ERROR::FileProtected);
-            return false;
-        default:
-            break;
-        }
-    }
 
     // dispatch the command as needed
     switch (request.opcode) {
@@ -750,6 +731,7 @@ void GCS_FTP::setup_reply(const Transaction &request, Transaction &reply)
     reply.chan = request.chan;
     reply.sysid = request.sysid;
     reply.compid = request.compid;
+    reply.companion = request.companion;
 }
 
 /*
@@ -774,6 +756,19 @@ void GCS_FTP::worker(void)
                     s.close();   // error code ignored
                 }
             }
+        }
+
+        if (request.companion &&
+            !GCS_MAVLINK::companion_file_permitted(static_cast<uint8_t>(request.opcode), request.data,
+                                                   sizeof(request.data), hal.util->get_soft_armed())) {
+            // Vortex F-18 (R1, R5): the file tables do not permit this
+            // request of the companion. The NAK is the answer; no session
+            // acts. The check is here, at the time of the action, because
+            // the vehicle can arm while a request waits
+            setup_reply(request, reply);
+            error(reply, FTP_ERROR::FileProtected);
+            send_reply(reply);
+            continue;
         }
 
         if (request.opcode == FTP_OP::ResetSessions) {
@@ -801,6 +796,7 @@ void GCS_FTP::worker(void)
             if (request.sysid == s.sysid &&
                 request.compid == s.compid &&
                 request.chan == s.chan &&
+                request.companion == s.companion &&
                 request.session == s.session_id) {
                 // found the session
                 session = &s;
@@ -837,10 +833,13 @@ void GCS_FTP::worker(void)
             s.sysid = request.sysid;
             s.compid = request.compid;
             s.chan = request.chan;
+            s.companion = request.companion;
         }
 
         // if it's a rerequest and we still have the last response then send it
+        // Vortex F-18: only to the source and the link of that response
         if ((request.sysid == reply.sysid) && (request.compid == reply.compid) &&
+            (request.chan == reply.chan) && (request.companion == reply.companion) &&
             (request.session == reply.session) && (request.seq_number + 1 == reply.seq_number) &&
             reply.data[0] != uint8_t(FTP_ERROR::NoSessionsAvailable)) {
             session->push_reply(reply);

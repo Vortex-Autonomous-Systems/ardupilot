@@ -1,8 +1,8 @@
 DDS_ENABLE 1
 SERIAL1_BAUD 115
 SERIAL1_PROTOCOL 45
-# The ardupilot_dds_tests examples predate the control authority handshake.
-# Bit 0 lets their first command take authority, and bit 1 lets
-# test_parameter_service set parameters; see libraries/AP_DDS/COMPANION_CONTROL.md.
-# Leave DDS_OPTIONS at 0 on a real vehicle.
-DDS_OPTIONS 3
+# Bits 0 and 1 have no effect. Bit 2 says that this simulated vehicle has
+# no RC receiver by design, so that it arms with no RC cut-off channel
+# (DDS_RC_CUT_CH 0); see libraries/AP_DDS/COMPANION_CONTROL.md.
+# Leave DDS_OPTIONS at 0 on a real vehicle with an RC receiver.
+DDS_OPTIONS 5

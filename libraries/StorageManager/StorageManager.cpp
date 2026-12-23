@@ -114,6 +114,48 @@ void StorageManager::erase(void)
 }
 
 /*
+  Vortex: the area of the MAVLink signing key in a table of areas
+ */
+bool StorageManager::find_key_area(const StorageArea *areas, uint8_t num_areas, uint16_t &offset, uint16_t &length)
+{
+    for (uint8_t i=0; i<num_areas; i++) {
+        if (areas[i].type == StorageKeys) {
+            offset = areas[i].offset;
+            length = areas[i].length;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+  Vortex: write zeros over the bytes of a copy that are in one area.
+  The numbers have 64 bits, so that no sum can overflow
+ */
+void StorageManager::zero_overlap(uint16_t area_offset, uint16_t area_length, uint32_t offset, uint8_t *buf, uint32_t len)
+{
+    const uint64_t area_end = uint64_t(area_offset) + area_length;
+    const uint64_t copy_end = uint64_t(offset) + len;
+    const uint64_t first = MAX(uint64_t(area_offset), uint64_t(offset));
+    const uint64_t end = MIN(area_end, copy_end);
+    if (first >= end) {
+        return;
+    }
+    memset(&buf[first - offset], 0, size_t(end - first));
+}
+
+/*
+  Vortex: remove the MAVLink signing key from a copy of the storage
+ */
+void StorageManager::zero_key_area(uint32_t offset, uint8_t *buf, uint32_t len)
+{
+    uint16_t area_offset, area_length;
+    if (find_key_area(layout, ARRAY_SIZE(layout), area_offset, area_length)) {
+        zero_overlap(area_offset, area_length, offset, buf, len);
+    }
+}
+
+/*
   constructor for StorageAccess
  */
 StorageAccess::StorageAccess(StorageManager::StorageType _type) : 

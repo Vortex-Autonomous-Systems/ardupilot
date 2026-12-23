@@ -653,6 +653,8 @@ public:
 
 #if MODE_GUIDED_ENABLED
     AP_Float guided_timeout;
+    // Vortex F-20: time that the vehicle stays armed after a landing in GUIDED
+    AP_Float guided_land_hold_s;
 #endif
 
     AP_Int8                 surftrak_mode;

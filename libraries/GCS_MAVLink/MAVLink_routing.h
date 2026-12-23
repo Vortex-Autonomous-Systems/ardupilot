@@ -75,6 +75,10 @@ private:
     // learn new routes
     void learn_route(GCS_MAVLINK &link, const mavlink_message_t &msg);
 
+    // Vortex F-18: true if a new route can be learned from msg, which
+    // arrived on a link of this class. A restricted link has a limit
+    bool restricted_route_allowed(const GCS_MAVLINK &in_link, const mavlink_message_t &msg) const;
+
     // extract target sysid and compid from a message
     void get_targets(const mavlink_message_t &msg, int16_t &sysid, int16_t &compid);
 

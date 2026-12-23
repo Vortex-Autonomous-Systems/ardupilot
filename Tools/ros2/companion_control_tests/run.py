@@ -23,6 +23,7 @@ import argparse
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -32,8 +33,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import STALL_CHECK, Flight, init_ros, missing_results, shutdown_ros  # noqa: E402
 
 VEHICLES = {
-    "copter": dict(module="scenarios_copter", binary="arducopter", model="+", defaults="copter.parm"),
+    # Vortex F-19: the Copter scenarios, then two missions of the station (a Lua script for one of them)
+    "copter": dict(module="scenarios_copter_mission", binary="arducopter", model="+", defaults="copter.parm"),
     "copter_implicit": dict(module="scenarios_copter_implicit", binary="arducopter", model="+", defaults="copter.parm"),
+    # Vortex F-19: the failsafe and crash cases of the companion control. The last scenario releases a parachute
+    "copter_latch": dict(module="scenarios_copter_latch", binary="arducopter", model="+", defaults="copter.parm"),
+    # Vortex F-24: a failsafe takes the vehicle from the companion (RC loss, GPS loss, EKF, fence, battery). The last
+    # scenario lands the vehicle
+    "copter_failsafe": dict(
+        module="scenarios_copter_failsafe", binary="arducopter", model="+", defaults="copter.parm"
+    ),
     "rover": dict(module="scenarios_rover", binary="ardurover", model="rover", defaults="rover.parm"),
     "quadplane": dict(module="scenarios_quadplane", binary="arduplane", model="quadplane", defaults="quadplane.parm"),
     # a QuadPlane with the default Q_GUIDED_MODE, through forward flight
@@ -63,6 +72,17 @@ def select(scenarios, only):
     if not only:
         return list(scenarios.SCENARIOS)
     return [s for s in scenarios.SCENARIOS if s.__name__ in only or getattr(s, "critical", False)]
+
+
+def install_scripts(flight, scripts):
+    """Vortex F-19: put the Lua scripts of a flight where the SITL looks for them. The flight needs SCR_ENABLE 1
+    in its PARAMS."""
+    if not scripts:
+        return
+    directory = os.path.join(flight.sitl.run_dir, "scripts")
+    os.makedirs(directory, exist_ok=True)
+    for path in scripts:
+        shutil.copy(path, directory)
 
 
 def expected_names(name, only=None):
@@ -191,6 +211,7 @@ def run_flights(args):
                 link=link,
                 build_dir=args.ppp_build if link == "ppp" else None,
             )
+            install_scripts(flight, getattr(scenarios, "SCRIPTS", ()))
             scenarios.setup_pilot(flight)
             started = time.monotonic()
             selected = select(scenarios, args.only)

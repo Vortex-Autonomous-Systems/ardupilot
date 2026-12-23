@@ -47,6 +47,6 @@ private:
 
     uint32_t state[8];
     uint64_t total_len;   // bytes added so far
-    uint8_t buffer[64];
+    uint8_t buffer[64] {};
     uint8_t buffer_len;
 };

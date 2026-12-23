@@ -28,6 +28,7 @@
 #include <AP_HAL/Semaphores.h>
 #include <AP_MultiHeap/AP_MultiHeap.h>
 #include "lua_common_defs.h"
+#include "AP_Scripting_checksum.h"
 
 #include "lua/src/lua.hpp"
 
@@ -70,6 +71,7 @@ private:
        int run_ref;          // reference to the function to run
        uint64_t next_run_ms; // time (in milliseconds) the script should next be run at
        uint32_t crc;         // crc32 checksum
+       bool in_checksum;     // true if crc is part of the checksums
        char *name;           // filename for the script // FIXME: This information should be available from Lua
        script_info *next;
     } script_info;
@@ -83,6 +85,9 @@ private:
     void run_next_script(lua_State *L);
 
     void remove_script(lua_State *L, script_info *script);
+
+    // Vortex: remove each script that is not from ROMFS, before it runs
+    void remove_sdcard_scripts(lua_State *L);
 
     // reschedule the script for execution. It is assumed the script is not in the list already
     void reschedule_script(script_info *script);
@@ -114,9 +119,12 @@ private:
     static uint8_t print_error_count;
     static uint32_t last_print_ms;
 
-    // XOR of crc32 of running scripts
-    static uint32_t loaded_checksum;
-    static uint32_t running_checksum;
+    // checksums of the loaded and the running scripts (AP_Scripting_checksum.h)
+    static AP_Scripting_Checksum loaded_checksum;
+    static AP_Scripting_Checksum running_checksum;
+    // true if the scripts of the microSD did not run, because the loaded
+    // checksum did not agree with SCR_LD_CHECKSUM at the start of the engine
+    static bool sdcard_scripts_refused;
     static HAL_Semaphore crc_sem;
 
 public:
@@ -129,9 +137,13 @@ public:
     // get semaphore for above error buffer
     static AP_HAL::Semaphore* get_last_error_semaphore() { return &error_msg_buf_sem; }
 
-    // Return the file checksums of running and loaded scripts
+    // Return the file checksums of running and loaded scripts, as the
+    // parameters hold them
     static uint32_t get_loaded_checksum();
     static uint32_t get_running_checksum();
+
+    // Vortex: true if the scripts of the microSD did not run, see above
+    static bool get_sdcard_scripts_refused();
 
 };
 

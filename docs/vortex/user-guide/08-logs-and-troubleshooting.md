@@ -35,6 +35,12 @@ this build, the log list starts at the oldest log that exists.
 In upstream 4.7, bit 8 of `LDET` `Flags` has two uses: a large angle error
 or a large lean demand. This build does not change bit 8.
 
+History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
+write ban (S-89) and the DDS authority protocol (S-81, S-112: request,
+grant, session, waiting request, trust latch) were replaced by S-121..S-126
+on 2026-12-21. The log message VXMW and the texts of the window, the
+authority and the lock-out are not in this build.
+
 The MAVLink gripper writes the upstream gripper events (grab and release)
 when it sends a command to the board.
 
@@ -54,6 +60,10 @@ some upstream messages that the Vortex setup makes important.
 | `PreArm: MAV<n> unsigned, NET_P<p> not exempt port` | The same, for the network port NET_P<p> | [Chapter 4](04-arming.md#what-to-do-when-the-check-fails) |
 | `PreArm: Cloud: launch not authorised` | `VDCA_ENABLE` is not 0 and no 3001 window is open | The station sends 3001. A pilot arms with the sticks. At take-back, the station writes `VDCA_ENABLE` 0 |
 | `PreArm: Scripting: loaded CRC incorrect want: 0x<value>` | The scripts are not the pinned set | [Chapter 4](04-arming.md#the-script-checksum-pin) |
+| `PreArm: Scripting: SD scripts refused, restart` | The pin is correct now, but it was wrong when the scripts started | Reboot |
+| `Lua: SD scripts refused: <found> want <wanted>` | The scripts on the microSD card are not the pinned set. None of them runs | [Chapter 3](03-from-build-to-aircraft.md#how-to-approve-a-script) |
+| `Arm: Companion selected GUIDED` | The companion selected GUIDED. The sticks and switches cannot arm in it | [Chapter 5](05-companion-control.md#companion-selected-guided) |
+| `No MAVLink signing key: links are not protected` | A vehicle with a companion port has no signing key. It does not stop an arm | Set a key on the aircraft and on each station |
 | `PreArm: Baro: not healthy` | A barometer gives no healthy data | Wait some seconds. If the message stays, do not fly. Examine the barometer |
 | `Baro<n>: late calibration` | A barometer without data at boot got its calibration later | Nothing. The aircraft can arm when the other checks pass |
 | `Disarm: rudder disarm disabled` | A stick disarm with `ARMING_RUDDER` not 2 | Set `ARMING_RUDDER` 2 on the ground. In flight, use the station |
@@ -91,34 +101,69 @@ If the station gets DENIED for a 3001, examine these items:
 If the station gets no answer, the script does not run. Make sure that
 `SCR_ENABLE` is 1.
 
-### Companion boundary
+### Failsafes in a landing
 
 | Message | Cause | Remedy |
 |---|---|---|
-| `Signing setup refused on MAV<n>` | A restricted link tried to set or change the signing key | Set the key over USB or the signed station link. Find why the link tried it |
-| `Param write denied (<name>): protected` | A restricted message tried to change a protected parameter | Change it from the signed station or USB if the change is correct |
-| `Fence change refused on MAV<n>` | A restricted message tried to upload, change or clear the fence, armed or disarmed | Nothing. Only the signed station writes the fence (item F-11) |
-| `Mission item <n> refused on MAV<n>` | A restricted message tried to put a refused command into a mission | Upload the mission from the signed station |
+| `Fence Failsafe - Continuing Landing` | A fence breach came in a landing, and `FS_OPTIONS` bit 3 is set. The aircraft continues to land | Examine the landing place. Take control if it is not safe |
+| `Dead Reckoning Failsafe - Continuing Landing` | The aircraft has no GPS position in a landing. It continues to land in LAND | Take control. The aircraft can drift with the wind |
+| `Terrain Failsafe - Continuing Landing` | Terrain data is missing in a landing. The aircraft continues to land in LAND | Monitor the landing |
+
+### Restricted links
+
+| Message | Cause | Remedy |
+|---|---|---|
+| `MAV<n>: restricted source, <count> refused` | A restricted source on link MAV<n> sent `<count>` messages or commands that it may not send, since the last message. The autopilot did not act on them. On the companion link these are, for example, an item that is not on its permitted list, a fence change, RC input, a setpoint or an arm | Find the program that sends them. Do the work from the signed station or USB. [Chapter 3](03-from-build-to-aircraft.md#the-limits-of-a-restricted-link) gives the lists |
+| `Signing setup refused on MAV<n>` | A link that cannot change the signing key tried to set it. An example is the companion link | Set the key over USB or the signed station link. Find why the link tried it |
+
+A program on the companion that writes a parameter that is not permitted, or
+that sends RC input or a setpoint over MAVLink, causes the first message again
+and again. Change the setup of that program.
 
 ### Companion control
 
 | Message | Cause | Remedy |
 |---|---|---|
-| `ExtCtrl: companion authority granted` | The companion has control authority | Monitor |
-| `ExtCtrl: companion authority released (<n>)` | The companion lost the authority. `<n>` is the reason code | [Chapter 5](05-companion-control.md#what-removes-the-authority) |
-| `ExtCtrl: setpoint timeout, holding` | Setpoints stopped. The vehicle holds | Monitor. Take control if necessary |
+| `Companion requests control` | The companion asks for control | To give control, select GUIDED. To refuse, do nothing |
+| `ExtCtrl: setpoint timeout, holding` | Setpoints stopped. The vehicle holds. The companion stays in control | Monitor. Take control if necessary |
 | `ExtCtrl: setpoint timeout, hold failed` | Setpoints stopped and the hold did not start | Take control at once |
-| `ExtCtrl: companion lost, holding` | The heartbeat stopped. The vehicle holds | Take control |
-| `ExtCtrl: companion lost, returning` | The heartbeat stopped. The vehicle returns | Monitor the return |
-| `ExtCtrl: companion lost, landing` | The heartbeat stopped. The vehicle lands | Monitor the landing |
-| `ExtCtrl: companion lost, hold failed` | The heartbeat stopped. No action started | Take control at once |
-| `ExtCtrl: companion heartbeat lost` | The heartbeat stopped while the companion did not fly | Tell the companion operator |
-| `ExtCtrl: hold failed` | The vehicle could not hold after a loss of authority | Take control at once |
-| `DDS: Control authority request : NOT HELD` | The autopilot did not give authority. The RC cut-off switch can be on | Examine the cut-off switch |
+| `ExtCtrl: companion lost, holding` | The heartbeat or the DDS link stopped. The vehicle holds | Take control |
+| `ExtCtrl: companion lost, returning` | The heartbeat or the DDS link stopped. The vehicle returns | Monitor the return |
+| `ExtCtrl: companion lost, landing` | The heartbeat or the DDS link stopped. The vehicle lands | Monitor the landing |
+| `ExtCtrl: companion lost, hold failed` | The heartbeat or the DDS link stopped. No action started | Take control at once |
+| `ExtCtrl: hold failed` | The cut-off switch ended the control and the vehicle could not hold | Take control at once |
+| `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)` | Companion control is on and no RC channel is the cut-off switch | Set `DDS_RC_CUT_CH` to the channel of the cut-off switch |
+| `PreArm: Update in progress (<n> s)` | The companion installs an update (S-150). `DDS_UPD_LOCK` is above 0 | Wait for the end of the install. If no install runs, set `DDS_UPD_LOCK` to 0 |
+| `Update lock expired` | The time of the update lock ended. The aircraft can arm | Make sure that the install is complete before the flight |
+| `Update lock cleared` | A link wrote 0 to `DDS_UPD_LOCK`, or the autopilot cleared the lock after a watchdog reset in flight. The aircraft can arm | Nothing, but examine the log after a reset |
+| `Guided segment: ended, failsafe` | A failsafe or the fence flies the mission. The companion segment ended, and the mission continues | Monitor the aircraft |
+| `PreArm: Companion cut-off channel has no input` | The receiver gives no value on the cut-off channel | Examine the receiver and the channel number in `DDS_RC_CUT_CH` |
+| `DDS: Control request : SENT` | The companion asked for control. The text went to the station | Select GUIDED to give control |
+| `DDS: Control request : TOO SOON` | The companion asked again within 10 s | Nothing |
 | `DDS: service reply dropped` | A DDS service answer was lost | The companion calls the service again |
 
 If the companion gets topics but no service answers, its ROS 2 node does not
 use Fast DDS. The node must use `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`.
+
+If the companion does not fly the aircraft, examine these items:
+
+1. The aircraft is armed.
+2. The aircraft is in GUIDED, or in a companion segment of a mission.
+3. The RC cut-off switch is off.
+4. The companion sends its heartbeat.
+
+The field `reason` of the DDS topic `/ap/control_status` tells why the
+control ended ([chapter 5](05-companion-control.md#what-ends-the-control)).
+
+### Missions
+
+| Message | Cause | Remedy |
+|---|---|---|
+| `Mission upload timeout, mission not changed` | An upload stopped | Upload again |
+| `Mission item <n> refused, mission not changed` | An item was not accepted | Correct the item and upload again |
+| `No memory for upload, mission not changed` | No memory for the new items | Upload a shorter mission |
+| `Mission file refused, mission not changed` | A mission file over FTP was not complete or not correct | Upload again |
+| `Auto mission changed, no item <n>, stop at target` | The new mission has no item with the present number | Select an item, or change the mode |
 
 ### Gripper
 

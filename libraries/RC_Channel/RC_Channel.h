@@ -451,6 +451,12 @@ public:
 
     AuxSwitchPos get_aux_switch_pos() const;
 
+    // return true if the aux function selects a flight mode when its
+    // switch goes high. The vehicles override this (S-93, F-26 item A).
+    virtual bool aux_function_selects_mode(AUX_FUNC ch_option) const {
+        return false;
+    }
+
     // aux position for stick gestures used by RunCam menus etc
     AuxSwitchPos get_stick_gesture_pos() const;
 
@@ -639,6 +645,10 @@ public:
     uint16_t get_override_mask() const;
 
     class RC_Channel *find_channel_for_option(const RC_Channel::AUX_FUNC option);
+
+    // return the first channel whose aux function selects a flight
+    // mode and whose switch is in the HIGH position, or nullptr
+    const class RC_Channel *find_high_mode_button();
     bool duplicate_options_exist();
     void convert_options(const RC_Channel::AUX_FUNC old_option, const RC_Channel::AUX_FUNC new_option);
 

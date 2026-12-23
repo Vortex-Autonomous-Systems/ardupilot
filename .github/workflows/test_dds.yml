@@ -137,6 +137,9 @@ concurrency:
   group: ci-${{github.workflow}}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -149,7 +152,8 @@ jobs:
         config: [
             sitl,
             stm32h7,
-            cube  # Vortex: CubeOrangePlus Copter with DDS, as flown
+            cube,  # Vortex: CubeOrangePlus Copter with DDS, as flown
+            sitltest  # Vortex S-150, U-19: the Vortex autotests that need DDS
         ]
     steps:
       # git checkout the PR
@@ -177,7 +181,9 @@ jobs:
           cd /tmp
           git clone --depth 1 --recurse-submodules --branch v4.7.1 https://github.com/ardupilot/Micro-XRCE-DDS-Gen.git
           cd Micro-XRCE-DDS-Gen
-          ./gradlew assemble
+          # A server of the dependencies can fail for a short time (502). Only this
+          # installation has 3 tries. A test has one
+          ./gradlew assemble || { sleep 30; ./gradlew assemble; } || { sleep 60; ./gradlew assemble; }
       - name: test ${{matrix.config}}
         env:
           CI_BUILD_TARGET: dds-${{matrix.config}}
@@ -201,5 +207,7 @@ jobs:
         if: failure()
         with:
            name: fail-${{matrix.config}}
-           path: /tmp/buildlogs
+           path: |
+             /tmp/buildlogs
+             ${{ github.workspace }}/logs
            retention-days: 14

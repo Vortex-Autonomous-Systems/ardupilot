@@ -17,6 +17,79 @@ the commit messages or from the owner decisions in the project records.
 [Chapter 5](05-companion-control.md#how-the-pilot-gets-control) tells the
 pilot how to get control from the companion.
 
+Rules for an aircraft with a companion (S-121 to S-129, and R1 to R7 of
+2026-12-23, built, gate pending):
+
+- The flight mode decides who flies. The companion flies only in GUIDED or
+  in its mission segment, while armed, with the cut-off switch off. Refer
+  to [chapter 5](05-companion-control.md#when-the-companion-flies-the-aircraft).
+- Only the pilot or the ground station arms the aircraft. In flight, only
+  a person selects GUIDED or AUTO. The companion can select a safety mode in
+  flight only when it has control, or from its own safety mode.
+- In a GUIDED that the companion selected on the ground, only the ground
+  station arms.
+- A mode change by the pilot or the ground station always takes the
+  aircraft from the companion.
+- The aircraft does not arm when companion control is on and no RC channel
+  is set for the cut-off switch (`DDS_RC_CUT_CH`). Refer to
+  [chapter 4](04-arming.md#the-companion-cut-off-check).
+- The companion writes only the permitted parameters, while disarmed. It
+  cannot change the fence, the failsafes, the arming checks, the links, the
+  DDS controls or the signing key. It can change the mission in flight.
+- During an update install (OTA), the aircraft does not arm (S-150). No
+  source can arm it, the RC included. The pre-arm message is
+  `PreArm: Update in progress (<n> s)`. The lock ends when the companion
+  writes 0 to `DDS_UPD_LOCK`, or at the end of its time. The lock stays
+  after a reboot. The companion can start the lock only while the aircraft is
+  disarmed. After a watchdog reset in flight, the lock is cleared, so that
+  the station can arm again.
+- CAUTION: After a watchdog reset in flight, the motors of a copter stay off.
+  Only the forced arm of the station starts them. The sticks and the normal
+  arm are refused, because the reset is an internal error.
+
+History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
+write ban (S-89) and the DDS authority protocol (S-81, S-112: request,
+grant, session, waiting request, trust latch) were replaced by S-121..S-126
+on 2026-12-21.
+
+## How to change a mission in flight
+
+The pilot, the ground station and the companion can change a mission while
+the aircraft flies it (owner rulings R3 and R4, built, gate pending). The
+aircraft takes a new mission only when it has all the items. A stopped,
+refused or late upload leaves the old mission. The text ends with
+"mission not changed".
+
+- To change the path ahead, to add items or to cut items: keep the items up
+  to the present item. Then upload the mission.
+- For a different mission or a different order: upload it. Then select the
+  start item with `MAV_CMD_DO_SET_MISSION_CURRENT`.
+- If the mission was complete, set param2 of that command to 1 to start it
+  again. This also resets the jump counters. The item starts only in a mode
+  that flies the mission. In each other mode the mission waits at the item.
+- An upload of the same mission does not restart the present item.
+- The ground station has priority: its upload stops an upload of the
+  companion that is not complete.
+- If you insert or remove an item before a jump, the counter of the jump
+  starts again.
+- If you cut the present item, the aircraft flies to its target. Then a
+  Copter holds and a Plane returns.
+
+The companion cannot change the mission, clear it or select an item in these
+cases:
+
+- the RC cut-off switch is on;
+- a failsafe flies the mission, or a safety action selected the mode.
+
+The companion also cannot write dangerous items, for example a parachute, a
+switch function, a servo or set home.
+
+CAUTION: The autopilot writes a new mission to its storage in the
+background. A calculation gives about 1.3 s for 700 items and about 2.5 s for
+the largest mission. If the power goes off in this time, the storage can hold
+a mix of the old and the new mission. Then upload the mission again before the
+next flight.
+
 ## The emergency stop
 
 ### Ranger
@@ -75,10 +148,14 @@ Two other disarm methods also need a detected landing:
 - The automatic disarm after `DISARM_DELAY` seconds (default 10) on the
   ground with the throttle low.
 
+CAUTION: Do not set `DISARM_DELAY` to 1 or 2. The motors start 2 s after the
+arm command. With a delay of 2 s or less and the throttle stick low, the
+aircraft disarms before a takeoff command can lift it.
+
 ## The land detector after a fast touchdown (F-16)
 
 Upstream ArduPilot 4.7.3 has a problem in the land detector. This build has
-the Vortex fix (item F-16).
+the Vortex fix (items F-16 and F-20).
 
 ### The upstream problem
 
@@ -111,12 +188,35 @@ lean demand. All these signs must be true for 0.2 seconds:
 - The vertical speed is less than 1 m/s.
 - The rangefinder check and the weight-on-wheels check pass, as for the
   land detector.
-- The pilot or the mode demands a descent, or the mode lands the aircraft.
+- The pilot or the mode demands a descent of more than 0.05 m/s. A mode that
+  holds its altitude does not pass this check, also LAND.
 
-Then these modes relax the horizontal controller: LOITER, POSHOLD, BRAKE,
-ZIGZAG, SYSTEMID, LAND, RTL and AUTO (landing and payload place). The
-controller moves its position target to the aircraft, and its lean demand
-decays. Then the normal land detector checks detect the landing.
+Then the horizontal controller relaxes in each mode that holds or flies a
+position, for example LOITER, POSHOLD, LAND, RTL, AUTO, CIRCLE and GUIDED.
+Its lean demand decays. Then the normal land detector checks detect the
+landing.
+
+### After a touchdown in GUIDED
+
+The parameter `GUID_LAND_HOLD` sets what the aircraft does after it detects a
+landing in GUIDED:
+
+| Value | Behaviour |
+|---|---|
+| 0 (default) | The normal rule: the aircraft disarms after `DISARM_DELAY` seconds with the throttle stick low |
+| 1 to 120 | The aircraft goes to ground idle and stays armed for this number of seconds. Then it disarms, for each position of the throttle stick |
+
+WARNING: In this time the motors turn, and a takeoff command lifts the
+aircraft. Do not go near the aircraft before it is disarmed.
+
+- The ground station shows `Landed in Guided: armed for` and the time.
+- A takeoff command of the companion or the ground station lifts the aircraft
+  again. A position or velocity target does not lift it.
+- To stop the motors, disarm the aircraft with the sticks or from the ground
+  station. The land detector detected the landing, so a normal disarm
+  operates.
+- If you select a different mode, the time ends and the normal rule applies.
+- A failsafe on the ground disarms the aircraft at once, as before.
 
 ### What the pilot sees after a fast touchdown
 
@@ -132,7 +232,10 @@ decays. Then the normal land detector checks detect the landing.
 The autotest `VortexLandDetectorGroundWindup` flies this touchdown in LOITER,
 POSHOLD and LAND. The autotest `VortexLandDetectorNoFalseGroundContact`
 flies cases in the air with the motors near their lower limit. In these
-cases, the land detector must not detect a landing.
+cases, the land detector must not detect a landing. The autotests
+`VortexLandDetectorAllPositionModes`, `VortexLandDetectorUpdraftHold` and
+`VortexGuidedLandHold` test the other modes, an updraft, and the time in
+GUIDED.
 
 ### Limits that stay
 
@@ -140,16 +243,15 @@ cases, the land detector must not detect a landing.
   flight, only the forced disarm from the signed ground station stops the
   motors. Refer to
   [The forced disarm from the ground station](#the-forced-disarm-from-the-ground-station).
-- GUIDED does not relax the horizontal controller. GUIDED sets its position
-  target from the external command in each loop. After a touchdown in
-  GUIDED, the companion or the station must select LAND, or the station must
-  send the forced disarm.
+- In GUIDED, a position target must be sufficiently below the ground (2 m or
+  more) for a landing. A velocity target must demand a descent until the
+  landing is detected. LAND is the best way to land.
+- An attitude target in GUIDED does not use the horizontal controller. The
+  fix has no effect on it.
 - A lean demand that starts in the air can make a real aircraft tip at
   touchdown. The fix does not change this. The simulator cannot show a tip.
 - The simulator results are for a generic quad only (owner decision S-77).
   The records show that no aircraft flies this build.
-- Item F-20 continues this work in a later build (owner ruling S-82). Refer
-  to [Rules for later builds](#rules-for-later-builds).
 
 ### Interim rule (owner, 2026-12-09)
 
@@ -220,6 +322,73 @@ CAUTION: A build without item F-11, for example fleet commit 810072ac39,
 lets the companion add fence types on the ground (the D-49 right), also
 bit 3. Before each flight, make sure that `FENCE_TYPE` bit 3 is clear.
 
+## A change of the fence type in flight
+
+You can add a fence type to `FENCE_TYPE` from the ground station while the
+fence is on. The new type is active in less than one second. The ground
+station shows the text, for example "Max Alt fence now active".
+
+CAUTION: If the aircraft is above `FENCE_ALT_MAX` or outside `FENCE_RADIUS`,
+the new fence gives a breach at once. The aircraft then does
+`FENCE_ACTION`, for example RTL. A change of `FENCE_ENABLE` from 0 to 1 has
+the same effect.
+
+1. Before you add the maximum altitude type, compare `FENCE_ALT_MAX` with
+   the altitude of the aircraft.
+2. Before you add the circle type, compare `FENCE_RADIUS` with the distance
+   from home.
+3. Write `FENCE_TYPE`.
+4. Make sure that the text with the name of the new fence comes.
+
+A new type never starts a fence that is off. If you, the RC switch or the
+autopilot switched the fence off, it stays off. If `FENCE_ENABLE` is 1, the
+ground station then shows "Fence is off, new FENCE_TYPE not active". To
+start the fence, use the fence command or the RC switch.
+
+A write of `FENCE_AUTOENABLE` does not start a fence that a person switched
+off. The ground station then shows "Fence stays off, FENCE_AUTOENABLE
+changed". A change of `FENCE_ENABLE` from 0 to 1 starts the fence. With
+`FENCE_AUTOENABLE` 3, the next arm also starts it.
+
+A type that you remove ends at once. If you remove the last active type, the
+aircraft has no fence. A Plane that returns because of a fence breach can
+then go back to its mode before the breach.
+
+If a Plane was in GUIDED before a breach with `FENCE_ACTION` 6 or 7, it stays
+in GUIDED at its return point when the fence goes off. The companion does not
+fly it there. To give control to the companion, select GUIDED again.
+
+Do not add bit 3 (the fence floor). See the fence floor rule.
+
+## A failsafe in a landing
+
+If `FS_OPTIONS` bit 3 (value 8) is set, a landing continues when one of
+these failures comes:
+
+- the RC link, the ground station or the battery;
+- a fence breach, with each `FENCE_ACTION`;
+- dead reckoning;
+- missing terrain data.
+
+The aircraft changes to LAND, if it is not in LAND. The ground station shows
+the failure with "Continuing Landing", for example "Fence Failsafe -
+Continuing Landing". This rule applies in LAND and in the landing part of
+RTL, SMART_RTL and AUTO. It does not apply to a payload place.
+
+WARNING: With this bit, a fence breach does not stop a landing. The aircraft
+can land outside the fence or in an exclusion zone. If that place is not
+safe, take control: move the sticks to change the landing point
+(`LAND_REPOSITION` 1), or select a different mode.
+
+WARNING: After dead reckoning in a landing, the aircraft can lose its
+position. It then drifts with the wind while it lands. Take control at once.
+
+CAUTION: With `FENCE_OPTIONS` bit 0, you cannot change the mode while the
+breach stays. Keep this bit clear.
+
+Without bit 3, a fence breach in a landing starts `FENCE_ACTION`, for
+example RTL. The aircraft can then climb with a low battery.
+
 ## Failsafes of the aircraft
 
 The failsafes are upstream functions. The parameter files of the aircraft
@@ -229,28 +398,44 @@ CAUTION: Earlier versions of this book said that `FS_OPTIONS` 16 continues
 a landing after a failsafe. That was not correct. In this firmware, the
 value 16 is bit 4: continue in pilot-controlled modes after a ground
 station failsafe. The option "continue if landing on any failsafe" is bit 3
-(value 8), and the files do not set it. Thus do not rely on a continued
-landing after an RC loss. Item F-25 corrects the files in the drone-setup
-repository (owner ruling S-94). This table shows the files before those
-corrections.
+(value 8). The parameter files now set 24: bit 3 and bit 4 (owner ruling
+S-94). An aircraft with older parameters can still have 16. Read
+`FS_OPTIONS` on the aircraft before you rely on a continued landing.
 
 | Event | SENTINEL | Ranger |
 |---|---|---|
 | RC link lost | RTL (lands if there is no GPS) | RTL |
-| Already in a landing | Not set to continue (`FS_OPTIONS` 16, refer to the caution) | Not set to continue (`FS_OPTIONS` 16, refer to the caution) |
+| Already in a landing | The landing continues (`FS_OPTIONS` 24, refer to the caution) | The landing continues (`FS_OPTIONS` 24, refer to the caution) |
 | Battery low | RTL when 3900 mAh (10 %) remain, voltage backstop 19.2 V | RTL at 20.0 V |
 | Battery critical | Land when 1950 mAh (5 %) remain, voltage backstop 18.6 V | Land at 19.0 V |
 | Position estimate lost | ALT_HOLD, the pilot flies the aircraft | ALT_HOLD, the pilot flies the aircraft |
-| GPS lost, dead reckoning | SMART_RTL, else Land | SMART_RTL, else Land |
+| GPS lost | Refer to the caution below | Refer to the caution below |
 | Ground station link lost | Nothing (RC is the primary link) | Nothing (RC is the primary link) |
 | Minimum battery voltage to arm | 24.0 V | 22.44 V |
 | Fence | Off | Off |
 
+**Caution:** A low battery can start a return (RTL), and the GPS can then
+be lost. The aircraft then holds in ALT_HOLD (`FS_EKF_ACTION` 2). It stays
+there until the pilot acts or the critical battery stage comes. Take control
+at once.
+
+**Caution:** After a GPS loss, the pilot must be ready to fly the aircraft
+at once. The action depends on the set-up of the aircraft. Before the flight,
+read it in the setup document of the aircraft in the drone-setup repository.
+
 On SENTINEL, button B2 (CH10) selects the maximum endurance mode of
 endurance.lua. Then the 10 % RTL only gives a warning. The 5 % Land stays.
 
-For the companion, `DDS_LOSS_ACT` gives the action when its heartbeat stops.
+For the companion, `DDS_LOSS_ACT` gives the action when its heartbeat
+stops or when its link stops.
 Refer to [chapter 5](05-companion-control.md#the-watchdog).
+
+Each failsafe action of this table that changes the flight mode also ends
+the control of the companion. The companion flies again only when a
+person selects GUIDED.
+
+The companion cannot change these failsafes: `FS_*`, `BATT*_FS_*`,
+`THR_FS*` and `THR_FAILSAFE` are not on its permitted list (R1).
 
 ## What the Vortex functions never stop
 
@@ -259,35 +444,41 @@ Refer to [chapter 5](05-companion-control.md#the-watchdog).
   changes.
 - The companion can never send RC input. The RC-loss failsafe always sees
   the real receiver.
+- The RC cut-off switch and the mode rule of the companion act only on the
+  companion. They do not change what the pilot, the ground station or a
+  failsafe can do.
+- The altitude floor of the companion (`DDS_ALT_MIN`) acts only on the
+  position targets of the companion. It is not a fence, and it does not
+  use the fence floor.
+- The companion cut-off check acts only on arming.
+- The update lock (`DDS_UPD_LOCK`) acts only on arming. It does not
+  disarm an armed aircraft.
 - The build identity hash never runs in flight.
 - The signing exemption check acts only on arming.
 
 ## Rules for later builds
 
-The owner gave more operating rules on 2026-12-18 and 2026-12-19, after an
-audit of the fleet firmware. They are target rules for later builds.
+The owner gave more rules after an audit of the fleet firmware.
+The rules of the companion (S-90, S-101, S-102, S-105, S-106 and S-121 to
+S-129) are in this build ([chapter 5](05-companion-control.md)). This build
+also has these rules:
 
-WARNING: This build does not have these rules. Do not rely on them in a
-flight with this build. The rules of the other sections of this chapter
+- S-91 and R6: a payload "place" with no confirmed release after 5 seconds
+  gives a warning. In the air the aircraft climbs, stops the mission and
+  holds. After a landing it stays on the ground
+  ([chapter 6](06-payload-and-plane-guided.md)).
+- S-93: the aircraft does not arm while a mode-change button is high
+  ([chapter 4](04-arming.md#the-mode-button-check)).
+
+The rule below is a target rule for a later build.
+
+WARNING: This build does not have the rule in this table. Do not rely on it
+in a flight with this build. The rules of the other sections of this chapter
 apply.
 
 | Ruling | Rule for a later build |
 |---|---|
-| S-80 | The same authority rules apply on the two links of the companion, DDS and MAVLink |
-| S-81 | A companion that fails is not trusted until the aircraft disarms. The events are: a loss of its heartbeat or its link, a failsafe action of the aircraft, a crash check or parachute event, and bad data again and again (10 refusals in 5 seconds). A mode change by the pilot does not start this lock. A stopped setpoint stream is normal |
-| S-82 | The land detector fix of item F-16 applies in every position mode. In GUIDED, the aircraft holds on the ground for a limited time that a parameter sets for each airframe (default off). A takeoff command lifts the aircraft again |
-| S-88 | The companion can arm (with all checks and the cloud lock, never forced), disarm when landed, take off when armed and landed, land, return, hold, select GUIDED and send each setpoint type. It can select no other mode |
-| S-89 | A restricted source reads every parameter and writes none |
-| S-90 | The aircraft does not arm when companion control is on and no RC cut-off channel is set. A protected option declares an airframe with no RC |
-| S-91 | A payload "place" with no confirmed release after 5 seconds gives a warning, a climb, a mission stop and a hold |
-| S-93 | The aircraft does not arm while a mode-change button is high |
-| S-100 | The signed station can open a maintenance window for the companion link. It applies only while the aircraft is disarmed. It ends at an arm, a reboot or a time limit |
-| S-101 | The gripper command of the companion is refused while the RC cut-off is on or the S-81 lock is set |
-| S-102 | An altitude floor for companion targets, default 2 m above home |
-| S-103 | After a crash disarm or a parachute event, the companion cannot arm. The lock ends when a person arms the next flight, or at a reboot |
-| S-104 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS. It is a later item with its own gate. No airframe uses it yet. Before it, the MAVLink link of the companion accepts no flight command and no setpoint (step 2) |
-| S-105 | The cut-off pre-arm check of S-90 applies to each arm method, the forced arm of the station included |
-| S-106 | Each Plane companion segment has a time limit. The companion can end its own segment early, only to the next mission item |
+| S-104 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS. It is a later item with its own gate. No airframe uses it yet. In this build, the MAVLink link of the companion accepts no flight command and no setpoint |
 
 [Chapter 10](10-limits-and-pending-changes.md) gives the items and the
 steps that bring these rules.
@@ -304,7 +495,13 @@ checks:
 4. On SENTINEL, make sure that the channels of the Pause, H and L1 buttons
    are low (CH13, CH6 and CH11). Push a button one time if its channel is
    high.
-5. On SENTINEL, make sure that the companion cut-off switch operates.
-6. On Ranger, make sure that the LEDs of buttons A to D are off.
-7. On Ranger, put the SA switch up (LOITER) for take-off.
-8. On Ranger, put the SC switch at the LATCH end.
+5. On SENTINEL, make sure that the companion cut-off switch operates, and
+   that it is off for the flight. If the message
+   `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)` shows, refer to
+   [chapter 4](04-arming.md#the-companion-cut-off-check).
+6. On SENTINEL, make sure that `SCR_LD_CHECKSUM` has the value of the
+   admitted script set. The companion can copy a script while disarmed, and
+   a script has full vehicle rights.
+7. On Ranger, make sure that the LEDs of buttons A to D are off.
+8. On Ranger, put the SA switch up (LOITER) for take-off.
+9. On Ranger, put the SC switch at the LATCH end.

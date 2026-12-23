@@ -56,6 +56,7 @@
 #endif
 
 union PackedContent;
+class AP_Mission_ItemList;
 
 /// @class    AP_Mission
 /// @brief    Object managing Mission
@@ -419,8 +420,12 @@ public:
         // return a human-readable interpretation of the ID stored in this command
         const char *type() const;
 
-        // comparison operator (relies on all bytes in the structure even if they may not be used)
-        bool operator ==(const Mission_Command &b) const { return (memcmp(this, &b, sizeof(Mission_Command)) == 0); }
+        // Vortex (R4): true if the two commands are the same item with the same target. For a command with a location
+        bool is_same_item(const Mission_Command &b) const;
+
+        // Vortex (R4): comparison of the index and of the storage format. A comparison of all bytes of the structure
+        // also reads the bytes between the fields. They have no defined value, and the same item could look different
+        bool operator ==(const Mission_Command &b) const;
         bool operator !=(const Mission_Command &b) const { return !operator==(b); }
 
         /*
@@ -562,6 +567,17 @@ public:
     ///     replacing the current active command will have no effect until the command is restarted
     ///     returns true if successfully replaced, false on failure
     bool replace_cmd(uint16_t index, const Mission_Command& cmd);
+
+    /// Vortex (R4): replace_items - writes a complete list of items to storage in one step.
+    ///     The items of the list replace the stored items with the same index, and the mission then has list.total() items.
+    ///     The present navigation command continues. The jump counters, the "do" commands that wait and the landing state
+    ///     of items that changed are dropped, so that no state of the old mission acts on the new one.
+    ///     Call this in the main thread, which also runs update().
+    ///     returns false and changes nothing if the list is not complete or does not fit
+    bool replace_items(const AP_Mission_ItemList &list) WARN_IF_UNUSED;
+
+    /// Vortex (R4): pack_cmd - converts a command to its storage format of AP_MISSION_EEPROM_COMMAND_SIZE bytes
+    static void pack_cmd(const Mission_Command& cmd, uint8_t *packed);
 
     /// is_nav_cmd - returns true if the command's id is a "navigation" command, false if "do" or "conditional" command
     static bool is_nav_cmd(const Mission_Command& cmd);
@@ -824,6 +840,17 @@ private:
     ///     true is returned if successful
     bool write_cmd_to_storage(uint16_t index, const Mission_Command& cmd);
 
+    // Vortex (R4): helpers of replace_items()
+    static uint16_t storage_position(uint16_t index) { return 4 + (index * AP_MISSION_EEPROM_COMMAND_SIZE); }
+    // true if the list changes, adds or removes the item with this index
+    bool item_changes(const AP_Mission_ItemList &list, uint16_t index) const;
+    // true if the list changes the "do" commands that wait before the present navigation command
+    bool do_chain_changes(const AP_Mission_ItemList &list) const;
+    // drop the state that belongs to items that the list changes. Call this before the list is written
+    void drop_state_of_changed_items(const AP_Mission_ItemList &list);
+    // true if the present item is between an item with this ID and a landing
+    bool is_in_sequence(uint16_t start_id) const;
+
     /// complete - mission is marked complete and clean-up performed including calling the mission_complete_fn
     void complete();
 
@@ -938,6 +965,8 @@ private:
 
     // fast call to get command ID of a mission index
     uint16_t get_command_id(uint16_t index) const;
+    // get command ID from the first three bytes of the storage format
+    static uint16_t packed_command_id(const uint8_t *packed);
 
     // memoisation of contains-relative:
     bool _contains_terrain_alt_items;  // true if the mission has terrain-relative items

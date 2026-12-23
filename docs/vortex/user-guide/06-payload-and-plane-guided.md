@@ -31,14 +31,34 @@ SERIAL0 is never a payload port.
   25 to 99. The autopilot drops each other frame before it learns a route
   from it.
 - The autopilot uses only `HEARTBEAT`, `COMMAND_ACK` and `STATUSTEXT` from
-  the board. It forwards the other messages, for example to the ground
-  station and the companion. It does not act on them.
+  the board.
+- The autopilot forwards only these messages of the board to the ground
+  station and the companion: `HEARTBEAT`, `STATUSTEXT`, `COMMAND_ACK`,
+  NAMED_VALUE_INT, `PARAM_VALUE`, `FILE_TRANSFER_PROTOCOL` and
+  `AUTOPILOT_VERSION`. It does not act on them.
+- The autopilot refuses each other message of the board. It never forwards
+  a board message to a different aircraft.
 - Thus the board cannot arm, fly, change a mode, a mission, the fence or a
   parameter. It cannot write a file, reboot the aircraft or give RC input.
 - To the board, the autopilot forwards only heartbeats and frames addressed
   to a component on that link.
+- From the companion, the autopilot forwards only the heartbeat, the
+  light, status and install commands and the file transfer of a board
+  update to the board. The ground station can send each frame
+  that is addressed to the board.
 - The autopilot signs the forwarded frames of the board again for each
   output link that signs. Thus a signed ground station can read them.
+
+These effects are usual and are not faults:
+
+- A board that sends a command to the autopilot causes the message
+  `MAV3: restricted source, <count> refused` (with the number of its
+  link). An example is a board that requests a message stream. Set the
+  stream rates of the port of the board with the autopilot parameters.
+- A ground station gets a targeted answer of the board only if the system
+  ID of the station is `MAV_GCS_SYSID`.
+- The companion can send a firmware update to the board through the
+  autopilot. The board installs only an image with a correct signature.
 
 CAUTION: The payload board must use the same system ID as the aircraft. On
 Ranger, the board's `MAV_SYSID` must be 2. If not, the board ignores the
@@ -57,7 +77,7 @@ autopilot sends `MAV_CMD_DO_GRIPPER` to the board for each grab or release.
 | `GRIP_TYPE` | 3 (MAVLink) |
 | `GRIP_MAV_COMPID` | The component ID of the board, 25 to 99. Default 26 |
 | `MAV_PAY_PORTS` | The port of the board |
-| `GRIP_AUTOCLOSE` | 0 |
+| `GRIP_AUTOCLOSE` | 0. With `GRIP_TYPE` 3 it has no effect: the autopilot never grabs by itself |
 
 WARNING: Keep the automatic releases off. Make sure that `FS_OPTIONS` bit 5
 ("Release Gripper") is clear. Make sure that `FLIGHT_OPTIONS` bit 2
@@ -68,8 +88,13 @@ loss can drop the payload.
 
 - A release or a grab can come from a mission item, the ground station, the
   companion, a script or the pilot's RC switch.
+- The autopilot refuses a gripper command of the companion while the RC
+  cut-off switch is on ([chapter 5](05-companion-control.md)). The
+  pilot's RC switch and the ground station can always release.
 - The autopilot sends one `MAV_CMD_DO_GRIPPER` to the board for each
-  request.
+  request. It sends it also when the gripper is already in the requested
+  state, because the board can have restarted. The board decides: after a
+  restart it refuses a release until it gets a grab.
 - The autopilot never sends a command by itself. It sends nothing at boot,
   and nothing when the link of the board starts again. It never sends a
   command again.
@@ -115,8 +140,8 @@ answers:
 | First answer | Description |
 |---|---|
 | `MAV_RESULT_IN_PROGRESS` | The command went to the board. A final answer comes later |
-| `MAV_RESULT_ACCEPTED` with `result_param2` 1 | The gripper is already in the requested state. Nothing was sent |
-| `MAV_RESULT_TEMPORARILY_REJECTED` | A command still waits for its answer, or the link of the board is busy. Nothing was sent |
+| `MAV_RESULT_TEMPORARILY_REJECTED` | A command still waits for its answer, or the link of the board is busy, or the RC cut-off switch is on (a command of the companion). Nothing was sent |
+| `MAV_RESULT_DENIED` | The sender is on a restricted link that cannot command the gripper (an unsigned link, a payload port or the ADS-B port). Nothing was sent |
 | `MAV_RESULT_FAILED` | No link to the board. Nothing was sent |
 
 A new request from a source without a MAVLink requester (for example the RC
@@ -130,8 +155,8 @@ request then gets the final answer `MAV_RESULT_FAILED` with
 |---|---|---|
 | `Gripper load releasing` | The release command went to the board | Wait for the answer |
 | `Gripper load grabbing` | The grab command went to the board | Wait for the answer |
-| `Gripper load released` | The board accepted the release, or the gripper was already released | Nothing |
-| `Gripper load grabbed` | The board accepted the grab, or the gripper was already grabbed | Nothing |
+| `Gripper load released` | The board accepted the release | Nothing |
+| `Gripper load grabbed` | The board accepted the grab | Nothing |
 | `Gripper: payload board refused (<n>)` | The board did not accept the command. `<n>` is its result code | Examine the board. The state is unknown |
 | `Gripper: no answer from payload board <n>` | No answer to the command in 3 seconds. This also occurs when an earlier answer was lost (refer to the pairs above). The state is unknown | Examine the board and its link. Do not assume a release |
 | `Gripper: no link to payload board <n>` | No heartbeat from the board since boot | Examine the wiring, `MAV_PAY_PORTS` and the board's system ID |
@@ -139,6 +164,54 @@ request then gets the final answer `MAV_RESULT_FAILED` with
 
 A late answer to a replaced or timed-out command gives no message. At the
 date of this book, no fielded aircraft uses `GRIP_TYPE` 3.
+
+### A payload place that does not release (F-21)
+
+In AUTO, the mission item "payload place" lowers the aircraft and then
+releases the load. With `GRIP_TYPE` 3 the board must confirm the release in
+5 seconds. If the board refuses, does not answer, or has no link, the
+aircraft sends the warning `PayloadPlace: release failed, ...`. Then the
+rule depends on the place of the aircraft (owner ruling R6, built, gate
+pending).
+
+After a good release the mission continues: the aircraft climbs, also when it
+waited on the ground for the answer of the board.
+
+The next two rules are for a release that failed.
+
+**The aircraft landed.** It does not take off again. The motors stay at
+ground idle. The mission stops with
+`PayloadPlace: mission stopped, on the ground`. Disarm it as usual.
+
+WARNING: The motors turn at ground idle. Do not go near the aircraft until it
+is disarmed.
+
+After a touch-down that the land detector did not confirm, the aircraft first
+descends slowly (0.5 m/s or less) for 3 s. It does this to be sure.
+
+**The aircraft is in the air.** It does these steps:
+
+1. It climbs to the altitude where the descent started. Before this climb it
+   can lose up to 1.5 m of height.
+2. It stops the mission and sends `PayloadPlace: mission stopped, holding`.
+   The aircraft holds its position in AUTO. The mission does not go to the
+   next item.
+
+WARNING: The load is still on the aircraft. Examine the board and its link
+before you start the item again.
+
+To end the hold, change the flight mode (for example to LOITER or RTL). A
+return to AUTO starts the place item again, from the beginning of the item
+(with `MIS_RESTART` 0). The ground station can also send the mission start
+command. If you do not want a new try, do not return to AUTO.
+
+### Close the gripper before each payload place
+
+CAUTION: Close the gripper (LATCH or a grab command) after you attach the
+load, and before the mission starts. If the last known state of the gripper
+is "released", the place item sends `PayloadPlace: Abort: Gripper Open`. The
+aircraft then does not descend and does not release. The mission goes to the
+next item.
 
 ## The Ranger drop release today
 
@@ -166,7 +239,8 @@ needs that airframe with its measured model and a hardware-in-the-loop test.
 
 A mission can give control to the companion for one part of the flight, then
 take it back. Copter has this upstream. The Vortex commits add it to Plane
-and QuadPlane (item F-10).
+and QuadPlane (item F-10). Item F-22 corrects the limits of a segment on
+Plane and QuadPlane.
 
 ### The mission items
 
@@ -175,20 +249,39 @@ and QuadPlane (item F-10).
 
 | Limit of `MAV_CMD_DO_GUIDED_LIMITS` | Description |
 |---|---|
-| param1 | Time in seconds from the start of the segment |
+| param1 | Time in seconds from the start of the segment. A zero gives the default time limit of 60 seconds |
 | param2 | Lowest height in metres above the EKF origin |
 | param3 | Highest height in metres above the EKF origin |
 | param4 | Largest horizontal distance in metres from the start of the segment |
 
-A zero disables a limit. AUTO clears the limits each time it starts.
+A zero disables a height limit or the distance limit. A zero does not
+disable the time limit. AUTO clears the limits each time it starts. The
+limits stay after a segment ends, until a new limits item sets them.
+
+### The time limit of a segment
+
+Each segment has a time limit (owner ruling S-106).
+
+- If the limits item gives a time, the segment ends after that time.
+- If the limits item gives no time, the segment ends after 60 seconds.
+- If the mission has no limits item, the segment also ends after 60
+  seconds.
+- When the 60-second default applies, the autopilot sends
+  `Guided segment: default time limit 60 s` at the start of the segment.
+- No parameter changes the default.
+
+Thus a segment always ends, also when the companion does nothing.
 
 ### What occurs in a segment
 
 - The aircraft stays in AUTO. It accepts the companion's setpoints as in
   GUIDED.
 - It holds its position until the first setpoint comes.
+- When AUTO continues at the same segment item, the segment keeps its
+  limits, its start time and its start position. This applies to Copter,
+  Rover and Plane.
 - When a limit trips, the segment ends. AUTO continues with the next item.
-- The companion can also end the segment with
+- A ground station can end the segment with
   `MAV_CMD_DO_SET_MISSION_CURRENT`.
 - A segment keeps the flight type of its start. A plane in forward flight
   loiters at the companion's target. A QuadPlane that hovers stays a VTOL
@@ -198,23 +291,72 @@ A zero disables a limit. AUTO clears the limits each time it starts.
 - A segment uses `WP_LOITER_RAD`, not the radius of a reposition.
 - When AUTO resumes a segment, for example after a fence return, the segment
   keeps its limits, its start time and its start position.
+- A jump to the item of the active segment does not start the segment
+  again. The segment continues. It keeps its target, its start time and its
+  start position. The autopilot sends `Guided segment continues (...)`.
+- If a height limit or the distance limit is set and the autopilot has no
+  position data for 2 seconds, the segment ends.
 
 These commands operate only in GUIDED, not in a segment: the guided speed,
 altitude and heading changes, the airspeed setpoint and
 `SET_ATTITUDE_TARGET`. A station `MAV_CMD_DO_REPOSITION` operates in a
 segment, and the aircraft stays in AUTO.
 
+### The early end of a segment
+
+Owner ruling S-106 lets the companion end its own segment before a limit
+trips. The rules are these:
+
+- The companion can end only an active segment.
+- The mission then continues with its next item. The companion cannot
+  select a different item.
+- The autopilot sends `Guided segment: ended by companion`.
+
+The companion uses the DDS vehicle command `CMD_END_SEGMENT` (7) for the
+early end (item F-19):
+
+- The command needs control: the segment is active and the aircraft is
+  armed. The companion is in control in its segment with no request.
+- With no active segment the command is refused, and nothing changes.
+- The command changes no flight mode. The aircraft stays in AUTO.
+- While the RC cut-off switch is on, the command is refused. Refer to
+  [chapter 5](05-companion-control.md).
+
+### Rules for a mission with a segment
+
+1. Give each segment its own limits item.
+2. Put a time limit in param1 of each limits item. Use a whole number from
+   1 to 65535.
+3. Put the limits item directly before the segment item, with no other DO
+   item between the last NAV item and the limits item.
+4. Put a NAV item after each segment item. The aircraft flies that item
+   when the segment ends.
+5. Make the time limit longer than the task of the companion.
+6. Do not use a jump to the segment item to get more time. The segment
+   keeps its first start time.
+
+If a different DO item is before the limits item, the limits start a short
+time after the segment. For that time, the segment has the limits of the
+last limits item, or the 60-second default.
+
 ### Segment messages
 
 | Message | Description |
 |---|---|
 | `Guided segment started (fixed wing)` or `Guided segment started (VTOL)` | The segment started, with its flight type |
+| `Guided segment continues (fixed wing)` or `Guided segment continues (VTOL)` | A jump started the item of the active segment again. The segment continues with its first start time and start position |
 | `Guided segment: no position, skipped` | The aircraft had no position from the EKF origin. The segment did not start |
+| `Guided segment: default time limit 60 s` | The mission gave no time limit. The segment ends after 60 seconds |
+| `Guided segment: new time limit <n> s` | A limits item changed the time limit after the start of the segment |
 | `Guided segment: time limit` | The time limit tripped. AUTO continues |
+| `Guided segment: ended, failsafe` | A failsafe or the fence flies the mission. The companion has no control. AUTO continues |
 | `Guided segment: lowest height` | The lowest height limit tripped. AUTO continues |
 | `Guided segment: highest height` | The highest height limit tripped. AUTO continues |
 | `Guided segment: distance limit` | The distance limit tripped. AUTO continues |
+| `Guided segment: position lost` | A height or distance limit had no position data for 2 seconds. The segment ended. AUTO continues |
+| `Guided segment: ended by companion` | The companion ended its segment. AUTO continues |
 | `VTOL transition refused in guided segment` | A VTOL transition command came in a segment. The command gets DENIED |
 
 The autotests `VortexPlaneNavGuided` and `VortexQuadPlaneNavGuided` test
-these segments in SITL.
+these segments in SITL. SITL flies a generic model. The tests are not
+evidence for a Vortex airframe (owner decision S-77).

@@ -39,8 +39,10 @@ and no external flash (`AP_BUILD_IDENTITY_ENABLED`).
   slices (about 0.15 ms each) with a 1 ms sleep between them, so it only
   uses time no other thread wants and finishes in about a second.
 - It hashes straight from flash, with no copy and no heap buffer.
-- It waits while the vehicle is armed: it never runs in flight, even after
-  an in-flight reboot, and finishes after landing.
+- It waits while the vehicle is armed. A reboot in flight leaves the vehicle
+  disarmed (Copter does not restore the armed state). Then the thread runs
+  in flight, at the lowest priority, until the next arm. It finishes after
+  landing if the vehicle is armed again.
 - The thread only hashes (1280 byte stack; ChibiOS does not return it
   after the thread ends). The STATUSTEXT and log message are sent from the
   main thread's 1 Hz update once the result is known.

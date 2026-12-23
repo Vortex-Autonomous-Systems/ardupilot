@@ -361,10 +361,6 @@ void ModeSystemId::run()
         // relax loiter target if we might be landed
         if (copter.ap.land_complete_maybe) {
             pos_control->NE_soften_for_landing();
-        } else if (copter.ground_contact_maybe) {
-            // Vortex: on the ground the lean demand can wind up and block
-            // the land detector (see Copter::update_land_detector())
-            pos_control->NE_relax_for_ground_contact();
         }
 
         Vector2f accel_ne_mss;

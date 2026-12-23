@@ -7,10 +7,13 @@ module ardupilot_msgs {
     struct ControlAuthority_Request {
       boolean acquire;
     };
+    module ControlAuthority_Response_Constants {
+      const uint8 RESULT_ACCEPTED = 0;
+      const uint8 RESULT_TEMPORARILY_REJECTED = 1;
+    };
     struct ControlAuthority_Response {
-      boolean granted;
-      uint8 authority;
-      uint8 reason;
+      uint8 result;
+      boolean in_control;
     };
   };
 };

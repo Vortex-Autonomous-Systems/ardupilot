@@ -1,10 +1,18 @@
-# Request or give up control authority for the companion computer.
+# Ask the station for control.
 #
-# The companion must hold authority before the autopilot accepts its commands
-# and setpoints. Authority is refused while the RC cut-off switch is on.
+# The flight mode is the authority: the companion is in control while the
+# vehicle is armed in GUIDED (or in its mission segment) and the RC
+# cut-off is off. Only the station or the pilot selects GUIDED in flight.
+# This call changes no state. With acquire true the vehicle sends the text
+# "Companion requests control" to each station, at most one time in 10 s.
+# The station shows it to the pilot, and the pilot or the station selects
+# GUIDED to give control. With acquire false the call has no effect: the
+# companion gives control back with a safety mode (RTL, LAND, LOITER ...)
+# or by doing nothing.
 
-bool acquire # true to request authority, false to release it
+bool acquire # true: send the request text. false: no effect
 ---
-bool granted # true if the companion holds authority after this call
-uint8 authority # see ControlStatus AUTHORITY_*
-uint8 reason # see ControlStatus REASON_*
+uint8 RESULT_ACCEPTED = 0 # the vehicle sent the text (or acquire was false)
+uint8 RESULT_TEMPORARILY_REJECTED = 1 # a request text went out less than 10 s ago; no new text
+uint8 result
+bool in_control # true if the companion flies the vehicle now

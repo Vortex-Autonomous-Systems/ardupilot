@@ -11,21 +11,32 @@ is for pilots, operators and the staff who prepare and admit an aircraft.
 
 ## Scope and state
 
-The book describes the tree of the step 1 candidate. That tree is fleet
-`810072ac39` plus four merged topics: F-17 (head `9c6f2106b5`), F-23 (head
-`296394c934`), the test part of F-26 (head `9a923eea1d`) and F-11 (head
-`26000a6071`). A book cannot name the commit that contains it. The gate
-record of the candidate names that commit ([chapter 8](08-open-work.md)).
+On 2026-12-23 the access model of the owner rulings R1 to R7 came on top
+of this tree. It is built, gate pending
+([chapter 3.2](03-2-mavlink-rules.md#the-access-model)).
+
+The book describes the tree of step 3: the items F-20, F-21, F-26 and the
+fault tests of F-24 (with the companion failsafe flight), on step 2. Step 2
+has the items F-18, F-19 and F-22, with the owner rulings S-113 to S-129 and
+the cloud arming lock rule of 2026-12-22. This tree is step 3 on step 2. The
+fleet branch takes it only after its gate record is GREEN and the owner
+approves. Its gate record is not in this book. A book cannot name the commit
+that contains it. Step 2 goes into the fleet branch first. Chapters 3.1, 3.2
+and 3.6 give the rules of F-19, F-18 and F-22. Chapters 3.10 and 3.5 give
+the rules of F-20 and F-21.
+
+The fleet head is `abf4282edf` (step 1). Step 1 is fleet `810072ac39` plus
+F-17 (head `9c6f2106b5`), F-23 (head `296394c934`), the test part of F-26
+(head `9a923eea1d`), F-11 (head `26000a6071`), F-29 and F-30. Its gate
+record of 2026-12-21 is GREEN ([chapter 8](08-open-work.md)).
 
 Fleet `810072ac39` is the fleet code head `9e8e22ea3a` plus three commits
 that change only `docs/vortex`. It contains F-8, F-9, F-9b, F-10, F-12,
 F-13, F-14, F-16, the CI test fixes and these books. The gate of
 `9e8e22ea3a` was later found to be not met. Chapter 8 gives the merge
-commits, that gate, the open items and the four gated steps.
+commits, that gate, the open items and the three gated steps.
 
-The gate of the step 1 candidate did not run before this text was written.
-This book gives no gate result for it. A green gate is not a release, and
-neither fleet nor the candidate is released
+A green gate is not a release, and no head of this repository is released
 ([section 2.8](02-branches-and-releases.md#a-merge-is-not-a-release)).
 
 The book is in ASD-STE100 Simplified Technical English. The `vortex docs
@@ -39,8 +50,8 @@ to write a page that passes it.
 | 1. [Orientation](01-orientation.md) | The repository layout, where each Vortex change is, the Vortex documents in the tree |
 | 2. [Branches, remotes, tags and releases](02-branches-and-releases.md) | `VORTEX.md` in practice, the two remotes, tags, the build-to-drone flow, upstream cherry-picks |
 | 3. [Architecture](03-architecture.md) | One section for each Vortex subsystem, with file and function pointers |
-| 3.1 [Companion control over DDS](03-1-companion-control.md) | `AP_ExternalControl`, `AP_DDS`, authority, watchdog, topics, parameters |
-| 3.2 [MAVLink rules](03-2-mavlink-rules.md) | Signing exemptions, the companion boundary, refused RC input, `MAVn_OPTIONS` bit 14, no failure creation |
+| 3.1 [Companion control over DDS](03-1-companion-control.md) | `AP_ExternalControl`, `AP_DDS`, the mode rule, the watchdog, topics, parameters |
+| 3.2 [MAVLink rules](03-2-mavlink-rules.md) | Signing exemptions, the access model, the link classes, the companion's permitted lists, refused RC input, `MAVn_OPTIONS` bit 14, no failure creation |
 | 3.3 [Build identity](03-3-build-identity.md) | `AP_BuildIdentity`, the hash thread, `@SYS/build.json`, the VBLD log message |
 | 3.4 [Cloud arming lock](03-4-cloud-arm-auth.md) | The `vortex_cloud_arm_auth.lua` applet and its `AP_Arming` bindings |
 | 3.5 [Payload port and MAVLink gripper](03-5-payload-and-gripper.md) | `MAV_PAY_PORTS`, `GCS_Payload.cpp`, `AP_Gripper_MAVLink` |
@@ -48,12 +59,12 @@ to write a page that passes it.
 | 3.7 [Other changes](03-7-other-changes.md) | `AP_Notify`, SITL and HAL_SITL, the F-14 flight code fixes, the F-12 Aeron frame checks, the build system |
 | 3.8 [ROS 2 packages](03-8-ros2-packages.md) | The packages under `Tools/ros2` |
 | 3.9 [Companion events](03-9-companion-events.md) | F-13: VX_FENCE and VX_CRASH on the companion's link, `GCS_Companion.cpp` |
-| 3.10 [Land detector ground contact](03-10-land-detector.md) | F-16: `ground_contact_maybe`, LDET bit 11, `AC_PosControl::NE_relax_for_ground_contact()` |
+| 3.10 [Land detector ground contact](03-10-land-detector.md) | F-16, F-20: `ground_contact_maybe`, LDET bit 11, `AC_PosControl::NE_set_ground_contact()`, the armed ground hold `GUID_LAND_HOLD` |
 | 4. [Tests](04-tests.md) | The Vortex autotests, unit tests, ROS 2 tests, the fw-e2e job and its verdict, the CI workflows, the release image workflow, how to read a CI failure |
 | 5. [How to make a change](05-change-workflow.md) | Branch, commit, CI, evidence, the gate rule, the gate record tool, the merge gate, the merge, both remotes, documents |
 | 6. [The docs check](06-docs-check.md) | What `vortex_check_docs.py` checks and how to write a page that passes |
 | 7. [Debug lessons](07-debug-lessons.md) | Faults that cost time, and how to prevent them |
-| 8. [Open work](08-open-work.md) | The step 1 candidate, the open items and the four gated steps, the merged items, the gate of fleet `9e8e22ea3a` that was not met, the owner rulings of 2026-12-18 and 2026-12-19, the archived branches |
+| 8. [Open work](08-open-work.md) | Step 1, the open items and the three gated steps, the merged items, the gate of fleet `9e8e22ea3a` that was not met, the owner rulings of 2026-12-18 and 2026-12-19, the archived branches |
 
 ## Rules that apply to all chapters
 

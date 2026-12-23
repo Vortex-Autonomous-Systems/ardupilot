@@ -28,7 +28,8 @@ The commits:
 | The causes | `GCS::VortexCrashCause` in `libraries/GCS_MAVLink/GCS.h` |
 | The per-link send state | The struct `vortex_events`, a member of the class GCS_MAVLINK in `GCS.h` |
 | Crash-check source | `Copter::crash_check()` in `ArduCopter/crash_check.cpp`, before the "Crash: Disarming" text |
-| Parachute source | `AP_Parachute::release()` in `libraries/AP_Parachute/AP_Parachute.cpp`, one time for each release (`_release_initiated` false) |
+| Parachute source | `AP_Parachute::release()` in `libraries/AP_Parachute/AP_Parachute.cpp`, one time for each release: a call when `_release_time` is 0 starts a release (EV-1, F-26) |
+| Plane crash source | `Plane::crash_detection_update()` in `ArduPlane/is_flying.cpp`, when `crash_state.is_crashed` becomes true (EV-2, F-26) |
 
 ## Which link gets the events
 
@@ -74,6 +75,20 @@ companion link keeps its own send state.
 - With `FS_CRASH_CHECK` 0, `Copter::crash_check()` returns at its start,
   so there is no crash-check event. The text "Crash: Disarming" does not
   change.
+- Plane (EV-2, F-26): the crash detection gives one event with cause 1 each
+  time `crash_state.is_crashed` becomes true. This includes the "Hard landing
+  detected" case, because the detection and its disarm are the same. With
+  `CRASH_DETECT` 0 the detection is off, so there is no event. The detection
+  works only in AUTO. A QuadPlane in a VTOL stage has no crash detection, so
+  it gives no event.
+- One parachute release gives one event (EV-1, F-26). `_release_initiated`
+  stays true after the first release until the next boot, so it cannot tell a
+  new release. A call of `AP_Parachute::release()` starts a new release only
+  when `_release_time` is 0: no release runs. A second call during the delay
+  or the pulse is the same release. After a release ends (the delay and the
+  pulse take 2.5 s) a new call gives a new event and the next count. With the
+  option "hold open" (`CHUTE_OPTIONS` bit 0) the release does not end, so a
+  later call gives no new event.
 
 `vortex_crash_event()` takes a semaphore, because a thread other than the
 main loop can call it. For example, a Lua script can release the parachute.
@@ -85,9 +100,13 @@ main loop can call it. For example, a Lua script can release the parachute.
 | `VortexCompanionFenceMask` | VX_FENCE reaches only the companion's link, at 1 Hz in each state, and within 1 s of a change by each DO_FENCE_ENABLE type mask or the RC fence switch. 11 fence changes 20 ms apart give sends at least 100 ms apart that end at the final value. Both ways to mark the companion's link |
 | `VortexCompanionCrashEvent` | A crash-check disarm gives one event (cause 1, count 1) three times at 1 Hz, only on the companion's link, then repeats about 10 s apart. No event with the crash check off |
 | `VortexCompanionParachuteEvent` | A parachute release in flight gives cause 2, count 1. A crash-check disarm later in the same boot gives cause 1, count 2, and replaces the parachute event |
+| `VortexCompanionParachuteTwoReleases` | F-26 D: two release calls at once give one event (count 1). A release after the first one ended gives cause 2, count 2. `CHUTE_OPTIONS` 2 keeps the vehicle armed in flight |
+| `VortexPlaneCrashEvent` | F-26 E: a Plane in AUTO without thrust glides to the ground and stops. With `CRASH_DETECT` 0 there is no text and no event. With `CRASH_DETECT` 1 there is "Crash detected" and one event (cause 1, count 1) three times |
 
-All three are Copter tests in `Tools/autotest/arducopter.py`, in the group
-`tests2b`.
+The first three are Copter tests in `Tools/autotest/arducopter.py`, in the group
+`tests2b`. `VortexCompanionParachuteTwoReleases` is also a Copter test in
+`tests2b`. `VortexPlaneCrashEvent` is a Plane test in `arduplane.py`. It
+does not prove the QuadPlane case.
 
 > **CAUTION:** `VortexCompanionCrashEvent` proves the emission of VX_CRASH
 > only. It uses `AHRS_EKF_TYPE` 10 (the simulator's attitude) and

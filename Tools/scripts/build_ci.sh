@@ -120,6 +120,14 @@ function run_autotest() {
     if [ "$NAME" == "Plane" ]; then
         w="$w --num-aux-imus=2"
     fi
+    if [ "$NAME" == "CopterDDS" ]; then
+        # Vortex S-150, U-19: the Vortex autotests that need DDS
+        w="$w --enable-DDS"
+    fi
+    if [ "$NAME" == "CopterLock" ]; then
+        # Vortex R5: the cloud arming lock in ROMFS, as on the CubeOrangePlus
+        w="$w --embed-vortex_cloud_arm_auth"
+    fi
     if [ "$NAME" == "Examples" ]; then
         w="$w --speedup=5 --timeout=14400 --debug --no-clean"
     fi
@@ -160,6 +168,10 @@ for t in $CI_BUILD_TARGET; do
     fi
     if [ "$t" == "sitltest-copter-tests2b" ]; then
         run_autotest "Copter" "build.Copter" "test.CopterTests2b"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests3a" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests3a"
         continue
     fi
     if [ "$t" == "sitltest-can" ]; then
@@ -443,13 +455,76 @@ for t in $CI_BUILD_TARGET; do
         continue
     fi
 
+    if [ "$t" == "dds-sitltest" ]; then
+        # Vortex S-150, U-19: DDS_UPD_LOCK and the DDS controls exist only
+        # in a build with DDS. The copter suites skip these tests for that
+        # build reason; they run here, in the image with microxrceddsgen
+        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessLeaseInFlight,VortexAccessLeaseWatchdog,VortexAccessCutOff,VortexFaultCutOffInReturn,VortexFaultSegmentFailsafe,VortexFaultCompanionAndRCLoss"
+        # R5: with a wrong script pin the lock in ROMFS runs. This needs a
+        # build with the lock in ROMFS
+        run_autotest "CopterLock" "build.Copter" "test.Copter.VortexAccessScriptPinLock"
+        continue
+    fi
+
     if [ "$t" == "dds-sitl" ]; then
         echo "Building with DDS support on SITL"
         $waf configure --board sitl --enable-DDS
         $waf clean
         $waf copter
         $waf plane
+        # Vortex: run the GTests with DDS. Before, they were only built.
+        # The tests of AP_DDS need a build with DDS. Some tests expect that
+        # an internal error stops the program: only a debug build does this
+        $waf configure --board sitl --enable-DDS --debug
         $waf tests
+        python3 Tools/scripts/vortex_run_gtests.py --build-dir build/sitl --dds
+        continue
+    fi
+
+    if [ "$t" == "vortex-gtest-asan" ] || [ "$t" == "vortex-gtest-dds-asan" ]; then
+        # Vortex: each GTest with the address and the undefined behaviour
+        # sanitizer. Each report stops the job
+        dds_configure=""
+        dds_run=""
+        if [ "$t" == "vortex-gtest-dds-asan" ]; then
+            dds_configure="--enable-DDS"
+            dds_run="--dds"
+        fi
+        # the programs of the configure checks do not free their memory
+        export ASAN_OPTIONS=detect_leaks=0
+        $waf configure --board sitl --debug --asan --ubsan $dds_configure \
+                --check-c-compiler="$c_compiler" \
+                --check-cxx-compiler="$cxx_compiler"
+        $waf tests
+        python3 Tools/scripts/vortex_run_gtests.py --build-dir build/sitl --sanitizers address,undefined $dds_run
+        ccache -s
+        continue
+    fi
+
+    if [ "$t" == "vortex-static" ]; then
+        # Vortex: static analysis. The build gives the compile commands and
+        # the generated headers
+        $waf configure --board sitl --debug --enable-DDS
+        $waf copter
+        $waf plane
+        $waf rover
+        ccache -s
+        python3 Tools/scripts/vortex_static_analysis.py
+        continue
+    fi
+
+    if [ "$t" == "vortex-gtest-tsan" ]; then
+        # Vortex: the GTests that start a thread, with the thread sanitizer
+        thread_tests=$(python3 Tools/scripts/vortex_run_gtests.py --list-thread-tests) || {
+            echo "$thread_tests"
+            exit 1
+        }
+        $waf configure --board sitl --debug --tsan \
+                --check-c-compiler="$c_compiler" \
+                --check-cxx-compiler="$cxx_compiler"
+        $waf --targets "$thread_tests"
+        python3 Tools/scripts/vortex_run_gtests.py --build-dir build/sitl --sanitizers thread --threads-only
+        ccache -s
         continue
     fi
 

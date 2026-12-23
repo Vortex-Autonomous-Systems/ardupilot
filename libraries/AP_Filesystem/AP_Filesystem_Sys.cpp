@@ -27,6 +27,7 @@
 #include <AP_Scheduler/AP_Scheduler.h>
 #include <AP_Common/ExpandingString.h>
 #include <AP_BuildIdentity/AP_BuildIdentity.h>
+#include <StorageManager/StorageManager.h>
 
 extern const AP_HAL::HAL& hal;
 
@@ -99,6 +100,8 @@ int AP_Filesystem_Sys::open(const char *fname, int flags, bool allow_absolute_pa
         return -1;
     }
 
+    r.is_storage = false;
+
     if (strcmp(fname, "threads.txt") == 0) {
         hal.util->thread_info(*r.str);
     }
@@ -146,6 +149,8 @@ int AP_Filesystem_Sys::open(const char *fname, int flags, bool allow_absolute_pa
         hal.util->load_persistent_params(*r.str);
     }
 #if AP_CRASHDUMP_ENABLED
+    // Vortex: the logger does not copy crash_dump.bin and flash.bin (see
+    // AP_Logger::prepare_at_arming_sys_file_logging())
     if (strcmp(fname, "crash_dump.bin") == 0) {
         r.str->set_buffer((char*)hal.util->last_crash_dump_ptr(), hal.util->last_crash_dump_size(), hal.util->last_crash_dump_size());
     }
@@ -157,6 +162,7 @@ int AP_Filesystem_Sys::open(const char *fname, int flags, bool allow_absolute_pa
         size_t size = 0;
         if (hal.storage->get_storage_ptr(ptr, size)) {
             r.str->set_buffer((char*)ptr, size, size);
+            r.is_storage = true;
         }
     }
 #if AP_FILESYSTEM_SYS_FLASH_ENABLED
@@ -200,6 +206,10 @@ int32_t AP_Filesystem_Sys::read(int fd, void *buf, uint32_t count)
     struct rfile &r = file[fd];
     count = MIN(count, r.str->get_length() - r.file_ofs);
     memcpy(buf, &r.str->get_string()[r.file_ofs], count);
+    if (r.is_storage) {
+        // Vortex: the MAVLink signing key does not leave the vehicle
+        StorageManager::zero_key_area(r.file_ofs, (uint8_t *)buf, count);
+    }
 
     r.file_ofs += count;
     return count;

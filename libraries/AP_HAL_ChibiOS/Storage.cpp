@@ -22,6 +22,10 @@
 #include "Scheduler.h"
 #include "hwdef/common/flash.h"
 #include <AP_Filesystem/AP_Filesystem.h>
+#if HAL_USE_FATFS && !defined(HAL_USE_EMPTY_STORAGE)
+#include <AP_Math/AP_Math.h>
+#include <StorageManager/StorageManager.h>
+#endif
 #include <stdio.h>
 
 using namespace ChibiOS;
@@ -124,6 +128,10 @@ void Storage::_storage_open(void)
   save a backup of storage file if we have microSD available. This is
   very handy for diagnostics, and for moving a copy of storage into
   SITL for testing
+
+  Vortex: the backup has zeros in the area of the MAVLink signing key. A
+  restore of a backup gives the parameters, the mission, the fence and
+  the rally points, but no key: the operator must set the key again.
  */
 void Storage::_save_backup(void)
 {
@@ -195,8 +203,22 @@ void Storage::_save_backup(void)
     free(fname);
     fname = nullptr;
     if (fd != -1) {
-        //finally dump the fram data
-        AP::FS().write(fd, _buffer, CH_STORAGE_SIZE);
+        // finally dump the fram data, without the signing key. With no
+        // memory for the copy there is no backup: the storage itself is
+        // never written to the file
+        const uint32_t chunk_size = 4096;
+        uint8_t *chunk = NEW_NOTHROW uint8_t[chunk_size];
+        if (chunk != nullptr) {
+            for (uint32_t ofs = 0; ofs < CH_STORAGE_SIZE; ofs += chunk_size) {
+                const uint32_t n = MIN(chunk_size, uint32_t(CH_STORAGE_SIZE) - ofs);
+                memcpy(chunk, &_buffer[ofs], n);
+                StorageManager::zero_key_area(ofs, chunk, n);
+                if (AP::FS().write(fd, chunk, n) != int32_t(n)) {
+                    break;
+                }
+            }
+            delete[] chunk;
+        }
         AP::FS().close(fd);
     }
 #endif

@@ -136,7 +136,11 @@ bool Mode::enter()
         // pilot requested flight mode change during a fence breach indicates pilot is attempting to manually recover
         // this flight mode change could be automatic (i.e. fence, battery, GPS or GCS failsafe)
         // but it should be harmless to disable the fence temporarily in these situations as well
-        plane.fence.manual_recovery_start();
+        // Vortex F-19 (M-16): a mode change of the companion is not a
+        // manual recovery by the pilot. It must not stop the fence action
+        if (!mode_reason_is_companion(plane.control_mode_reason)) {
+            plane.fence.manual_recovery_start();
+        }
 #endif
         //reset mission if in landing sequence, disarmed, not flying, and have changed to a non-autothrottle mode to clear prearm
         if (plane.mission.get_in_landing_sequence_flag() &&

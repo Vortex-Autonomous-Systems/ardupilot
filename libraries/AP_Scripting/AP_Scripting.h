@@ -93,6 +93,9 @@ public:
         ROMFS = 1 << 0,
         SCRIPTS = 1 << 1,
     };
+    // Vortex: SCR_LD_CHECKSUM, -1 for no pin
+    int32_t get_required_loaded_checksum() const { return _required_loaded_checksum.get(); }
+
     uint16_t get_disabled_dir() { return uint16_t(_dir_disable.get());}
 
     // the number of and storage for i2c devices
@@ -169,10 +172,6 @@ private:
 
     // Check if DEBUG_OPTS bit has been set to save current checksum values to params
     void save_checksum();
-
-    // Mask down to 23 bits for comparison with parameters, this the length of the a float mantissa, to deal with the float transport of parameters over MAVLink
-    // The full range of uint32 integers cannot be represented by a float.
-    const uint32_t checksum_param_mask = 0x007FFFFF;
 
     enum class ThreadPriority : uint8_t {
         NORMAL = 0,

@@ -138,10 +138,6 @@ void ModePosHold::run()
     // relax loiter target if we might be landed
     if (copter.ap.land_complete_maybe) {
         loiter_nav->soften_for_landing();
-    } else if (copter.ground_contact_maybe) {
-        // Vortex: on the ground the lean demand can wind up and block the
-        // land detector (see Copter::update_land_detector())
-        loiter_nav->relax_for_ground_contact();
     }
 
     // state machine

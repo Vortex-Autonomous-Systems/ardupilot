@@ -437,7 +437,7 @@ MAV_RESULT GCS_MAVLINK_Sub::handle_command_int_packet(const mavlink_command_int_
         return handle_MAV_CMD_NAV_LOITER_UNLIM(packet);
 
     case MAV_CMD_NAV_LAND:
-        return handle_MAV_CMD_NAV_LAND(packet);
+        return handle_MAV_CMD_NAV_LAND(packet, msg);
 
     }
 
@@ -452,9 +452,9 @@ MAV_RESULT GCS_MAVLINK_Sub::handle_MAV_CMD_NAV_LOITER_UNLIM(const mavlink_comman
         return MAV_RESULT_ACCEPTED;
 }
 
-MAV_RESULT GCS_MAVLINK_Sub::handle_MAV_CMD_NAV_LAND(const mavlink_command_int_t &packet)
+MAV_RESULT GCS_MAVLINK_Sub::handle_MAV_CMD_NAV_LAND(const mavlink_command_int_t &packet, const mavlink_message_t &msg)
 {
-        if (!sub.set_mode(Mode::Number::SURFACE, ModeReason::GCS_COMMAND)) {
+        if (!sub.set_mode(Mode::Number::SURFACE, mode_reason(msg))) {
             return MAV_RESULT_FAILED;
         }
         return MAV_RESULT_ACCEPTED;

@@ -14,7 +14,6 @@ import os
 import shutil
 import tempfile
 import time
-import zlib
 import numpy
 import pathlib
 import re
@@ -38,6 +37,9 @@ from vehicle_test_suite import WaitAndMaintainAttitude
 from vehicle_test_suite import WaitModeTimeout
 
 from pymavlink.rotmat import Vector3, Matrix3
+from vortex_access_tests import VortexAccessTests
+from vortex_fault_tests import VortexFaultTests
+from vortex_mission_tests import VortexMissionTests
 
 # get location of scripts
 testdir = os.path.dirname(os.path.realpath(__file__))
@@ -57,7 +59,7 @@ SITL_START_LOCATION = mavutil.location(
 #   switch 6 = Stabilize
 
 
-class AutoTestCopter(vehicle_test_suite.TestSuite):
+class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexMissionTests, vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return ["AUTO", "AUTOTUNE", "BRAKE", "CIRCLE", "FLIP", "LAND", "RTL", "SMART_RTL", "AVOID_ADSB", "FOLLOW"]
@@ -13759,15 +13761,6 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 prefixes += re.findall(r'add_table\s*\(\s*\w+\s*,\s*"([A-Z0-9_]+)"', f.read())
         return prefixes
 
-    def vortex_script_checksum(self, paths):
-        """SCR_LD_CHECKSUM for a script set: ArduPilot crc_crc32 (initial 0, no
-        final xor) of each file, XOR over the set, masked to 23 bits (S-60)"""
-        checksum = 0
-        for path in paths:
-            with open(path, "rb") as f:
-                checksum ^= zlib.crc32(f.read(), 0xFFFFFFFF) ^ 0xFFFFFFFF
-        return checksum & 0x007FFFFF
-
     def VortexAirframeParameters(self):
         """F-8 (S-59, S-60, S-72): an airframe's pinned parameter file loads in SITL with no unknown or refused
         parameter, pins MAV_GCS_SYSID 255, the admitted MAV_SYSID and its script set's SCR_LD_CHECKSUM, passes
@@ -13781,7 +13774,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         - VORTEX_RC_ESTOP: the airframe's RC emergency-stop policy (S-59, owner 2026-12-08): "switch" (the default)
           or "none". VORTEX_S59_ESTOP_EXCEPTION=1 (the earlier name) means "none"
         - VORTEX_GRIPPER_RC_RULING: the owner ruling that permits an RC gripper switch (RCx_OPTION 19), if any
-        Without VORTEX_AIRFRAME_PARM the test only says so: the airframe files are not in this repository.
+        Without VORTEX_AIRFRAME_PARM a test group skips the test and reports the skip (disabled_tests()), and a run of
+        the test by its name fails: the airframe files are not in this repository.
 
         F-26: a parameter that a script of the set makes (its name starts with a param:add_table prefix of
         that script, for example LTS_BTN_TYPE of lights.lua) exists only after the script ran. The test loads
@@ -13789,8 +13783,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         SITL cannot simulate is replaced in the simulated vehicle (VORTEX_SITL_BATT_MONITORS)."""
         path = os.environ.get("VORTEX_AIRFRAME_PARM")
         if not path:
-            self.progress("VORTEX_AIRFRAME_PARM is not set: the fw-e2e airframe job runs this check")
-            return
+            raise PreconditionFailedException("VORTEX_AIRFRAME_PARM is not set: the fw-e2e airframe job runs this check")
         scripts = [p for p in os.environ.get("VORTEX_AIRFRAME_SCRIPTS", "").split(",") if p]
         admitted = os.environ.get("VORTEX_ADMITTED_SYSID")
         if admitted is None:
@@ -14227,12 +14220,29 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.vortex_assert_vx_fence_stream(companion, PRESENT, others)
 
             self.progress("the companion's link is MAV_CC_PORT or bit 14; with neither it gets no VX_FENCE")
-            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 1})
+
+            def links_after_reboot(params):
+                """S-114: the class of a link comes from its settings at
+                boot. Set params, reboot and open the two links again. The
+                vehicle loads the stored polygon only when the EKF has its
+                origin, so the polygon's present bit comes after that: wait
+                for it before the links open"""
+                for conn in (companion, station):
+                    conn.close()
+                self.set_parameters(params)
+                self.reboot_sitl()
+                self.wait_ready_to_arm()
+                return (self.vortex_companion_link(), self.vortex_station_link(signed=False))
+
+            (companion, station) = links_after_reboot({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 1})
+            others = (station,)
             change_ms = int(self.get_sim_time() * 1000)
-            self.vortex_assert_no_vx_for((companion, station), 4, change_ms + 100)
-            self.set_parameters({"MAV_CC_PORT": 2, "MAV3_OPTIONS": 1})
+            self.vortex_assert_no_vx_for((companion, station), 4, change_ms)
+            (companion, station) = links_after_reboot({"MAV_CC_PORT": 2, "MAV3_OPTIONS": 1})
+            others = (station,)
             self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=2)
-            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 16385})
+            (companion, station) = links_after_reboot({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 16385})
+            others = (station,)
             self.vortex_assert_vx_fence_stream(companion, PRESENT, others, count=2)
         finally:
             for conn in (companion, station):
@@ -14443,6 +14453,114 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.progress("the newer event replaces the repeated one (R-5)")
             self.vortex_assert_crash_event(companion, others, cause=1, count=2, earliest_ms=throttle_ms + 2000,
                                            previous=first, repeats=1)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(3, 1000)
+            self.set_rc(9, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    # ---- F-26 tests (one block) ----
+
+    def VortexModeButtonPreArm(self):
+        """F-26 A (S-93): a pre-arm check fails while a button that selects a flight mode is high; low arms.
+
+        LIMIT: with no RC input the radio failsafe check fails before the button check runs, so this test
+        shows only that the button text does not come in that case. It does not reach the RC-valid guard alone"""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.wait_ready_to_arm()
+            self.set_rc(9, 1000)
+            self.set_parameter("RC9_OPTION", 68)  # STABILIZE
+            self.progress("button high: pre-arm fails with the channel name, and arm is refused")
+            self.set_rc(9, 1900)
+            self.assert_prearm_failure("RC9: mode button is high")
+            self.try_arm(result=False, expect_msg="RC9: mode button is high")
+            if self.armed():
+                raise NotAchievedException("armed with a mode button high")
+
+            self.progress("button middle: no failure")
+            self.set_rc(9, 1500)
+            self.wait_ready_to_arm()
+
+            self.progress("button low: arm works")
+            self.set_rc(9, 1000)
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+
+            self.progress("no RC input: no button text, only the failsafe text")
+            self.set_rc(9, 1900)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            # the vehicle uses the last RC values for RC_FS_TIMEOUT (1 s). The button text is correct until then
+            self.wait_sensor_state(mavutil.mavlink.MAV_SYS_STATUS_SENSOR_RC_RECEIVER, healthy=False, timeout=10)
+            self.drain_mav()
+            self.context_clear_collection("STATUSTEXT")
+            self.send_mavlink_run_prearms_command()
+            self.wait_statustext("Radio failsafe on", check_context=True, timeout=30)
+            for m in self.context_collection("STATUSTEXT"):
+                if "mode button is high" in m.text:
+                    raise NotAchievedException("button text with no RC input: %s" % m.text)
+        finally:
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.set_rc(9, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+
+    def VortexCompanionParachuteTwoReleases(self):
+        """F-26 D (EV-1): each parachute release gives one VX_CRASH event (cause 2), and one release gives only one.
+        A second release call while the first release runs gives no event. A second release after the first one
+        ended gives count 2.
+
+        CHUTE_OPTIONS bit 1 (skip the disarm) keeps the vehicle armed and flying, so that the second release is
+        possible in the same flight. SITL has no parachute physics: the vehicle flies on in LOITER"""
+        companion = None
+        station = None
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.set_rc(9, 1000)
+            (companion, station) = self.vortex_crash_links({
+                "FS_CRASH_CHECK": 1,
+                "CHUTE_ENABLED": 1,
+                "CHUTE_TYPE": 10,
+                "CHUTE_OPTIONS": 2,
+                "SERVO9_FUNCTION": 27,
+                "SIM_PARA_ENABLE": 1,
+                "SIM_PARA_PIN": 9,
+            })
+            others = (station,)
+            chute_alt_min = self.get_parameter("CHUTE_ALT_MIN")
+            self.takeoff(chute_alt_min + 10, mode="LOITER")
+
+            self.progress("release 1, and a second release call at once: one event")
+            release_ms = int(self.get_sim_time() * 1000)
+            for _ in range(2):
+                self.run_cmd(
+                    mavutil.mavlink.MAV_CMD_DO_PARACHUTE,
+                    p1=mavutil.mavlink.PARACHUTE_RELEASE,
+                )
+            self.wait_statustext("Parachute: Released", check_context=True, timeout=10)
+            if not self.armed():
+                raise NotAchievedException("disarmed: CHUTE_OPTIONS did not skip the disarm")
+            first = self.vortex_assert_crash_event(companion, others, cause=2, count=1, earliest_ms=release_ms)
+
+            self.progress("the release ended (delay 0.5 s and pulse 2 s): release 2 gives the next count")
+            self.context_clear_collection("STATUSTEXT")
+            release2_ms = int(self.get_sim_time() * 1000)
+            self.run_cmd(
+                mavutil.mavlink.MAV_CMD_DO_PARACHUTE,
+                p1=mavutil.mavlink.PARACHUTE_RELEASE,
+            )
+            self.wait_statustext("Parachute: Released", check_context=True, timeout=10)
+            self.vortex_assert_crash_event(companion, others, cause=2, count=2, earliest_ms=release2_ms,
+                                           previous=first)
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=120)
         finally:
             for conn in (companion, station):
                 if conn is not None:
@@ -14686,6 +14804,796 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         self.progress("Sprayer OK")
 
+    # ------------------------------------------------------------------
+    # Vortex fault tests (F-24, CR-0015 rule 11). This is one block. The
+    # name of each test starts with VortexFault.
+    #
+    # The values come from the airframe files of the fleet. They are in the
+    # drone-setup repository, in autopilot-setup/params. S is
+    # sentinel-cube.parm and R is ranger-cube.parm. A comment (S:213) gives
+    # the line of the value. The result is evidence for a generic quad only
+    # (S-77). The SITL quad is not the fleet aircraft.
+    #
+    # These tests did not run when they were written (rule M-50). Each
+    # expected value has a source in a comment: a code line, a parameter or
+    # a calculation. The first CI run is the first proof.
+    # ------------------------------------------------------------------
+
+    # SITL battery voltages for the failsafe tests. The limits are the values of R:89-90
+    # (20.0 V and 19.0 V) times 0.5 for the 3S SITL battery (12.6 V at most, S-77):
+    # BATT_LOW_VOLT 10.0 and BATT_CRT_VOLT 9.5. Each test voltage is below its limit.
+    VX_FAULT_BATT_LOW_V = 9.8
+    VX_FAULT_BATT_CRIT_V = 9.4
+    VX_FAULT_BATT_FULL_V = 12.6
+
+    def vortex_fault_airframe_params(self):
+        '''the failsafe settings that both fleet aircraft use'''
+        return {
+            "FS_THR_ENABLE": 1,     # S:213, R:167. RC lost: RTL
+            "FS_GCS_ENABLE": 0,     # S:218, R:172. The RC link is the primary link
+            "FS_OPTIONS": 24,       # S:215, R:169. Bit 3 (8): a landing continues. Bit 4 (16): GCS option
+            "FS_EKF_ACTION": 2,     # S:219, R:173. Position estimate lost: ALT_HOLD
+            "FS_DR_ENABLE": 4,      # S:220, R:174. Dead reckoning: SmartRTL, else land
+            "FS_DR_TIMEOUT": 30,    # S:221, R:175
+        }
+
+    def vortex_fault_battery_params(self):
+        '''the battery settings of the fleet aircraft, changed for the SITL battery'''
+        return {
+            "BATT_FS_LOW_ACT": 2,       # S:94, R:91. Low: RTL
+            "BATT_FS_CRT_ACT": 1,       # S:95, R:92. Critical: land
+            "BATT_LOW_TIMER": 10,       # S:84, R:86
+            "BATT_LOW_VOLT": 10.0,      # R:89 (20.0 V) times 0.5
+            "BATT_CRT_VOLT": 9.5,       # R:90 (19.0 V) times 0.5
+            # R:87-88: voltage only. The SITL pack has 3300 mAh by default. The mAh limits of
+            # S:85-86 (3900 and 1950 mAh) would trip at once with it.
+            "BATT_LOW_MAH": 0,
+            "BATT_CRT_MAH": 0,
+            # The aircraft use the sag-compensated voltage (S:83, R:85). The SITL battery has a fixed
+            # voltage with no sag, so the tests use the raw voltage (the default).
+            "BATT_FS_VOLTSRC": 0,
+            # S:43-44 (25.2 V and 18.0 V) times 0.5: the thrust compensation of the SITL model
+            "MOT_BAT_VOLT_MAX": 12.6,
+            "MOT_BAT_VOLT_MIN": 9.0,
+        }
+
+    def vortex_fault_mark(self):
+        '''forget the STATUSTEXT messages that came before this point'''
+        self.context_clear_collection("STATUSTEXT")
+
+    def vortex_fault_texts(self):
+        '''the STATUSTEXT texts since the last mark'''
+        self.drain_mav()
+        return [m.text for m in self.context_collection("STATUSTEXT")]
+
+    def vortex_fault_wait_text(self, text, timeout):
+        '''wait for a STATUSTEXT with the text. The collection of the context keeps the text, also when the
+        autotest reads the link for another reason at the time. The timeout is in vehicle time'''
+        return self.wait_statustext(text, timeout=timeout, check_context=True)
+
+    def vortex_fault_assert_no_text(self, *words):
+        '''no STATUSTEXT since the last mark has one of the words (case is not important)'''
+        for text in self.vortex_fault_texts():
+            for word in words:
+                if word.lower() in text.lower():
+                    raise NotAchievedException("STATUSTEXT (%s) has (%s), it must not" % (text, word))
+
+    def vortex_fault_mode_guard(self, mode):
+        '''fail at once if the vehicle sends a HEARTBEAT with a mode that is not mode. The hook is a part of the
+        context. It stops at the context pop'''
+        want = self.get_mode_from_mode_mapping(mode)
+        sysid = self.sysid_thismav()
+        state = {"raised": False}
+
+        def guard(mav, m):
+            if m.get_type() != "HEARTBEAT" or m.get_srcSystem() != sysid or m.get_srcComponent() != 1:
+                return
+            # raise one time only: the clean-up of the test reads messages too
+            if m.custom_mode != want and not state["raised"]:
+                state["raised"] = True
+                raise NotAchievedException("The mode is %u, it must stay %s (%u)" % (m.custom_mode, mode, want))
+        self.install_message_hook_context(guard)
+
+    def vortex_fault_hold(self, seconds, mode, alt_ref=None, alt_limit=None, dist_limit=None):
+        '''for seconds of vehicle time: the mode is mode (when mode is not None), the true altitude is within
+        alt_limit m of alt_ref (vortex_fault_true_alt) and the true position is within dist_limit m of its place at the start.
+        Return the largest altitude error and the largest distance'''
+        start = self.sim_location()
+        tend = self.get_sim_time() + seconds
+        worst_alt = 0.0
+        worst_dist = 0.0
+        while self.get_sim_time() < tend:
+            if mode is not None and not self.mode_is(mode, cached=True):
+                raise NotAchievedException("The mode is %u, it must stay %s" % (self.get_mode(cached=True), mode))
+            if alt_ref is not None:
+                alt_error = abs(self.vortex_fault_true_alt() - alt_ref)
+                worst_alt = max(worst_alt, alt_error)
+                if alt_error > alt_limit:
+                    raise NotAchievedException("Altitude error %.2f m, the limit is %.2f m" % (alt_error, alt_limit))
+            if dist_limit is not None:
+                dist = self.get_distance(self.sim_location(), start)
+                worst_dist = max(worst_dist, dist)
+                if dist > dist_limit:
+                    raise NotAchievedException("The vehicle moved %.2f m, the limit is %.2f m" % (dist, dist_limit))
+        self.progress("Held %s for %.0f s: largest altitude error %.2f m, largest distance %.2f m" %
+                      (mode, seconds, worst_alt, worst_dist))
+        return (worst_alt, worst_dist)
+
+    def vortex_fault_fly_away(self, alt, distance_m):
+        '''take off in GUIDED to alt m, fly distance_m north of the take-off point, stop and keep GUIDED. The stick
+        for the throttle is at the middle, so that a change to a manual-throttle mode holds the altitude'''
+        self.set_rc_from_map({
+            1: 1500,
+            2: 1500,
+            3: 1000,
+            4: 1500,
+        })
+        self.takeoff(alt, mode="GUIDED")
+        self.fly_guided_move_local(distance_m, 0, alt, timeout=120)
+        self.wait_groundspeed(0, 1, timeout=30)
+        self.hover()
+
+    def vortex_fault_end_flight(self, clear):
+        '''end a flight with a fault: clear the simulator faults in the dict clear, disarm and reboot. A
+        failsafe and a battery state have no other reset. The next flight uses a clean vehicle. The throttle
+        stick goes to zero: the arm check refuses a throttle that is not neutral'''
+        self.set_parameters(clear)
+        self.disarm_vehicle(force=True)
+        self.set_rc(3, 1000)
+        self.reboot_sitl()
+
+    def vortex_fault_true_alt(self):
+        '''the true altitude of the simulator in m above sea level. A sensor fault makes the altitude estimate of
+        the vehicle wrong, so an altitude check must not use the estimate'''
+        return self.get_altitude(altitude_source="SIM_STATE.alt")
+
+    def vortex_fault_reposition(self, loc, alt_m, want_result):
+        '''send MAV_CMD_DO_REPOSITION to loc at alt_m above home (GUIDED mode, the change-mode flag is clear)
+        and check the result of the command'''
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_DO_REPOSITION,
+            p1=-1,  # the default speed
+            p2=0,   # flags: no mode change
+            p3=0,
+            p4=0,
+            x=int(loc.lat * 1e7),
+            y=int(loc.lng * 1e7),
+            z=alt_m,
+            frame=mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            want_result=want_result,
+        )
+
+    def VortexFaultRCLoss(self):
+        """F-24: the RC link is lost in GUIDED, AUTO, RTL and LAND, with the FS_OPTIONS value of the fleet (24).
+
+        Expected result: GUIDED and AUTO change to RTL. RTL stays RTL. LAND continues the landing. The vehicle keeps
+        the failsafe mode when the RC link returns.
+        Expected simulated time: about 480 s, with 4 reboots.
+
+        Source: failsafe_radio_on_event() in ArduCopter/events.cpp. Bit 2 of FS_OPTIONS (continue in GUIDED, line 68)
+        and bit 0 (continue in AUTO, line 63) are clear in 24. Bit 3 (continue a landing, line 58) is set. The
+        function failsafe_radio_off_event() (line 82) does not change the mode.
+
+        LIMIT: the SITL has no RC receiver. SIM_RC_FAIL 1 stops the RC pulses. The test proves the flight code. It
+        does not prove the SBUS receiver or its failsafe output."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_RC_FAIL": 0}
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+
+            self.start_subtest("RC loss in GUIDED: RTL, and no return to GUIDED when the RC link returns")
+            self.vortex_fault_fly_away(20, 100)
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_RC_FAIL", 1)
+            # announce_failsafe("Radio"), events.cpp:74
+            self.vortex_fault_wait_text("Radio Failsafe", 20)
+            # FailsafeAction::RTL from FS_THR_ENABLE 1, events.cpp:23
+            self.wait_mode("RTL", timeout=10)
+            self.vortex_fault_assert_no_text("Continuing")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.vortex_fault_wait_text("Radio Failsafe Cleared", 20)
+            self.vortex_fault_hold(3, "RTL")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("RC loss in AUTO: RTL (no continue option for AUTO)")
+            # bit 0: arm in AUTO, bit 1: take off with no throttle stick
+            self.set_parameter("AUTO_OPTIONS", 3)
+            self.upload_simple_relhome_mission([
+                #                                      N    E  U
+                (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,    0, 0, 20),
+                (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 150, 0, 20),
+                (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 300, 0, 20),
+            ])
+            self.change_mode("AUTO")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.wait_current_waypoint(2, timeout=120)
+            self.delay_sim_time(3, reason="the vehicle flies to the waypoint")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_wait_text("Radio Failsafe", 20)
+            self.wait_mode("RTL", timeout=10)
+            self.vortex_fault_assert_no_text("Continuing")
+            self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("RC loss in RTL: RTL continues")
+            self.vortex_fault_fly_away(20, 150)
+            self.change_mode("RTL")
+            self.delay_sim_time(1)
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_wait_text("Radio Failsafe", 20)
+            # The vehicle is more than 100 m from home at 10 m/s at most, so RTL is not at its landing yet.
+            # In its landing the text would be "Continuing Landing" (events.cpp:58-60)
+            self.vortex_fault_assert_no_text("Continuing")
+            self.vortex_fault_hold(3, "RTL")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("RC loss in LAND: the landing continues")
+            self.takeoff(20, mode="LOITER")
+            self.change_mode("LAND")
+            self.delay_sim_time(3, reason="the vehicle starts the landing")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_RC_FAIL", 1)
+            # FS_OPTIONS bit 3, events.cpp:58-60
+            self.vortex_fault_wait_text("Radio Failsafe - Continuing Landing", 20)
+            self.vortex_fault_hold(3, "LAND")
+            self.wait_landed_and_disarmed(timeout=180)
+        finally:
+            # the RC input first: with SIM_RC_FAIL 1 a stick value does not reach the vehicle
+            self.set_parameters(clear)
+            self.set_rc(3, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def vortex_fault_battery_stages(self, mode):
+        '''fly 100 m from home, change to mode, make the battery low and then critical. The low stage gives RTL.
+        The critical stage gives LAND (R:91-92, handle_battery_failsafe() in events.cpp:99)'''
+        self.vortex_fault_fly_away(20, 100)
+        if mode != "GUIDED":
+            self.change_mode(mode)
+            self.delay_sim_time(2)
+        self.vortex_fault_mark()
+        self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+        # BATT_LOW_TIMER 10 s of low voltage, then the text of AP_BattMonitor and the Copter text
+        self.vortex_fault_wait_text("Battery 1 is low", 40)
+        self.vortex_fault_wait_text("Battery Failsafe", 5)
+        self.wait_mode("RTL", timeout=10)
+        self.vortex_fault_mark()
+        self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_CRIT_V)
+        self.vortex_fault_wait_text("Battery 1 is critical", 40)
+        # BATT_FS_CRT_ACT 1 is land. In the landing of RTL the text is "Continuing Landing" and the mode is LAND
+        self.wait_mode("LAND", timeout=10)
+        self.vortex_fault_hold(3, "LAND")
+
+    def VortexFaultBattery(self):
+        """F-24: the battery gets low and then critical in LOITER, in GUIDED and in a landing.
+
+        The settings are the fleet settings: BATT_FS_LOW_ACT 2 (RTL), BATT_FS_CRT_ACT 1 (land) and FS_OPTIONS 24. The
+        voltage limits are the aircraft values times 0.5, for the SITL battery.
+        Expected result: the low stage gives RTL. The critical stage gives LAND. In a landing, both stages leave the
+        landing in progress.
+        Expected simulated time: about 420 s, with 3 reboots.
+
+        Source: handle_battery_failsafe() in ArduCopter/events.cpp:99. With FS_OPTIONS bit 3 (line 112) a landing
+        continues, and the text is "Battery Failsafe - Continuing Landing" (line 115).
+
+        LIMIT: the SITL battery has a fixed voltage and no sag. The aircraft use BATT_FS_VOLTSRC 1 (sag compensated).
+        The test proves the actions. It does not prove the voltage source or the mAh limits."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V}
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameters(self.vortex_fault_battery_params())
+
+            self.start_subtest("low and critical battery in LOITER")
+            self.vortex_fault_battery_stages("LOITER")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("low and critical battery in GUIDED")
+            self.vortex_fault_battery_stages("GUIDED")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("low and critical battery in a landing: the landing continues")
+            self.takeoff(40, mode="LOITER")
+            self.change_mode("LAND")
+            self.delay_sim_time(3, reason="the vehicle starts the landing")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery 1 is low", 40)
+            # events.cpp:112-115: FS_OPTIONS bit 3 and an action that is not NONE
+            self.vortex_fault_wait_text("Battery Failsafe - Continuing Landing", 5)
+            self.vortex_fault_hold(2, "LAND")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_CRIT_V)
+            self.vortex_fault_wait_text("Battery 1 is critical", 40)
+            self.vortex_fault_wait_text("Battery Failsafe - Continuing Landing", 5)
+            self.vortex_fault_hold(2, "LAND")
+            self.wait_landed_and_disarmed(timeout=180)
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultGPSLoss(self):
+        """F-24: the GPS is lost in LOITER and in GUIDED, and a GPS glitch starts and ends.
+
+        Expected result: the EKF failsafe changes the mode to ALT_HOLD (FS_EKF_ACTION 2). The mode stays ALT_HOLD when
+        the GPS returns. A glitch gives the texts "GPS Glitch or Compass error" and "Glitch cleared". LOITER holds its
+        position. No dead reckoning starts: this test sets no EK3_DRAG_ value, so the
+        dead-reckoning action (FS_DR_ENABLE 4) does not act. VortexFaultDeadReckoning proves that action.
+        Expected simulated time: about 520 s, with 3 reboots.
+
+        Source: ekf_check() (ArduCopter/ekf_check.cpp:30) counts 10 checks at 10 Hz without a position (line 53, limit
+        EKF_CHECK_ITERATIONS_MAX) and calls failsafe_ekf_event() (line 89). That function gives set_mode(ALT_HOLD) at
+        line 202 and the text "EKF Failsafe: changed to ..." at line 215. The EKF loses the absolute position 7 s
+        after the last GPS data (posRetryTimeNoVel_ms, libraries/AP_NavEKF3/AP_NavEKF3.h:494), so the failsafe occurs
+        about 9 s after the loss. gpsglitch_check() (events.cpp:310) sends the glitch texts. The EKF flags a glitch
+        after 1 s of failed innovation checks. It clears the flag after 10 s without a failed check
+        (libraries/AP_NavEKF3/AP_NavEKF3_VehicleStatus.cpp:299-313).
+
+        Limit, derived: the glitch lasts less than 6 s. The EKF does not use the glitch position, so only the inertial
+        drift moves the estimate. The drift is below 1 m in 6 s. The position limit is 5 m.
+
+        LIMIT: the GPS loss is a simulator switch. It is not a real GPS jam. The aircraft GPS is on DroneCAN."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_GPS1_ENABLE": 1, "SIM_GPS1_GLTCH_X": 0}
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            for mode in ("LOITER", "GUIDED"):
+                self.start_subtest("GPS lost in %s: the EKF failsafe gives ALT_HOLD" % mode)
+                self.takeoff(20, mode=mode)
+                self.hover()
+                self.delay_sim_time(5, reason="the vehicle holds its position")
+                alt_ref = self.vortex_fault_true_alt()
+                self.vortex_fault_mark()
+                self.set_parameter("SIM_GPS1_ENABLE", 0)
+                self.vortex_fault_wait_text("EKF Failsafe", 60)
+                self.wait_mode("ALT_HOLD", timeout=10)
+                # The dead-reckoning check needs the EKF drag model. This vehicle has none.
+                self.vortex_fault_assert_no_text("Dead Reckoning")
+                # ALT_HOLD with the throttle stick at the middle holds the altitude of the change. A limit of
+                # 3 m is 3 times the 1 m that the barometer loop needs after a mode change
+                self.vortex_fault_hold(5, "ALT_HOLD", alt_ref=alt_ref, alt_limit=3)
+
+                self.progress("the GPS returns: the failsafe clears, the mode stays")
+                self.vortex_fault_mark()
+                self.set_parameter("SIM_GPS1_ENABLE", 1)
+                self.wait_ekf_happy(timeout=90)
+                self.vortex_fault_wait_text("EKF Failsafe Cleared", 30)
+                self.vortex_fault_hold(3, "ALT_HOLD")
+                self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("a GPS glitch and its return in LOITER")
+            self.takeoff(20, mode="LOITER")
+            self.delay_sim_time(5, reason="the vehicle holds its position")
+            self.vortex_fault_mark()
+            # 0.001 degree is about 111 m (the value of GPSGlitchLoiter2). The EKF rejects a GPS position that is
+            # so far from its own position
+            self.set_parameter("SIM_GPS1_GLTCH_X", 0.001)
+            self.vortex_fault_wait_text("GPS Glitch or Compass error", 20)
+            # The EKF does not use the glitch position. The GPS velocity is good, so the EKF needs 10 s of rejected
+            # positions to reset to the GPS (posRetryTimeUseVel_ms, libraries/AP_NavEKF3/AP_NavEKF3.h:493). The glitch
+            # lasts less than 6 s. The inertial drift in 6 s is below 1 m, so a limit of 5 m is 5 times that
+            self.vortex_fault_hold(3, "LOITER", dist_limit=5)
+            self.set_parameter("SIM_GPS1_GLTCH_X", 0)
+            self.vortex_fault_wait_text("Glitch cleared", 60)
+            self.vortex_fault_hold(5, "LOITER", dist_limit=5)
+            self.vortex_fault_assert_no_text("Failsafe")
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultDeadReckoning(self):
+        """F-24: the GPS is lost while the EKF can dead reckon (drag model).
+
+        Expected result: the dead-reckoning action runs first (FS_DR_ENABLE 4: SmartRTL, or land). After FS_DR_TIMEOUT
+        (30 s) the EKF failsafe changes the mode to ALT_HOLD (FS_EKF_ACTION 2).
+        Expected simulated time: about 230 s, with 2 reboots.
+
+        The set-up is the set-up of DeadReckoningInWind: drag coefficients, wind of 5 m/s from the north, and 60 s to
+        learn the wind. Source: failsafe_deadreckon_check() (ArduCopter/events.cpp:328) sends "Dead Reckoning
+        started". In a mode that needs a position, it runs the action of FS_DR_ENABLE (line 382). It sends "Dead
+        Reckoning timeout" when the time is more than FS_DR_TIMEOUT (lines 352-354). Then ekf_has_relative_position()
+        is false (ArduCopter/system.cpp:278), the position is lost, and failsafe_ekf_event() gives ALT_HOLD
+        (ekf_check.cpp:202).
+
+        LIMIT: the drag values are the values of the simulator model, not of an aircraft."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_GPS1_ENABLE": 1}
+        try:
+            self.set_parameters(dict(self.vortex_fault_airframe_params(), **{
+                "EK3_DRAG_BCOEF_X": 9.5,
+                "EK3_DRAG_BCOEF_Y": 9.5,
+                "EK3_DRAG_MCOEF": 0.082,
+                "SIM_WIND_DIR": 0,
+                "SIM_WIND_SPD": 5,
+            }))
+            self.reboot_sitl()
+            self.takeoff(50, mode="LOITER")
+            self.delay_sim_time(60, reason="the EKF learns the wind from the drag")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_GPS1_ENABLE", 0)
+            # The EKF declares dead reckoning when it has no GPS position for 7 s (see VortexFaultGPSLoss)
+            # and the drag fusion still works
+            self.vortex_fault_wait_text("Dead Reckoning started", 40)
+            started = self.get_sim_time()
+            # FailsafeAction 4 is SMARTRTL_LAND: SmartRTL, or LAND if SmartRTL is not possible
+            self.wait_mode("SMART_RTL", timeout=10)
+            self.vortex_fault_assert_no_text("SmartRTL Unavailable")
+            self.vortex_fault_wait_text("Dead Reckoning timeout", 45)
+            elapsed = self.get_sim_time() - started
+            self.progress("The timeout came %.1f s after the start" % elapsed)
+            # FS_DR_TIMEOUT 30 s, with the time to read the two texts
+            if elapsed < 28 or elapsed > 36:
+                raise NotAchievedException("Dead reckoning timeout after %.1f s, want 30 s" % elapsed)
+            self.vortex_fault_wait_text("EKF Failsafe", 20)
+            self.wait_mode("ALT_HOLD", timeout=10)
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultSensors(self):
+        """F-24: one compass of three, one barometer of two and one IMU of two fail in LOITER.
+
+        Expected result: the flight continues. The mode stays LOITER. No failsafe text comes. The altitude and the
+        position hold.
+        Expected simulated time: about 180 s.
+
+        Source: the EKF changes to a good compass (text "EKF3 IMU0 switching to compass 1", the text that MagFail
+        expects). AP_Baro uses a healthy barometer. For a wrong IMU the EKF changes the lane (text "EKF3 lane switch
+        1", as in GuidedEKFLaneChange: INS_ACCOFFS_X 5 makes IMU 1 wrong). ekf_check() asks for a lane switch one
+        check before it declares a failsafe (ekf_check.cpp:73-76).
+
+        Limits: the altitude stays within 2 m of its start. This is the limit of GuidedEKFLaneChange after a forced
+        lane switch. The two simulated barometers read the same true altitude with no noise (SIM_BARO_RND is 0 in
+        default_params/copter.parm), so a barometer change adds no step. The position stays within 5 m.
+
+        LIMIT: the aircraft use one compass (COMPASS_USE2 and COMPASS_USE3 are 0, S:109-110). This test uses the 3
+        SITL compasses. The Cube of the aircraft has 3 IMUs. The SITL has 2."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_MAG1_FAIL": 0, "SIM_BARO_DISABLE": 0, "INS_ACCOFFS_X": 0.001}
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.takeoff(20, mode="LOITER")
+            self.vortex_fault_mode_guard("LOITER")
+            self.delay_sim_time(20, reason="the EKF settles")
+            alt_ref = self.vortex_fault_true_alt()
+
+            self.start_subtest("the first compass fails")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_MAG1_FAIL", 1)
+            self.vortex_fault_wait_text("EKF3 IMU0 switching to compass 1", 30)
+            self.vortex_fault_hold(15, "LOITER", alt_ref=alt_ref, alt_limit=2, dist_limit=5)
+            self.vortex_fault_assert_no_text("Failsafe")
+            self.set_parameter("SIM_MAG1_FAIL", 0)
+
+            self.start_subtest("the first barometer fails")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_BARO_DISABLE", 1)
+            self.vortex_fault_hold(20, "LOITER", alt_ref=alt_ref, alt_limit=2, dist_limit=5)
+            self.vortex_fault_assert_no_text("Failsafe")
+            self.set_parameter("SIM_BARO_DISABLE", 0)
+
+            self.start_subtest("the first IMU gives a wrong acceleration")
+            self.vortex_fault_mark()
+            self.set_parameter("INS_ACCOFFS_X", 5)
+            self.vortex_fault_wait_text("EKF3 lane switch 1", 30)
+            self.vortex_fault_hold(15, "LOITER", alt_ref=alt_ref, alt_limit=2)
+            self.vortex_fault_assert_no_text("Failsafe")
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultVibration(self):
+        """F-24: high vibration (an accelerometer bias on all IMUs) in LOITER at 60 m.
+
+        Expected result: the vibration compensation starts. The vehicle does not fall to the ground and does not fly
+        away: its true altitude stays from 50 m to 85 m above the take-off point for 45 s. The test prints the true
+        altitude and the estimate each second. The test does not check the mode: the bias raises the velocity
+        variance, and the EKF failsafe (ALT_HOLD) can act.
+        Expected simulated time: about 130 s.
+
+        Source: check_vibration() (ArduCopter/ekf_check.cpp:269) sends "Vibration compensation ON" when the filtered
+        velocity variance is more than 1.0 for 1 s. The bias must first move the estimate away from the GPS velocity,
+        so the detection comes later than 1 s, and the vehicle moves up or down before it. The position controller
+        then uses the climb rate from the position change (AC_PosControl::update_estimates). The bias is the bias of
+        VibrationFailsafe (SIM_ACC1_BIAS_Z, 2 m/s2).
+
+        Limits, from the bias and the trace of CI run 51092327550. The compensation starts after 2.8 s, and the bias
+        of 2 m/s2 can move the vehicle 7.8 m in that time (0.5 x 2 x 2.8 x 2.8). With the brake distance the first
+        step was 9.5 m. The compensation then stops and starts again: each cycle takes 14 s and adds approximately
+        3 m, so three cycles add 9 m. The sum is 78.5 m, and the highest value in that run was 73.9 m. 85 m is that
+        sum and 6.5 m for the detection time (3.8 s in place of 2.8 s). The vehicle did not go below its start of
+        60 m. 50 m permits one step in the other direction.
+
+        LIMIT: the bias is a constant. The test does not prove the vibration at the frequencies of the aircraft."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_ACC1_BIAS_Z": 0, "SIM_ACC2_BIAS_Z": 0, "SIM_ACC3_BIAS_Z": 0}
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.wait_ready_to_arm()
+            ground = self.vortex_fault_true_alt()
+            self.takeoff(60, mode="LOITER")
+            self.delay_sim_time(10, reason="the EKF settles")
+            self.vortex_fault_mark()
+            self.set_parameters({
+                "SIM_ACC1_BIAS_Z": 2,
+                "SIM_ACC2_BIAS_Z": 2,
+                "SIM_ACC3_BIAS_Z": 2,
+            })
+            tstart = self.get_sim_time()
+            trace = []
+            detected = None
+            while True:
+                now = self.get_sim_time() - tstart
+                if detected is None and any("Vibration compensation ON" in text for text in self.vortex_fault_texts()):
+                    detected = now
+                if now > 45:
+                    break
+                if not trace or now - trace[-1][0] >= 1:
+                    alt = self.vortex_fault_true_alt() - ground
+                    trace.append((now, alt, self.get_altitude(relative=True)))
+                    if alt < 50 or alt > 85:
+                        break
+            self.progress("Time (s), true altitude (m), estimate (m): %s" %
+                          " ".join("%.1f,%.1f,%.1f" % row for row in trace))
+            self.progress("Vibration compensation after %s s, mode at the end: %u" % (detected, self.get_mode()))
+            self.progress("Texts since the bias: %s" % self.vortex_fault_texts())
+            if detected is None:
+                raise NotAchievedException("The vibration compensation did not start")
+            (now, alt, _) = trace[-1]
+            if alt < 50 or alt > 85:
+                raise NotAchievedException("The true altitude is %.1f m after %.1f s, want 50 m to 85 m" % (alt, now))
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultWind(self):
+        """F-24: wind and gusts in LOITER at 60 m.
+
+        Expected result: the hold error stays within 3 m (horizontal) and 1.5 m (vertical) for 60 s.
+        Expected simulated time: about 130 s.
+
+        Set-up: wind of 5 m/s from the north and a turbulence of 1 m/s (one standard deviation,
+        libraries/SITL/SIM_Aircraft.cpp:902). The wind has its full speed at 60 m (libraries/AP_HAL/SIMState.cpp:322).
+
+        Limits, derived from the model. The SITL quad has a drag of 29.4 N at 15.08 m/s (3 kg and a lean of 45 degrees,
+        libraries/SITL/SIM_Frame.h:85-94). 78% of this drag is quadratic. At 8 m/s (5 m/s plus 3 standard deviations)
+        the drag acceleration is 3.3 m/s2. At 5 m/s it is 1.6 m/s2. The change is 1.7 m/s2. The horizontal loop has a
+        stiffness of POSCONTROL_NE_POS_P x POSCONTROL_NE_VEL_P = 1.0 x 2.0 = 2.0 1/s2
+        (libraries/AC_AttitudeControl/AC_PosControl.cpp:63 and 76). The static error is 1.7 / 2.0 = 0.85 m. The limit
+        of 3 m is 3.5 times that value. It covers the lag and the GPS noise (0.3 m). A vertical gust of 3 m/s changes
+        the thrust by 1.6% (the inflow term in libraries/SITL/SIM_Motor.cpp:218) and the body drag by 0.3 m/s2. The
+        vertical stiffness is 1.0 x 5.0 = 5.0 1/s2 (AC_PosControl.cpp:53-54). The error is 0.06 m. The limit of 1.5 m
+        is a wide margin for the barometer and EKF noise.
+
+        LIMIT: LOIT_ANG_MAX (20 and 25 degrees) limits only the pilot lean. The test does not prove the wind limit of
+        the aircraft. The wind of the test needs a lean of 19 degrees at 8 m/s."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_WIND_SPD": 0, "SIM_WIND_TURB": 0}
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameters({
+                "SIM_WIND_DIR": 0,
+                "SIM_WIND_SPD": 5,
+                "SIM_WIND_TURB": 1,
+            })
+            self.takeoff(60, mode="LOITER")
+            self.vortex_fault_mode_guard("LOITER")
+            self.delay_sim_time(30, reason="the vehicle settles in the wind")
+            alt_ref = self.vortex_fault_true_alt()
+            self.vortex_fault_hold(60, "LOITER", alt_ref=alt_ref, alt_limit=1.5, dist_limit=3)
+            self.vortex_fault_assert_no_text("Failsafe")
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultMotor(self):
+        """F-24: a motor gives only part of its thrust, and then a motor gives no thrust.
+
+        Part 1: motor 2 gives 50% of the commanded thrust (SIM_ENGINE_FAIL 2, SIM_ENGINE_MUL 0.5). Expected result:
+        the firmware sends "Potential Thrust Loss (2)". When the fault ends, the vehicle continues the flight. These
+        values are the values of GripperReleaseOnThrustLoss, which proves the detection through the gripper release.
+        Part 2: motor 1 gives no thrust. A quad cannot hold its attitude. Expected result: the firmware has no action
+        for it. The mode stays LOITER and no failsafe text comes. The crash check disarms the vehicle ("Crash:
+        Disarming"). The companion link gets one VX_CRASH event (cause 1, count 1).
+        Expected simulated time: about 250 s, with 3 reboots.
+
+        Source of part 1: libraries/SITL/SIM_Motor.cpp:217 gives a thrust of V^2 x ((1 - e) c + e c^2) with e = 0.65
+        (the model propExpo, SIM_Frame.h:111). Motor 2 at full command (c = 1) and a multiplier of 0.5
+        (libraries/AP_HAL_SITL/SITL_State.cpp:311) gives 0.35 x 0.5 + 0.65 x 0.25 = 0.3375 of the maximum thrust. The
+        hover needs 0.39 (MOT_THST_HOVER in default_params/copter.parm). So motor 2 saturates. The other motors must
+        keep the attitude balance, so the total thrust is 4 x 0.3375 = 1.35 against 1.56 for the weight. The vehicle
+        descends at about 1.3 m/s2. thrust_loss_check() (ArduCopter/crash_check.cpp:102-172) sends the text after 1 s
+        of descent with a saturated throttle. The number is the lost motor: the motor with the highest thrust output
+        (libraries/AP_Motors/AP_MotorsMatrix.cpp:414), here motor 2. The fault starts at 40 m. The vehicle falls about
+        6 m in the 3 s until the text.
+        Source of part 2: crash_check() (crash_check.cpp:22) needs 2 s with a lean over 15 degrees, an attitude error
+        over 30 degrees, a filtered acceleration under 3 m/s2 and a speed under 10 m/s. SIM_GND_BEHAV 3 holds the
+        frame on its tail at the ground. AHRS_EKF_TYPE 10 gives the true attitude (as VortexCompanionCrashEvent does).
+
+        LIMIT: the test does not prove that the crash check finds a crash with the EKF. It proves that no failsafe
+        acts on a lost motor and that the crash disarm and its event come."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_ENGINE_FAIL": 0, "SIM_ENGINE_MUL": 0}
+        companion = None
+        station = None
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+
+            self.start_subtest("a motor with 50% of its thrust: the thrust-loss text")
+            self.takeoff(40, mode="LOITER")
+            self.vortex_fault_mark()
+            self.set_parameters({"SIM_ENGINE_FAIL": 1 << 1, "SIM_ENGINE_MUL": 0.5})
+            self.vortex_fault_wait_text("Potential Thrust Loss (2)", 60)
+            self.set_parameters(clear)
+            # the vehicle recovers: it stays above 10 m and flies in LOITER
+            self.wait_altitude(10, 80, relative=True, timeout=30, minimum_duration=5)
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("a motor with no thrust: only the crash-check disarm and its event")
+            (companion, station) = self.vortex_crash_links(dict(self.vortex_fault_airframe_params(), FS_CRASH_CHECK=1))
+            self.vortex_fault_mark()
+            self.takeoff(20, mode="LOITER")
+            self.vortex_fault_mode_guard("LOITER")
+            self.set_parameter("SIM_GND_BEHAV", 3)
+            fault_ms = int(self.get_sim_time() * 1000)
+            self.set_parameters({"SIM_ENGINE_FAIL": 1, "SIM_ENGINE_MUL": 0})
+            self.wait_statustext("Crash: Disarming: AngErr=", check_context=True, timeout=120)
+            self.wait_disarmed()
+            self.vortex_fault_assert_no_text("Failsafe")
+            self.vortex_assert_crash_event(companion, (station,), cause=1, count=1, earliest_ms=fault_ms)
+        finally:
+            for conn in (companion, station):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(3, 1000)
+            self.set_parameters(dict(clear, SIM_GND_BEHAV=0))
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultFence(self):
+        """F-24: a fence breach in GUIDED, and a GUIDED target outside the fence.
+
+        Expected result: a target outside the fence is refused (MAV_RESULT_FAILED). A velocity setpoint flies the
+        vehicle over the circle. The fence action (RTL) sends the vehicle to home.
+        Expected simulated time: about 160 s.
+
+        Source: ModeGuided::set_destination() refuses a target outside the fence (ArduCopter/mode_guided.cpp:467-475).
+        handle_command_int_do_reposition() gives MAV_RESULT_FAILED (GCS_MAVLink_Copter.cpp:481-483). fence_check()
+        (ArduCopter/fence.cpp:39) sets RTL for FENCE_ACTION 1, the default (libraries/AC_Fence/AC_Fence.cpp:75). The
+        breach distance is less than AC_FENCE_GIVE_UP_DISTANCE (100 m, libraries/AC_Fence/AC_Fence.h:23), so the
+        action is RTL and not LAND. The text is "Circle fence breached" (AC_Fence::print_fence_message).
+
+        The vehicle breaches the fence only with AVOID_ENABLE 0. The default (AC_AVOID_DEFAULT in
+        libraries/AC_Avoidance/AC_Avoid.h:19) stops a velocity setpoint at the fence. The airframe files do not set
+        AVOID_ENABLE. On the aircraft, the avoidance is the first line and the fence action is the second line. The
+        test clears the avoidance to test the second line.
+
+        LIMIT: the avoidance has no test here. The fence radius is the aircraft value (S:229, 300 m). FENCE_TYPE is 3
+        (circle and maximum altitude): no polygon is loaded, and HorizontalFence does the same."""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"FENCE_ENABLE": 0}
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameters({
+                "FENCE_ENABLE": 1,
+                "FENCE_TYPE": 3,
+                "FENCE_RADIUS": 300,    # S:229
+                "AVOID_ENABLE": 0,
+            })
+            self.takeoff(30, mode="GUIDED")
+            self.hover()
+            home = self.home_position_as_mav_location()
+
+            self.start_subtest("a target inside the fence is accepted")
+            inside = self.offset_location_ne(home, 100, 0)
+            self.vortex_fault_reposition(inside, 30, mavutil.mavlink.MAV_RESULT_ACCEPTED)
+            tstart = self.get_sim_time()
+            while self.get_distance(self.mav.location(), inside) > 5:
+                if self.get_sim_time() - tstart > 60:
+                    raise NotAchievedException("The vehicle did not fly to the target inside the fence")
+            self.assert_mode_is("GUIDED")
+
+            self.start_subtest("a target outside the fence is refused")
+            outside = self.offset_location_ne(home, 350, 0)
+            self.vortex_fault_reposition(outside, 30, mavutil.mavlink.MAV_RESULT_FAILED)
+            self.delay_sim_time(5)
+            if self.get_distance(self.mav.location(), inside) > 8:
+                raise NotAchievedException("The vehicle left the last target after a refused target")
+            self.assert_mode_is("GUIDED")
+
+            self.start_subtest("a velocity setpoint breaches the fence: RTL")
+            self.vortex_fault_mark()
+            velocity_only = (MAV_POS_TARGET_TYPE_MASK.POS_IGNORE |
+                             MAV_POS_TARGET_TYPE_MASK.ACC_IGNORE |
+                             MAV_POS_TARGET_TYPE_MASK.YAW_IGNORE |
+                             MAV_POS_TARGET_TYPE_MASK.YAW_RATE_IGNORE |
+                             MAV_POS_TARGET_TYPE_MASK.LAST_BYTE)
+            last_send = [0.0]
+
+            def fly_out():
+                # 8 m/s north. The vehicle drops a GUIDED velocity target after GUID_TIMEOUT (3 s,
+                # ArduCopter/Parameters.cpp:875), so send it each second
+                now = self.get_sim_time_cached()
+                if now - last_send[0] < 1:
+                    return
+                last_send[0] = now
+                self.mav.mav.set_position_target_local_ned_send(
+                    0, 1, 1,
+                    mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+                    velocity_only,
+                    0, 0, 0,
+                    8, 0, 0,
+                    0, 0, 0,
+                    0, 0)
+            # fence.cpp:39 sends the text when the new breach comes, 25 times each second
+            self.wait_statustext("Circle fence breached", timeout=120, the_function=fly_out)
+            distance = self.distance_to_home()
+            self.progress("The breach came at %.1f m from home" % distance)
+            # The breach comes at 300 m (FENCE_RADIUS). The vehicle moves 8 m/s for the time that the test needs to
+            # read the text and the position: less than 2 s, so less than 16 m
+            if distance < 295 or distance > 320:
+                raise NotAchievedException("The fence breach came at %.1f m from home, want about 300 m" % distance)
+            self.wait_mode("RTL", timeout=10)
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def tests3a(self):
+        '''the Vortex fault tests (F-24, CR-0015 rule 11) and the tests of the access model (F-18, F-19): a group of
+        their own, so that the other groups keep their run time'''
+        ret = ([
+            self.VortexFaultRCLoss,
+            self.VortexFaultBattery,
+            self.VortexFaultGPSLoss,
+            self.VortexFaultDeadReckoning,
+            self.VortexFaultSensors,
+            self.VortexFaultVibration,
+            self.VortexFaultWind,
+            self.VortexFaultMotor,
+            self.VortexFaultFence,
+        ])
+        ret.extend(self.vortex_fault_tests_copter())
+        ret.extend(self.vortex_mission_tests_copter())
+        # the last test of this list erases the logs
+        ret.extend(self.vortex_access_tests_copter())
+        return ret
+
     def tests1a(self):
         '''return list of all tests'''
         ret = super(AutoTestCopter, self).tests()  # about 5 mins and ~20 initial tests from autotest/vehicle_test_suite.py
@@ -14896,7 +15804,10 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
     def vortex_ground_contact_in_flight(self, min_alt_m):
         """the LDET records in the current onboard log with
         GROUND_CONTACT_MAYBE set while CTUN.Alt was above min_alt_m, as a
-        list of (TimeUS, Alt)"""
+        list of (TimeUS, Alt). The logger can drop an LDET record at a high
+        speedup, and the vehicle does not write it again, so a log with a
+        dropped record is not evidence"""
+        self.assert_log_has_no_dropped_blocks(self.current_onboard_log_filepath())
         dfreader = self.dfreader_for_current_onboard_log()
         alt = None
         found = []
@@ -14922,7 +15833,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
     def VortexLandDetectorNoFalseGroundContact(self):
         """Vortex: the ground-contact relax (land detector deadlock fix) must not act in flight. In flight states
-        with the motors near the lower limit (a strong updraft while holding, a strong updraft while the pilot
+        with the motors at or near the lower limit (a strong updraft while holding, a strong updraft while the pilot
         demands a descent, a full-rate descent with a large lean, a hard brake near the ground) the land detector
         stays in the air, and GROUND_CONTACT_MAYBE (LDET bit 11) is not set above 2 m. Where the relax can act in
         flight (an updraft as strong as the demanded descent), the horizontal drift stays under a bound"""
@@ -14941,8 +15852,21 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.takeoff(40, mode="LOITER")
 
             self.start_subtest("strong updraft while holding (no descent demanded): no relax")
-            self.set_parameters({"SIM_WIND_SPD": 8, "SIM_WIND_DIR_Z": 90})
+            # the updraft is measured: a weaker one does not put the motors at
+            # the lower limit, and the subtest then proves nothing. "Force
+            # flying" (RCx_OPTION 159) stops the landing detection in the
+            # updraft (refer to VortexLandDetectorUpdraftHold); the
+            # ground-contact signs do not use it
+            self.set_parameter("SIM_WIND_DIR_Z", 90)
+            self.run_auxfunc(159, 2)
+            wind_ms = self.vortex_find_motor_limit_updraft()
+            hold_start_s = self.get_sim_time()
+            self.set_parameter("SIM_WIND_SPD", wind_ms)
             self.vortex_assert_in_air_for(20, "updraft hold")
+            hold_end_s = self.get_sim_time()
+            self.set_parameter("SIM_WIND_SPD", 0)
+            self.run_auxfunc(159, 0)
+            self.delay_sim_time(20, reason="the vehicle recovers from the updraft")
 
             self.start_subtest("updraft with horizontal wind while the pilot demands the full descent: drift bound")
             # SIM_WIND_DIR_Z 60: vertical 0.87 and horizontal 0.5 of the speed
@@ -14997,6 +15921,12 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
             self.change_mode("LAND")
             self.wait_disarmed(timeout=60)
+            # positive control: in the updraft hold (mode 5, LOITER) the
+            # vehicle had the signs for longer than the trigger time
+            (_, longest) = self.vortex_contact_signs_in_flight(2.0, window=(hold_start_s, hold_end_s))
+            if longest.get(5, 0) < self.VORTEX_LDET_TRIGGER_S:
+                raise NotAchievedException("updraft hold: the longest period with the contact signs is %.2f s, want %.1f s "
+                                           "or more" % (longest.get(5, 0), self.VORTEX_LDET_TRIGGER_S))
             found = self.vortex_ground_contact_in_flight(2.0)
             if found:
                 raise NotAchievedException("GROUND_CONTACT_MAYBE in flight above 2 m: %s" % found[:5])
@@ -15007,6 +15937,431 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             if self.armed():
                 self.disarm_vehicle(force=True)
             self.reboot_sitl()
+
+    # the LDET flag bits of the ground-contact signs that do not depend on
+    # the lean demand and on the descent demand: WOW, RANGEFINDER_BELOW_2M,
+    # DESCENT_RATE_LOW, ACCEL_STATIONARY, MOTOR_AT_LOWER_LIMIT
+    VORTEX_LDET_CONTACT_SIGNS = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 9)
+
+    # LAND_DETECTOR_MAYBE_TRIGGER_SEC (ArduCopter/config.h): the vehicle sets
+    # GROUND_CONTACT_MAYBE when the signs stay for this time in s with no
+    # interruption
+    VORTEX_LDET_TRIGGER_S = 0.2
+
+    def vortex_contact_signs_in_flight(self, min_alt_m, window=None):
+        """the time in s for each flight mode number, in the current onboard
+        log, in which all the VORTEX_LDET_CONTACT_SIGNS were set while
+        CTUN.Alt was above min_alt_m. LDET is logged on a change, so its
+        last value stays valid until the next LDET. Returns the total time
+        and the longest period with no interruption, for each mode. An LDET
+        without the signs is an interruption, also between two CTUN records.
+        window is (start, end) in s of vehicle time (get_sim_time()): only
+        that part of the log counts. Prints the time without each sign, so
+        that a failure shows its cause"""
+        dfreader = self.dfreader_for_current_onboard_log()
+        flags = 0
+        interrupted = False
+        mode = None
+        last_us = None
+        seconds = {}
+        longest = {}
+        missing = {}
+        period_s = 0
+        while True:
+            m = dfreader.recv_match(type=["CTUN", "LDET", "MODE"])
+            if m is None:
+                for (mode, times) in missing.items():
+                    self.progress("mode %s: time (s) without each contact sign (LDET bit): %s" %
+                                  (mode, {bit: round(t, 1) for (bit, t) in times.items()}))
+                return (seconds, longest)
+            if m.get_type() == "LDET":
+                flags = m.Flags
+                if (flags & self.VORTEX_LDET_CONTACT_SIGNS) != self.VORTEX_LDET_CONTACT_SIGNS:
+                    interrupted = True
+            elif m.get_type() == "MODE":
+                mode = m.ModeNum
+                interrupted = True
+            elif window is not None and not window[0] <= m.TimeUS * 1.0e-6 <= window[1]:
+                last_us = None
+                period_s = 0
+            else:
+                signs = (not interrupted and
+                         (flags & self.VORTEX_LDET_CONTACT_SIGNS) == self.VORTEX_LDET_CONTACT_SIGNS)
+                interrupted = False
+                if last_us is not None and m.Alt > min_alt_m:
+                    times = missing.setdefault(mode, {})
+                    for bit in range(16):
+                        if self.VORTEX_LDET_CONTACT_SIGNS & ~flags & (1 << bit):
+                            times[bit] = times.get(bit, 0) + (m.TimeUS - last_us) * 1.0e-6
+                if last_us is not None and signs and m.Alt > min_alt_m:
+                    dt = (m.TimeUS - last_us) * 1.0e-6
+                    seconds[mode] = seconds.get(mode, 0) + dt
+                    period_s += dt
+                    longest[mode] = max(longest.get(mode, 0), period_s)
+                else:
+                    period_s = 0
+                last_us = m.TimeUS
+
+    def vortex_send_guided_velocity(self, north_ms, east_ms, down_ms):
+        """send one GUIDED velocity target (NED, m/s)"""
+        self.mav.mav.set_position_target_local_ned_send(
+            0,  # timestamp
+            self.sysid_thismav(),
+            1,  # target component id
+            mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+            (MAV_POS_TARGET_TYPE_MASK.POS_IGNORE |
+             MAV_POS_TARGET_TYPE_MASK.ACC_IGNORE |
+             MAV_POS_TARGET_TYPE_MASK.YAW_IGNORE |
+             MAV_POS_TARGET_TYPE_MASK.YAW_RATE_IGNORE),
+            0, 0, 0,
+            north_ms, east_ms, down_ms,
+            0, 0, 0,
+            0, 0)
+
+    def vortex_wait_on_ground(self, timeout, velocity=None):
+        """wait until the land detector reports the landing. If velocity is
+        given (NED, m/s), send it again as a GUIDED target with each
+        EXTENDED_SYS_STATE (10 Hz), because a velocity target has a timeout.
+        Return the sim time of the landing"""
+        tstart = self.get_sim_time()
+        while True:
+            now = self.get_sim_time_cached()
+            if now - tstart > timeout:
+                raise NotAchievedException("no landing detected in %.1f s" % timeout)
+            if velocity is not None:
+                self.vortex_send_guided_velocity(*velocity)
+            m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+            if m.landed_state == mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND:
+                self.progress("landing detected after %.1f s" % (now - tstart))
+                return now
+
+    # DISARM_DELAY (s) of the ground-contact tests. After an arm the motors wait for ARMING_DELAY_SEC (2 s), and the
+    # timer of the automatic disarm runs in that time. A GUIDED takeoff with the throttle stick at zero must start
+    # before the timer ends, so 2 s is too short
+    VORTEX_LAND_DISARM_DELAY_S = 5
+
+    # the time limit (s) for the disarm after the landing: DISARM_DELAY, and 8 s for the spool-down and the 1 Hz
+    # heartbeat
+    VORTEX_LAND_DISARM_LIMIT_S = VORTEX_LAND_DISARM_DELAY_S + 8
+
+    def vortex_land_detector_test_begin(self, parameters):
+        """the common start of the ground-contact tests"""
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        self.set_parameters(dict({
+            "RNGFND1_TYPE": 0,      # no rangefinder, as on Ranger
+            "DISARM_DELAY": self.VORTEX_LAND_DISARM_DELAY_S,
+        }, **parameters))
+        # Copter has EXTENDED_SYS_STATE in no default stream, so set its
+        # rate (on the ground); the reboot at the end puts the default back
+        self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+
+    def vortex_land_detector_test_end(self):
+        """the common end of the ground-contact tests"""
+        self.set_rc(2, 1500)
+        self.set_rc(3, 1000)
+        self.context_pop()
+        if self.armed():
+            self.disarm_vehicle(force=True)
+        self.reboot_sitl()
+
+    def vortex_assert_no_crash_disarm(self, what):
+        if self.statustext_in_collections("Crash: Disarming"):
+            raise NotAchievedException("%s: the crash check disarmed, not the land detector" % what)
+
+    def VortexLandDetectorAllPositionModes(self):
+        """Vortex F-20: the ground-contact relax is in the position controller, so it applies in each mode that uses it.
+        In each subtest the vehicle touches the ground while its horizontal target moves away. The SITL multicopter
+        ground model stops the vehicle at contact, so the horizontal controller winds up. The land detector must detect
+        the landing and the vehicle must disarm, in GUIDED (a velocity target, a position target below the ground),
+        CIRCLE, RTL and AUTO (a waypoint below the ground). Before F-20, GUIDED, CIRCLE and the waypoint paths had no
+        relax"""
+        self.vortex_land_detector_test_begin({
+            "AUTO_OPTIONS": 3,      # arm in AUTO, and take off with no throttle stick
+            "LAND_SPD_MS": 1,
+            "RTL_ALT_M": 10,
+            "RTL_LOIT_TIME": 0,
+        })
+        disarm_s = self.VORTEX_LAND_DISARM_LIMIT_S
+        try:
+            self.start_subtest("GUIDED: velocity target into the ground")
+            self.takeoff(10, mode="GUIDED")
+            # 10 s of descent, and approximately 2.5 s on the ground until the
+            # landing is detected
+            self.vortex_wait_on_ground(30, velocity=(3, 0, 1))
+            self.wait_disarmed(timeout=disarm_s)
+            self.vortex_assert_no_crash_disarm("GUIDED velocity")
+
+            self.start_subtest("GUIDED: position target below the ground")
+            self.takeoff(10, mode="GUIDED")
+            # the target is 5 m below home and 40 m away: the vehicle gets to
+            # the ground with a large horizontal error
+            loc = self.offset_location_ne(self.mav.location(), 40, 0)
+            self.send_set_position_target_global_int(int(loc.lat * 1e7), int(loc.lng * 1e7), -5)
+            self.vortex_wait_on_ground(60)
+            self.wait_disarmed(timeout=disarm_s)
+            self.vortex_assert_no_crash_disarm("GUIDED position")
+
+            self.start_subtest("CIRCLE: a descent with the throttle stick")
+            self.takeoff(10, mode="LOITER")
+            self.change_mode("CIRCLE")
+            self.wait_groundspeed(2, 100, timeout=60)
+            self.set_rc(3, 1000)
+            self.vortex_wait_on_ground(60)
+            self.wait_disarmed(timeout=disarm_s)
+            self.vortex_assert_no_crash_disarm("CIRCLE")
+
+            self.start_subtest("RTL: the pilot moves the landing point until the touchdown")
+            self.takeoff(10, mode="LOITER")
+            self.change_mode("RTL")
+            self.wait_altitude(-10, 4, relative=True, timeout=120)
+            self.set_rc(2, 1000)
+            self.wait_disarmed(timeout=30)
+            self.set_rc(2, 1500)
+            self.set_rc(3, 1000)
+            self.vortex_assert_no_crash_disarm("RTL")
+
+            self.start_subtest("AUTO: a waypoint below the ground")
+            self.start_flying_simple_relhome_mission([
+                (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+                (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 30, 0, 10),
+                (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 80, 0, -10),
+            ])
+            self.wait_current_waypoint(3, timeout=120)
+            self.wait_altitude(-10, 2, relative=True, timeout=60)
+            self.vortex_wait_on_ground(30)
+            self.wait_disarmed(timeout=disarm_s)
+            self.vortex_assert_no_crash_disarm("AUTO")
+        finally:
+            self.vortex_land_detector_test_end()
+
+    def vortex_measure_updraft_climb(self, speed_ms):
+        """hold the altitude in an updraft of speed_ms for 12 s. Return the
+        mean climb rate if the throttle is zero, or None. Then the wind goes
+        back to zero, and the vehicle comes back to its altitude"""
+        self.set_parameter("SIM_WIND_SPD", speed_ms)
+        self.delay_sim_time(12, reason="the updraft moves the vehicle")
+        samples = [self.assert_receive_message("VFR_HUD", timeout=5) for _ in range(5)]
+        self.set_parameter("SIM_WIND_SPD", 0)
+        climb_ms = sum([m.climb for m in samples]) / len(samples)
+        self.progress("updraft %.2f m/s: climb %.2f m/s, throttle %s" %
+                      (speed_ms, climb_ms, [m.throttle for m in samples]))
+        # the throttle mix ratio also recovers (AC_PosControl, 0.05 per s)
+        self.delay_sim_time(20, reason="the vehicle recovers from the updraft")
+        if any([m.throttle != 0 for m in samples]) or climb_ms < 0.3:
+            return None
+        return climb_ms
+
+    def vortex_find_motor_limit_updraft(self):
+        """find the updraft (m/s) that lifts the vehicle at 0.4 m/s to
+        0.8 m/s with a zero throttle, while the vehicle holds its altitude.
+        The motors are then at the lower limit. A weaker updraft does not
+        put them there. A stronger updraft gives a vertical speed over the
+        1 m/s of the land detector. A calculation from one measurement is
+        not sufficient: in four CI runs a difference of 0.06 m/s changed the
+        time with the signs from 6 s to 0.3 s. So the result is measured"""
+        speed_ms = None
+        for first_ms in 18, 19, 20:
+            climb_ms = self.vortex_measure_updraft_climb(first_ms)
+            if climb_ms is not None:
+                speed_ms = first_ms - climb_ms + 0.5
+                break
+        if speed_ms is None:
+            raise NotAchievedException("no updraft puts the motors at the lower limit")
+        for _ in range(12):
+            climb_ms = self.vortex_measure_updraft_climb(speed_ms)
+            if climb_ms is None or climb_ms < 0.4:
+                speed_ms += 0.2
+            elif climb_ms > 0.8:
+                speed_ms -= 0.1
+            else:
+                return speed_ms
+        raise NotAchievedException("no updraft gives a climb of 0.4 m/s to 0.8 m/s with a zero throttle")
+
+    def VortexLandDetectorUpdraftHold(self):
+        """Vortex F-20: in an updraft that puts the motors at the lower limit, a vehicle that holds its altitude has all
+        the ground-contact signs but it is in the air. GROUND_CONTACT_MAYBE (LDET bit 11) must stay off above 2 m when
+        no descent is demanded: in LOITER and in GUIDED directly after a descent, and in LAND while LAND holds its
+        altitude. The log must also show that the signs were true in each of these modes, so that the test proves the
+        descent guard and not the weather"""
+        self.context_push()
+        try:
+            self.set_parameters({
+                "PILOT_SPD_DN": 3,
+                "RNGFND1_TYPE": 0,
+                "FS_THR_ENABLE": 3,     # RC failsafe: LAND, with its pause of 4 s before the descent
+                "SIM_WIND_T": 1,        # the same wind at every altitude
+                "SIM_WIND_SPD": 0,
+                "SIM_WIND_DIR_Z": 90,   # straight up
+            })
+            # refer to VortexLandDetectorNoFalseGroundContact
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+            self.takeoff(60, mode="LOITER")
+            # the option "force flying" (RCx_OPTION 159) stops the landing
+            # detection in the modes that do not land, so a level vehicle in
+            # the updraft stays in flight. The ground-contact signs do not
+            # use this option
+            self.run_auxfunc(159, 2)
+
+            wind_ms = self.vortex_find_motor_limit_updraft()
+
+            def hold_in_updraft(what):
+                """the vehicle has a zero climb demand"""
+                self.delay_sim_time(3, reason="the descent stops")
+                start = self.mav.location()
+                self.set_parameter("SIM_WIND_SPD", wind_ms)
+                self.vortex_assert_in_air_for(20, what)
+                drift_m = self.get_distance(start, self.mav.location())
+                m = self.assert_receive_message("VFR_HUD", timeout=5)
+                self.set_parameter("SIM_WIND_SPD", 0)
+                self.progress("%s: horizontal drift %.2f m, climb %.2f m/s, throttle %u" %
+                              (what, drift_m, m.climb, m.throttle))
+                # the wind has no horizontal part, and nothing relaxes the
+                # horizontal controller
+                if drift_m > 5:
+                    raise NotAchievedException("%s: horizontal drift %.2f m, want 5 m or less" % (what, drift_m))
+                self.delay_sim_time(20, reason="the vehicle recovers from the updraft")
+
+            self.start_subtest("LOITER: hold directly after a descent")
+            self.set_rc(3, 1000)
+            self.delay_sim_time(5)
+            self.set_rc(3, 1500)
+            hold_in_updraft("LOITER hold")
+
+            self.start_subtest("GUIDED: hold directly after a descent")
+            self.change_mode("GUIDED")
+            tend = self.get_sim_time() + 5
+            while self.get_sim_time_cached() < tend:
+                self.vortex_send_guided_velocity(0, 0, 1.5)
+                self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+            self.vortex_send_guided_velocity(0, 0, 0)
+            hold_in_updraft("GUIDED hold")
+
+            self.start_subtest("LAND that holds its altitude")
+            self.change_mode("LOITER")
+            # a climb first: the upstream throttle mix uses the sign of the
+            # desired climb rate, and "force flying" has no effect in LAND
+            self.set_rc(3, 1700)
+            self.delay_sim_time(3)
+            self.set_rc(3, 1500)
+            self.delay_sim_time(3)
+            self.set_parameter("SIM_WIND_SPD", wind_ms)
+            self.delay_sim_time(12, reason="the motors come to the lower limit, as in the measurement")
+            # LAND holds for 4 s of sim time (LAND_WITH_DELAY_MS), so give the
+            # commands of the test a small part of that time
+            speedup = self.get_parameter("SIM_SPEEDUP")
+            self.set_parameter("SIM_SPEEDUP", 2)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.wait_mode("LAND", timeout=20)
+            land_s = self.get_sim_time()
+            self.delay_sim_time(1)
+            self.send_cmd_do_set_mode("LOITER")
+            self.wait_mode("LOITER", timeout=5)
+            self.progress("LAND held for %.1f s" % (self.get_sim_time() - land_s))
+            self.set_parameters({"SIM_RC_FAIL": 0, "SIM_WIND_SPD": 0, "SIM_SPEEDUP": speedup})
+            self.vortex_assert_in_air_for(5, "after LAND")
+
+            self.run_auxfunc(159, 0)
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=180)
+
+            (seconds, longest) = self.vortex_contact_signs_in_flight(2.0)
+            self.progress("longest period with the ground-contact signs, for each mode number: %s" % longest)
+            self.progress("time with the ground-contact signs in flight, for each mode number: %s" % seconds)
+            found = self.vortex_ground_contact_in_flight(2.0)
+            if found:
+                raise NotAchievedException("GROUND_CONTACT_MAYBE in flight above 2 m: %s" % found[:5])
+            # 5 is LOITER, 4 is GUIDED, 9 is LAND
+            for mode, want_s in (5, 3), (4, 3), (9, 0.5):
+                if seconds.get(mode, 0) < want_s:
+                    raise NotAchievedException("mode %u: the signs were true for %.1f s, want %.1f s or more" %
+                                               (mode, seconds.get(mode, 0), want_s))
+                # the sum is not sufficient: many short periods give no
+                # GROUND_CONTACT_MAYBE, also without the descent guard
+                if longest.get(mode, 0) < self.VORTEX_LDET_TRIGGER_S:
+                    raise NotAchievedException("mode %u: the longest period with the signs is %.2f s, want %.1f s or more" %
+                                               (mode, longest.get(mode, 0), self.VORTEX_LDET_TRIGGER_S))
+        finally:
+            self.set_rc(3, 1000)
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            # the reboot also clears the option "force flying"
+            self.reboot_sitl()
+
+    def vortex_assert_ground_hold_for(self, seconds, velocity=None):
+        """for seconds of sim time the vehicle is armed, landed and at ground
+        idle. If velocity is given, send it as a GUIDED target"""
+        tend = self.get_sim_time() + seconds
+        while self.get_sim_time_cached() < tend:
+            if velocity is not None:
+                self.vortex_send_guided_velocity(*velocity)
+            m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+            if m.landed_state != mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND:
+                raise NotAchievedException("ground hold: landed_state %s" % self.landed_state_name(m.landed_state))
+            if not self.armed(cached=True):
+                raise NotAchievedException("ground hold: disarmed before the end of the time")
+        # MOT_SPIN_ARM 0.1 is 1100 us and MOT_SPIN_MIN 0.15 is 1150 us
+        m = self.assert_receive_message("SERVO_OUTPUT_RAW", timeout=5)
+        if m.servo1_raw <= 1000 or m.servo1_raw >= 1150:
+            raise NotAchievedException("ground hold: motor 1 at %u us is not ground idle" % m.servo1_raw)
+
+    def VortexGuidedLandHold(self):
+        """Vortex F-20 (S-82): after a touchdown in GUIDED the vehicle detects the landing, goes to ground idle and stays
+        armed for GUID_LAND_HOLD seconds. DISARM_DELAY and the throttle stick do not change this time. An old target
+        does not lift the vehicle, a takeoff command does. A mode change and a disarm command end the hold. With
+        GUID_LAND_HOLD 0, DISARM_DELAY applies"""
+        hold_s = 20
+        descent = (1, 0, 1)     # NED, m/s
+        self.vortex_land_detector_test_begin({
+            "GUID_LAND_HOLD": hold_s,
+        })
+        try:
+            self.start_subtest("armed hold: DISARM_DELAY 5 s with a low stick, and a climb target, have no effect")
+            self.takeoff(5, mode="GUIDED")
+            self.vortex_wait_on_ground(30, velocity=descent)
+            self.wait_statustext("Landed in Guided: armed for %u s" % hold_s, check_context=True)
+            self.delay_sim_time(2)      # the motors go to ground idle
+            self.vortex_assert_ground_hold_for(8, velocity=(0, 0, -1))
+
+            self.start_subtest("a takeoff command in the hold lifts the vehicle")
+            self.user_takeoff(alt_min=5, timeout=60)
+
+            self.start_subtest("second touchdown: a stick at the centre does not stop the disarm at the end of the time")
+            self.set_rc(3, 1500)
+            landed_s = self.vortex_wait_on_ground(30, velocity=descent)
+            self.wait_disarmed(timeout=hold_s + 10)
+            armed_s = self.get_sim_time() - landed_s
+            self.progress("armed for %.1f s after the landing" % armed_s)
+            # the heartbeat has 1 Hz
+            if armed_s < hold_s - 1 or armed_s > hold_s + 4:
+                raise NotAchievedException("armed for %.1f s after the landing, want %u s" % (armed_s, hold_s))
+
+            self.start_subtest("a mode change ends the hold, and DISARM_DELAY applies")
+            self.set_rc(3, 1000)
+            self.set_parameter("GUID_LAND_HOLD", 100)
+            self.takeoff(5, mode="GUIDED")
+            self.vortex_wait_on_ground(30, velocity=descent)
+            self.delay_sim_time(2)
+            self.vortex_assert_ground_hold_for(4)
+            self.change_mode("LOITER")
+            self.wait_disarmed(timeout=self.VORTEX_LAND_DISARM_LIMIT_S)
+
+            self.start_subtest("a disarm command operates in the hold")
+            self.takeoff(5, mode="GUIDED")
+            self.vortex_wait_on_ground(30, velocity=descent)
+            self.delay_sim_time(2)
+            self.vortex_assert_ground_hold_for(4)
+            self.run_cmd(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, p1=0)
+            self.wait_disarmed(timeout=5)
+
+            self.start_subtest("GUID_LAND_HOLD 0 (the default): DISARM_DELAY applies")
+            self.set_parameter("GUID_LAND_HOLD", 0)
+            self.takeoff(5, mode="GUIDED")
+            self.vortex_wait_on_ground(30, velocity=descent)
+            self.wait_disarmed(timeout=self.VORTEX_LAND_DISARM_LIMIT_S)
+        finally:
+            self.vortex_land_detector_test_end()
 
     def tests1e(self):
         '''return list of all tests'''
@@ -18005,25 +19360,46 @@ return update, 1000
             self.VortexCloudArmAuthChecksum,
             self.VortexCloudArmAuthFailOpen,
             self.VortexCloudArmAuthPilotScope,
+            self.VortexCloudArmAuthCompanion,
             self.VortexCloudArmAuthPilotOnly,
             self.VortexCompanionIsNeverRCInput,
             self.VortexSimJSONRpmAndMag,
             self.VortexSimImuSaturation,
             self.VortexSimGpsFixType,
             self.VortexLandDetectorGroundWindup,
-            self.VortexLandDetectorNoFalseGroundContact,
+            # speedup 8: the two tests read LDET records, which the logger can drop at a high speedup
+            Test(self.VortexLandDetectorNoFalseGroundContact, speedup=8),
+            self.VortexLandDetectorAllPositionModes,
+            Test(self.VortexLandDetectorUpdraftHold, speedup=8),
+            self.VortexGuidedLandHold,
             self.VortexSigningExemption,
             self.VortexCompanionLinkRestricted,
+            self.VortexCompanionProtectedParameters,
+            self.VortexOperatorOnlyList,
+            self.VortexParamErrorLink,
+            self.VortexUpdateLock,
+            self.VortexCompanionPortWithoutBit14,
+            self.VortexRestrictedMessages,
+            self.VortexRestrictedFlightRefused,
+            self.VortexUnsignedLinkRestricted,
+            self.VortexLinkClassAtBoot,
+            self.VortexAdsbPortRestricted,
+            self.VortexRouteTableLimit,
+            self.VortexCompanionForward,
+            self.VortexCompanionGripper,
             self.VortexPayloadPort,
             self.VortexPayloadPortSigning,
             self.VortexPayloadGripper,
             self.VortexPayloadGripperLua,
             self.VortexPayloadGripperAcks,
             self.VortexPayloadGripperResults,
+            self.VortexPayloadGripperLostAnswers,
             self.VortexPayloadSignedForward,
             self.VortexCompanionFenceMask,
             self.VortexCompanionCrashEvent,
             self.VortexCompanionParachuteEvent,
+            self.VortexModeButtonPreArm,
+            self.VortexCompanionParachuteTwoReleases,
             # real time: the radio bridge paces bytes at 57600 baud in wall
             # time, which a vehicle running at the speedup would outrun
             Test(self.VortexSignedOverRadioBridge, speedup=1),
@@ -18207,10 +19583,11 @@ return update, 1000
         ret.extend(self.tests1e())
         ret.extend(self.tests2a())
         ret.extend(self.tests2b())
+        ret.extend(self.tests3a())
         return ret
 
     def disabled_tests(self):
-        return {
+        ret = {
             "Parachute": "See https://github.com/ArduPilot/ardupilot/issues/4702",
             "GroundEffectCompensation_takeOffExpected": "Flapping",
             "GroundEffectCompensation_touchDownExpected": "Flapping",
@@ -18218,7 +19595,17 @@ return update, 1000
             "SMART_RTL_EnterLeave": "Causes a panic",
             "SMART_RTL_Repeat": "Currently fails due to issue with loop detection",
             "RTLStoppingDistanceSpeed": "Currently fails due to vehicle going off-course",
+            # Vortex S-150: DDS_UPD_LOCK is a DDS parameter, and the SITL
+            # builds of this suite have no DDS. The workflow "test dds"
+            # (config sitltest) runs the test by its name on a DDS build
+            "VortexUpdateLock": "runs in test dds (needs --enable-DDS)",
         }
+        ret.update(self.VORTEX_ACCESS_DISABLED)
+        ret.update(self.VORTEX_FAULT_DISABLED)
+        if not os.environ.get("VORTEX_AIRFRAME_PARM"):
+            # a skip, not a pass: the test examined nothing
+            ret["VortexAirframeParameters"] = "needs VORTEX_AIRFRAME_PARM (the fw-e2e airframe job)"
+        return ret
 
 
 class AutoTestCopterTests1a(AutoTestCopter):
@@ -18254,6 +19641,11 @@ class AutoTestCopterTests2a(AutoTestCopter):
 class AutoTestCopterTests2b(AutoTestCopter):
     def tests(self):
         return self.tests2b()
+
+
+class AutoTestCopterTests3a(AutoTestCopter):
+    def tests(self):
+        return self.tests3a()
 
 
 class AutoTestCAN(AutoTestCopter):

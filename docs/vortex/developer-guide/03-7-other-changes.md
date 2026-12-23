@@ -3,8 +3,8 @@
 [Back to chapter 3](03-architecture.md)
 
 This section covers the smaller Vortex changes: the boot tune, the
-simulation, the F-14 flight code fixes, the F-12 Aeron frame checks and the
-build system.
+simulation, the F-14 flight code fixes, the F-12 Aeron frame checks, the
+change of the fence type in flight and the build system.
 
 ## Boot tune (`AP_Notify`)
 
@@ -70,7 +70,7 @@ own test.
 | `AC_AutoTune` | `d028d6cd85`, `fc48860ea3`, `755f3c54d3` | Upstream fixes: the level check uses the rate magnitude, no level timeout while the yaw target slews, the vehicle settles after the slew | QAUTOTUNEYawRepoint |
 | `AP_Logger` (file backend) | `ca69108f76` | `AP_Logger_File::get_num_logs()` counts from the oldest log that exists. Before, the log list had entries for removed logs | TestLogDownloadOldestRemoved |
 | `AP_Logger` (block backend) | `c281920d78` | Upstream a602d9a75c: the block backend uses the configured buffer size, not 64 kB at most | DataFlashErase |
-| `AP_Baro` | `8181d6806b`, `4e849226ff` | A baro that gave no data at boot is calibrated after 1 s of healthy data, only while disarmed. The text "Baro<n>: late calibration" comes one time. A baro that is never healthy still blocks arming | `VortexBaroLateCalibration` |
+| `AP_Baro` | `8181d6806b`, `4e849226ff` | A baro that gave no data at boot is calibrated from the mean of a steady window (at least 2 s and 8 samples, spread at most 50 Pa, F-26 B), only while disarmed. The text "Baro<n>: late calibration" comes one time. A baro that is never healthy still blocks arming | `VortexBaroLateCalibration` |
 | `AP_ExternalAHRS` (VectorNav) | `eebb7e6dc8`, `c530d1e6bf`, `2e0a27cd5d` | A position that is not finite or is out of range is not published (no undefined int32 conversion) | VectorNavEAHRSInvalidData |
 
 The Vortex aircraft use a Cube Orange+. It has no dataflash chip and logs to
@@ -112,6 +112,131 @@ with a correct checksum and one bad value. The test AeronEAHRSInvalidData
 (`arduplane.py`, group `tests1b`) uses it. The test waits for the text,
 flies a mission, and checks the published position against the simulator
 (`d5925194e1`).
+
+## A change of the fence type (`AC_Fence`)
+
+Upstream copies `FENCE_TYPE` to the enabled fences only when
+`FENCE_ENABLE` or `FENCE_AUTOENABLE` changes. Thus a type that a station
+added while the fence was on read back, but it was not active. A type that
+the station removed ended at once.
+
+`AC_Fence::update_type()` in `libraries/AC_Fence/AC_Fence.cpp` now applies
+the change, 10 times each second. The rules are in the class
+`AC_Fence_TypeChange` (`libraries/AC_Fence/AC_Fence_TypeChange.h`), which
+uses only its arguments.
+
+| Case | Result |
+|---|---|
+| The fence is on, and a type comes | The type becomes active. The text names it, for example "Max Alt fence now active". The log gets the same events as for a command |
+| The polygon type comes, but there is no polygon | No text. The polygon fence is active when the polygon comes |
+| The fence is off: a command, the RC switch, a mission item, the landing or the disarm switched it off | It stays off, also if the type goes through 0. If `FENCE_ENABLE` is 1, or if the floor is active, the WARNING text is "Fence is off, new FENCE_TYPE not active" |
+| `FENCE_ENABLE` is 1, and the type was 0 or only the minimum altitude | No fence could be active, but the fence is on. The new type becomes active |
+| A person disabled one type with a mask, and a different type comes | The disabled type stays off. The new type becomes active |
+| A type goes and comes back | It is a new type: it becomes active if the fence is on |
+| The minimum altitude type (the floor) comes | The change never starts it. `AC_Fence::auto_enable_fence_floor()` starts it as before. But after the fence was switched off without the floor in the type, that automatic start waits for the next command, arm or change of `FENCE_ENABLE` |
+| `FENCE_ENABLE` changes at the same time | As before: the type applies as a whole |
+| `FENCE_AUTOENABLE` changes, `FENCE_ENABLE` is 1, and a person switched the fence off | It stays off. The WARNING text is "Fence stays off, FENCE_AUTOENABLE changed". A type that a person disabled stays off too |
+| `FENCE_AUTOENABLE` changes, `FENCE_ENABLE` is 1, and the disarm or the landing switched the fence off | As before: the fence starts. Else the next flight has no fence with `FENCE_AUTOENABLE` 0 |
+| The boot | Not a change: no text, and no start |
+
+The state "on" is about the fences other than the floor. The active fences
+alone cannot give it: a fence that is off and a fence with no type both have
+no active fence. `AC_Fence::enable()` sets the state. A
+disable switches the fence off if its mask has all fences other than the
+floor, or if no active fence stays. A command for the floor only does not
+switch the other fences on.
+
+A type that is removed is also not enabled now. Thus `AC_Fence::enabled()`
+is false after the removal of the last active type. A Plane in the fence
+return then goes back to its mode before the breach, as after a disable of
+the fence.
+
+Two threads change the state of the fence. `AC_Fence::update()` and the
+commands run in the main thread on each vehicle. `AC_Fence::check()` runs in
+the IO thread (`AP_Vehicle::fence_checks_async()`). `AC_Fence::_state_sem`
+makes each change of the state one step. Thus an "off" of the pilot is not
+lost when the IO thread changes the floor at the same time. The code holds
+this semaphore only for the change: it writes the log and the text after it.
+No test proves this: in SITL the IO functions run in the main thread.
+
+A `FENCE_ENABLE` value other than 0 and 1 means "on". `AC_Fence::update()`
+sees it as one change. Before, it was a new change on each call, and the fence
+started again after each "off". A negative `FENCE_AUTOENABLE` had the same
+fault.
+
+The names of the fences in a text come from `AC_Fence_Names::add()`
+(`libraries/AC_Fence/AC_Fence_Names.h`). It ignores a bit that has no name.
+The text "cleared margin breach" (`FENCE_OPTIONS` bit 2) names only the
+fences whose margin breach ends. Before, a removed type gave bits with no
+name, and the text code read after the end of the list.
+
+The tests: `test_fence_names.cpp` (the names), `VortexFaultFenceMarginText`
+(Copter), `test_fence_type_change.cpp` (each rule),
+`VortexFaultFenceType` (Copter) and `VortexFaultPlaneFenceType` (Plane).
+
+## A failsafe in a landing (Copter)
+
+The rule: while `FS_OPTIONS` bit 3 (value 8) is set, no failsafe changes a
+landing into a return, a climb or a hold. The reason: a landing at a wrong
+place is a smaller danger than a climb with an empty battery.
+
+Upstream has this rule for the RC, battery and station failsafes only.
+`Copter::landing_continues_in_failsafe()` in `ArduCopter/events.cpp` adds
+three failsafes. It is true if `flightmode->is_landing()` is true and bit 3
+is set. Without bit 3 the behaviour is the upstream behaviour.
+
+| Failsafe | Function | Before | Now, with bit 3 |
+|---|---|---|---|
+| Fence breach | `Copter::fence_check()` (`ArduCopter/fence.cpp`) | `FENCE_ACTION`, for example RTL, also from LAND | LAND. The text is "Fence Failsafe - Continuing Landing" |
+| Dead reckoning | `Copter::failsafe_deadreckon_check()` | The landing part of RTL or AUTO changed to the `FS_DR_ENABLE` action, for example SmartRTL | LAND. The text is "Dead Reckoning Failsafe - Continuing Landing" |
+| Terrain data missing | `Copter::failsafe_terrain_on_event()` | AUTO changed to RTL. RTL started again with its climb | LAND. The text is "Terrain Failsafe - Continuing Landing" |
+
+These modes are a landing: LAND, and the landing part of RTL, SMART_RTL and
+AUTO. The payload place of AUTO is not a landing: its behaviour did not
+change. The descent of RTL to an `RTL_ALT_FINAL_M` above 0 is not a landing.
+
+The design:
+
+- The vehicle changes to LAND, as upstream does for the other failsafes. It
+  does not stay in RTL or AUTO. LAND needs no position, so a later loss of the
+  position does not end the landing. A mission item cannot start a climb.
+- From RTL, SMART_RTL or AUTO, LAND keeps the horizontal target of the
+  position controller. If the mode is already LAND, only the mode reason
+  changes.
+- For dead reckoning and terrain, a change to LAND waits 4 s before the
+  descent continues, as for the other failsafes. The fence has no pause.
+- The mode reason is the reason of the failsafe. Thus the companion cannot
+  stop the landing (R2).
+- A change of the mode in a breach starts the manual recovery of the fence
+  (10 s), as before. In LAND there is no change, so it does not start.
+- The disarm on the ground, `FENCE_ACTION` 0 (report only), the breach text
+  and the log did not change.
+- A person can change the mode. With `FENCE_OPTIONS` bit 0, no person can
+  change it while the breach stays. This is the upstream function of that
+  bit, and it was the same in the RTL of the fence.
+
+After the dead-reckoning timeout (`FS_DR_TIMEOUT`), LAND continues with no
+position control: the vehicle drifts with the wind. In the landing part of
+RTL, the EKF failsafe selects ALT_HOLD with `FS_EKF_ACTION` 2.
+
+These paths can still change a landing. This change does not touch them:
+
+- The EKF failsafe can select ALT_HOLD from the landing part of RTL,
+  SMART_RTL or AUTO.
+- The ADS-B avoidance (`AVD_ENABLE`) does nothing in LAND, but it acts in the
+  landing part of RTL, SMART_RTL and AUTO.
+- A script can select each mode.
+- Precision landing can climb to try the landing again (`PLND_RET_MAX`).
+
+The rule also applies in an exclusion zone, and with a good battery (owner
+ruling of 2026-12-23). The fence avoidance does not act on the stick in LAND:
+a pilot can move a landing into a zone with `AVOID_ENABLE` on.
+
+The tests: `VortexFaultLandingFence`, `VortexFaultLandingZone`,
+`VortexFaultLandingDeadReckoning`, `VortexFaultLandingTerrain` and
+`VortexFaultLandingFailsafes`. The rule has
+no mutant: `vortex_mutation_check.py` runs GTests only, and this rule is in
+the vehicle code.
 
 ## Build system
 

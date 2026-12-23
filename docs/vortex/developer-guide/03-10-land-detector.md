@@ -1,4 +1,4 @@
-# 3.10 Land detector ground contact (F-16)
+# 3.10 Land detector ground contact (F-16, F-20)
 
 [Back to chapter 3](03-architecture.md)
 
@@ -14,6 +14,8 @@ The commits:
 - `c83f6cd1a6`: the coordinator's conditions and more tests;
 - `f1ce89340a` and `d0d56d27ba`: corrections from the log analysis;
 - `1aa050a69a` and `4ae4de9682`: test fixes.
+
+Item F-20 continues F-16. Its commits have "(F-20)" in the subject.
 
 > **CAUTION:** The messages of `fbeb532eed` and `b616fe8620` say that the
 > lean demand stays under the 30 degree limit of the crash check. That text
@@ -46,6 +48,10 @@ These facts come from the code and from `f1ce89340a` and `d0d56d27ba`:
 
 ## The fix
 
+F-16 made the first fix: a relax in some modes. F-20 (owner ruling S-82)
+moved the relax into the position controller and changed the descent guard.
+This section describes the code with F-20.
+
 ### The ground-contact signal
 
 `update_land_detector()` computes `ground_contact_signs` in the branch that
@@ -58,59 +64,106 @@ land detector checks that do not use the lean demand:
 - the vertical speed under 1 m/s (`descent_rate_low`; 2 m/s with a
   weight-on-wheels sensor);
 - the rangefinder check and the weight-on-wheels check;
-- a descent demand: `flightmode->is_landing()`, or
-  `pos_control->get_vel_desired_U_ms()` less than 0.
-
-The descent demand stops a relax in the air (`c83f6cd1a6`). In a strong
-updraft, a vehicle that holds its altitude can have the motors at the lower
-limit. It can also have no acceleration and no vertical speed.
+- the horizontal and the vertical position controllers are active;
+- a real descent demand (the next section).
 
 When the signs stay true for 0.2 s (the define
 LAND_DETECTOR_MAYBE_TRIGGER_SEC), the member `Copter::ground_contact_maybe`
 becomes true. It is never true when the vehicle is disarmed or
 `land_complete` is true. The land detector checks themselves do not change.
 
+### The descent guard
+
+In a strong updraft, a vehicle that holds its altitude can have the motors
+at the lower limit, no acceleration and no vertical speed. These are the
+signs of a ground contact. So the guard needs a descent demand:
+
+- The desired descent speed must be over 0.05 m/s (the define
+  GROUND_CONTACT_DESCENT_MIN_MS). The sign of the desired speed is not
+  sufficient, because the speed decays to zero after a descent and keeps its
+  sign for many seconds. The lowest real demand is 0.1 m/s, in precision
+  landing.
+- The guard is the same in a mode that lands. LAND can hold its altitude:
+  the pause after a failsafe, and precision landing far from its target.
+- A contact that started continues for at most 3 s after the demand ends
+  (the define GROUND_CONTACT_HOLD_MS). The demand can end on the ground,
+  when the shaped path gets to a position target below the ground. The
+  detection needs approximately 2 s after the contact: the relax, the ramp
+  of the throttle mix and the 1 s of the land detector.
+
 ### The relax
 
-`AC_PosControl::NE_relax_for_ground_contact()` in
-`libraries/AC_AttitudeControl/AC_PosControl.cpp`:
+The land detector calls `AC_PosControl::NE_set_ground_contact()` in each
+loop. This is the only caller. `AC_PosControl::NE_update_controller()` then
+calls `AC_PosControl::NE_apply_ground_contact()`, after the lean limit and
+before the conversion to lean angles. So the relax applies to each mode that
+uses the NE position controller, and to each type of target:
 
-- calls `NE_soften_for_landing()`, which moves the position target to the
-  vehicle, so the P term goes;
-- multiplies the NE velocity I term by `1 - dt / (dt + 0.5)` in each call,
-  so it decays to zero with a time constant of 0.5 s (the constant
-  POSCONTROL_GROUND_CONTACT_I_TC in `AC_PosControl.h`).
+- A scale of the acceleration demand moves from 1 to 0 with a time constant
+  of 0.5 s (`TC` in `libraries/AC_AttitudeControl/AC_GroundContactRelax.h`). When the
+  contact ends, it moves back to 1. So the demand has no step.
+- A velocity damping replaces the part that the scale removes. Its limit is
+  1.7 m/s/s (`DAMP_MAX_MSS`), a lean of 10 degrees.
+  On the ground the velocity is zero, so the demand goes to zero. In the air
+  the damping limits the drift.
+- The NE velocity I term decays with the same time constant. The limit
+  vector stops its growth, and it stops the movement of the shaped path away
+  from the vehicle.
+- `AC_PosControl::NE_init_controller()` puts the output demand into the I
+  term and sets the scale to 1 again.
 
-The I term has only its IMAX as a limit, so a soften of the position error
-alone does not remove the demand. `AC_Loiter::relax_for_ground_contact()`
-calls the same function.
+The position target does not move, because GUIDED, CIRCLE and the waypoint
+paths write their target again in each loop.
 
-### The callers
+The default state is no contact. Then the controller output is the output of
+the upstream controller. Plane and Sub do not call the function. The
+upstream soften on `land_complete_maybe` does not change.
 
-Each caller relaxes only when `land_complete_maybe` is false and
-`ground_contact_maybe` is true. When `land_complete_maybe` is true, the
-upstream soften runs as before.
+The relax applies in LOITER, POSHOLD, BRAKE, ZIGZAG, SYSTEMID, CIRCLE,
+FOLLOW, LAND, RTL, SMART_RTL, AUTO and GUIDED. It does not apply to an
+attitude target in GUIDED, because that target does not use the NE
+controller. The release of the payload place still needs
+`land_complete_maybe`.
 
-| Mode | Function |
-|---|---|
-| LOITER | `ModeLoiter::run()` in `ArduCopter/mode_loiter.cpp` |
-| POSHOLD | `ModePosHold::run()` in `ArduCopter/mode_poshold.cpp` |
-| BRAKE | `ModeBrake::run()` in `ArduCopter/mode_brake.cpp` |
-| ZIGZAG | `ModeZigZag::manual_control()` in `ArduCopter/mode_zigzag.cpp` |
-| SYSTEMID | `ModeSystemId::run()` in `ArduCopter/mode_systemid.cpp` |
-| LAND, RTL, AUTO landing | `Mode::land_run_horizontal_control()` in `ArduCopter/mode.cpp` |
-| AUTO payload place | `PayloadPlace::run()` in `ArduCopter/mode_auto.cpp`. The release still needs `land_complete_maybe` |
+### The throttle mix
 
-GUIDED has no relax. It sets its position target from the external command
-in each loop, so a soften is overwritten. A ground deadlock in GUIDED comes
-from the commander's target. The commander lands with LAND, or the station
-uses the forced disarm (`c83f6cd1a6`).
+`Copter::update_throttle_mix()` selects the maximum mix for a large lean
+demand and when no descent is demanded. The land detector needs the minimum
+mix. So these two conditions do not apply while `ground_contact_maybe` is
+true. A large angle error, a high acceleration and the option "force flying"
+still select the maximum mix.
 
-Item F-20 (step 3) continues this work. Owner ruling S-82 gives the target
-rule: the relax applies in every position mode, in one common place, and
-GUIDED gets a bounded ground hold with a parameter for each airframe,
-default off. The step 1 candidate does not have that change
-([chapter 8](08-open-work.md)).
+## The armed ground hold in GUIDED
+
+The parameter `GUID_LAND_HOLD` (0 to 120 s, default 0) sets the time that the
+vehicle stays armed after a landing in GUIDED. The code is in
+`ArduCopter/motors.cpp`:
+
+- `Copter::guided_ground_hold_start()`: the land detector calls it when it
+  detects a landing. The vehicle sends "Landed in Guided: armed for N s".
+- `Copter::guided_ground_hold_update()`: it disarms the vehicle at the end of
+  the time, for each position of the throttle stick. It does not disarm
+  while the motors are above ground idle, thus not in a takeoff.
+- `Copter::auto_disarm_check()`: `DISARM_DELAY` does not disarm the vehicle
+  in the hold. When the emergency stop is on or the motor interlock is off,
+  `DISARM_DELAY` applies too.
+- `Copter::set_land_complete()`: the disarm-on-land bit of `PILOT_THR_BHV`
+  has no effect in the hold.
+
+The hold ends when the mode changes, when the vehicle is in the air again,
+when it is disarmed, or when `GUID_LAND_HOLD` becomes 0. Then the normal
+rules apply. The other disarm paths do not change: the sticks, a disarm
+command, the companion's disarm, a failsafe on the ground, the crash check.
+
+On the ground the GUIDED controllers return before they use their target, so
+an old target cannot lift the vehicle. A takeoff command can (MAVLink, DDS
+or a script). An attitude target with a climb rate or a thrust above zero
+can also, as in upstream. The DDS front door refuses attitude targets on the
+ground. A takeoff command also clears a pause (`DO_PAUSE_CONTINUE`) from
+before the landing.
+
+Only the mode GUIDED has the hold: not a guided segment of AUTO, not
+GUIDED_NOGPS, not a scripted mode, and not a traditional helicopter.
 
 ### The log flag
 
@@ -125,9 +178,19 @@ LARGE_ANGLE_ERROR and LARGE_ANGLE_REQUEST. F-16 does not change that.
 | `VortexLandDetectorGroundWindup` | A fast touchdown while the vehicle moves (`PILOT_SPD_DN` 3, `LOIT_ANG_MAX` 25, no rangefinder, as on Ranger before the interim rule), then LOITER, POSHOLD or LAND. The vehicle disarms by itself within 15 s, with no crash-check disarm. Two stop ways: the stick disarm after the landing is detected (`DISARM_DELAY` 0, `ARMING_RUDDER` 2), and the signed station's forced disarm right after the touchdown |
 | `VortexLandDetectorNoFalseGroundContact` | In the air with the motors near the lower limit (an updraft while the vehicle holds, an updraft with wind while the pilot demands the full descent, a full-rate descent with a full forward lean, a hard brake near the ground) the land detector stays in the air. The onboard log has no GROUND_CONTACT_MAYBE above 2 m. In the updraft descent the horizontal drift must stay at 5 m or less |
 
-Both are Copter tests in `Tools/autotest/arducopter.py`, in the group
-`tests2b`. Both set the EXTENDED_SYS_STATE rate first
+| `VortexLandDetectorAllPositionModes` | F-20: a touchdown while the horizontal target moves away, in GUIDED (a velocity target, a position target below the ground), CIRCLE, RTL (the pilot moves the landing point) and AUTO (a waypoint below the ground). The land detector detects the landing and the vehicle disarms |
+| `VortexLandDetectorUpdraftHold` | F-20: no GROUND_CONTACT_MAYBE above 2 m while the vehicle holds its altitude in an updraft that puts the motors at the lower limit: LOITER and GUIDED directly after a descent, and LAND in its pause. The log must show that the other signs were true in each of these modes |
+| `VortexGuidedLandHold` | F-20: the vehicle stays armed for `GUID_LAND_HOLD` after a touchdown in GUIDED. A climb target does not lift it, a takeoff command does. It disarms at the end of the time with the stick at the centre. A mode change and a disarm command end the hold. With 0, `DISARM_DELAY` applies |
+
+All are Copter tests in `Tools/autotest/arducopter.py`, in the group
+`tests2b`. All set the EXTENDED_SYS_STATE rate first
 ([chapter 7](07-debug-lessons.md)).
+
+The drag of the SITL quad equals its weight in an updraft of approximately
+17 m/s (`libraries/SITL/SIM_Frame.cpp`: 45 degrees at 15.08 m/s with
+momentum drag, and no momentum drag at zero thrust). A weaker updraft does
+not put the motors at the lower limit. So `VortexLandDetectorUpdraftHold`
+measures the climb rate at zero throttle and calculates the wind from it.
 
 `b616fe8620` failed on the code before the fix with "Failed to DISARM within
 15.000000s" (`f1ce89340a`).
@@ -144,7 +207,15 @@ events, then a summary of the lean demand and its cause. The option
 
 - The relax can act in the air when an updraft is as strong as the
   demanded descent. `VortexLandDetectorNoFalseGroundContact` bounds the
-  drift in one such case.
+  drift in one such case, and the velocity damping limits it.
+- The checks of the upstream land detector do not change. They can be true
+  in the same conditions, with or without the relax.
+- A position target must be sufficiently below the ground. The descent
+  demand must continue until the motors are at the lower limit. A design
+  calculation gives 0.5 m as the lowest value for the default gains. No
+  test proves that value. Use 2 m or more, a velocity target, or LAND.
+- An attitude target in GUIDED with a lean over 15 degrees still blocks the
+  land detector, because that lean is the command.
 - A lean demand that starts in the air can make a real aircraft tip at
   touchdown. The SITL ground model sets roll and pitch to zero at contact,
   so SITL cannot show a tip (`f1ce89340a`).

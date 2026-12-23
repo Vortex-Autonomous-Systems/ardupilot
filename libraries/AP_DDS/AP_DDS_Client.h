@@ -29,9 +29,6 @@
 #if AP_DDS_STATUS_PUB_ENABLED
 #include "ardupilot_msgs/msg/Status.h"
 #endif // AP_DDS_STATUS_PUB_ENABLED
-#if AP_DDS_JOY_SUB_ENABLED
-#include "sensor_msgs/msg/Joy.h"
-#endif // AP_DDS_JOY_SUB_ENABLED
 #if AP_DDS_COMPANION_CONTROL_ENABLED
 #include "ardupilot_msgs/msg/AttitudeSetpoint.h"
 #include "ardupilot_msgs/msg/CompanionHeartbeat.h"
@@ -75,6 +72,10 @@
 #include "fcntl.h"
 
 #include <AP_Param/AP_Param.h>
+
+#include "AP_DDS_Entity_Gate.h"
+#include "AP_DDS_Stream_Watch.h"
+#include "AP_DDS_Text_Limit.h"
 
 #define DDS_MTU             512
 #define DDS_STREAM_HISTORY  8
@@ -235,7 +236,7 @@ private:
     uint64_t last_control_status_time_ms;
     // The last ms timestamp AP_DDS looked at the control status for a change
     uint64_t last_control_status_check_time_ms;
-    // authority change counter at the time of the last published control status
+    // change counter at the time of the last published control status
     uint16_t last_control_status_change_count;
     bool control_status_published;
     //! @brief Serialize the control status and publish to the IO stream(s)
@@ -250,10 +251,6 @@ private:
     static void populate_static_transforms(tf2_msgs_msg_TFMessage& msg);
 #endif // AP_DDS_STATIC_TF_PUB_ENABLED
 
-#if AP_DDS_JOY_SUB_ENABLED
-    // incoming joystick data
-    static sensor_msgs_msg_Joy rx_joy_topic;
-#endif // AP_DDS_JOY_SUB_ENABLED
 #if AP_DDS_VEL_CTRL_ENABLED
     // incoming REP147 velocity control
     static geometry_msgs_msg_TwistStamped rx_velocity_control_topic;
@@ -281,12 +278,43 @@ private:
     static rcl_interfaces_srv_SetParameters_Response set_parameter_response;
     static rcl_interfaces_srv_GetParameters_Request get_parameters_request;
     static rcl_interfaces_srv_GetParameters_Response get_parameters_response;
-    static rcl_interfaces_msg_Parameter param;
+    // Vortex F-19 (R1): write one parameter for the companion. reason is
+    // the text of the result
+    static bool set_parameter(const rcl_interfaces_msg_Parameter &request, const char *&reason) WARN_IF_UNUSED;
 #endif
+
+    // Vortex F-19 (M-5): each of these has at most one text in 5 s
+    enum class ServiceText : uint8_t {
+        ARM = 0,
+        MODE,
+        TAKEOFF,
+        CONTROL,
+        COMMAND,
+        SET_PARAMETERS,
+        GET_PARAMETERS,
+        TRANSFORM,
+        REPLY_DELAYED,
+        REPLY_DROPPED,
+        COUNT,  // must be last
+    };
+    AP_DDS_Text_Limit service_text_limit[uint8_t(ServiceText::COUNT)];
+    char service_text_count[10];
+    const char *service_text_end(ServiceText service) WARN_IF_UNUSED;
+    void reply_dropped_text();
 
     // connection parametrics
     bool status_ok{false};
     bool connected{false};
+
+    // the readers and the repliers of this session. A message for an entity
+    // that this session did not make is from before a loss of the link
+    AP_DDS_Entity_Gate reader_gate;
+    AP_DDS_Entity_Gate replier_gate;
+
+    // the acknowledges of the reliable output stream
+    AP_DDS_Stream_Watch stream_watch;
+    //! @brief Ask the agent for an acknowledge if the output stream makes no progress
+    void check_output_stream();
 
     // subscription callback function
     static void on_topic_trampoline(uxrSession* session, uxrObjectId object_id, uint16_t request_id, uxrStreamId stream_id, struct ucdrBuffer* ub, uint16_t length, void* args);
@@ -416,10 +444,21 @@ public:
 #if AP_DDS_COMPANION_CONTROL_ENABLED
     //! @brief Option bits
     enum class Option : uint32_t {
-        IMPLICIT_AUTHORITY = (1U << 0),
-        ALLOW_PARAMETER_SET = (1U << 1),
+        // Vortex F-19 (S-122): bit 0 was "Implicit authority". The mode is
+        // the authority now, so the bit has no effect. Bit 1 was "Allow
+        // parameter changes" and has no effect: the operator-only list
+        // applies (S-121). Do not give these bits a new meaning.
+        // Vortex F-19 (S-90): the airframe has no RC receiver by design.
+        // The pre-arm check of the RC cut-off channel then passes
+        NO_RC_BY_DESIGN = (1U << 2),
+        // Vortex F-19 (decision Q-9): external odometry from the DDS
+        // transform topic is used only with this bit
+        EXTERNAL_ODOMETRY = (1U << 3),
     };
     AP_Int32 options;
+
+    // Vortex F-19 (S-90): the DDS thread runs, so companion control is on
+    bool thread_started = false;
 
     //! @brief Time without a streaming setpoint before the vehicle holds
     AP_Int16 setpoint_timeout_ms;
@@ -435,6 +474,15 @@ public:
 
     //! @brief Bitmask of output channels the companion may drive
     AP_Int32 servo_mask;
+
+    //! @brief Floor of a companion position target in m above home, negative disables
+    AP_Float alt_min_m;
+
+    //! @brief Companion interface version (S-120), read-only
+    AP_Int16 interface_version;
+
+    //! @brief Lease of an update install in s, 0 is off (S-150)
+    AP_Int16 update_lock_s;
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
     //! @brief Enum used to mark a topic as a data reader or writer

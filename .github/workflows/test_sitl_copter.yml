@@ -160,6 +160,9 @@ concurrency:
   group: ci-${{github.workflow}}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -223,6 +226,7 @@ jobs:
             sitltest-copter-tests1e,
             sitltest-copter-tests2a,
             sitltest-copter-tests2b,
+            sitltest-copter-tests3a,
         ]
 
     steps:

@@ -6,6 +6,12 @@
 #define CRASH_FLIP_STICK_MINF 0.15f
 #define power3(x) ((x) * (x) * (x))
 
+// Vortex F-19: the time between two attempts to arm after a refusal. Each
+// attempt sends a text, and the motor output asks at the loop rate
+static const uint32_t TURTLE_ARM_RETRY_MS = 5000;
+static uint32_t turtle_arm_refused_ms;      // the time of the last refusal
+static bool turtle_arm_refused;             // the last attempt was refused
+
 // Return true if this mode is enabled, use by MAVLink available modes
 bool ModeTurtle::enabled() const
 {
@@ -35,6 +41,7 @@ bool ModeTurtle::init(bool ignore_checks)
     }
 
     shutdown = false;
+    turtle_arm_refused = false;
 
     return true;
 }
@@ -44,6 +51,19 @@ void ModeTurtle::arm_motors()
     WITH_SEMAPHORE(msem);
 
     if (hal.util->get_soft_armed()) {
+        return;
+    }
+
+    // Vortex F-19: the arming library makes the checks that no arm can
+    // pass (the RC cut-off channel, the update lock). If it refuses, no
+    // motor starts. It comes first: a refusal then changes nothing
+    const uint32_t now_ms = AP_HAL::millis();
+    if (turtle_arm_refused && now_ms - turtle_arm_refused_ms < TURTLE_ARM_RETRY_MS) {
+        return;
+    }
+    turtle_arm_refused = !AP::arming().AP_Arming::arm(AP_Arming::Method::TURTLE_MODE, false);
+    if (turtle_arm_refused) {
+        turtle_arm_refused_ms = now_ms;
         return;
     }
 
@@ -59,9 +79,6 @@ void ModeTurtle::arm_motors()
     g.failsafe_gcs.set(FS_GCS_DISABLED);
     g.fs_ekf_action.set(FS_EKF_ACTION_REPORT_ONLY);
 
-    // ensure the arming library is aware of our meddling
-    // even if it fails we don't want to prevent people getting into turtle mode
-    AP::arming().AP_Arming::arm(AP_Arming::Method::TURTLE_MODE, false);
     // arm
     motors->armed(true);
     hal.util->set_soft_armed(true);
@@ -209,10 +226,15 @@ void ModeTurtle::output_to_motors()
         return;
     }
 
+    arm_motors();
+
+    // Vortex F-19: the arming library refused. No motor output
+    if (!hal.util->get_soft_armed()) {
+        return;
+    }
+
     // turn on notify leds
     AP_Notify::flags.esc_calibration = true;
-
-    arm_motors();
 
     // check if motor are allowed to spin
     const bool allow_output = motors->armed() && motors->get_interlock();

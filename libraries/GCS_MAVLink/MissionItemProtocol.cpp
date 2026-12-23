@@ -29,29 +29,9 @@ void MissionItemProtocol::init_send_requests(GCS_MAVLINK &_link,
     mission_request_warning_sent = false;
 }
 
-/*
-  Vortex (F-7, F-11): the geofence is the operator's limit, and the
-  station is the only fence writer (owner decision D-97). So a restricted
-  message (the companion, or a link accepting unsigned messages) may not
-  upload, change or clear it, armed or disarmed. It may read it back.
-  Returns true, having refused, if so.
- */
-bool MissionItemProtocol::restricted_fence_change(const GCS_MAVLINK &_link, const mavlink_message_t &msg) const
-{
-    if (mission_type() != MAV_MISSION_TYPE_FENCE || !_link.companion_restricted(msg)) {
-        return false;
-    }
-    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Fence change refused on MAV%u", unsigned(_link.get_chan()) + 1);
-    send_mission_ack(_link, msg, MAV_MISSION_DENIED);
-    return true;
-}
-
 void MissionItemProtocol::handle_mission_clear_all(const GCS_MAVLINK &_link,
                                                    const mavlink_message_t &msg)
 {
-    if (restricted_fence_change(_link, msg)) {
-        return;
-    }
     bool success = true;
     success = success && cancel_upload(_link, msg);
     success = success && clear_all_items();
@@ -87,12 +67,50 @@ bool MissionItemProtocol::cancel_upload(const GCS_MAVLINK &_link, const mavlink_
         }
         // the upload count may have changed; free resources and
         // allocate them again:
-        free_upload_resources();
-        receiving = false;
-        link = nullptr;
+        stop_upload();
     }
 
     return true;
+}
+
+void MissionItemProtocol::stop_upload()
+{
+    receiving = false;
+    link = nullptr;
+    free_upload_resources();
+}
+
+bool MissionItemProtocol::cancel_active_upload(const GCS_MAVLINK &_link, const mavlink_message_t &msg, MAV_MISSION_RESULT result)
+{
+    if (!receiving || link != &_link || msg.sysid != dest_sysid || msg.compid != dest_compid) {
+        return false;
+    }
+    refused(_link, request_i);
+    send_mission_ack(_link, msg, result);
+    stop_upload();
+    return true;
+}
+
+// tell the source of the active upload that the upload stopped
+void MissionItemProtocol::send_upload_cancelled() const
+{
+    const mavlink_channel_t chan = link->get_chan();
+    if (HAVE_PAYLOAD_SPACE(chan, MISSION_ACK)) {
+        mavlink_msg_mission_ack_send(chan,
+                                     dest_sysid,
+                                     dest_compid,
+                                     MAV_MISSION_OPERATION_CANCELLED,
+                                     mission_type());
+    }
+}
+
+void MissionItemProtocol::cancel_for_station()
+{
+    if (!receiving || link == nullptr) {
+        return;
+    }
+    send_upload_cancelled();
+    stop_upload();
 }
 
 void MissionItemProtocol::handle_mission_count(
@@ -101,10 +119,6 @@ void MissionItemProtocol::handle_mission_count(
     const mavlink_message_t &msg)
 {
     if (!mavlink2_requirement_met(_link, msg)) {
-        return;
-    }
-
-    if (restricted_fence_change(_link, msg)) {
         return;
     }
 
@@ -257,10 +271,6 @@ void MissionItemProtocol::handle_mission_write_partial_list(GCS_MAVLINK &_link,
         return;
     }
 
-    if (restricted_fence_change(_link, msg)) {
-        return;
-    }
-
     if (receiving) {
         // someone is already uploading a mission.  Deny ability to
         // write a partial list here as they might be trying to
@@ -280,7 +290,7 @@ void MissionItemProtocol::handle_mission_write_partial_list(GCS_MAVLINK &_link,
         return;
     }
 
-    MAV_MISSION_RESULT ret_alloc = allocate_update_resources();
+    MAV_MISSION_RESULT ret_alloc = allocate_update_resources(packet.start_index, packet.end_index);
     if (ret_alloc != MAV_MISSION_ACCEPTED) {
         send_mission_ack(_link, msg, ret_alloc);
         return;
@@ -313,25 +323,8 @@ void MissionItemProtocol::handle_mission_item(const mavlink_message_t &msg, cons
 
     const uint16_t _item_count = item_count();
 
-    // Vortex (F-7): a restricted message may not put a refused command
-    // into a mission, to be carried out later
-    mavlink_command_int_t as_command {};
-    as_command.command = cmd.command;
-    as_command.param1 = cmd.param1;
-    as_command.param2 = cmd.param2;
-    as_command.param3 = cmd.param3;
-    as_command.param4 = cmd.param4;
-    as_command.x = cmd.x;
-    as_command.y = cmd.y;
-    as_command.z = cmd.z;
-    const bool refused = link->companion_restricted(msg) &&
-                         GCS_MAVLINK::command_refused_from_companion(as_command);
-
     MAV_MISSION_RESULT result;
-    if (refused) {
-        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Mission item %u refused on MAV%u", unsigned(cmd.seq), unsigned(link->get_chan()) + 1);
-        result = MAV_MISSION_DENIED;
-    } else if (cmd.seq < _item_count) {
+    if (cmd.seq < _item_count) {
         // command index is within the existing list, replace the command
         result = replace_item(cmd);
     } else if (cmd.seq == _item_count) {
@@ -342,10 +335,9 @@ void MissionItemProtocol::handle_mission_item(const mavlink_message_t &msg, cons
         result = MAV_MISSION_ERROR;
     }
     if (result != MAV_MISSION_ACCEPTED) {
+        refused(*link, cmd.seq);
         send_mission_ack(msg, result);
-        receiving = false;
-        link = nullptr;
-        free_upload_resources();
+        stop_upload();
         return;
     }
 
@@ -369,9 +361,7 @@ void MissionItemProtocol::transfer_is_complete(const GCS_MAVLINK &_link, const m
 {
     const MAV_MISSION_RESULT result = complete(_link);
     send_mission_ack(_link, msg, result);
-    free_upload_resources();
-    receiving = false;
-    link = nullptr;
+    stop_upload();
 }
 
 void MissionItemProtocol::send_mission_ack(const mavlink_message_t &msg,
@@ -433,19 +423,10 @@ void MissionItemProtocol::update()
     }
     // stop waypoint receiving if timeout
     const uint32_t tnow = AP_HAL::millis();
-    if (tnow - timelast_receive_ms > upload_timeout_ms) {
-        receiving = false;
+    if (upload_timed_out(tnow, timelast_receive_ms)) {
         timeout();
-        const mavlink_channel_t chan = link->get_chan();
-        if (HAVE_PAYLOAD_SPACE(chan, MISSION_ACK)) {
-            mavlink_msg_mission_ack_send(chan,
-                                         dest_sysid,
-                                         dest_compid,
-                                         MAV_MISSION_OPERATION_CANCELLED,
-                                         mission_type());
-        }
-        link = nullptr;
-        free_upload_resources();
+        send_upload_cancelled();
+        stop_upload();
         return;
     }
     // resend request if we haven't gotten one:

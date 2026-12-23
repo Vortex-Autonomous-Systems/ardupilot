@@ -56,8 +56,7 @@ commits after `Copter-4.7.3`. Before F-14, the fleet head `e6b86ec658` had
 102 commits that are not merges. F-14, F-12, the items of the integration
 branch, the test fixes and the docs books add the others
 ([chapter 8](08-open-work.md)). A later commit on fleet changes these
-numbers. The fleet head `810072ac39` and the step 1 candidate have more
-commits ([chapter 8](08-open-work.md)).
+numbers. Step 1 (fleet `abf4282edf`) and step 2 have more commits ([chapter 8](08-open-work.md)).
 
 The books have about 5000 of the added lines. Of the other added lines, more
 than half are tests: autotests, unit tests and the companion control
@@ -68,7 +67,7 @@ flights. The flight code changes are smaller.
 | Subsystem | Files | Request or decision | Chapter |
 |---|---|---|---|
 | Companion control | `libraries/AP_ExternalControl`, `libraries/AP_DDS`, `ArduCopter/AP_ExternalControl_Copter.cpp`, `ArduPlane/AP_ExternalControl_Plane.cpp`, `Rover/AP_ExternalControl_Rover.cpp`, `libraries/AP_Vehicle/AP_Vehicle.cpp` | Companion control, S-64, D-50 | [3.1](03-1-companion-control.md) |
-| MAVLink rules | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `GCS_Signing.cpp`, `GCS_Common.cpp`, `GCS_FTP.cpp`, `GCS_Param.cpp`, `MissionItemProtocol.cpp`, `GCS_config.h` | F-5, F-7, F-11, S-64, D-97 | [3.2](03-2-mavlink-rules.md) |
+| MAVLink rules | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `GCS_Signing.cpp`, `GCS_Common.cpp`, `GCS_FTP.cpp`, `GCS_Param.cpp`, `MAVLink_routing.cpp`, `GCS_config.h` | F-5, F-18 (replaces F-7 and F-11), S-64, D-97 | [3.2](03-2-mavlink-rules.md) |
 | Build identity | `libraries/AP_BuildIdentity`, `libraries/AP_Logger/LogStructure.h`, `libraries/AP_Filesystem/AP_Filesystem_Sys.cpp`, `libraries/AP_HAL_ChibiOS/hwdef/common/common.ld` | F-3 | [3.3](03-3-build-identity.md) |
 | Cloud arming lock | `libraries/AP_Scripting/applets/vortex_cloud_arm_auth.lua`, `libraries/AP_Arming/AP_Arming.cpp`, `libraries/RC_Channel/RC_Channel.cpp`, `libraries/AP_HAL_ChibiOS/hwdef/CubeOrangePlus/hwdef.dat` | F-4 | [3.4](03-4-cloud-arm-auth.md) |
 | Payload port and gripper | `libraries/GCS_MAVLink/GCS_Payload.cpp`, `libraries/GCS_MAVLink/MAVLink_routing.cpp`, `libraries/AP_Gripper` | F-9, D-135 | [3.5](03-5-payload-and-gripper.md) |
@@ -77,7 +76,7 @@ flights. The flight code changes are smaller.
 | F-14 flight code fixes | `libraries/AC_AutoTune`, `libraries/AP_Baro`, `libraries/AP_ExternalAHRS/AP_ExternalAHRS_VectorNav.cpp`, `libraries/AP_Logger` | F-14 | [3.7](03-7-other-changes.md) |
 | Aeron frame checks | `libraries/AP_ExternalAHRS/AP_ExternalAHRS_Aeron_plx.cpp` | F-12 | [3.7](03-7-other-changes.md) |
 | Companion events | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `libraries/GCS_MAVLink/GCS.h`, `ArduCopter/crash_check.cpp`, `libraries/AP_Parachute/AP_Parachute.cpp` | F-13, D-183, D-176 | [3.9](03-9-companion-events.md) |
-| Land detector ground contact | `ArduCopter/land_detector.cpp`, `ArduCopter/mode.cpp` and the mode files, `libraries/AC_AttitudeControl/AC_PosControl.cpp`, `libraries/AC_WPNav/AC_Loiter.cpp` | F-16 | [3.10](03-10-land-detector.md) |
+| Land detector ground contact, armed ground hold | `ArduCopter/land_detector.cpp`, `ArduCopter/motors.cpp`, `libraries/AC_AttitudeControl/AC_PosControl.cpp` | F-16, F-20 | [3.10](03-10-land-detector.md) |
 | MAVLink gripper answer pairing | `libraries/AP_Gripper/AP_Gripper_MAVLink.cpp` | F-9b | [3.5](03-5-payload-and-gripper.md) |
 
 ### Simulation, build and test code
@@ -112,7 +111,7 @@ for the full change in a file.
 |---|---|
 | [README.md](../../../README.md) | The fleet firmware: what it adds, how to obtain it, drone setup, Vortex parameters, tests |
 | [VORTEX.md](../../../VORTEX.md) | Branches, tags, how fleet stays stable, the build-to-drone flow, a list of the Vortex changes |
-| [libraries/AP_DDS/COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md) | The companion interface: authority, watchdog, topics, services, parameters, the MAVLink boundary, companion segments in AUTO |
+| [libraries/AP_DDS/COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md) | The companion interface: the mode rule, the RC cut-off, the watchdog, topics, services, parameters, the companion's MAVLink link, companion segments in AUTO |
 | [libraries/AP_BuildIdentity/README.md](../../../libraries/AP_BuildIdentity/README.md) | Build identity, its cost and the release record |
 | [libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md](../../../libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md) | The cloud arming lock script |
 | [Tools/ros2/companion_setup/README.md](../../../Tools/ros2/companion_setup/README.md) | Wiring and setup of a Raspberry Pi 5 or Jetson companion |
