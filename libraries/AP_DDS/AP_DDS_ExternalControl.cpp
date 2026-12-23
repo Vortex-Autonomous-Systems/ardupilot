@@ -4,7 +4,9 @@
 
 #include "AP_DDS_ExternalControl.h"
 #include "AP_DDS_Frames.h"
+#include "AP_DDS_Stamp_Check.h"
 #include <AP_HAL/AP_HAL.h>
+#include <AP_RTC/AP_RTC.h>
 #include <AP_Scheduler/AP_Scheduler.h>
 #include <AP_Vehicle/AP_Vehicle.h>
 
@@ -54,6 +56,34 @@ static bool can_narrow(const double x, const double y, const double z)
     return can_narrow(x) && can_narrow(y) && can_narrow(z);
 }
 
+/*
+  Vortex F-19 (CR-0023, late target fault): refuse a setpoint that the agent
+  kept in a short loss of the link. This check comes first: it needs only the
+  message and the clock. A late message is DENIED, because it is not a fault
+  of the companion. A stamp that is not the time of the vehicle is INVALID.
+  The clocks are the same as in /ap/time. The caller holds the scheduler
+  semaphore, so the main thread does not change the UTC time here.
+ */
+static bool stamp_refused(AP_ExternalControl &external_control, const std_msgs_msg_Header &header)
+{
+    uint64_t utc_us = 0;
+    if (!AP::rtc().get_utc_usec(utc_us)) {
+        utc_us = 0;
+    }
+    switch (AP_DDS_Stamp_Check::check(header.stamp.sec, header.stamp.nanosec, AP_HAL::micros64(), utc_us)) {
+    case AP_DDS_Stamp_Check::Verdict::NO_CHECK:
+    case AP_DDS_Stamp_Check::Verdict::FRESH:
+        return false;
+    case AP_DDS_Stamp_Check::Verdict::LATE:
+        UNUSED_RESULT(external_control.companion_malformed(Result::DENIED));
+        return true;
+    case AP_DDS_Stamp_Check::Verdict::WRONG:
+        break;
+    }
+    UNUSED_RESULT(external_control.companion_malformed(Result::INVALID));
+    return true;
+}
+
 #if AP_DDS_COMPANION_CONTROL_ENABLED
 // return true if all three components are NaN, which marks a group as not commanded
 static bool all_nan(const double x, const double y, const double z)
@@ -70,6 +100,10 @@ bool AP_DDS_External_Control::handle_global_position_control(ardupilot_msgs_msg_
     }
 
     WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+
+    if (stamp_refused(*external_control, cmd_pos.header)) {
+        return false;
+    }
 
     if (strcmp(cmd_pos.header.frame_id, MAP_FRAME) != 0) {
         UNUSED_RESULT(external_control->companion_malformed());
@@ -118,6 +152,10 @@ bool AP_DDS_External_Control::handle_velocity_control(geometry_msgs_msg_TwistSta
     }
 
     WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+
+    if (stamp_refused(*external_control, cmd_vel.header)) {
+        return false;
+    }
 
     if (!can_narrow(cmd_vel.twist.linear.x, cmd_vel.twist.linear.y, cmd_vel.twist.linear.z) ||
         !can_narrow(cmd_vel.twist.angular.z)) {
@@ -223,6 +261,10 @@ bool AP_DDS_External_Control::handle_trajectory(const ardupilot_msgs_msg_Traject
 
     WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
+    if (stamp_refused(*external_control, msg.header)) {
+        return false;
+    }
+
     const bool enu = msg.frame == TrajectorySetpoint::FRAME_LOCAL_ENU;
     if (!enu && msg.frame != TrajectorySetpoint::FRAME_LOCAL_NED) {
         UNUSED_RESULT(external_control->companion_malformed());
@@ -275,6 +317,10 @@ bool AP_DDS_External_Control::handle_attitude(const ardupilot_msgs_msg_AttitudeS
     }
 
     WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+
+    if (stamp_refused(*external_control, msg.header)) {
+        return false;
+    }
 
     const bool flu = msg.frame == AttitudeSetpoint::FRAME_ENU_FLU;
     if (!flu && msg.frame != AttitudeSetpoint::FRAME_NED_FRD) {

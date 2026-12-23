@@ -18,7 +18,8 @@ On 2026-12-23 the access model of section 8.16 came on top of this tree.
 It is built, gate pending.
 
 This tree is step 3 on step 2. Step 2 has the items F-18, F-19 and F-22,
-with the cloud arming lock rule of 2026-12-22: chapters 3.2, 3.1 and 3.6
+with the cloud arming lock rule of 2026-12-22 (replaced on 2026-12-24,
+[section 3.4](03-4-arming.md)): chapters 3.2, 3.1 and 3.6
 give the rules. Step 3 has the items F-20, F-21, F-26 and the fault tests of
 F-24. The fleet branch takes it only after its gate record is GREEN and the
 owner approves. Its gate record is not in this book. Step 2 goes into the
@@ -67,8 +68,8 @@ The corrections of these books for step 1 are also a part of step 1.
 |---|---|---|---|
 | F-11 | The companion cannot write the fence | 1 | Merged in step 1 (section 8.6) |
 | F-17 | The Blimp test FlyManual | 1 | Merged in step 1 (section 8.10) |
-| F-18 | The link classes and their lists. The companion has lists of permitted items (R1, R2, R3). The companion cannot remove the cloud arming lock (owner ruling 2026-12-22, CR-0003) | 2 | Step 2 in this tree. The changes of R1 to R3: built, gate pending ([chapter 3.2](03-2-mavlink-rules.md)) |
-| F-19 | The DDS command checks. The mode is the authority, with the RC cut-off, the watchdog and one loss action (S-122 to S-126, R2, `DDS_IF_VER` 3) | 2 | Step 2 in this tree. The changes of 2026-12-23: built, gate pending ([chapter 3.1](03-1-companion-control.md)) |
+| F-18 | The link classes and their lists. The companion has lists of permitted items (R1, R2, R3). The rule of 2026-12-22 (the companion cannot remove the cloud arming lock, CR-0003) was replaced on 2026-12-24: there is no lock | 2 | Step 2 in this tree. The changes of R1 to R3: built, gate pending ([chapter 3.2](03-2-mavlink-rules.md)) |
+| F-19 | The DDS command checks. The mode is the authority, with the RC cut-off, the watchdog and one loss action (S-122 to S-126, R2), and the stamp check of the setpoints (CR-0023, `DDS_IF_VER` 4) | 2 | Step 2 in this tree. The changes of 2026-12-23: built, gate pending ([chapter 3.1](03-1-companion-control.md)) |
 | F-20 | The land detector relax in all position modes, a descent guard fault, and the bounded ground hold | 3 | In this step 3 tree ([chapter 3.10](03-10-land-detector.md)) |
 | F-21 | The gripper on the payload board, and a payload place with no confirmed release | 3 | In this step 3 tree. R6 and the answer pairing change: built, gate pending ([chapter 3.5](03-5-payload-and-gripper.md)) |
 | F-22 | Plane segment faults | 2 | In this tree, from step 2 ([chapter 3.6](03-6-plane-nav-guided.md)) |
@@ -78,8 +79,8 @@ The corrections of these books for step 1 are also a part of step 1.
 | F-26 | The airframe test part (step 1). The mode button pre-arm check (S-93), the late baro calibration, the crash events, the simulation-only check of CI (step 3) | 1 and 3 | The test part is merged in step 1. The other parts are in this step 3 tree (section 8.12) |
 | F-29 | A SITL TSYS01 sensor model fault | 1 | Merged in step 1 |
 | F-30 | Autotest tests that leak parameters | 1 | Merged in step 1 |
-| F-15 | Pin the colcon CI inputs | None | Proposed (section 8.8) |
-| F-27 | A bound arm token for the cloud arming lock: an Ed25519 signature that the Cube verifies (S-107) | It starts after steps 1 to 3 | Approved. Its bench time measurement is a release gate |
+| F-15 | Pin the colcon CI inputs | 3 | In this step 3 tree (section 8.8) |
+| F-27 | A bound arm token for the cloud arming lock: an Ed25519 signature that the Cube verifies (S-107) | None | Cancelled by the owner ruling of 2026-12-24: one normal arm, and no lock ([section 3.4](03-4-arming.md)). It is not built |
 | F-28 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS (S-104) | None | Closed. It is not built |
 
 Section 8.13 gives the owner rulings that set the target rules of these
@@ -94,7 +95,7 @@ Owner ruling S-87 sets the order "gate first":
 | Step | Content |
 |---|---|
 | 1 | F-17, F-23, F-11, the test part of F-26, these book corrections, F-29 and F-30 |
-| 2 | F-18, F-19, F-22 and the cloud arming lock rule of 2026-12-22 |
+| 2 | F-18, F-19, F-22 and the cloud arming lock rule of 2026-12-22 (replaced on 2026-12-24) |
 | 3 | F-20, F-21, the other parts of F-26 (with the button pre-arm check, S-93), all fault tests of F-24 |
 
 Each step is one candidate head with a full gate and a gate record. When
@@ -462,13 +463,23 @@ It fails on the old code with "Failed to DISARM within 15.000000s". The
 owner's interim order sets `PILOT_SPD_DN` 1.5 m/s in the airframe files.
 The Sport profile choice goes to the owner with the result.
 
-## 8.8 F-15: pin the colcon CI inputs (proposed)
+## 8.8 F-15: the pinned inputs of the colcon job
 
-`Tools/ros2/ros2.repos` takes its sources from ArduPilot master, and the
-colcon image is `:latest`. So the colcon job can change without a fork
-change. F-15 proposes a pin of both by commit and digest. It follows F-14.
-No branch exists, and the item is not approved. Owner ruling S-83 pins
-only the build of the release image (section 8.11).
+Before F-15, `.github/workflows/colcon.yml` took `ros2.repos` from ArduPilot
+master and an image with the tag `:latest`. Thus the job could change with no
+change of the fork. These inputs are pinned now, with the same values as in
+`.github/workflows/vortex_companion_flights.yml`:
+
+| Input | Pin |
+|---|---|
+| The container `ardupilot/ardupilot-dev-ros` | Its digest |
+| micro-ROS-Agent | Its commit |
+| Micro-XRCE-DDS-Gen | The tag v4.7.1, and a check of its commit |
+| The actions `checkout` and `cache` | Their commits |
+
+Not pinned: the packages of apt and rosdep, `flake8`, and the dependencies
+that the build of Micro-XRCE-DDS-Gen downloads. Only an installation has 3
+tries. Change a pin in each workflow that has it, in one commit.
 
 ## 8.9 Archived branches
 
@@ -678,7 +689,7 @@ them.
 | S-104 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS (F-28). F-28 is closed. The MAVLink link of the companion accepts no flight command and no setpoint |
 | S-105 | The cut-off pre-arm check (S-90) applies to each arm method, the forced arm of the station included |
 | S-106 | Each Plane companion segment has a time limit. The companion can end its own segment early, only to the next mission item |
-| S-107 | Item F-27: a bound arm token for the cloud arming lock. It starts after steps 1 to 3. Its bench time measurement is a release gate |
+| S-107 | Item F-27: a bound arm token for the cloud arming lock. Replaced on 2026-12-24: one normal arm. F-27 is cancelled |
 
 ### Rounds 4 and 5 (2026-12-21)
 
@@ -693,12 +704,12 @@ upstream ArduPilot, PX4 and DJI. The step 2 tree has these rules.
 | S-114 | A MAVLink link class changes only at boot, with a pre-arm failure until the reboot |
 | S-115 | Upstream tests keep their upstream internal attempts. Each Vortex test has attempts=1 ([chapter 4](04-tests.md)) |
 | S-116 | A mission of the pilot or the station permits its companion segments, one mission item at a time |
-| S-120 | `DDS_IF_VER`, the companion interface version. 3 since 2026-12-23 |
+| S-120 | `DDS_IF_VER`, the companion interface version. 3 since 2026-12-23, 4 since the stamp check (CR-0023) |
 | S-121 | The companion's MAVLink link is trusted like a station. Replaced by R1 on 2026-12-23. Kept: no RC input, flight only over DDS, no station heartbeat credit |
 | S-122 | DDS: the mode is the authority. Kept: the RC cut-off, the setpoint checks, the setpoint timeout, one loss action. Gone: the request, the grant, the session, the waiting request, the latch |
 | S-123 | The companion never selects GUIDED or AUTO in flight. Each takeover needs a mode choice of the station or the pilot |
 | S-124 | In flight the companion selects only a safety mode. R2 adds the condition of control |
-| S-125 | Only the pilot or the station arms. On the ground the companion writes parameters and missions and selects a mode |
+| S-125 | Only the pilot or the station arms. On the ground the companion writes `DDS_UPD_LOCK` and missions and selects a mode |
 | S-126 | One DDS call sends "Companion requests control" to the station, at most one time in 10 s, with no state |
 | S-127 | The companion uploads and clears missions and rally points at any time, also in flight. A new NAV_GUIDED_ENABLE item then gives it a segment (S-116) |
 | S-128 | The operator-only list also holds the failsafes and the arming checks. Replaced by R1 |
@@ -723,6 +734,41 @@ pending.
 | R6 | A failed payload release after a landing keeps the vehicle on the ground |
 | R7 | Each rule has a test that fails when somebody changes the rule |
 
+### No tuning by the companion (2026-12-24)
+
+Only the station and USB write tuning values. The permitted parameter list
+of the companion has only `DDS_UPD_LOCK`, over MAVLink and DDS
+([section 3.2](03-2-mavlink-rules.md#the-permitted-parameters-r1)). It is
+built, gate pending. The contracts and the tools of the companion must
+follow: a tool such as `cube-params` cannot write a tuning value, and an OTA
+update cannot write `FFT_ENABLE` and `MOT_HOVER_LEARN`.
+
+### The rulings of 2026-12-24
+
+**One normal arm.** The owner said: "One normal arm and remove the lock and
+make the arming simple (not complicated, stays how the ardupilot default
+is)." The cloud commands the station. The station checks the signed command
+and does a normal arm on its signed link. The cloud arming lock (F-4), its
+rule of 2026-12-22 and S-107 (F-27) are replaced. The other arm rules stay.
+[Section 3.4](03-4-arming.md) gives them. It is built, gate pending.
+
+**The fence.** The owner gave this ruling for `FENCE_ACTION` 4. It is built, gate pending
+([section 3.7](03-7-other-changes.md#the-wait-in-brake-at-a-fence-copter)).
+
+| Part | Rule |
+|---|---|
+| Wait | At a fence the vehicle waits 5 minutes in BRAKE for the choice of the pilot (`FENCE_BRK_WAIT`). With a good battery the wait always applies, also when the RC link and the station are lost |
+| Way home | The same way back (SmartRTL), else the straight line (RTL), else LAND |
+| Low battery | The straight line home at once, with no wait, also across the zone. The reason: SENTINEL has 1950 mAh between the low and the critical level, which is about 3 minutes in hover |
+
+These parts are open:
+
+| Part | State |
+|---|---|
+| A battery monitor with no data in the wait | It ends the wait, as a low battery does. No simulator test shows it |
+| Rally points | Only the straight return can go to a rally point, as each RTL of ArduPilot. Two questions are open for the owner: is the station the only writer of rally points, and must this return ignore them |
+| `FENCE_ACTION` 4 on the aircraft | The parameter files of the aircraft do not set it. The fence is off there |
+
 ## 8.14 Limits that stay
 
 These limits apply to each gated head:
@@ -746,12 +792,13 @@ These limits apply to each gated head:
 The code of the rulings is in this tree: the MAVLink commit `da78b6122a`
 and the DDS change of F-19, both from step 2. The unit tests, the fw-e2e
 scenarios, `test_parameter_service.py` and the documents of the new model
-are also in this tree. The scenario total is 333 in step 2 and 360 in this
+are also in this tree. The scenario total is 333 in step 2 and 303 in this
 tree. These parts stay open:
 
 | Part | State |
 |---|---|
-| The companion software and the ground station | They must move to `DDS_IF_VER` 3 (DDS control 0.3.x, MAVLink profile 0.6.x). The station shows "Companion requests control" to the pilot |
+| The companion software and the ground station | They must move to `DDS_IF_VER` 4 (DDS control 0.4.x, MAVLink profile 0.7.x). The companion must write the vehicle time into the stamp of each setpoint (CR-0023). The station shows "Companion requests control" to the pilot |
+| A late service request | A request has no stamp. After a short loss of the link, a take-off request can run up to 2.4 s late. The companion has the rule in the contract |
 | The contracts | The repository vortex-system holds the contracts of each interface. The firmware is the producer of `autopilot-companion-dds-control` and `autopilot-mavlink-profile`. `VortexOperatorOnlyList` compares the writable parameters with the permitted list of the test |
 | The gates of step 2 and of this tree | This book does not give their results. The fleet branch takes each step only after a GREEN gate record and the approval of the owner |
 
@@ -772,11 +819,27 @@ gate pending. These parts are open:
 |---|---|
 | SITL autotests and companion scenarios | Written for R1 to R6 ([chapter 4](04-tests.md#tests-of-the-access-model-and-of-two-faults)). They run in CI and in the AWS job. The gate record of a commit gives their result |
 | The contracts in vortex-system | DDS control 0.3.0 and MAVLink profile 0.6.0 are proposals |
-| The parameter files of the aircraft | They need the new value of `SCR_LD_CHECKSUM`. In the drone-setup repository |
+| The parameter files of the aircraft | They need the new value of `SCR_LD_CHECKSUM`: the sum of the scripts on the microSD card only, because the image has no script now ([user guide](../user-guide/03-from-build-to-aircraft.md#the-script-checksum-pin)). In the drone-setup repository |
+| The station, the cloud and the contracts | They must remove the steps of the old arming lock. The contracts autopilot-mavlink-profile and cloud-gcs-c2-relay still have them |
 | Operator step | A new MAVLink signing key on each aircraft and station. Then delete the old backups ([user guide](../user-guide/03-from-build-to-aircraft.md#after-the-first-installation-of-this-build)) |
 | Signed firmware image and signed script list | A later step. The script pin finds faults. It is not a signature. A signed script list, with the signed firmware, is the solution |
 | `PM.MaxT` with 700 mission items on a Cube | Open. The replacement of a mission needs a measurement of the loop time |
 | Boot backup and crash dump | Open. A bench test on a Cube |
-| FLTMODE_GCSBLOCK for DDS | Open decision. It acts on the companion over MAVLink, not over DDS |
-| Limits of the values that the companion writes | Open. The permitted tune parameters have only their upstream limits |
+| FLTMODE_GCSBLOCK for DDS | Closed. It acts on the companion over MAVLink and over DDS ([section 3.2](03-2-mavlink-rules.md)) |
+| Limits of the values that the companion writes | Closed by the ruling of 2026-12-24: the companion writes no tuning parameter |
 | A power loss after a mission upload | A limit, as upstream. The vehicle writes the mission to storage in the background. A power loss just after an upload can leave a mixed mission. Upload it again after such a power loss |
+
+## 8.17 CR-0022: the status values for the station
+
+The code of VX_MODE, VX_FSAFE and VX_FWAIT, and VX_FENCE on the signed link of
+the station, is in this tree ([section 3.9](03-9-companion-events.md#vx_mode)).
+When this text was written, no compiler and no test had used the code. The
+gate is pending. These parts are open:
+
+| Part | State |
+|---|---|
+| The contract | `autopilot-mavlink-profile` 0.7.0 in vortex-system needs the text of the values. VX_FWAIT is a proposal of the firmware: the accepted design does not have it |
+| Rule 4 of the priority | A failsafe that is not active now does not keep the class when a different failsafe changes the mode. The accepted design does not have this exception |
+| The loss of the companion | Its class is companion, with the ModeReason FAILSAFE (25). There is no class of its own |
+| VX_CRASH for the station | Not in CR-0022. The station reads the text of a crash |
+| Sub, Blimp and AntennaTracker | They send no VX_MODE and no VX_FSAFE |

@@ -11,8 +11,10 @@ are upstream ArduPilot 4.7: refer to the
 The Vortex commits do not change the default value of an upstream
 parameter. They add values to `GRIP_TYPE` and a bit to `MAVn_OPTIONS`.
 
-The companion writes only the permitted parameters, and only while disarmed
-(owner ruling R1 of 2026-12-23). Refer to
+The companion writes only `DDS_UPD_LOCK`, and only while disarmed (owner
+rulings of 2026-12-23 and 2026-12-24). Write each tuning value from the
+ground station or over USB. An OTA update cannot write
+`FFT_ENABLE` and `MOT_HOVER_LEARN`. Refer to
 [chapter 5](05-companion-control.md#permitted-parameters).
 
 ## Companion control (DDS)
@@ -31,7 +33,7 @@ period parameters have an effect immediately, with no boot.
 | `DDS_UPD_LOCK` | 0 s | 0 to 1800 s | The update lock (S-150). The companion sets it before an update install and sets 0 after it. Above 0 the aircraft does not arm, the RC included. The aircraft counts it down each second. It stays after a reboot, but a watchdog reset in flight clears it. The companion writes a value above 0 only while disarmed. You can set 0 to end it. At the end of its time the aircraft sends "Update lock expired" |
 | `DDS_ALT_MIN` | 2 m | -1 to 1000 m | The altitude floor of the companion, above home (S-102). The autopilot refuses a position target of the companion below it. It is not a fence, and it does not act on the pilot or on the ground station. It does not apply to Rover. A negative value disables it |
 | `DDS_SERVO_MASK` | 0 | Bitmask, channels 1 to 16 | The servo outputs that the companion can drive. A channel with a flight control function is always refused |
-| `DDS_IF_VER` | 3 | Read only | The companion interface version (S-120). 3: DDS control 0.3.x and MAVLink profile 0.6.x. The companion does not fly the aircraft with a value that it does not know |
+| `DDS_IF_VER` | 4 | Read only | The companion interface version (S-120). 4: DDS control 0.4.x and MAVLink profile 0.7.x. The companion does not fly the aircraft with a value that it does not know |
 | `DDS_IMU_MS` | 100 ms | 5 to 1000 ms | The period of the IMU topic. Upstream uses 5 ms. A shorter period than 5 ms is never used |
 | `DDS_TIME_MS` | 100 ms | 10 to 1000 ms | The period of the topic `/ap/time`. Upstream uses 10 ms. A shorter period than 10 ms is never used |
 | `DDS_CLK_MS` | 100 ms | 10 to 1000 ms | The period of the topic `/ap/clock`. Upstream uses 10 ms. A shorter period than 10 ms is never used |
@@ -61,16 +63,6 @@ value is 16385. Keep any other bits that the channel already has.
 `GRIP_MAV_COMPID` exists only on boards with more than 1 MB of flash. The
 Cube Orange+ has it.
 
-## Cloud arming lock (Lua script)
-
-These parameters exist only when `vortex_cloud_arm_auth.lua` runs. The
-script makes them at boot (parameter table key 75).
-
-| Parameter | Default | Values | Description |
-|---|---|---|---|
-| `VDCA_ENABLE` | 0 | 0 Off, 1 Enforce | 1 stops each arm until the station authorises it with `MAV_CMD_ARM_AUTHORIZATION_REQUEST` (3001) on a signed link. The sticks and physical RC switches always arm. The station writes it. The script clears it at each boot |
-| `VDCA_STATE` | 0 | 0 Off, 1 Enforcing | Read only. The script writes it. 1 when the lock is in force |
-
 ## Landing in GUIDED
 
 | Parameter | Default | Range or values | Description |
@@ -79,6 +71,24 @@ script makes them at boot (parameter table key 75).
 
 This parameter exists on Copter only. It has no effect on a traditional
 helicopter.
+
+## Fence
+
+| Parameter | Default | Range or values | Description |
+|---|---|---|---|
+| `FENCE_BRK_WAIT` | 300 s | 0, or 10 to 900 s | With `FENCE_ACTION` 4 (Brake), the time that the aircraft waits in BRAKE for a mode of the pilot (owner ruling of 2026-12-24). Then it returns. 0: no return, as in ArduPilot. The autopilot uses 10 for a value from 1 to 9, 900 for a value above 900, and 300 for a negative value. Refer to [chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence) |
+
+This parameter exists on Copter only. Only the station writes it. The
+companion cannot write it (R1).
+
+The return needs these values:
+
+| Parameter | Value | Why |
+|---|---|---|
+| `BATT_FS_LOW_ACT` | 2 (RTL) | The straight line home with a low battery. With 0 or 7, the fence rule selects RTL in the wait. With each other value, that action comes |
+| `SRTL_POINTS` | Not 0 | With 0 there is no way back on the same way |
+| `RTL_ALT_FINAL_M` | 0 | With a value above 0 the aircraft hovers at home and does not land |
+| `FENCE_OPTIONS` | Bit 0 clear | With this bit the pilot cannot select a mode in the wait |
 
 ## Notify
 
@@ -93,10 +103,10 @@ need specific values for them.
 
 | Parameter | Value | Why |
 |---|---|---|
-| `MAV_GCS_SYSID` | 255 | The system ID of the Vortex ground station. The cloud arming lock accepts 3001 only from it |
+| `MAV_GCS_SYSID` | 255 | The system ID of the Vortex ground station |
 | `MAV_SYSID` | The value in the admission record (SENTINEL 1, Ranger 2) | Unique on one station |
-| `SCR_ENABLE` | 1 | Runs the scripts, also the cloud arming lock |
-| `SCR_LD_CHECKSUM` | The pin of the script set | A changed script stops the scripts of the microSD card and arming |
+| `SCR_ENABLE` | 1 | Runs the scripts on the microSD card |
+| `SCR_LD_CHECKSUM` | The pin of the scripts on the microSD card ([chapter 3](03-from-build-to-aircraft.md#the-script-checksum-pin)) | A changed script stops the scripts of the microSD card and arming |
 | `SCR_RUN_CHECKSUM` | -1 | A script that stops does not block arming |
 | `ARMING_RUDDER` | 2 | The sticks arm and disarm. Necessary for the S-59 policy "none" |
 | `GRIP_AUTOCLOSE` | 0 | With the servo or EPM type, any other value makes the Cube grab by itself. With `GRIP_TYPE` 3 it has no effect |

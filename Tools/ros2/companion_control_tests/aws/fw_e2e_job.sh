@@ -5,10 +5,9 @@
 # Phases (PHASES, space separated, default all):
 #   companion  - DDS companion control flights over UDP and serial
 #   ppp        - the same over PPP, DDS and MAVLink on one link (root)
-#   vdca       - copter flights with vortex_cloud_arm_auth.lua installed
-#                and VDCA_ENABLE 0: DDS arming must be unaffected
 #
-# (The joystick phases are gone: the Vortex build has no /ap/joy, S-64.)
+# (The joystick phases are gone: the Vortex build has no /ap/joy, S-64. The
+# phase vdca is gone: owner ruling 2026-12-24, no cloud arming lock.)
 #
 # Vortex F-23 (owner rulings S-78, S-87): the job gives its own verdict.
 #   - An unknown name in PHASES stops the job at the start (exit status 2).
@@ -24,13 +23,12 @@ RESULTS=${RESULTS:-/results}
 WS=${WS:-/ws}
 AP=${AP:-$WS/src/ardupilot}
 PPP_BUILD=${PPP_BUILD:-/opt/build_ppp}
-PHASES=${PHASES:-"companion ppp vdca"}
+PHASES=${PHASES:-"companion ppp"}
 
 # the flights of each phase; Tools/scripts/vortex_fleet_gate.py
 # (AWS_PHASE_SETS) has the same lists
 COMPANION_FLIGHTS="copter copter_implicit copter_latch copter_failsafe rover quadplane quadplane_fw copter_serial rover_serial"
 PPP_FLIGHTS="copter_ppp rover_ppp quadplane_ppp"
-VDCA_FLIGHTS="copter_vdca"
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 CCT=$(cd "$HERE/.." && pwd)
@@ -54,14 +52,14 @@ rm -f "$RESULTS"/*.exit_code "$RESULTS/verdict.json" "$RESULTS/manifest.json"
 read -r -d '' -a phase_list <<< "$PHASES" || true
 PHASES="${phase_list[*]}"
 if [ -z "$PHASES" ]; then
-    echo "fw_e2e_job: PHASES names no phase; the phases are: companion ppp vdca" >&2
+    echo "fw_e2e_job: PHASES names no phase; the phases are: companion ppp" >&2
     exit 2
 fi
 for phase in "${phase_list[@]}"; do
     case "$phase" in
-        companion|ppp|vdca) ;;
+        companion|ppp) ;;
         *)
-            echo "fw_e2e_job: unknown phase '$phase' in PHASES ('$PHASES'); the phases are: companion ppp vdca" >&2
+            echo "fw_e2e_job: unknown phase '$phase' in PHASES ('$PHASES'); the phases are: companion ppp" >&2
             exit 2
             ;;
     esac
@@ -112,20 +110,13 @@ if has_phase ppp; then
     phase_rc ppp $?
 fi
 
-# --------------------------------------------------------------------- vdca
-if has_phase vdca; then
-    echo "=== phase vdca"
-    (cd "$CCT" && python3 "$HERE/vdca_flight.py" --ardupilot "$AP" --out "$RESULTS/vdca")
-    phase_rc vdca $?
-fi
-
 echo "=== job done at $(date -u +%FT%TZ)"
 grep -H . "$RESULTS"/*.exit_code
 
 # The verdict of the job: manifest.json and verdict.json. The exit status
 # of the job comes from the phases and from the verdict, not from the grep.
 python3 "$HERE/fw_e2e_verdict.py" --results "$RESULTS" --ardupilot "$AP" --phases "$PHASES" --started "$started" \
-    --flights "companion=$COMPANION_FLIGHTS" --flights "ppp=$PPP_FLIGHTS" --flights "vdca=$VDCA_FLIGHTS"
+    --flights "companion=$COMPANION_FLIGHTS" --flights "ppp=$PPP_FLIGHTS"
 verdict_rc=$?
 if [ "$worst" -ne 0 ]; then
     exit "$worst"

@@ -1,0 +1,576 @@
+'''
+Tests of the wait in BRAKE after a fence breach, and of the return after it
+(owner ruling of 2026-12-24, FENCE_ACTION 4, FENCE_BRK_WAIT).
+
+The Copter test suite uses the class VortexFenceWaitTests as a mixin. It uses
+the helpers vortex_fault_* of arducopter.py and vortex_fault_tests.py, and the
+helpers vortex_access_* of vortex_access_tests.py.
+
+AP_FLAKE8_CLEAN
+'''
+
+from __future__ import annotations
+
+import contextlib
+import math
+
+from pymavlink import mavutil
+
+from vehicle_test_suite import NotAchievedException
+from vehicle_test_suite import Test
+
+CUSTOM_MODE = mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+
+
+class VortexFenceWaitTests:
+    '''mixin for the Copter test suite'''
+
+    # The zone of vortex_fault_zone_upload() is 24 m to 54 m north of home. The start place is 60 m north of home, so the
+    # straight way home goes across the zone. The time in the wait is vehicle time. The rule runs 25 times each second.
+    #
+    # The wait in most tests, in s. The default is 300 s: VortexFenceWaitSameWay reads it
+    VX_WAIT_S = 20
+    # The time from the start text to the return text, less the wait. A text needs less than 1 s of vehicle time to come
+    # to the test (speedup 10), and the two texts have the same path. 2 s more are for a slow computer
+    VX_WAIT_EARLY_S = 1
+    VX_WAIT_LATE_S = 3
+
+    VX_WAIT_START = "Fence: select a mode, else return in"
+    VX_WAIT_SAME_WAY = "Fence: return on the same way (SmartRTL)"
+    VX_WAIT_STRAIGHT = "Fence: straight return (RTL)"
+    VX_WAIT_NO_STOP = "Fence: return continues, no stop"
+    VX_WAIT_ENDED = "Fence: wait ended, stays in Brake, no return"
+    VX_WAIT_LINK_LOST = "Fence: link lost, return in"
+    VX_WAIT_LINK_RETURN = "Fence: link lost, the return continues"
+
+    # what each test sets back before the disarm
+    VX_WAIT_CLEAR = {
+        "FENCE_ENABLE": 0,
+        "SIM_RC_FAIL": 0,
+        "SIM_BATT_VOLTAGE": 12.6,   # VX_FAULT_BATT_FULL_V
+    }
+
+    # ---- helpers ----
+
+    def vortex_fence_wait_open(self, parameters=None, zone=True):
+        '''the start of a test: the parameters of the fleet, FENCE_ACTION 4 and the zone. Returns home and the list of the
+        texts with their time'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        wanted = self.vortex_fault_airframe_params()
+        wanted.update(self.vortex_fault_battery_params())
+        wanted.update(self.VX_WAIT_CLEAR)
+        wanted.update({
+            "FENCE_ACTION": 4,
+            "FENCE_TYPE": 4,
+            "FENCE_OPTIONS": 0,
+            # as in VortexFaultLandingZone: else the avoidance stops LOITER before the zone
+            "AVOID_ENABLE": 0,
+            "FENCE_BRK_WAIT": self.VX_WAIT_S,
+            # the battery failsafe must come in the wait: 2 s, and not the 10 s of the fleet
+            "BATT_LOW_TIMER": 2,
+        })
+        if parameters is not None:
+            wanted.update(parameters)
+        self.set_parameters(wanted)
+        self.wait_ready_to_arm()
+        home = self.vortex_fault_zone_upload() if zone else self.home_position_as_mav_location()
+        return (home, self.vortex_collect_timed_texts())
+
+    def vortex_fence_wait_close(self):
+        '''the end of a test, for a finally block. The RC link must come back before the sticks can move'''
+        self.set_parameters(self.VX_WAIT_CLEAR)
+        self.set_rc(2, 1500)
+        self.set_rc(3, 1000)
+        self.disarm_vehicle(force=True)
+        self.clear_fence()
+        self.context_pop()
+        self.reboot_sitl()
+
+    def vortex_fence_wait_next_flight(self):
+        '''end the flight. A battery failsafe has no other end than a reboot'''
+        self.set_parameters(self.VX_WAIT_CLEAR)
+        self.set_rc(2, 1500)
+        self.vortex_fault_end_flight(self.VX_WAIT_CLEAR)
+
+    def vortex_fence_wait_time(self, texts, text):
+        '''the vehicle time of the last text with these words'''
+        times = [t for (t, x) in texts if text in x]
+        if not times:
+            raise NotAchievedException("no text (%s), the texts are %s" % (text, [x for (_, x) in texts]))
+        return times[-1]
+
+    def vortex_fence_wait_brake(self, home, wait_s=None):
+        '''in LOITER the pilot flies into the zone from the north with a quarter of the stick (about 3 m/s). The fence
+        action selects BRAKE and the wait starts'''
+        self.change_mode("LOITER")
+        self.vortex_fault_mark()
+        self.vortex_fault_zone_stick_breach(home, 1650)
+        self.wait_mode("BRAKE", timeout=5)
+        self.set_rc(2, 1500)
+        if wait_s is None:
+            wait_s = self.VX_WAIT_S
+        self.vortex_fault_wait_text("%s %u s" % (self.VX_WAIT_START, wait_s), 5)
+
+    def vortex_fence_wait_return(self, texts, wait_s=None):
+        '''BRAKE stays until the end of the wait, then SmartRTL starts. It is not early and not late'''
+        if wait_s is None:
+            wait_s = self.VX_WAIT_S
+        with self.vortex_fence_wait_mode_guard("BRAKE", "SMART_RTL"):
+            self.vortex_fault_wait_text(self.VX_WAIT_SAME_WAY, wait_s + 10)
+            self.wait_mode("SMART_RTL", timeout=5)
+        took = self.vortex_fence_wait_time(texts, self.VX_WAIT_SAME_WAY) - \
+            self.vortex_fence_wait_time(texts, self.VX_WAIT_START)
+        self.progress("the return started after %.1f s, the wait is %u s" % (took, wait_s))
+        if took < wait_s - self.VX_WAIT_EARLY_S or took > wait_s + self.VX_WAIT_LATE_S:
+            raise NotAchievedException("the return started after %.1f s, want %u s" % (took, wait_s))
+
+    @contextlib.contextmanager
+    def vortex_fence_wait_mode_guard(self, *modes):
+        '''fail if the vehicle sends a HEARTBEAT with a mode that is not in modes, until the end of the with block. It uses
+        no context of its own: a new context does not have the texts of the context of the test'''
+        numbers = [self.get_mode_from_mode_mapping(mode) for mode in modes]
+        sysid = self.sysid_thismav()
+        state = {"raised": False}
+
+        def guard(mav, m):
+            if m.get_type() != "HEARTBEAT" or m.get_srcSystem() != sysid or m.get_srcComponent() != 1:
+                return
+            # raise one time only: the clean-up of the test reads messages too
+            if m.custom_mode not in numbers and not state["raised"]:
+                state["raised"] = True
+                raise NotAchievedException("The mode is %u, it must be one of %s" % (m.custom_mode, str(modes)))
+        self.install_message_hook(guard)
+        try:
+            yield
+        finally:
+            self.remove_message_hook(guard)
+
+    def vortex_fence_wait_hold(self, mode, seconds):
+        '''the mode stays for seconds of vehicle time, and no return starts'''
+        self.vortex_fault_hold(seconds, mode)
+        self.vortex_fault_assert_no_text("Fence: return", "Fence: straight return", "Fence: no return,")
+
+    def vortex_fence_wait_track(self, home):
+        '''a list that gets each true position: north, east and the depth in the zone, in m'''
+        track = []
+        m_per_deg = 111319.5
+        cos_lat = math.cos(math.radians(home.lat))
+
+        def hook(mav, m):
+            if m.get_type() != "SIMSTATE":
+                return
+            north = (m.lat * 1e-7 - home.lat) * m_per_deg
+            east = (m.lng * 1e-7 - home.lng) * m_per_deg * cos_lat
+            depth = min(self.VX_ZONE_NORTH - north, north - self.VX_ZONE_SOUTH, self.VX_ZONE_HALF_WIDTH - abs(east))
+            track.append((north, east, depth))
+        self.install_message_hook_context(hook)
+        return track
+
+    def vortex_fence_wait_lands_at_home(self, home, timeout):
+        '''the vehicle lands and disarms at the place of the takeoff. The position error of SITL is less than 2 m, and a
+        landing with no wind holds its place within 1 m. 2 m more are for the end of the way'''
+        self.wait_disarmed(timeout=timeout)
+        distance = self.get_distance(self.sim_location(), home)
+        self.progress("the landing is %.1f m from the start" % distance)
+        if distance > 5:
+            raise NotAchievedException("the vehicle landed %.1f m from the start, want less than 5 m" % distance)
+
+    def vortex_fence_wait_comes_home(self, distance, timeout=30):
+        '''the vehicle flies distance m nearer to home'''
+        start = self.distance_to_home()
+        tstart = self.get_sim_time()
+        while self.distance_to_home() > start - distance:
+            if self.get_sim_time() - tstart > timeout:
+                raise NotAchievedException("the vehicle does not return: it is %.1f m from home" % self.distance_to_home())
+
+    # ---- tests ----
+
+    def VortexFenceWaitSameWay(self):
+        '''the pilot flies around the zone, then into it from the north, and does nothing. BRAKE, the full wait, then
+        SmartRTL. The way back leaves the zone where the vehicle went in, does not go into it again, and ends at home.
+
+        The way out: 45 m east, 60 m north, 45 m west. It is 15 m east of the zone and 6 m north of it, and the fence is on.
+        The way back is less than 5 m from the way out: 1 m for the simplification and 2 m for the pruning of the path
+        (SRTL_ACCURACY 2), and 2 m for the corners (WP_RADIUS). Thus it is outside the zone, and at least 40 m to the
+        east. The straight way home would have 30 m in the zone.
+
+        Expected vehicle time: 160 s'''
+        # before a test writes it. This is the ruling of the owner
+        self.assert_parameter_value("FENCE_BRK_WAIT", 300)
+        (home, texts) = self.vortex_fence_wait_open()
+        try:
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.set_rc_from_map({1: 1500, 2: 1500, 3: 1000, 4: 1500})
+            self.takeoff(20, mode="GUIDED")
+            self.hover()
+            for (north, east) in ((0, 45), (60, 45), (60, 0)):
+                self.fly_guided_move_local(north, east, 20, timeout=60)
+            self.wait_groundspeed(0, 1, timeout=30)
+            self.guided_achieve_heading(0)
+            track = self.vortex_fence_wait_track(home)
+
+            self.vortex_fence_wait_brake(home)
+            # BRAKE needs less than 1 s to stop the 3 m/s (7.5 m/s/s), and the controller 2 s to come to its place
+            self.delay_sim_time(3)
+            self.vortex_fault_hold(5, "BRAKE", dist_limit=1)
+            self.vortex_fence_wait_return(texts)
+            seen = [x for (_, x) in texts if x.startswith("Fence: select a mode, return in")]
+            if seen != ["Fence: select a mode, return in 10 s"]:
+                raise NotAchievedException("the reminders are %s, want one at 10 s" % seen)
+
+            start = len(track)
+            self.vortex_fault_mark()
+            self.vortex_fault_mode_guard("SMART_RTL")
+            self.vortex_fence_wait_lands_at_home(home, 180)
+            self.vortex_fault_wait_text("Fence breach cleared", 1)
+            self.vortex_fault_assert_no_text("fence breached", "no stop")
+
+            back = track[start:]
+            outside = [i for (i, (_, _, depth)) in enumerate(back) if depth < 0]
+            if start == 0 or back[0][2] < 0 or not outside:
+                raise NotAchievedException("test error: the way back did not start in the zone, or it did not leave it")
+            (north, east, _) = back[outside[0]]
+            self.progress("the vehicle left the zone %.1f m north and %.1f m east" % (north, east))
+            if north < self.VX_ZONE_NORTH:
+                raise NotAchievedException("the vehicle left the zone at a different edge: %.1f m north" % north)
+            deepest = max(depth for (_, _, depth) in back[outside[0]:])
+            farthest = max(e for (_, e, _) in back)
+            self.progress("then it stayed %.1f m or more from the zone, and went %.1f m east" % (-deepest, farthest))
+            if deepest > 0:
+                raise NotAchievedException("the way back goes %.1f m into the zone again" % deepest)
+            if farthest < 40:
+                raise NotAchievedException("the way back is not the way out: only %.1f m east" % farthest)
+        finally:
+            self.vortex_fence_wait_close()
+
+    def VortexFenceWaitLinkLoss(self):
+        '''a lost link does not make the wait shorter, and it does not change the return.
+        1. An RC loss starts RTL, and RTL meets the zone: BRAKE, the full wait, then SmartRTL. The RC link stays lost.
+        2. In the wait: the RC link is lost, it comes back, then the station is lost (FS_GCS_ENABLE 1). BRAKE stays, and
+           the return comes at the end of the wait. Then the RC link is lost again: SmartRTL stays.
+
+        The numbers: a radio failsafe comes after about 1 s, and the station failsafe after 5 s (FS_GCS_TIMEOUT). The wait
+        of the second flight is 40 s, so that the three events fit in it. The speed of the way back is 3 m/s, because the
+        third event must come before the landing.
+
+        Expected vehicle time: 190 s, 2 flights'''
+        (home, texts) = self.vortex_fence_wait_open()
+        try:
+            self.start_subtest("RTL of an RC loss meets the zone")
+            self.vortex_fault_zone_fly_to_start(home)
+            self.change_mode("LOITER")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_wait_text("Radio Failsafe", 20)
+            self.wait_mode("RTL", timeout=5)
+            self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 20)
+            self.wait_mode("BRAKE", timeout=5)
+            self.vortex_fence_wait_return(texts)
+            self.vortex_fault_assert_no_text("Radio Failsafe Cleared")
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("the links are lost in the wait")
+            wait_s = 40
+            self.set_parameters({"FENCE_BRK_WAIT": wait_s, "WP_SPD": 10})
+            self.set_parameter("MAV_GCS_SYSID", self.mav.source_system)
+            self.vortex_fault_zone_fly_to_start(home)
+            self.vortex_fence_wait_brake(home, wait_s)
+            self.set_parameter("WP_SPD", 3)
+            with self.vortex_fence_wait_mode_guard("BRAKE", "SMART_RTL"):
+                self.set_parameter("SIM_RC_FAIL", 1)
+                self.vortex_fault_wait_text("Radio Failsafe", 10)
+                self.vortex_fault_wait_text(self.VX_WAIT_LINK_LOST, 2)
+                self.set_parameter("SIM_RC_FAIL", 0)
+                self.vortex_fault_wait_text("Radio Failsafe Cleared", 10)
+                self.vortex_fault_mark()
+                # it also makes the simulator slower, so that the test does not lose the station by itself
+                self.setGCSfailsafe(1)
+                self.set_heartbeat_rate(0)
+                self.vortex_fault_wait_text("GCS Failsafe", 20)
+                self.vortex_fault_wait_text(self.VX_WAIT_LINK_LOST, 2)
+                self.vortex_fence_wait_return(texts, wait_s)
+                self.set_heartbeat_rate(self.speedup)
+                self.vortex_fault_wait_text("GCS Failsafe Cleared", 60)
+
+            self.start_subtest("the RC link is lost on the way back")
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("SMART_RTL"):
+                self.set_parameter("SIM_RC_FAIL", 1)
+                self.vortex_fault_wait_text(self.VX_WAIT_LINK_RETURN, 10)
+                self.vortex_fault_hold(3, "SMART_RTL")
+        finally:
+            self.set_heartbeat_rate(self.speedup)
+            self.setGCSfailsafe(0)
+            self.vortex_fence_wait_close()
+
+    def VortexFenceWaitLowBattery(self):
+        '''with a low battery there is no wait: RTL on the straight line, across the zone.
+        1. The battery is low before the zone (BATT_FS_LOW_ACT 2): RTL does not stop at the zone, and lands at home.
+        2. The battery gets low in the wait: RTL at once.
+        3. The same with BATT_FS_LOW_ACT 0 (a script can write it). Then a person flies into the zone again in LOITER: RTL
+           at once, with no BRAKE.
+
+        The numbers: the wait is 60 s. The battery failsafe comes 2 s (BATT_LOW_TIMER) after the change of the voltage. The
+        way of flight 1 is straight: less than 5 m to the east or the west (the position error is less than 2 m), and it has
+        the full 30 m of the zone, so a depth of 10 m or more.
+
+        Expected vehicle time: 280 s, 3 flights'''
+        wait_s = 60
+        (home, texts) = self.vortex_fence_wait_open({"FENCE_BRK_WAIT": wait_s})
+        try:
+            self.start_subtest("low before the zone")
+            self.vortex_fault_zone_fly_to_start(home)
+            track = self.vortex_fence_wait_track(home)
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery Failsafe", 20)
+            self.wait_mode("RTL", timeout=5)
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 20)
+                self.vortex_fault_wait_text(self.VX_WAIT_NO_STOP, 2)
+                self.vortex_fence_wait_lands_at_home(home, 180)
+                self.vortex_fault_assert_no_text(self.VX_WAIT_START)
+            deepest = max(depth for (_, _, depth) in track)
+            sideways = max(abs(east) for (_, east, _) in track)
+            self.progress("the way went %.1f m deep into the zone, and %.1f m to the side" % (deepest, sideways))
+            if deepest < 10 or sideways > 5:
+                raise NotAchievedException("the way home is not the straight line across the zone")
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("low in the wait, BATT_FS_LOW_ACT 2")
+            self.vortex_fault_zone_fly_to_start(home)
+            self.vortex_fence_wait_brake(home, wait_s)
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery Failsafe", 20)
+            self.wait_mode("RTL", timeout=5)
+            self.vortex_fence_wait_comes_home(10)
+            self.assert_mode_is("RTL")
+            self.vortex_fault_assert_no_text(self.VX_WAIT_SAME_WAY)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("low in the wait, BATT_FS_LOW_ACT 0")
+            self.set_parameter("BATT_FS_LOW_ACT", 0)
+            self.vortex_fault_zone_fly_to_start(home)
+            self.vortex_fence_wait_brake(home, wait_s)
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery 1 is low", 20)
+            self.vortex_fault_wait_text(self.VX_WAIT_STRAIGHT, 2)
+            self.wait_mode("RTL", timeout=5)
+            self.vortex_fault_assert_no_text(self.VX_WAIT_SAME_WAY)
+
+            self.start_subtest("a person flies into the zone with a low battery")
+            self.vortex_fault_zone_back_to_start(home)
+            self.change_mode("LOITER")
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("LOITER", "RTL"):
+                self.vortex_fault_zone_stick_breach(home, 1650)
+                self.vortex_fault_wait_text(self.VX_WAIT_STRAIGHT, 2)
+                self.wait_mode("RTL", timeout=5)
+                self.set_rc(2, 1500)
+                self.vortex_fence_wait_comes_home(10)
+                self.vortex_fault_assert_no_text(self.VX_WAIT_START)
+        finally:
+            self.vortex_fence_wait_close()
+
+    def VortexFenceWaitPerson(self):
+        '''the choice of a person ends the wait, and the other actions stay as in ArduPilot. In one flight:
+        1. The station selects LOITER in the wait: LOITER stays.
+        2. The station selects BRAKE in the wait, which is the same mode: the text tells that no return comes, and BRAKE
+           stays.
+        3. FENCE_BRK_WAIT 0: BRAKE stays, with no text of this rule.
+        4. FS_THR_ENABLE 3 (land): an RC loss in the wait gives LAND at once.
+        Each stage lasts 5 s longer than the wait of 20 s, so a return that comes by mistake is in it.
+
+        Expected vehicle time: 230 s'''
+        (home, _) = self.vortex_fence_wait_open()
+        try:
+            self.vortex_fault_zone_fly_to_start(home)
+
+            self.start_subtest("a person selects LOITER")
+            self.vortex_fence_wait_brake(home)
+            self.change_mode("LOITER")
+            self.vortex_fence_wait_hold("LOITER", self.VX_WAIT_S + 5)
+            self.vortex_fault_assert_no_text(self.VX_WAIT_ENDED)
+
+            self.start_subtest("a person selects BRAKE")
+            self.vortex_fault_zone_back_to_start(home)
+            self.vortex_fence_wait_brake(home)
+            self.run_cmd(mavutil.mavlink.MAV_CMD_DO_SET_MODE, p1=CUSTOM_MODE, p2=self.get_mode_from_mode_mapping("BRAKE"))
+            self.vortex_fault_wait_text(self.VX_WAIT_ENDED, 2)
+            self.vortex_fence_wait_hold("BRAKE", self.VX_WAIT_S + 5)
+
+            self.start_subtest("FENCE_BRK_WAIT 0")
+            self.vortex_fault_zone_back_to_start(home)
+            self.set_parameter("FENCE_BRK_WAIT", 0)
+            self.change_mode("LOITER")
+            self.vortex_fault_mark()
+            self.vortex_fault_zone_stick_breach(home, 1650)
+            self.wait_mode("BRAKE", timeout=5)
+            self.set_rc(2, 1500)
+            self.vortex_fence_wait_hold("BRAKE", self.VX_WAIT_S + 5)
+            self.vortex_fault_assert_no_text("Fence: ")
+
+            self.start_subtest("an RC loss with the action LAND")
+            self.vortex_fault_zone_back_to_start(home)
+            self.set_parameters({"FENCE_BRK_WAIT": self.VX_WAIT_S, "FS_THR_ENABLE": 3})
+            self.vortex_fence_wait_brake(home)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_wait_text("Radio Failsafe", 10)
+            self.wait_mode("LAND", timeout=5)
+            self.vortex_fault_assert_no_text(self.VX_WAIT_LINK_LOST)
+            self.vortex_fence_wait_hold("LAND", 5)
+        finally:
+            self.vortex_fence_wait_close()
+
+    def VortexFenceWaitNoSmartRTL(self):
+        '''SmartRTL is not possible (SRTL_POINTS 0): after the wait the vehicle returns with RTL. FENCE_OPTIONS is 1: no
+        person can change the mode in the breach. That option does not stop the return, and the refused mode of the
+        station does not end the wait.
+
+        Expected vehicle time: 90 s'''
+        (home, texts) = self.vortex_fence_wait_open({"SRTL_POINTS": 0, "FENCE_OPTIONS": 1})
+        try:
+            # SRTL_POINTS acts after a reboot
+            self.reboot_sitl()
+            self.vortex_fault_zone_fly_to_start(home)
+            self.vortex_fence_wait_brake(home)
+            self.run_cmd(mavutil.mavlink.MAV_CMD_DO_SET_MODE, p1=CUSTOM_MODE, p2=self.get_mode_from_mode_mapping("LOITER"),
+                         want_result=mavutil.mavlink.MAV_RESULT_FAILED)
+            self.vortex_fault_wait_text("Fence: SmartRTL not possible", self.VX_WAIT_S + 10)
+            self.vortex_fault_wait_text(self.VX_WAIT_STRAIGHT, 2)
+            took = self.vortex_fence_wait_time(texts, self.VX_WAIT_STRAIGHT) - \
+                self.vortex_fence_wait_time(texts, self.VX_WAIT_START)
+            if took < self.VX_WAIT_S - self.VX_WAIT_EARLY_S or took > self.VX_WAIT_S + self.VX_WAIT_LATE_S:
+                raise NotAchievedException("the return started after %.1f s, want %u s" % (took, self.VX_WAIT_S))
+            self.wait_mode("RTL", timeout=5)
+            self.vortex_fence_wait_comes_home(10)
+            self.assert_mode_is("RTL")
+        finally:
+            self.vortex_fence_wait_close()
+
+    def VortexFenceWaitSecondZone(self):
+        '''the way back goes across a second zone: the return does not stop there, and no second wait starts.
+
+        The zones are 130 m to 150 m north of home, and 24 m to 54 m north of home. The vehicle flies out over them with the
+        fence off, and starts 156 m north of home. The pilot flies into the far zone: BRAKE, the wait, SmartRTL.
+        A mode change in a breach starts the manual recovery of the fence: it ignores each breach for 10 s. From 148 m to
+        54 m SmartRTL needs 19 s with 5 m/s (WP_SPD), so the breach of the second zone is not in this time. The test proves
+        that breach with its text.
+
+        Expected vehicle time: 120 s'''
+        (home, texts) = self.vortex_fence_wait_open(zone=False)
+        try:
+            self.upload_fences_from_locations([
+                (mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION, [
+                    self.offset_location_ne(home, south, -30),
+                    self.offset_location_ne(home, north, -30),
+                    self.offset_location_ne(home, north, 30),
+                    self.offset_location_ne(home, south, 30),
+                ]) for (south, north) in ((130, 150), (24, 54))
+            ])
+            self.vortex_fault_fly_away(20, 156)
+            self.guided_achieve_heading(0)
+            self.set_parameters({"FENCE_ENABLE": 1, "WP_SPD": 5})
+            self.delay_sim_time(1)
+            self.assert_fence_enabled()
+            self.vortex_fault_assert_no_text("breached")
+
+            self.change_mode("LOITER")
+            self.vortex_fault_mark()
+            self.set_rc(2, 1650)
+            self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 20)
+            self.wait_mode("BRAKE", timeout=5)
+            self.set_rc(2, 1500)
+            self.vortex_fence_wait_return(texts)
+
+            self.vortex_fault_mode_guard("SMART_RTL")
+            # between the zones: forget the texts of the far zone
+            self.wait_distance_to_home(70, 110, timeout=60)
+            self.vortex_fault_mark()
+            self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 30)
+            distance = self.distance_to_home()
+            self.progress("the second breach came %.1f m from home" % distance)
+            # the edge is at 54 m. The text and the position need less than 2 s, so 10 m
+            if distance > 56 or distance < 42:
+                raise NotAchievedException("the second breach came %.1f m from home, want about 54 m" % distance)
+            self.vortex_fault_wait_text(self.VX_WAIT_NO_STOP, 2)
+            # 20 m at 5 m/s are 4 s: the vehicle does not stop
+            self.vortex_fence_wait_comes_home(20, timeout=8)
+            self.vortex_fault_assert_no_text(self.VX_WAIT_START)
+        finally:
+            self.vortex_fence_wait_close()
+
+    def VortexFenceWaitCompanion(self):
+        '''the companion cannot end the wait, cannot replace the return, and cannot write FENCE_BRK_WAIT (R1, R2). A new
+        breach of more than 100 m does not stop the return.
+
+        The vehicle is 300 m north of home, and the circle of 250 m becomes active: a breach of 50 m. The wait is 60 s, so
+        that the requests of the companion fit in it. The way back has 5 m/s (WP_SPD). It is 245 m from home after 12 s,
+        when the manual recovery of the fence (10 s) is at its end. Then the radius becomes 50 m: a new breach, more than
+        150 m outside. ArduPilot lands at more than 100 m (AC_FENCE_GIVE_UP_DISTANCE).
+
+        Expected vehicle time: 170 s'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        modes = self.vortex_access_safety_modes() + ["GUIDED", "AUTO"]
+        wait_s = 60
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update({
+                "FENCE_ENABLE": 0,
+                "FENCE_ACTION": 4,
+                "FENCE_TYPE": 2,
+                "FENCE_RADIUS": 250,
+                "FENCE_BRK_WAIT": wait_s,
+                "AVOID_ENABLE": 0,
+            })
+            companion = self.vortex_access_open(parameters)
+            texts = self.vortex_collect_timed_texts()
+            self.vortex_fault_fly_away(20, 300)
+            # positive control: before the breach the companion selects a mode
+            self.vortex_access_assert_mode_accepted(companion, "LOITER", "before the breach")
+            self.set_parameter("WP_SPD", 5)
+            self.vortex_fault_mark()
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.vortex_fault_wait_text("%s %u s" % (self.VX_WAIT_START, wait_s), 10)
+            self.wait_mode("BRAKE", timeout=5)
+
+            self.start_subtest("the companion in the wait")
+            self.vortex_access_assert_modes_refused(companion, modes, "in the wait after a breach")
+            self.vortex_assert_param_write_refused(companion, "FENCE_BRK_WAIT", 0, "in the wait after a breach")
+            self.vortex_fence_wait_return(texts, wait_s)
+
+            self.start_subtest("a new breach of more than 100 m in the return")
+            with self.vortex_fence_wait_mode_guard("SMART_RTL"):
+                self.vortex_fault_wait_text("Fence breach cleared", 40)
+                self.vortex_fault_mark()
+                self.set_parameter("FENCE_RADIUS", 50)
+                self.vortex_fault_wait_text("Circle fence breached", 10)
+                distance = self.distance_to_home()
+                self.progress("the new breach came %.1f m from home" % distance)
+                if distance < 160:
+                    raise NotAchievedException("test error: the vehicle is only %.1f m from home" % distance)
+                self.vortex_fault_wait_text(self.VX_WAIT_NO_STOP, 2)
+
+                self.start_subtest("the companion in the return")
+                self.vortex_access_assert_modes_refused(companion, modes, "in the return after the wait")
+                self.vortex_fence_wait_comes_home(10)
+        finally:
+            self.set_parameter("FENCE_ENABLE", 0)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
+    # ---- the list for arducopter.py ----
+
+    def vortex_fence_wait_tests_copter(self):
+        '''a text and a mode need some milliseconds of the computer. At speedup 10 that is a small part of the wait'''
+        return [
+            Test(self.VortexFenceWaitSameWay, speedup=10),
+            Test(self.VortexFenceWaitLinkLoss, speedup=10),
+            Test(self.VortexFenceWaitLowBattery, speedup=10),
+            Test(self.VortexFenceWaitPerson, speedup=10),
+            Test(self.VortexFenceWaitNoSmartRTL, speedup=10),
+            Test(self.VortexFenceWaitSecondZone, speedup=10),
+            Test(self.VortexFenceWaitCompanion, speedup=10),
+        ]

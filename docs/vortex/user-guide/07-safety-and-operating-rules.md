@@ -10,7 +10,7 @@ the commit messages or from the owner decisions in the project records.
 ## Priority of control
 
 1. The pilot's RC transmitter. The physical sticks and switches always have
-   priority. They also skip the cloud arming lock.
+   priority.
 2. The ground station, over signed MAVLink.
 3. The companion computer. It is never RC input.
 
@@ -33,9 +33,12 @@ Rules for an aircraft with a companion (S-121 to S-129, and R1 to R7 of
 - The aircraft does not arm when companion control is on and no RC channel
   is set for the cut-off switch (`DDS_RC_CUT_CH`). Refer to
   [chapter 4](04-arming.md#the-companion-cut-off-check).
-- The companion writes only the permitted parameters, while disarmed. It
-  cannot change the fence, the failsafes, the arming checks, the links, the
-  DDS controls or the signing key. It can change the mission in flight.
+- The companion writes only the update lock `DDS_UPD_LOCK`, while disarmed.
+  It cannot change a tuning parameter, the fence, the failsafes, the arming
+  checks, the links, the DDS controls or the signing key. It can change the
+  mission in flight.
+- Write each tuning value from the ground station or over USB (owner ruling
+  of 2026-12-24). A tool on the companion and an OTA update cannot write it.
 - During an update install (OTA), the aircraft does not arm (S-150). No
   source can arm it, the RC included. The pre-arm message is
   `PreArm: Update in progress (<n> s)`. The lock ends when the companion
@@ -360,6 +363,77 @@ fly it there. To give control to the companion, select GUIDED again.
 
 Do not add bit 3 (the fence floor). See the fence floor rule.
 
+## The wait in BRAKE at a fence
+
+This rule is for Copter with `FENCE_ACTION` 4 (Brake). It is the owner ruling
+of 2026-12-24: BRAKE gives the pilot time to select the next path. If the
+pilot does nothing, the aircraft returns.
+
+WARNING: The sticks do nothing in BRAKE. Select a flight mode to take
+control.
+
+### What the aircraft does
+
+1. At the fence the aircraft stops and hovers in BRAKE. The ground station
+   shows "Fence: select a mode, else return in 300 s".
+2. The aircraft waits 5 minutes (`FENCE_BRK_WAIT`). The ground station shows
+   the text again 60 s and 10 s before the end.
+3. If no person selects a mode, the aircraft returns on the same way
+   (SMART_RTL) and lands.
+4. If the same way is not possible, it returns on the straight line (RTL).
+   If RTL is not possible, it lands at its place.
+
+The wait has its full time, also when the RC link and the ground station are
+lost. When a link comes back, nothing changes. You can then select a mode.
+
+WARNING: With a low battery the aircraft does not wait. It flies the
+straight line home (RTL) at once, also across an exclusion zone. Select a
+different mode if the straight line is not safe.
+
+The low level can come before the fence, in the wait or on the way back. The
+result is the same.
+
+WARNING: On this return the aircraft does not stop at a second fence, and it
+does not wait again. It can fly through a zone that the way out crossed.
+
+A return that a person, the companion or a lost link started is different. It
+stops at its first fence and waits.
+
+### What the pilot does
+
+1. Look at the map and the battery.
+2. Select LOITER to fly the aircraft, or RTL to go home now.
+3. If the aircraft must hover longer, select BRAKE again. The ground station
+   then shows "Fence: wait ended, stays in Brake, no return".
+
+CAUTION: After you select a mode, the aircraft does not return by itself for
+this breach. The other failsafes stay active.
+
+After a mode change in a breach, the fence does not act for 10 s. Fly out of
+the zone in this time.
+
+CAUTION: With `FENCE_OPTIONS` bit 0, you cannot select a mode while the
+breach stays. The return starts also with this bit. Keep this bit clear.
+
+### Limits
+
+- The breach must be less than 100 m deep. At more than 100 m the aircraft
+  lands (ArduPilot).
+- A fence that you switch off in the wait does not end the wait. The return
+  comes.
+- If you set `FENCE_BRK_WAIT` to 0 or change `FENCE_ACTION` in the wait, the
+  wait ends. The aircraft stays in BRAKE.
+- A critical battery, a lost position or dead reckoning ends the wait. Their
+  actions come.
+- If `FS_THR_ENABLE` or `FS_GCS_ENABLE` selects Land, a lost link lands the
+  aircraft at once, also in the wait.
+- A battery monitor that gives no data has the effect of a low battery. The
+  aircraft does not wait: it flies the straight line home.
+- RTL, the straight line, can land at a rally point and not at home. This
+  occurs if a rally point is 300 m or less from the aircraft
+  (`RALLY_LIMIT_KM`) and nearer than home. The same way back (SmartRTL)
+  always goes to the start place.
+
 ## A failsafe in a landing
 
 If `FS_OPTIONS` bit 3 (value 8) is set, a landing continues when one of
@@ -439,9 +513,8 @@ The companion cannot change these failsafes: `FS_*`, `BATT*_FS_*`,
 
 ## What the Vortex functions never stop
 
-- The cloud arming lock acts only on arming. It does not change disarm, the
-  motor emergency stop, flight termination, failsafes, the fence or mode
-  changes.
+- The arming checks act only on arming. They do not change disarm, the motor
+  emergency stop, flight termination, failsafes, the fence or mode changes.
 - The companion can never send RC input. The RC-loss failsafe always sees
   the real receiver.
 - The RC cut-off switch and the mode rule of the companion act only on the

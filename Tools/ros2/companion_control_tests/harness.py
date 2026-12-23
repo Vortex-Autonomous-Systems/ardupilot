@@ -23,6 +23,7 @@ selects GUIDED: that gives the control to the companion. A mode change of
 the pilot or the station takes the control back.
 """
 
+import collections
 import csv
 import importlib
 import math
@@ -44,6 +45,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from ardupilot_msgs.msg import AttitudeSetpoint, CompanionHeartbeat, ControlStatus, TrajectorySetpoint
 from ardupilot_msgs.srv import ArmMotors, ControlAuthority, ModeSwitch, Takeoff, VehicleCommand
+from builtin_interfaces.msg import Time
 from geometry_msgs.msg import TwistStamped
 from pymavlink import mavutil
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
@@ -922,6 +924,11 @@ class Companion(Node):
         self.status_count = 0
         self.create_subscription(ControlStatus, "/ap/control_status", self._on_status, latched)
 
+        # the vehicle time (/ap/time), for vehicle_stamp()
+        self.clock_samples = collections.deque(maxlen=1000)
+        clock_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE)
+        self.create_subscription(Time, "/ap/time", self._on_time, clock_qos)
+
         self.pub_heartbeat = self.create_publisher(CompanionHeartbeat, "/ap/companion_heartbeat", 10)
         self.pub_traj = self.create_publisher(TrajectorySetpoint, "/ap/cmd_traj", 10)
         self.pub_attitude = self.create_publisher(AttitudeSetpoint, "/ap/cmd_attitude", 10)
@@ -953,6 +960,25 @@ class Companion(Node):
         self.status = msg
         self.status_time = time.monotonic()
         self.status_count += 1
+
+    def _on_time(self, msg):
+        now = time.monotonic_ns()
+        self.clock_samples.append((now, msg.sec * 10**9 + msg.nanosec - now))
+
+    def vehicle_stamp(self):
+        """The vehicle time now, for the stamp of a setpoint (CR-0023).
+
+        A sample of /ap/time can only be late, so the largest difference to
+        the clock of this computer is the best one. The time of 5 s is more
+        than a loss of the link that keeps the session.
+
+        The vehicle does not check a stamp of 0, and all setpoints of this
+        harness have 0 if a scenario does not set the stamp."""
+        now = time.monotonic_ns()
+        offsets = [offset for sampled, offset in list(self.clock_samples) if now - sampled < 5 * 10**9]
+        check(offsets, "no /ap/time from the vehicle in 5 s")
+        stamp = now + max(offsets)
+        return Time(sec=stamp // 10**9, nanosec=stamp % 10**9)
 
     def _heartbeat_tick(self):
         if self.heartbeat_enabled:

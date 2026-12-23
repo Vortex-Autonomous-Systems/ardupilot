@@ -952,12 +952,6 @@ class SITLBoard(Board):
         # include locations.txt so SITL on windows can lookup by name
         env.ROMFS_FILES += [('locations.txt','Tools/autotest/locations.txt')]
 
-        # Vortex: with a script pin (SCR_LD_CHECKSUM) a script loads modules
-        # only from ROMFS. These are the modules of the cloud arming lock, as
-        # in the hwdef of the CubeOrangePlus
-        for f in ('mavlink_msgs.lua', 'mavlink_msg_COMMAND_LONG.lua', 'mavlink_msg_COMMAND_ACK.lua'):
-            env.ROMFS_FILES += [('scripts/modules/MAVLink/'+f, 'libraries/AP_Scripting/modules/MAVLink/'+f)]
-
         if cfg.options.sitl_rgbled:
             env.CXXFLAGS += ['-DWITH_SITL_RGBLED']
 

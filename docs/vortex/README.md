@@ -5,12 +5,14 @@ firmware is ArduPilot `Copter-4.7.3` with the Vortex commits, on the branch
 `vortex/fleet-4.7`. [VORTEX.md](../../VORTEX.md) gives the branch rules.
 
 On 2026-12-23 the access model of the owner rulings R1 to R7 came on top of
-this tree. It is built, gate pending.
+this tree. It is built, gate pending. On 2026-12-24 the owner removed the
+cloud arming lock: one normal arm
+([section 3.4](developer-guide/03-4-arming.md)).
 
 The books describe the tree of step 3: the items F-20, F-21, F-26 and the
 fault tests of F-24 (with the companion failsafe flight), on step 2. Step 2
 has the items F-18, F-19 and F-22, with the owner rulings S-113 to S-129 and
-the cloud arming lock rule of 2026-12-22. This tree is step 3 on step 2. The
+the cloud arming lock rule of 2026-12-22 (replaced on 2026-12-24). This tree is step 3 on step 2. The
 fleet branch takes it only after its gate record is GREEN and the owner
 approves. Its gate record is not in this book. Step 2 goes into the fleet
 branch first.

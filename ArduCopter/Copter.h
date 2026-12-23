@@ -407,6 +407,13 @@ private:
         uint32_t start_ms;
     } guided_ground_hold;
 
+#if AP_FENCE_ENABLED
+    // Vortex: the wait in BRAKE after a fence breach, and the return after it.
+    // Only the main loop uses them. The fence check of the IO thread does not
+    AC_Fence_BrakeWait fence_wait;
+    bool fence_wait_sets_mode;      // true while fence_set_mode() changes the mode
+#endif
+
     // This is the state of the flight control system
     // There are multiple states defined such as STABILIZE, ACRO,
     Mode *flightmode;
@@ -838,6 +845,7 @@ private:
     void do_failsafe_action(FailsafeAction action, ModeReason reason);
     bool landing_continues_in_failsafe() const;
     void announce_failsafe(const char *type, const char *action_undertaken=nullptr);
+    bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const override;
 
     // failsafe.cpp
     void failsafe_enable();
@@ -850,6 +858,13 @@ private:
 #if AP_FENCE_ENABLED
     void fence_check();
     void fence_checks_async() override;
+    uint16_t fence_wait_s() const;
+    AC_Fence_BrakeWait::Vehicle fence_wait_vehicle() const;
+    AC_Fence_BrakeWait::Battery fence_wait_battery() const;
+    void fence_wait_update();
+    void fence_wait_step(AC_Fence_BrakeWait::Step step);
+    bool fence_wait_holds(FailsafeAction action, ModeReason reason);
+    bool fence_set_mode(Mode::Number mode);
 #endif
 
     // heli.cpp

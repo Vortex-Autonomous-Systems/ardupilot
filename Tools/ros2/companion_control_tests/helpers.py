@@ -9,12 +9,12 @@ the companion was not lost. There is no grant, no session number and no
 latch. Thus a refusal needs no pace: no count of refusals changes the
 control.
 
-Owner rulings R1 and R2 (2026-12-23): the companion writes only the
-parameters of the permitted list, and only while the vehicle is disarmed
-(but the value 0 of the update lease at each time). In flight it selects a
-safety mode only while it is in control, or from a safety mode that it selected itself. On
-the ground it selects a safety mode or GUIDED. A selection of the present
-mode is refused.
+Owner rulings R1 and R2 (2026-12-23) and "no tuning by the companion"
+(2026-12-24): the companion writes only the update lease DDS_UPD_LOCK, and
+only while the vehicle is disarmed (but the value 0 at each time). In flight
+it selects a safety mode only while it is in control, or from a safety mode
+that it selected itself. On the ground it selects a safety mode or GUIDED. A
+selection of the present mode is refused.
 """
 
 import time
@@ -24,6 +24,8 @@ from harness import REQUEST_TEXT, CheckFailed, check, stays_true, wait_until
 
 # the text of the vehicle when a stale stream makes it hold
 HOLD_TEXT = "setpoint timeout, holding"
+# a part of the text of the vehicle when FLTMODE_GCSBLOCK stops a mode
+MODE_BLOCK_TEXT = "GCS entry"
 
 
 def status(flight):
@@ -90,6 +92,30 @@ def wait_hold(flight, since, timeout=2.0):
         raise CheckFailed(f"{error} after the hold; {flight.companion.describe()}") from None
     check(status(flight).in_control, f"the companion is not in control after the hold; {flight.companion.describe()}")
     return took
+
+
+def check_companion_writes_the_lease(flight, write, where):
+    """The positive control of the refused parameter writes: the one parameter that the companion writes is the
+    update lease DDS_UPD_LOCK (owner ruling 2026-12-24). The companion starts a lease and ends it. The station
+    reads each value. The vehicle must be disarmed.
+
+    write: a function that writes a value to DDS_UPD_LOCK over the link where. The vehicle counts the lease down
+    by 1 each second, so the station can read a smaller value."""
+    check(not flight.gcs.armed(), "scenario expects a disarmed vehicle")
+
+    def lease():
+        return flight.gcs.param_get("DDS_UPD_LOCK")
+
+    check(lease() == 0, "scenario expects no update lease")
+    try:
+        write(600)
+        wait_until(lambda: 590 <= lease() <= 600, 5, f"the lease of 600 s that the companion wrote over {where}")
+        write(0)
+        wait_until(lambda: lease() == 0, 5, f"the end of the lease that the companion wrote over {where}")
+    except CheckFailed:
+        # a lease stops each arm: the next scenarios need none
+        flight.gcs.param_set("DDS_UPD_LOCK", 0)
+        raise
 
 
 def stop_and_hold(flight):
@@ -291,6 +317,33 @@ def check_mode_rule_in_flight(flight, guided_mode, safety_modes, last_mode=28):
     stays_true(lambda: flight.gcs.mode() == guided_mode, 2, "vehicle stays in the guided mode")
     check(status(flight).in_control, f"the refusals ended the control; {companion.describe()}")
     return f"{refused} modes refused in {took:.1f}s (GUIDED included), the companion stayed in control"
+
+
+def check_mode_block(flight, block, mode):
+    """Owner ruling R2, one mode rule for the two links: FLTMODE_GCSBLOCK also stops a mode that the companion
+    selects over DDS (DENIED). The present mode and the control stay.
+
+    mode: a safety mode that the mode rule permits now. block: its bit in
+    FLTMODE_GCSBLOCK for this vehicle. The text of the vehicle shows that
+    the refusal comes from the block and not from the mode rule."""
+    companion = flight.companion
+    present = flight.gcs.mode()
+    control = status(flight).in_control
+    check(present != mode, f"scenario expects a mode different from {mode}")
+    flight.gcs.param_set("FLTMODE_GCSBLOCK", block)
+    try:
+        before = refusals_before(flight)
+        since = time.monotonic()
+        check(not companion.set_mode(mode), f"the mode service accepted mode {mode}, which FLTMODE_GCSBLOCK stops")
+        wait_until(lambda: rejected(flight) > before, 2, f"the refusal of mode {mode} in the control status")
+        result = status(flight).last_result
+        check(result == ControlStatus.RESULT_DENIED, f"mode {mode} gave the result {result}, expected DENIED")
+        flight.gcs.wait_text(MODE_BLOCK_TEXT, since, "the text of the refused mode")
+        # the mode in the heartbeat of the vehicle can be 1 s old
+        stays_true(lambda: flight.gcs.mode() == present, 1.5, f"the mode {present} stays")
+        check(status(flight).in_control == control, f"the refusal changed the control; {companion.describe()}")
+    finally:
+        flight.gcs.param_set("FLTMODE_GCSBLOCK", 0)
 
 
 def check_control_request_text(flight):

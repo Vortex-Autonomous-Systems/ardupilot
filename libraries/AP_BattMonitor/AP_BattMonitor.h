@@ -195,6 +195,11 @@ public:
     /// returns true if a battery failsafe has ever been triggered
     bool has_failsafed(void) const { return _has_triggered_failsafe; };
 
+    /// Vortex: the level of one battery. It goes down only with a reset of the remaining charge
+    Failsafe failsafe_level(uint8_t instance) const {
+        return instance < _num_instances ? state[instance].failsafe : Failsafe::None;
+    }
+
     /// returns the highest failsafe action that has been triggered
     int8_t get_highest_failsafe_priority(void) const { return _highest_failsafe_priority; };
 

@@ -162,9 +162,9 @@ def a_stream_does_not_take_the_vehicle_back(flight):
 
 
 def the_client_only_ends_the_update_lease_in_flight(flight):
-    """Owner ruling R1: while the vehicle is armed the client writes no parameter, also not a parameter of the
-    permitted list. The one exception is the value 0 of the update lease DDS_UPD_LOCK, which ends the lease. The
-    vehicle refuses each other lease in flight: it would be active after a restart in flight."""
+    """Owner ruling R1: while the vehicle is armed the client writes no parameter. The one exception is the value 0
+    of the update lease DDS_UPD_LOCK, which ends the lease. The vehicle refuses each other lease in flight: it would
+    be active after a restart in flight. A tuning parameter is refused as on the ground (owner ruling 2026-12-24)."""
     companion = flight.companion
     check(flight.gcs.armed(), "scenario expects an armed vehicle")
     for name, value in (("FS_THR_ENABLE", 1), (copter.TUNING_PARAMETER, 25), ("DDS_UPD_LOCK", 60)):

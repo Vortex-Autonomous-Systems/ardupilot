@@ -216,14 +216,23 @@ MAV_CMD_USER_5 and the log message VXMW are not in this build.
 
 `SCR_LD_CHECKSUM` pins the set of Lua scripts on the aircraft (owner ruling
 R5, built, gate pending). Its value is the sum of (CRC32 + 1) of each loaded
-script, modulo 2^32, then the lowest 23 bits. The set includes
-`vortex_cloud_arm_auth.lua` from the Cube image and the scripts on the
-microSD card. Older builds used an XOR: each old value is wrong now.
+script, modulo 2^32, then the lowest 23 bits. The set is the scripts on the
+microSD card. The Cube image has no script since 2026-12-24.
+
+Each value from before 2026-12-24 is wrong now, for one of these reasons:
+
+- The oldest builds used an XOR.
+- Later values included the script of the cloud arming lock, which was in
+  the Cube image.
+
+Calculate the value again from the scripts on the card. For an aircraft with
+no script, the value is 0.
 
 - With a value that does not agree, no script of the microSD card runs and
   the aircraft does not arm ([chapter 4](04-arming.md#the-script-checksum-pin)).
 - With `SCR_LD_CHECKSUM` -1 there is no check.
-- With a pin, a script can load modules only from the firmware (ROMFS).
+- With a pin, a script can load modules only from the firmware (ROMFS). The
+  Cube image has no module. Thus a pinned script cannot use `require`.
 - Keep `SCR_RUN_CHECKSUM` at -1. Then a script that stops does not block
   arming.
 
@@ -233,9 +242,13 @@ script has full vehicle rights. Set the pin before the first flight.
 CAUTION: The pin has 23 bits. It finds faults. It is not a signature.
 A signed script list is a later step.
 
-The values of the aircraft for the scripts of this tree are 3762945
-(SENTINEL) and 3877131 (Ranger). They are not final. The release gives the
-final values.
+The values 3762945 (SENTINEL) and 3877131 (Ranger) of an earlier edition
+included the script of the lock. Do not use them. The drone-setup repository
+gives the values of the aircraft.
+
+CAUTION: Write the new value at the same time as you load this build. With
+the old value no script of the microSD card runs, and the aircraft does not
+arm.
 
 ### How to approve a script
 
@@ -245,11 +258,10 @@ Do these steps with the aircraft disarmed:
 2. Let the companion copy it into the folder /APM/scripts, or copy it from
    the ground station.
 3. Read the file back from the aircraft.
-4. Calculate the pin from the scripts of the set and from the applet of the
-   firmware:
+4. Calculate the pin from the scripts of the set:
 
 ```bash
-python3 - vortex_cloud_arm_auth.lua script1.lua script2.lua <<'END'
+python3 - script1.lua script2.lua <<'END'
 import sys, zlib
 total = 0
 for name in sys.argv[1:]:
@@ -301,7 +313,7 @@ not copy it to the microSD card.
 | Buttons | Brake, Smart RTL, Land, lights | RTL, Land, Brake, Smart RTL (latched type) |
 | Gripper | Not set in the file | `GRIP_TYPE` 1 (servo) on SERVO13, read by the drop board; RC7 switch |
 | Stick arm and disarm | `ARMING_RUDDER` not set in the file (Copter default 2) | `ARMING_RUDDER` 2 |
-| `SCR_LD_CHECKSUM` | Not set in the file | 837031 |
+| `SCR_LD_CHECKSUM` | In the drone-setup repository | In the drone-setup repository |
 | `NTF_BOOT_TUNE` | 1 (Vortex tune) | 1 (Vortex tune) |
 | Fence | `FENCE_ENABLE` 0, `FENCE_RADIUS` 300 | `FENCE_ENABLE` 0 |
 | Camera and gimbal | The companion is the MAVLink camera and gimbal | `CAM1_TYPE` 0, `MNT1_TYPE` 0 |
@@ -328,7 +340,7 @@ does these checks in SITL:
 - With a gripper: `GRIP_AUTOCLOSE` 0, `FS_OPTIONS` bit 5 clear, and
   `FLIGHT_OPTIONS` bit 2 clear. An RC gripper switch needs an owner decision.
 - The pre-arm checks pass with the script set and a signing key.
-- With the cloud lock on, the sticks arm and disarm under signing.
+- The sticks arm and disarm under signing.
 - With policy "none", the forced disarm from the signed station stops the
   motors.
 
@@ -353,7 +365,7 @@ In the staff console, record these items:
 
 1. The build identity from `@SYS/build.json`. Refer to
    [chapter 2](02-versions-and-build-identity.md#the-build-identity).
-2. The script checksums, for example the CRC of `vortex_cloud_arm_auth.lua`.
+2. The script checksums: the CRC32 of each script on the microSD card.
 3. The keys.
 4. The identity of the aircraft, with its `MAV_SYSID`.
 

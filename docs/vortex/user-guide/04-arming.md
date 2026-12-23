@@ -25,7 +25,6 @@ tables show the text with the `PreArm:` prefix.
 | Signing exemption on an undeclared port | `PreArm: MAV<n> unsigned, SERIAL<p> not exempt port` or `PreArm: MAV<n> unsigned, NET_P<p> not exempt port` | No | [The signing exemption check](#the-signing-exemption-check) |
 | Companion cut-off channel not set | `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)` | No | [The companion cut-off check](#the-companion-cut-off-check) |
 | Update install in progress (S-150) | `PreArm: Update in progress (<n> s)` | No. The RC arm is also refused | [Chapter 7](07-safety-and-operating-rules.md#priority-of-control) |
-| Cloud arming lock | `PreArm: Cloud: launch not authorised` | Yes, but not from a restricted link | [The cloud arming lock](#the-cloud-arming-lock) |
 | Script checksum pin | `PreArm: Scripting: loaded CRC incorrect want: 0x<value>` | Yes, but not from a restricted link | [The script checksum pin](#the-script-checksum-pin) |
 | Barometer without data at boot | `PreArm: Baro: not healthy` | Yes, but not from a restricted link | [Barometer late calibration](#barometer-late-calibration) |
 | A mode button is high (S-93) | `PreArm: RC<n>: mode button is high` | Yes, but not from a restricted link | [The mode button check](#the-mode-button-check) |
@@ -154,114 +153,37 @@ WARNING: Do not set bit 2 of `DDS_OPTIONS` on an aircraft that has an RC
 receiver. With this bit the pilot has no cut-off switch, and only a mode
 change or the ground station takes the aircraft from the companion.
 
-## The cloud arming lock
+## The normal arm
 
-The script `vortex_cloud_arm_auth.lua` lets the Vortex ground station
-authorise each arm of a cloud-commanded flight. Pilot-flown flights arm
-normally. On the Cube Orange+, the script is in the firmware image. It runs
-when `SCR_ENABLE` is 1. Read
-[vortex_cloud_arm_auth.md](../../../libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md)
-for the full rules.
+Owner ruling of 2026-12-24: there is one normal arm, as in ArduPilot. A cloud
+flight has no different arm. The cloud arming lock of earlier builds, its
+parameters and its messages are gone.
 
-### The parameters
+### Who can arm
 
-| Parameter | Values | Description |
+| Source | How |
+|---|---|
+| The pilot | The sticks ([below](#stick-arm-and-stick-disarm)) or an RC switch with the arm function |
+| The ground station | `MAV_CMD_COMPONENT_ARM_DISARM` on its signed link, or over USB |
+| The cloud | It sends a signed command to the ground station. The station checks the command and does the arm |
+| The companion computer | Never ([below](#arming-from-the-companion)) |
+
+The rules of this chapter apply to each of them. A forced arm skips only the
+checks that the table above marks "Yes".
+
+CAUTION: A signature on the link of the station needs a signing key. Without
+a key, each program on that link can arm the aircraft. The text is
+`No MAVLink signing key: links are not protected` on an aircraft with a
+companion port.
+
+### The answer to the station
+
+| Answer | Description | What to do |
 |---|---|---|
-| `VDCA_ENABLE` | 0 Off, 1 Enforce | 1 stops each arm until the station authorises it. Any value other than 0 also enforces. The station writes 1 when it applies a cloud session, and 0 at take-back. The script sets it to 0 at each boot |
-| `VDCA_STATE` | 0 Off, 1 Enforcing | The script writes it. It is 1 when the lock is in force. The station reads it to confirm the lock |
-
-### The station authorises an arm
-
-The station sends `MAV_CMD_ARM_AUTHORIZATION_REQUEST` (3001). The script
-accepts it only when all these conditions are true:
-
-- `VDCA_ENABLE` is not 0.
-- The command came on a channel other than channel 0.
-- That channel checks signatures. A channel without a key, or with bit 0 of
-  `MAVn_OPTIONS` set at boot, does not.
-- The sender system ID is `MAV_GCS_SYSID`.
-- The target system and param1 are the `MAV_SYSID` of the aircraft.
-
-The script answers each 3001 with a `COMMAND_ACK`:
-
-- ACCEPTED, with `result_param2` 5: one arm is permitted in the next 5
-  seconds. The script sends `Cloud: launch authorised`.
-- DENIED: the request did not meet the conditions.
-
-The window closes at the first arm or after 5 seconds. The station arms only
-after an ACCEPTED answer.
-
-### The operator procedure
-
-To arm a cloud-commanded flight, the ground station does these steps:
-
-1. Write `VDCA_ENABLE` 1.
-2. Read `VDCA_STATE`. Make sure that it is 1. The STATUSTEXT
-   `Cloud: arming lock on` also comes, but a STATUSTEXT can be lost.
-3. Send the 3001 command on the signed link.
-4. Make sure that the answer is ACCEPTED.
-5. Arm within 5 seconds.
-6. At the take-back, write `VDCA_ENABLE` 0. The text
-   `Cloud: arming lock off` comes.
-
-### The pilot always arms
-
-The pilot outranks the cloud. An arm with the sticks or with a physical RC
-switch skips the cloud lock, also while `VDCA_ENABLE` is 1. All other
-pre-arm checks still apply.
-
-The arm counts as the pilot's only when these conditions are true:
-
-- The arm comes from the RC receiver: the sticks, or an RC switch.
-- No RC override is active. `RC_CHANNELS_OVERRIDE` and `MANUAL_CONTROL`
-  from a ground station drive the same channels. The companion can send
-  neither.
-
-`MAV_CMD_DO_AUX_FUNCTION`, a script and a button use the same arming method
-as an RC switch. They still need the cloud authorisation.
-
-### What the cloud lock never stops
-
-- With `VDCA_ENABLE` 0, each arming method operates as without the script.
-- The script does not change these functions:
-  - disarm and the motor emergency stop;
-  - flight termination and the parachute;
-  - the failsafes and the fence;
-  - mode changes and RC control;
-  - MAVLink and DDS traffic.
-- After the arm, nothing changes.
-
-### Start-up and errors
-
-| Message | Description | What to do |
-|---|---|---|
-| `Cloud arming authorisation loaded` | The script started | Nothing |
-| `Cloud arming lock cleared at boot` | `VDCA_ENABLE` was not 0 at boot. The script set it to 0 | The station must apply the cloud session again before a cloud launch |
-| `VDCA not started: <error>` followed by `VDCA: arming unaffected, cloud launch refused` | The script could not start. Arming is not changed. Each 3001 gets no ACCEPTED answer | Tell the firmware team. Pilot flights are possible |
-| `VDCA: <error>` | A Lua error occurred while the script ran. While `VDCA_ENABLE` is not 0, the script stops arms. When `VDCA_ENABLE` is 0, arming is possible again | Tell the firmware team. Write `VDCA_ENABLE` 0 for a pilot flight |
-
-### Residual risks of the cloud lock
-
-The firmware team recorded these residual risks:
-
-- A forced arm from the signed station or from USB skips each pre-arm check,
-  also the cloud lock.
-- The script sees an arm every 100 ms. An arm and a disarm in one such period
-  can leave the window open for a second arm within its 5 seconds.
-- An arm within 100 ms after `VDCA_ENABLE` changes from 0 to 1 is not yet
-  stopped.
-- If a person stops scripting, the last answer of the script stays. A
-  refusal then stops station and DDS arms, also with `VDCA_ENABLE` 0. Only
-  the signed station or USB can stop scripting. The sticks still arm. To
-  clear it, start scripting again or reboot.
-
-### Script requirements
-
-- The cloud lock script must be the only script that reads MAVLink. All
-  scripts share one receive buffer.
-- The script uses the parameter table key 75 (`VDCA_`). An airframe script
-  must not use it.
-- Pin `SCR_LD_CHECKSUM` to the script set of the airframe.
+| ACCEPTED | The aircraft is armed | Continue |
+| FAILED | A check refused the arm. Each failed check sends an `Arm: <text>` message | Read the message. Refer to the table above |
+| DENIED | The link is a restricted link | Send the command on the signed link of the station |
+| No answer | The aircraft dropped the command: the signature is not correct | Make sure that the station has the key of the aircraft |
 
 ## The script checksum pin
 
@@ -269,8 +191,7 @@ The firmware team recorded these residual risks:
 of each script, masked to 23 bits. If a script on the microSD card is added,
 changed or removed, these things occur:
 
-- No script of the microSD card runs. The scripts in the firmware run, the
-  cloud arming lock also. The text is
+- No script of the microSD card runs. The text is
   `Lua: SD scripts refused: <found> want <wanted>`.
 - The aircraft does not arm: `PreArm: Scripting: loaded CRC incorrect want:
   0x<value>`.

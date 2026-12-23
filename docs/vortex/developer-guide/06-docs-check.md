@@ -22,7 +22,6 @@ flights. It does not change the docs check
 
 - The fixed list `DOCS` in the script: `README.md`, `VORTEX.md`,
   `libraries/AP_DDS/COMPANION_CONTROL.md`, `libraries/AP_BuildIdentity/README.md`,
-  `libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md`,
   `Tools/ros2/companion_setup/README.md`,
   `Tools/ros2/companion_setup/radio_signing_bench.md` and
   `Tools/ros2/companion_control_tests/README.md`.

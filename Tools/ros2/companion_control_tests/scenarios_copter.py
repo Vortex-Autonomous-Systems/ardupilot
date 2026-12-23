@@ -24,8 +24,11 @@ import time
 from harness import NAN, REQUEST_TEXT, CheckFailed, Companion, check, critical, quaternion_from_euler, stays_true, wait_until
 from helpers import (
     HOLD_TEXT,
+    MODE_BLOCK_TEXT,
     check_arming_needs_the_cutoff,
+    check_companion_writes_the_lease,
     check_control_request_text,
+    check_mode_block,
     check_mode_rule_in_flight,
     companion_selects_guided_on_the_ground,
     ensure_control,
@@ -62,8 +65,20 @@ CUTOFF_CHANNEL = 10
 
 TAKEOFF_ALT = 10.0
 
-# owner ruling R1: a parameter of the permitted list of the companion
+# owner ruling 2026-12-24: no tuning by the companion. A tuning parameter that only the station writes
 TUNING_PARAMETER = "INS_GYRO_FILTER"
+# one parameter or more of each group that the companion wrote before that ruling, with a value that it does not have
+TUNING_WRITES = (
+    (TUNING_PARAMETER, 25),
+    ("INS_HNTCH_ENABLE", 1),
+    ("ATC_INPUT_TC", 0.25),
+    ("ATC_RAT_RLL_P", 0.3),
+    ("PSC_NE_POS_P", 2),
+    ("AUTOTUNE_AGGR", 0.06),
+    ("FFT_ENABLE", 1),
+    ("MOT_THST_EXPO", 0.3),
+    ("MOT_HOVER_LEARN", 1),
+)
 # the largest mode number of Copter in this version (TURTLE)
 LAST_MODE = 28
 
@@ -178,9 +193,10 @@ def operator_only_parameters_are_refused(flight):
     """Owner ruling R1: the companion writes only the parameters of the permitted list, over DDS as over MAVLink.
 
     The failsafes, the fence, the arming checks, the links, the outputs, the
-    switches of the pilot, the limits and the scripts are refused with the
-    reason "Parameter is operator-only". A tuning parameter is written. The
-    value that the station reads back is the proof."""
+    switches of the pilot, the limits, the scripts and each tuning parameter
+    (owner ruling 2026-12-24) are refused with the reason "Parameter is
+    operator-only". The update lease is written. The value that the station
+    reads back is the proof."""
     companion = flight.companion
     refused = 0
     for name, value in (
@@ -226,21 +242,26 @@ def operator_only_parameters_are_refused(flight):
     cutoff = flight.gcs.param_get("DDS_RC_CUT_CH")
     check(cutoff == CUTOFF_CHANNEL, f"DDS_RC_CUT_CH changed to {cutoff}")
 
-    # positive control: a parameter of the permitted list is written
-    before = flight.gcs.param_get(TUNING_PARAMETER)
-    try:
-        result = companion.set_param(TUNING_PARAMETER, before + 2)
-        check(result.successful, f"the companion could not write {TUNING_PARAMETER}: {result.reason}")
-        after = flight.gcs.param_get(TUNING_PARAMETER)
-        check(abs(after - (before + 2)) < 1e-3, f"{TUNING_PARAMETER} is {after} after a write of {before + 2}")
-    finally:
-        result = companion.set_param(TUNING_PARAMETER, before)
-    check(result.successful, f"the companion could not write {TUNING_PARAMETER} back: {result.reason}")
-    after = flight.gcs.param_get(TUNING_PARAMETER)
-    check(abs(after - before) < 1e-3, f"{TUNING_PARAMETER} is {after}, expected {before} again")
+    # owner ruling 2026-12-24: no tuning by the companion
+    for name, value in TUNING_WRITES:
+        before = flight.gcs.param_get(name)
+        check(abs(before - value) > 1e-3, f"scenario expects {name} different from {value}")
+        result = companion.set_param(name, value)
+        check(not result.successful, f"the companion wrote the tuning parameter {name} over DDS")
+        check("operator-only" in result.reason, f"{name} was refused for the wrong reason: {result.reason}")
+        after = flight.gcs.param_get(name)
+        check(after == before, f"{name} changed from {before} to {after}")
+        refused += 1
+
+    # positive control: the one parameter of the permitted list is written
+    def write_lease(seconds):
+        result = companion.set_param("DDS_UPD_LOCK", seconds)
+        check(result.successful, f"the companion could not write {seconds} to DDS_UPD_LOCK: {result.reason}")
+
+    check_companion_writes_the_lease(flight, write_lease, "DDS")
     message = _status(flight)
     check(message.heartbeat_timeout_ms == 5000, f"heartbeat timeout is {message.heartbeat_timeout_ms}, expected 5000")
-    return f"{refused} writes refused; {TUNING_PARAMETER} written and written back ({before})"
+    return f"{refused} writes refused ({len(TUNING_WRITES)} of tuning parameters); the update lease written and ended"
 
 
 def set_home_is_refused_on_the_ground(flight):
@@ -863,9 +884,13 @@ def mode_service_in_flight_accepts_only_safety_modes(flight):
     """Owner ruling R2: in flight the mode service refuses each mode that is not a safety mode.
 
     GUIDED and AUTO are refused too: in flight only the pilot or the station
-    selects them."""
+    selects them. A safety mode that the operator stops with
+    FLTMODE_GCSBLOCK is refused also."""
     _ensure_control(flight)
-    return check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES)
+    result = check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES)
+    # bit 5: LOITER. The next scenario selects it with no block
+    check_mode_block(flight, 1 << 5, LOITER)
+    return f"{result}; LOITER refused with FLTMODE_GCSBLOCK"
 
 
 def companion_selects_a_safety_mode_in_flight(flight):
@@ -1522,7 +1547,8 @@ def no_loss_action_without_a_companion(flight):
 
 
 def heartbeat_loss_returns_home(flight):
-    """With the loss action set to RTL the vehicle heads home when the companion dies."""
+    """With the loss action set to RTL the vehicle heads home when the companion dies. FLTMODE_GCSBLOCK stops
+    SMART_RTL for the companion and the station. It has no effect on the loss action."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 1)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
@@ -1535,13 +1561,19 @@ def heartbeat_loss_returns_home(flight):
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
     wait_until(lambda: flight.gcs.local().vy > 1.5, 10, "vehicle under companion control")
 
-    died = time.monotonic()
-    companion.stop_stream()
-    companion.heartbeat_enabled = False
-    wait_until(lambda: flight.gcs.mode() in (RTL, SMART_RTL), 4, "return to launch")
-    took = time.monotonic() - died
-    companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
-    flight.gcs.wait_text("companion lost, returning", died, "operator was not told the vehicle is returning")
+    # bit 16: SMART_RTL, the first choice of the loss action
+    flight.gcs.param_set("FLTMODE_GCSBLOCK", 1 << 16)
+    try:
+        died = time.monotonic()
+        companion.stop_stream()
+        companion.heartbeat_enabled = False
+        wait_until(lambda: flight.gcs.mode() in (RTL, SMART_RTL), 4, "return to launch")
+        took = time.monotonic() - died
+        companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
+        flight.gcs.wait_text("companion lost, returning", died, "operator was not told the vehicle is returning")
+        check(not flight.gcs.saw_text(MODE_BLOCK_TEXT, died), "FLTMODE_GCSBLOCK stopped a mode of the loss action")
+    finally:
+        flight.gcs.param_set("FLTMODE_GCSBLOCK", 0)
     return f"returning {took:.2f}s after the companion died (mode {flight.gcs.mode()})"
 
 

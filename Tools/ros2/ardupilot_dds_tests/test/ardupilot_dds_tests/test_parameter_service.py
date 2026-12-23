@@ -18,11 +18,13 @@
 """
 Bring up ArduPilot SITL and check that the get/set_parameters services are up and running.
 
-Vortex F-19 (owner ruling R1 of 2026-12-23): changed by design. The companion
-writes only the parameters of the permitted list. The test checks that the get
-service gives the value, that the set service writes a tuning parameter, and
-that it refuses each other parameter (FENCE_ENABLE, DDS_HB_TIMEOUT and
-LOIT_SPEED_MS) with the value unchanged.
+Vortex F-19 (owner rulings R1 of 2026-12-23 and "no tuning by the companion" of
+2026-12-24): changed by design. The companion writes only the update lease
+DDS_UPD_LOCK. The test checks that the get service gives the value, that the
+set service writes the lease from an integer and from a double, cuts a part of
+a number, limits a value outside the type and refuses a value that is not a
+number. It refuses each other parameter (ATC_INPUT_TC, MOT_HOVER_LEARN,
+FENCE_ENABLE, DDS_HB_TIMEOUT and LOIT_SPEED_MS) with the value unchanged.
 
 colcon test --packages-select ardupilot_dds_tests \
 --event-handlers=console_cohesion+ --pytest-args -k test_parameter_service
@@ -56,6 +58,8 @@ PARAMETER_NOT_SET = 0
 PARAMETER_INTEGER = 2
 PARAMETER_DOUBLE = 3
 
+# Vortex: the one parameter that the companion writes (S-150)
+LEASE = "DDS_UPD_LOCK"
 
 # Vortex: the limits for a service and for its reply (s)
 SERVICE_WAIT_TIMEOUT = 30.0
@@ -165,6 +169,25 @@ class ParameterClient(rclpy.node.Node):
         if updated_value == self.desired_value:
             self.set_correct_object.set()
 
+    def write_lease(self, value, param_type):
+        """Write the update lease, and return True if the vehicle accepted it."""
+        self.set_param_event_object.clear()
+        self.send_get_param_req(LEASE)
+        self.send_set_param_req(LEASE, value, param_type)
+        return not self.set_refused and self.set_param_event_object.is_set()
+
+    def wait_lease(self, low, high):
+        """Read the update lease until it is in the range. The vehicle counts it down each second."""
+        deadline = time.monotonic() + RESPONSE_WAIT_TIMEOUT
+        while True:
+            self.send_get_param_req(LEASE)
+            value = self.get_future.result().values[0]
+            assert value.type == PARAMETER_INTEGER, f"'{LEASE}' has the type {value.type}"
+            if low <= value.integer_value <= high:
+                return
+            assert time.monotonic() < deadline, f"'{LEASE}' is {value.integer_value}, want {low} to {high}"
+            time.sleep(0.1)
+
 
 @launch_pytest.fixture
 def launch_sitl_copter_dds_udp(sitl_copter_dds_udp):
@@ -204,14 +227,45 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
         node.send_get_param_req(parameter_name)
         get_param_received_flag = node.get_param_event_object.wait(timeout=10.0)
         assert get_param_received_flag, f"Did not get '{parameter_name}' param."
-        # Vortex F-19 (R1): a tuning parameter is written. The reply came
-        # before send_set_param_req() returned
+        # Vortex, owner ruling 2026-12-24: a tuning parameter is refused. The
+        # reply came before send_set_param_req() returned
         node.send_set_param_req(parameter_name, param_change_value, param_type)
         assert node.param_value != param_change_value, "The test value must be different from the start value"
-        assert not node.set_refused, f"The set of '{parameter_name}' was refused: '{node.set_reason}'"
-        assert node.set_param_event_object.is_set()
+        assert node.set_refused, f"The companion could set '{parameter_name}' to '{param_change_value}'"
+        assert not node.set_param_event_object.is_set()
+        assert "operator-only" in node.set_reason, f"The refusal has the reason '{node.set_reason}'"
         node.check_param_change()
-        assert node.set_correct_object.is_set(), f"'{parameter_name}' did not change to '{param_change_value}'"
+        assert not node.set_correct_object.is_set(), f"'{parameter_name}' changed to the refused value"
+
+        # the same for a tuning parameter with an integer type. The default
+        # of MOT_HOVER_LEARN is 2
+        parameter_name = "MOT_HOVER_LEARN"
+        param_change_value = 1
+        node.send_get_param_req(parameter_name)
+        node.send_set_param_req(parameter_name, param_change_value, PARAMETER_INTEGER)
+        assert node.param_value != param_change_value, "The test value must be different from the start value"
+        assert node.set_refused, f"The companion could set '{parameter_name}' to '{param_change_value}'"
+        assert "operator-only" in node.set_reason, f"The refusal has the reason '{node.set_reason}'"
+        node.check_param_change()
+        assert not node.set_correct_object.is_set(), f"'{parameter_name}' changed to the refused value"
+
+        # Vortex S-150: the update lease is written (positive control). It has
+        # 16 bits: a value above the type becomes the limit of the type and
+        # not a negative number, and the vehicle then takes its longest lease
+        for value, param_type, low, high in (
+            (600, PARAMETER_INTEGER, 590, 600),
+            (0, PARAMETER_INTEGER, 0, 0),
+            (300.9, PARAMETER_DOUBLE, 290, 300),
+            (40000, PARAMETER_INTEGER, 1780, 1800),
+        ):
+            assert node.write_lease(value, param_type), f"The set of '{LEASE}' to {value} was refused: '{node.set_reason}'"
+            node.wait_lease(low, high)
+        # a value that is not a number, or not finite, changes nothing
+        for value in (float("nan"), float("inf"), 1e300):
+            assert not node.write_lease(value, PARAMETER_DOUBLE), f"The companion could set '{LEASE}' to {value}"
+            node.wait_lease(1700, 1800)
+        assert node.write_lease(0, PARAMETER_DOUBLE), f"The set of '{LEASE}' to 0 was refused: '{node.set_reason}'"
+        node.wait_lease(0, 0)
 
         # Vortex F-19 (R1): a parameter that is not on the list is refused,
         # with a reason, and the value does not change

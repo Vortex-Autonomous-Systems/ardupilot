@@ -92,8 +92,8 @@ Vortex staff console:
 2. Set the drone up: parameters, behaviours, RC switches and scripts.
 3. Record what the cloud needs to recognise the build: the build identity
    (`@SYS/build.json`, see `libraries/AP_BuildIdentity/README.md`), script
-   checksums (for example the CRC of `vortex_cloud_arm_auth.lua`), keys, and
-   the drone's identity.
+   checksums (the scripts on the microSD card), keys, and the drone's
+   identity.
 4. Admit the firmware for that model in the staff console.
 
 Release signing is deferred and will be added to this process later.
@@ -174,13 +174,17 @@ Release signing is deferred and will be added to this process later.
   `FS_OPTIONS` "release gripper" and `FLIGHT_OPTIONS` "release gripper on
   thrust loss".
 - Companion events (F-13, device decisions D-183 and D-176): the
-  companion's link (`MAV_CC_PORT`, or `MAVn_OPTIONS` bit 14), and no other
-  link, gets two `NAMED_VALUE_INT` messages (`GCS_Companion.cpp`):
+  companion's link (`MAV_CC_PORT`, or `MAVn_OPTIONS` bit 14) gets
+  `NAMED_VALUE_INT` messages (`GCS_Companion.cpp`). A signed link of the
+  station gets them too (CR-0022), but not `VX_CRASH`. No other link gets one:
   - `VX_FENCE`: bits 0-7 are the enabled fences
     (`AC_Fence::get_enabled_fences()`), bits 8-15 the fences present
     (`AC_Fence::present()`), as `FENCE_TYPE` bits; 0 with no fence. It is
     sent at 1 Hz always, and at once when the value changes, with at least
     100 ms between two sends.
+  - `VX_MODE`, `VX_FSAFE` and `VX_FWAIT` (CR-0022): the reason of the mode,
+    the active failsafes, and the seconds to the return after a fence stop
+    (`libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h`).
   - `VX_CRASH`: `(cause << 24) | count`. Cause 1 is a crash-check disarm
     (Copter) or a crash that the Plane crash detection found, 2 a parachute
     release (one event for each release), 3 other (reserved). The count is 0 at boot and
@@ -190,7 +194,7 @@ Release signing is deferred and will be added to this process later.
     (`FS_CRASH_CHECK` 0, or `CRASH_DETECT` 0 on a Plane) a crash gives no event. The `Crash: Disarming`
     text does not change.
 
-  Both names are NUL-filled to the 10 bytes of the field.
+  Each name is NUL-filled to the 10 bytes of the field.
 - No developer failure creation on flight controllers (owner ruling):
   `AP_MAVLINK_FAILURE_CREATION_ENABLED` is 0 on ChibiOS boards, so no ground
   station can lock up, panic or wipe the parameters of a flown autopilot
@@ -215,11 +219,11 @@ Release signing is deferred and will be added to this process later.
   with the Copter meanings of the limits. A segment keeps the flight type of
   its start, and a VTOL transition inside it is refused
   (`libraries/AP_DDS/COMPANION_CONTROL.md`).
-- Cloud arming lock script, `vortex_cloud_arm_auth.lua`
-  (`libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md`). It is off
-  until `VDCA_ENABLE` is set. The pilot's physical sticks and switches always
-  bypass the lock. On the Cube Orange+ the script and its MAVLink modules are
-  embedded in ROMFS, so they are part of the build identity.
+- One normal arm (owner ruling 2026-12-24): the station arms on its signed
+  link, the pilot with the sticks or an RC switch, and the companion never.
+  The cloud arming lock script of earlier builds and its Lua bindings are
+  gone (`docs/vortex/developer-guide/03-4-arming.md`). The firmware image
+  has no Lua script.
 - End-to-end companion flight tests
   (`Tools/ros2/companion_control_tests/README.md`), plus the SITL autotests
   named `Vortex*`. The workflow "vortex companion flights" flies them on

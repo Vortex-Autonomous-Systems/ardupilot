@@ -12,7 +12,7 @@ Vortex changes. Two are Vortex additions.
 | `Tools/ros2/ardupilot_sitl` | Upstream, changed | `DDS_OPTIONS` 5 in the DDS default parameter files. Bit 2: no RC receiver by design. Bit 0 has no effect since S-122 |
 | `Tools/ros2/companion_control_tests` | Vortex | The end-to-end companion flights and the AWS fw-e2e job |
 | `Tools/ros2/companion_setup` | Vortex | Setup of a Raspberry Pi 5 or Jetson companion, the PPP link, the radio signing bench checklist |
-| `Tools/ros2/ros2.repos` | Upstream | The ROS 2 sources for the colcon CI job. Not pinned today (F-15 proposes a pin) |
+| `Tools/ros2/ros2.repos` | Upstream | The ROS 2 sources of upstream. No fork workflow reads this file. The colcon CI job takes the agent at a pinned commit (F-15) |
 
 ## `ardupilot_msgs`
 
@@ -33,7 +33,7 @@ exact definitions are in
 
 A companion with the old definitions cannot read a changed message: the
 two sides must change together. Raise `DDS_IF_VER` with each contract
-change. This tree has DDS control 0.3.x (`DDS_IF_VER` 3).
+change. This tree has DDS control 0.4.x (`DDS_IF_VER` 4).
 
 ## `ardupilot_dds_tests`
 
@@ -58,7 +58,8 @@ The Vortex changes:
 The colcon workflow also has Vortex changes: a 300 s limit for each test
 (pytest-timeout), a 20-minute limit for the test step, and output at once
 (`console_direct+`), so a hung test shows its stack in the log
-(`5764d1ccce`).
+(`5764d1ccce`). Its container, actions, DDS agent and generator are pinned
+([section 8.8](08-open-work.md#88-f-15-the-pinned-inputs-of-the-colcon-job)).
 
 ## `companion_control_tests`
 
@@ -73,7 +74,6 @@ The colcon workflow also has Vortex changes: a 300 s limit for each test
 | `aws/fw_e2e_verdict.py` | F-23: writes `manifest.json` and `verdict.json` of one fw-e2e job. It uses the standard library only and starts no flight |
 | `ci/run_flights.sh` | One flight job of the workflow `vortex companion flights` ([chapter 4](04-tests.md#vortex-companion-flights)) |
 | `ci/flight_report.py` | Writes each result that is not PASS to the log of a GitHub job, and compares the clock of the vehicle with the clock of the runner. `--self-test` tests it |
-| `aws/vdca_flight.py` | The Copter scenarios with the cloud arming lock script installed and `VDCA_ENABLE` 0 |
 | `check_all_flights.m`, `check_flight.m`, `plot_flight.m` | MATLAB checks and plots of the recorded flights |
 
 The README

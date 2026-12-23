@@ -173,6 +173,12 @@ void Plane::failsafe_ekf_event()
 #endif
 }
 
+// Vortex CR-0022: true while the EKF failsafe is on
+bool Plane::ekf_failsafe_active() const
+{
+    return ekf_check_state.failsafe_on;
+}
+
 // failsafe_ekf_off_event - actions to take when EKF failsafe is cleared
 void Plane::failsafe_ekf_off_event(void)
 {

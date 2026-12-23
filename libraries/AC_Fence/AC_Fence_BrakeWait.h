@@ -1,0 +1,232 @@
+#pragma once
+
+#include <stdint.h>
+
+/*
+  Vortex: the rules for the wait in BRAKE after a fence breach (Copter,
+  FENCE_ACTION 4, FENCE_BRK_WAIT not 0).
+
+  Owner ruling of 2026-12-24: BRAKE is a wait for the choice of the pilot. If
+  the pilot does nothing, the vehicle returns: on the same way (SmartRTL), else
+  on the straight line (RTL), else LAND. With a low battery there is no wait:
+  the vehicle returns on the straight line at once.
+
+  The wait is the one state that this class keeps. The mode and the mode reason
+  tell the rest: a wait is BRAKE with the fence reason, and a return is RTL,
+  SMART_RTL, AUTO_RTL or LAND with the fence reason. Each other source of a mode
+  writes its own reason, also if it selects the same mode again. Thus the wait
+  and the return end by themselves.
+
+  The class uses only its arguments, so that a unit test can prove it. Use it
+  in the main loop only: it has no semaphore.
+ */
+class AC_Fence_BrakeWait
+{
+public:
+    // FENCE_BRK_WAIT in seconds. A pilot needs some seconds to read the text
+    // and to select a mode: the minimum is 10 s
+    static constexpr int16_t WAIT_S_DEFAULT = 300;
+    static constexpr int16_t WAIT_S_MIN = 10;
+    static constexpr int16_t WAIT_S_MAX = 900;
+
+    // the present mode
+    enum class Flight : uint8_t {
+        OTHER,
+        BRAKE,
+        SMART_RTL,      // a return on the same way
+        RTL,            // a return on the straight line, also AUTO_RTL
+        LAND,
+    };
+
+    struct Vehicle {
+        Flight flight;
+        bool fence_reason;      // the fence action selected the present mode
+        bool flies;             // armed, and not landed
+        bool landing;           // the mode does its landing part
+    };
+
+    enum class Battery : uint8_t {
+        GOOD,
+        RETURN,         // a low or critical level came, or the monitor gives no data
+        LAND,           // the battery failsafe demanded a landing
+    };
+
+    // the failsafe that asks for an action
+    enum class Source : uint8_t {
+        OTHER,
+        LINK,           // the RC link or the station
+        BATTERY,
+    };
+
+    // the action that is configured for that failsafe
+    enum class Action : uint8_t {
+        OTHER,
+        RETURN,
+        BRAKE,
+    };
+
+    // what the vehicle does now
+    enum class Step : uint8_t {
+        NOTHING,        // no step of this rule
+        WAIT_ENDED,     // the vehicle stays in BRAKE, and no return comes
+        KEEP_MODE,      // the present return continues, with the fence reason
+        SAME_WAY,       // SmartRTL, else RTL, else LAND
+        STRAIGHT,       // RTL, else LAND
+        LAND,
+    };
+
+    // the wait time in seconds from the parameter. A negative value is an
+    // error: it must not switch the return off
+    static uint16_t limit_wait_s(int16_t parameter)
+    {
+        if (parameter == 0) {
+            return 0;
+        }
+        if (parameter < 0) {
+            return uint16_t(WAIT_S_DEFAULT);
+        }
+        if (parameter < WAIT_S_MIN) {
+            return uint16_t(WAIT_S_MIN);
+        }
+        if (parameter > WAIT_S_MAX) {
+            return uint16_t(WAIT_S_MAX);
+        }
+        return uint16_t(parameter);
+    }
+
+    // In each function wait_s is the wait time, or 0 if the rule is off
+
+    // The fence action selected BRAKE. Returns true if a wait starts. A new
+    // breach in the wait does not start the time again
+    bool start(uint32_t now_ms, uint16_t wait_s)
+    {
+        if (wait_s == 0 || waiting) {
+            return false;
+        }
+        waiting = true;
+        start_ms = now_ms;
+        reminders = 0;
+        return true;
+    }
+
+    // Call it regularly, and before breach(). It ends the wait, and it gives
+    // the start of the return
+    Step update(uint32_t now_ms, const Vehicle &v, Battery battery, uint16_t wait_s)
+    {
+        if (!waiting) {
+            if (battery != Battery::GOOD && returns(v, wait_s) && v.flight == Flight::SMART_RTL && !v.landing) {
+                // the battery is low on the way back
+                return low_battery(v, battery);
+            }
+            return Step::NOTHING;
+        }
+        if (!waits(v, wait_s)) {
+            waiting = false;
+            return (v.flies && v.flight == Flight::BRAKE) ? Step::WAIT_ENDED : Step::NOTHING;
+        }
+        if (battery != Battery::GOOD) {
+            waiting = false;
+            return low_battery(v, battery);
+        }
+        if (now_ms - start_ms >= wait_s * 1000U) {
+            waiting = false;
+            return Step::SAME_WAY;
+        }
+        return Step::NOTHING;
+    }
+
+    // A new breach, in flight. NOTHING: the fence action comes, and then
+    // start() if it is BRAKE
+    Step breach(const Vehicle &v, Battery battery, uint16_t wait_s) const
+    {
+        if (wait_s == 0) {
+            return Step::NOTHING;
+        }
+        if (returns(v, wait_s)) {
+            return Step::KEEP_MODE;
+        }
+        if (battery != Battery::GOOD) {
+            return low_battery(v, battery);
+        }
+        return Step::NOTHING;
+    }
+
+    // True if the action of a different failsafe must not come, because the
+    // vehicle waits, or it is on its return. A lost link does not make the
+    // wait shorter. A hold (BRAKE) has no effect in the wait, and it must not
+    // stop the return
+    bool holds(const Vehicle &v, uint16_t wait_s, Source source, Action action) const
+    {
+        if (!waits(v, wait_s) && !returns(v, wait_s)) {
+            return false;
+        }
+        switch (source) {
+        case Source::LINK:
+            return action == Action::RETURN || action == Action::BRAKE;
+        case Source::BATTERY:
+            return action == Action::BRAKE;
+        case Source::OTHER:
+            break;
+        }
+        return false;
+    }
+
+    // the time in seconds to the return, 0 if the vehicle does not wait
+    uint16_t seconds_left(uint32_t now_ms, uint16_t wait_s) const
+    {
+        const uint32_t time_ms = now_ms - start_ms;
+        if (!waiting || time_ms >= wait_s * 1000U) {
+            return 0;
+        }
+        return uint16_t((wait_s * 1000U - time_ms + 999U) / 1000U);
+    }
+
+    // The text before the return: 60 at 60 s, 10 at 10 s, else 0. Each comes
+    // one time. A time that is not longer than the start of the wait has none
+    uint16_t reminder(uint32_t now_ms, uint16_t wait_s)
+    {
+        const uint16_t left_s = seconds_left(now_ms, wait_s);
+        if (left_s == 0) {
+            return 0;
+        }
+        if (left_s <= 10 && wait_s > 10 && reminders < 2) {
+            reminders = 2;
+            return 10;
+        }
+        if (left_s <= 60 && wait_s > 60 && reminders < 1) {
+            reminders = 1;
+            return 60;
+        }
+        return 0;
+    }
+
+private:
+    // the vehicle waits for the choice of the pilot
+    bool waits(const Vehicle &v, uint16_t wait_s) const
+    {
+        return waiting && wait_s != 0 && v.flies && v.fence_reason && v.flight == Flight::BRAKE;
+    }
+
+    // the vehicle is on the return of this rule
+    static bool returns(const Vehicle &v, uint16_t wait_s)
+    {
+        return wait_s != 0 && v.flies && v.fence_reason &&
+               (v.flight == Flight::SMART_RTL || v.flight == Flight::RTL || v.flight == Flight::LAND);
+    }
+
+    // no wait and no stop: there is energy for the straight line only
+    static Step low_battery(const Vehicle &v, Battery battery)
+    {
+        if (v.landing) {
+            return Step::LAND;
+        }
+        if (v.flight == Flight::RTL) {
+            return Step::KEEP_MODE;
+        }
+        return battery == Battery::LAND ? Step::LAND : Step::STRAIGHT;
+    }
+
+    bool waiting = false;
+    uint8_t reminders = 0;      // how many reminders came
+    uint32_t start_ms = 0;
+};

@@ -7,7 +7,8 @@ The interface contract is
 Read it first. This section tells you how the code is arranged behind it.
 
 > **CAUTION:** The owner rulings of 2026-12-23 (mode rule, mission rule, arm
-> rule, permitted parameters, `DDS_IF_VER` 3) are built, gate pending.
+> rule, permitted parameters) and the stamp check (CR-0023, `DDS_IF_VER` 4)
+> are built, gate pending.
 
 History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
 write ban (S-89) and the DDS authority protocol (S-81, S-112: request,
@@ -32,7 +33,7 @@ long protected list. The pilot always wins, and the mode is the authority.
 | R2 (2026-12-23) | The companion selects a safety mode in flight only with control, or from a safety mode that it selected. It never replaces a mode of the pilot, the station or a failsafe |
 | S-125 | Only the pilot or the station arms. On the ground the companion selects GUIDED or a safety mode (R2) |
 | S-126 | One DDS call sends "Companion requests control" to the station, at most one time in 10 s, with no state |
-| S-120 | `DDS_IF_VER` is the interface version. 3 since the rulings of 2026-12-23 |
+| S-120 | `DDS_IF_VER` is the interface version. 3 since the rulings of 2026-12-23, 4 since the stamp check (CR-0023) |
 
 ## Code map
 
@@ -45,6 +46,7 @@ long protected list. The pilot always wins, and the mode is the authority.
 | Interface version | `libraries/AP_DDS/AP_DDS_config.h` | `AP_DDS_COMPANION_INTERFACE_VERSION` |
 | Arming checks | `libraries/AP_Arming/AP_Arming.cpp` | `companion_cutoff_checks()`, `companion_mode_checks()`, `update_lock_active()` |
 | Parameter values, text limit, update lock, entities of the session, acknowledges of the stream | `libraries/AP_DDS/AP_DDS_Param_Value.h`, `libraries/AP_DDS/AP_DDS_Text_Limit.h`, `libraries/AP_DDS/AP_DDS_Update_Lock.h`, `libraries/AP_DDS/AP_DDS_Entity_Gate.h`, `libraries/AP_DDS/AP_DDS_Stream_Watch.h` | `set_parameter()` of the DDS client, `service_text_end()`, `saved_lease_s()`, `on_topic()` and `on_request()`, `check_output_stream()` |
+| Age of a setpoint | `libraries/AP_DDS/AP_DDS_Stamp_Check.h` | `stamp_refused()` of the DDS converters |
 | Axis conversions | `libraries/AP_DDS/AP_DDS_Frames.h` | ROS ENU/FLU to ArduPilot NED/FRD and back |
 | Message definitions | `libraries/AP_DDS/Idl/ardupilot_msgs` and `Tools/ros2/ardupilot_msgs` | ControlStatus, CompanionHeartbeat, TrajectorySetpoint, AttitudeSetpoint, ControlAuthority, VehicleCommand |
 | Scheduler hook | `libraries/AP_Vehicle/AP_Vehicle.cpp` | `update_external_control()` |
@@ -53,7 +55,8 @@ The MAVLink side (`libraries/GCS_MAVLink/GCS_Companion.cpp`) uses
 `companion_mode_class_allowed()`, `companion_mode_allowed()`,
 `companion_mission_change_allowed()` and `companion_locked_out()`. Thus one
 mode rule and one cut-off apply to the two links
-([section 3.2](03-2-mavlink-rules.md)).
+([section 3.2](03-2-mavlink-rules.md)). FLTMODE_GCSBLOCK also applies to
+the two links.
 
 ### `refresh_control()`
 
@@ -156,12 +159,40 @@ selection of the same mode.
 **RC cut-off.** The switch is on at once at 1700 or more. It goes off only
 after 0.5 s of values from 800 to 1500 with valid input and no break.
 
+### The stamp check (CR-0023)
+
+In a loss of the link of less than 1.5 s to 2 s the session stays. The agent
+then sends the messages of the loss, up to 2.4 s old. `DDS_SP_TIMEOUT` bounds
+a stream, but not a position target. `stamp_refused()` compares the stamp of
+the setpoint with the clocks of the vehicle, first of all checks. The
+contract has [the rule and the limits](../../../libraries/AP_DDS/COMPANION_CONTROL.md#the-stamp-of-a-setpoint).
+
+- **Clock.** `/ap/time` is `AP_RTC::get_utc_usec()`, or `micros64()` while
+  the UTC time is not known. While the vehicle is armed, `AP_RTC` accepts
+  only a better time source. With `BRD_RTC_TYPES` 1 (default) the only step in
+  flight is thus the first GPS time. The check accepts a fresh stamp of the
+  two clocks, so it needs no state and no time window for the step. The UTC
+  time never goes back.
+- **0.5 s.** This is the default of `DDS_SP_TIMEOUT`: a stream with a longer
+  gap already holds. The calculated age of a normal message is less than
+  0.05 s, and each lost frame adds 0.2 s. So two lost frames in a row are
+  permitted. The delay of `/ap/time` has no effect, because the companion uses
+  the best sample of 5 s. No test measured these delays on a real link.
+- **DENIED, not INVALID.** INVALID is a program fault of the companion. A
+  late message is not. NOT_READY tells the companion to wait for a change of
+  the control status, and no change comes.
+- **First check.** The check needs only the message and the clock. A late
+  message thus gives DENIED also while the cut-off is on or with no control.
+- **Service requests.** They have no stamp. The vehicle cannot know that a
+  request is late.
+
 ### Time limits
 
 | Limit | Value | Where |
 |---|---|---|
 | Setpoint stream | `DDS_SP_TIMEOUT`, default 500 ms | `update()` |
 | Heartbeat | `DDS_HB_TIMEOUT`, default 5000 ms, from the start of control, the first accepted setpoint or the last heartbeat. In GUIDED only if the companion showed itself (`ctrl.present`), in a segment always | `heartbeat_expired_locked()`, `update()` |
+| Age of a setpoint with a stamp | 500 ms. Ahead of the vehicle: 500 ms. Older than 10 s: not the vehicle time | `AP_DDS_Stamp_Check` |
 | Link | 3 pings with no answer, one ping each 500 ms. Or 10 requests for an acknowledge with no answer, one each 200 ms (`AP_DDS_Stream_Watch`) | `AP_DDS_Client::main_loop()` |
 | Text "Companion requests control" | At most one in 10 s | `request_control()` |
 | Watchdog period | 50 ms (20 Hz) | `AP_Vehicle::update_external_control()` |
@@ -200,6 +231,7 @@ tests and the fw-e2e scenarios ([chapter 4](04-tests.md)) prove the rules.
 | Fence mode fault | After a fence return in GUIDED, with the fence off, GUIDED of the station was accepted but gave no control. With `FENCE_ACTION` 7 the throttle stayed with the stick | `person_takes_mode_of_fence()` in `Plane::set_mode()`: a selection of the pilot or the station takes the mode (S-123). `Plane::fence_check()` ends the throttle passthrough |
 | Old message fault | After a loss of the link the agent sent the setpoints of the last session in the new session. The vehicle accepted them | `AP_DDS_Entity_Gate`: a message counts only for a reader or a replier that this session made |
 | Stopped stream fault | After a loss of the link of less than 2 s the session stayed, but no topic and no service answer came again. The client library never sent the heartbeat of its output stream | `AP_DDS_Stream_Watch`: the vehicle asks for an acknowledge after 200 ms with no progress ([lesson 7.23](07-debug-lessons.md#723-a-ping-does-not-prove-that-a-stream-operates)) |
+| Late target fault (EC-18, CR-0023) | After a loss of the link of less than 2 s the session stayed, and the agent sent a position target from the loss. The vehicle flew to it | `AP_DDS_Stamp_Check`: a setpoint with a stamp older than 0.5 s is DENIED. A stamp of 0 has no check |
 | Lock-out fault (S-101) | The cut-off acted on an airframe with DDS off | `companion_locked_out()` is false while the DDS client does not run |
 
 Closed with the changes of 2026-12-23: EC-20 (the parameter read now holds
@@ -211,7 +243,9 @@ watchdog task) and EC-25 (the time source of the XRCE client).
 
 Open points:
 
-- The time stamps of the setpoints are not checked (second part of EC-18).
+- A service request has no stamp. After a short loss of the link a take-off
+  request can run up to 2.4 s late.
+- A late setpoint of less than 0.5 s, or with the stamp 0, is accepted.
 - The link time limit (about 2 s) does not change with `DDS_HB_TIMEOUT`.
 
 ## Parameters
@@ -228,7 +262,7 @@ Open points:
 | `DDS_TIME_MS` | 100 | 17 | `/ap/time` period. Never shorter than 10 ms |
 | `DDS_CLK_MS` | 100 | 18 | `/ap/clock` period. Never shorter than 10 ms |
 | `DDS_ALT_MIN` | 2 m | 19 | Altitude floor of the companion's position targets (S-102) |
-| `DDS_IF_VER` | 3 | 40 | Interface version (S-120), flag `AP_PARAM_FLAG_INTERNAL_USE_ONLY`. 3 = DDS control 0.3.x and MAVLink profile 0.6.x. 2 was 0.2.x and 0.5.x |
+| `DDS_IF_VER` | 4 | 40 | Interface version (S-120), flag `AP_PARAM_FLAG_INTERNAL_USE_ONLY`. 4 = DDS control 0.4.x and MAVLink profile 0.7.x. 3 was 0.3.x and 0.6.x. 2 was 0.2.x and 0.5.x |
 | `DDS_UPD_LOCK` | 0 s | 41 | The update lock (S-150), 0 to 1800 s. Above 0, the mandatory pre-arm check fails with "Update in progress (<n> s)". The vehicle counts it down in RAM, 1 s at a time. A write starts the count again and saves the value. At 0 by time it saves 0 and sends "Update lock expired". A write of 0 sends "Update lock cleared". The companion writes a value above 0 only while the vehicle is disarmed, and it can write 0 at each time. After a watchdog reset in flight, the boot clears the lease, so that the station can arm (`update_lock_boot()`). The lease also stops the motor test, the motor compass calibration, the turtle mode and the ESC calibration at boot. `AP_ExternalControl::update_lock_update()` |
 
 Do not move an index: the stored parameters use it. Raise `DDS_IF_VER` by
@@ -236,9 +270,11 @@ one in the same commit as each MINOR or MAJOR change of the DDS control
 contract or the MAVLink profile.
 
 The parameter service of `AP_DDS_Client.cpp` (`set_parameter()`) writes only
-the permitted parameters of
-[section 3.2](03-2-mavlink-rules.md#the-permitted-parameters-r1), with
-`GCS_MAVLINK::companion_parameter_permitted()`.
+the permitted parameter `DDS_UPD_LOCK`
+([section 3.2](03-2-mavlink-rules.md#the-permitted-parameters-r1)), with
+`GCS_MAVLINK::companion_parameter_permitted()`. The service writes no tuning
+parameter (owner ruling of 2026-12-24). The code of the types, the read-only
+flag and the save queue stays general. The unit tests prove the other types.
 
 | Reason text | Cause |
 |---|---|

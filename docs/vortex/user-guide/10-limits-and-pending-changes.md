@@ -146,14 +146,13 @@ flight of an aircraft proves them. These parts are open:
 - a signed firmware image and a signed script list;
 - a measurement of the loop time for a mission of 700 items on a Cube;
 - a bench test of the boot backup and of the crash dump;
-- limits for the values that the companion writes;
-- the parameter files of the aircraft, with the new script pin.
+- the parameter files of the aircraft, with the new script pin. The image has
+  no script since 2026-12-24, so the pin changes again.
 
 ## Known problems in this build
 
 | Problem | Effect | Interim rule | Fix |
 |---|---|---|---|
-| Cloud arming lock residual risks | A forced arm skips the lock. Some short time windows exist | Refer to [chapter 4](04-arming.md#residual-risks-of-the-cloud-lock) | Recorded as residual risks |
 | A strong updraft directly after a descent | An upstream limit: a level hold in an updraft of about 17 m/s (a calculation) can look like a landing | Do not fly in such wind | None. Item F-20 does not change this upstream rule |
 | A payload place after an old release | If the gripper state is "released" before the place item starts, the mission goes on and drops nothing | Command a grab before the flight | None in this build |
 | Values of the setup files (item F-25) | Some values of the parameter files and scripts need a correction (owner ruling S-94) | Read the values from the drone-setup repository. Refer to [chapter 7](07-safety-and-operating-rules.md#failsafes-of-the-aircraft) | In the drone-setup repository |
@@ -173,7 +172,8 @@ in this build:
 |---|---|---|
 | F-16, land detector | After a fast touchdown, the land detector detects the landing. Then the automatic disarm and the stick disarm operate. The interim rule `PILOT_SPD_DN` 1.5 m/s stays in the parameter files | [Chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16) |
 | F-9b, gripper answer pairing | The MAVLink gripper pairs each answer of the board with its own command. A late answer to a replaced or timed-out command changes nothing. A "released" report always belongs to a release command | [Chapter 6](06-payload-and-plane-guided.md#how-the-autopilot-pairs-the-answers-f-9b) |
-| F-13, companion events | The companion learns of fence changes and crash events. The ground station sees no change | [Chapter 5](05-companion-control.md#companion-events-f-13) |
+| F-13, companion events | The companion learns of fence changes and crash events | [Chapter 5](05-companion-control.md#companion-events-f-13) |
+| CR-0022, the status values | A signed ground station gets the reason of the mode, the active failsafes, the fence state and the time to the return after a fence stop. The station software must show them. The flight behaviour does not change | [Chapter 8](08-logs-and-troubleshooting.md#why-the-aircraft-is-in-its-mode) |
 | F-12, Aeron frame checks | The Aeron external AHRS driver drops a frame with a value that is not finite or is out of range. No Vortex airframe uses this driver | [Chapter 8](08-logs-and-troubleshooting.md#other) |
 | F-11, the fence | Owner decision D-97: the signed ground station is the only fence writer. A restricted message cannot change a fence parameter, or upload or clear the fence, armed or disarmed. The companion cannot enable or disable the fence. The companion cannot mirror its envelope into the fence | [Chapter 5](05-companion-control.md#the-fence) |
 | F-23, the gate tools | The image for an aircraft comes from the CI workflow `vortex release image`, not from the `test dds` workflow. A tool makes the gate record of a commit. The flight code does not change | [Chapter 2](02-versions-and-build-identity.md#release-images) |
@@ -182,8 +182,10 @@ in this build:
 | F-26, the airframe test | The airframe gate test handles script parameters and a battery sensor that the simulator does not have. The flight code does not change | [Chapter 3](03-from-build-to-aircraft.md#the-airframe-gate-test) |
 | F-20, the touchdown | After a touchdown in each position mode, the land detector detects the landing. The new parameter `GUID_LAND_HOLD` can keep the aircraft armed on the ground in GUIDED for a set time. Its default is 0 (off) | [Chapter 7](07-safety-and-operating-rules.md) |
 | F-21, the gripper | Each grab and each release goes to the payload board. A payload place with no confirmed release in 5 s stops the mission. In the air it climbs and holds. After a landing it stays on the ground | [Chapter 6](06-payload-and-plane-guided.md) |
+| The wait at a fence (owner ruling of 2026-12-24) | With `FENCE_ACTION` 4 the aircraft waits 5 minutes in BRAKE for a mode of the pilot. Then it returns. With a low battery it returns at once. Built, gate pending | [Chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence) |
 | F-26, the mode button | The aircraft does not arm while an RC button that selects a flight mode is high | [Chapter 4](04-arming.md) |
-| F-18, F-19 and F-22 (step 2) | The flight mode decides who flies (S-122 to S-126, R2). The companion has a list of permitted items (R1). Only a person arms, and only a person selects GUIDED or AUTO in flight. The other restricted links keep their allow lists. The companion cannot remove the cloud arming lock (owner ruling 2026-12-22). The Plane segment faults are closed | [Chapter 3](03-from-build-to-aircraft.md#the-limits-of-a-restricted-link), [chapter 5](05-companion-control.md), [chapter 6](06-payload-and-plane-guided.md) |
+| One normal arm (owner ruling of 2026-12-24) | The cloud arming lock is gone, with its parameters and messages. The ground station arms on its signed link, also for a cloud flight. Built, gate pending | [Chapter 4](04-arming.md#the-normal-arm) |
+| F-18, F-19 and F-22 (step 2) | The flight mode decides who flies (S-122 to S-126, R2). The companion has a list of permitted items (R1). Only a person arms, and only a person selects GUIDED or AUTO in flight. The other restricted links keep their allow lists. The Plane segment faults are closed | [Chapter 3](03-from-build-to-aircraft.md#the-limits-of-a-restricted-link), [chapter 5](05-companion-control.md), [chapter 6](06-payload-and-plane-guided.md) |
 
 ## Work not in this build
 
@@ -195,15 +197,15 @@ with a full gate and a gate record. Then the fleet branch takes it.
 | Step | Content |
 |---|---|
 | 1 | F-17, F-23, the corrections of these books, F-11, the test part of F-26, F-29 and F-30. The fleet branch has it |
-| 2 | F-18, F-19, F-22 and the cloud arming lock rule of 2026-12-22. They are in this build |
+| 2 | F-18, F-19 and F-22 are in this build. The cloud arming lock rule of 2026-12-22 was replaced on 2026-12-24 |
 | 3 | F-20, F-21, the other parts of F-26 (with the button pre-arm check), all fault tests of F-24. They are in this build |
 
 | Item | Subject |
 |---|---|
 | F-24 | Fault tests of the firmware in simulation: GPS, EKF, RC, battery, motor, compass, baro, wind, vibration and fence. The results are evidence for a generic quad only (S-77). The tests are in this build |
 | F-25 | The corrections of the setup files, in the drone-setup repository |
-| F-15 | A proposal for the CI of the ROS 2 packages. It is not approved. It does not change the flight code |
-| F-27 | A bound arm token for the cloud arming lock: an Ed25519 signature that the Cube verifies (owner ruling S-107). It starts after steps 1 to 3. Its bench time measurement is a release gate |
+| F-15 | The pinned inputs of the CI of the ROS 2 packages. In this build. It does not change the flight code |
+| F-27 | A bound arm token for the cloud arming lock (owner ruling S-107). Cancelled by the owner ruling of 2026-12-24. It is not built |
 | F-28 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS (owner ruling S-104). Closed. It is not built |
 
 Owner ruling S-86 ("fix first"): for an open item, this book names only the
@@ -237,7 +239,7 @@ says which). The developer guide
 | S-104 | A MAVLink authority protocol in addition to DDS, for an airframe with no DDS |
 | S-105 | The cut-off pre-arm check for each arm method |
 | S-106 | A time limit for each Plane companion segment |
-| S-107 | Item F-27, the bound arm token for the cloud arming lock |
+| S-107 | Item F-27, the bound arm token for the cloud arming lock. Replaced on 2026-12-24: one normal arm |
 | S-121 to S-129 | The flight mode decides who flies and scripts from the companion. R1 to R7 of 2026-12-23 changed the trust and the script rules (built, gate pending, [chapter 5](05-companion-control.md)) |
 
 [Chapter 7](07-safety-and-operating-rules.md#rules-for-later-builds) gives

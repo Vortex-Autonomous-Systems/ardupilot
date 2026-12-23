@@ -90,7 +90,6 @@ the code do not agree, the code is correct. Tell the firmware team.
 | [README.md](../../../README.md) | The fleet firmware, the Vortex parameters, the tests |
 | [COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md) | The companion interface |
 | [AP_BuildIdentity README](../../../libraries/AP_BuildIdentity/README.md) | The build identity |
-| [vortex_cloud_arm_auth.md](../../../libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md) | The cloud arming lock |
 | [companion_setup README](../../../Tools/ros2/companion_setup/README.md) | Companion computer setup |
 | [radio_signing_bench.md](../../../Tools/ros2/companion_setup/radio_signing_bench.md) | Signed MAVLink through a telemetry radio |
 

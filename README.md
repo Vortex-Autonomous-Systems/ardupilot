@@ -7,8 +7,8 @@ The flight controller firmware for Vortex Autonomous Systems drones
 - a companion computer can fly the drone over DDS (ROS 2) without ever
   becoming RC input;
 - the ground station's MAVLink is signed;
-- a cloud-commanded flight can only arm once the Vortex ground station
-  authorises it;
+- only the pilot and the Vortex ground station arm the drone, never the
+  companion;
 - the firmware reports exactly which build is running.
 
 The branch to build is **`vortex/fleet-4.7`**. It is the same on GitHub and
@@ -44,7 +44,7 @@ Three sources can command the drone. A higher one always takes the vehicle
 from a lower one:
 
 1. **The pilot's RC transmitter.** The physical sticks and switches always
-   win. They also bypass the cloud arming lock.
+   win.
 2. **The ground station**, over signed MAVLink.
 3. **The companion computer**, over DDS or its own MAVLink link. It flies
    only through position, velocity and attitude setpoints and guided
@@ -72,15 +72,16 @@ The full rules are in
 |---|---|---|
 | Companion control over DDS | The flight mode is the authority (GUIDED or a mission segment), a request text to the station, heartbeat watchdog, trajectory, attitude and velocity setpoints, vehicle commands and a control status topic, for Copter, Plane, QuadPlane and Rover | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md) |
 | Companion segments in AUTO for Plane and QuadPlane | `MAV_CMD_NAV_GUIDED_ENABLE` with the limits of `MAV_CMD_DO_GUIDED_LIMITS` gives control to the companion for one part of a mission, as on Copter. A segment keeps its flight type: no VTOL transition inside it (Vortex F-10) | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md#companion-segments-in-auto) |
-| Permitted lists for the companion | The companion (component ids 191 to 194, or the link on `MAV_CC_PORT` or with `MAVn_OPTIONS` bit 14) can use only the items of its tables, over MAVLink and DDS. It writes only tuning parameters and `DDS_UPD_LOCK`, changes missions under a mission rule, and selects a safety mode under a mode rule. It cannot arm, send RC input or fly with MAVLink setpoints. A link other than USB that accepts unsigned messages keeps its short allow list. Built, gate pending | [3.2 MAVLink rules](docs/vortex/developer-guide/03-2-mavlink-rules.md#the-boundary-for-restricted-sources-f-18) |
+| Permitted lists for the companion | The companion (component ids 191 to 194, or the link on `MAV_CC_PORT` or with `MAVn_OPTIONS` bit 14) can use only the items of its tables, over MAVLink and DDS. It writes only `DDS_UPD_LOCK` and no tuning parameter, changes missions under a mission rule, and selects a safety mode under a mode rule. It cannot arm, send RC input or fly with MAVLink setpoints. A link other than USB that accepts unsigned messages keeps its short allow list. Built, gate pending | [3.2 MAVLink rules](docs/vortex/developer-guide/03-2-mavlink-rules.md#the-boundary-for-restricted-sources-f-18) |
 | Signing exemptions only on declared ports | With a signing key set, a port that accepts unsigned MAVLink must be the companion's (`MAV_CC_PORT`), a MAVLink 1 ADS-B receiver's (`MAV_ADSB_PORT`) or a payload board's (`MAV_PAY_PORTS`). Otherwise arming is refused | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
 | Payload boards on a restricted port | A payload board (lights, drop release) on a port in `MAV_PAY_PORTS` must use this vehicle's system id and a component id from 25 to 99. The vehicle processes only its heartbeat, command answers and status texts, forwards only 7 of its messages to the station and the companion, and forwards to it only frames addressed to it. A drop board releases on `MAV_CMD_DO_GRIPPER` (`GRIP_TYPE` 3, MAVLink): from a mission item, the station, the companion or the pilot's switch, one command each time, never by itself (decision D-135, F-9). A MAVLink requester gets `IN_PROGRESS`, then one final `COMMAND_ACK` with the board's answer. The vehicle signs the board's forwarded frames again for a signed link; frames from other links go out as received | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
 | Signed MAVLink over off-the-shelf radios | SiYi and Skydroid links carry signed MAVLink as a transparent transport. A bench checklist checks each radio model | [radio_signing_bench.md](Tools/ros2/companion_setup/radio_signing_bench.md) |
-| Cloud arming lock | `vortex_cloud_arm_auth.lua` is embedded in the Cube Orange+ image. While `VDCA_ENABLE` is 1, arming needs `MAV_CMD_ARM_AUTHORIZATION_REQUEST` from the ground station on a signed link. The pilot's sticks and switches always arm | [vortex_cloud_arm_auth.md](libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md) |
+| One normal arm | The pilot arms with the sticks or an RC switch, the ground station with `MAV_CMD_COMPONENT_ARM_DISARM` on its signed link. A cloud-commanded flight has the same arm. The cloud arming lock of earlier builds is gone (owner ruling 2026-12-24) | [3.4 Arming](docs/vortex/developer-guide/03-4-arming.md) |
 | Build identity | The full commit, a dirty flag and a SHA-256 of the running image, in `@SYS/build.json` (MAVLink FTP) and the `VBLD` log message, so the staff console can match a drone to an admitted build | [AP_BuildIdentity/README.md](libraries/AP_BuildIdentity/README.md) |
 | DDS topic rates for a serial link | IMU, time and clock at 10 Hz, not upstream's 200/100/100 Hz, so DDS and MAVLink fit one 921600 baud PPP link (decision D-50). The periods can be set per airframe | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md#parameters) |
 | No developer failure creation on flight controllers | The reboot command's lock-up, panic and parameter-wipe sequences are compiled out of every ChibiOS board (`AP_MAVLINK_FAILURE_CREATION_ENABLED` 0). SITL keeps them for fault tests | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
-| Companion events | The companion's link, and no other link, gets `VX_FENCE` (the enabled and present fences, at 1 Hz and at once on a change, at most every 100 ms) and `VX_CRASH` (cause and count of a crash-check disarm, a Plane crash detection or a parachute release, three times at 1 Hz, then every 10 s until reboot) as `NAMED_VALUE_INT` (F-13) | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
+| Status for the station and the companion | A signed link of the station and the companion's link get the reason of the mode (`VX_MODE`), the active failsafes (`VX_FSAFE`) and the seconds to the return after a fence stop (`VX_FWAIT`) as `NAMED_VALUE_INT` (CR-0022) | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
+| Companion events | The companion's link gets `VX_FENCE` (the enabled and present fences, at 1 Hz and at once on a change, at most every 100 ms) and `VX_CRASH` (cause and count of a crash-check disarm, a Plane crash detection or a parachute release, three times at 1 Hz, then every 10 s until reboot) as `NAMED_VALUE_INT` (F-13). A signed link of the station gets `VX_FENCE` too | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
 | Vortex boot tune | The buzzer plays the Vortex tune at boot (`NTF_BOOT_TUNE`) | [Vortex parameters](#vortex-parameters) |
 | Simulation additions | SITL JSON RPM and compass inputs, IMU saturation and GPS fix type, for vortex-sim. CI proves they leave the flight controller image byte for byte unchanged | [SITL JSON readme](libraries/SITL/examples/JSON/readme.md), [vortex_check_sim_only.sh](Tools/scripts/vortex_check_sim_only.sh) |
 
@@ -169,8 +170,9 @@ in the staff console. To set up a drone:
    board set `GRIP_ENABLE` 1, `GRIP_TYPE` 3 and `GRIP_MAV_COMPID`. Arming is refused while
    any other port except USB accepts unsigned messages. For telemetry radios, follow the
    [radio signing bench checklist](Tools/ros2/companion_setup/radio_signing_bench.md).
-5. **Turn on the cloud arming lock** where the drone flies cloud missions:
-   set `SCR_ENABLE` to 1. The ground station sets `VDCA_ENABLE` per session.
+5. **Pin the script set.** Where the drone has Lua scripts, set `SCR_ENABLE`
+   to 1 and `SCR_LD_CHECKSUM` to the value of the scripts on the microSD
+   card. The firmware image has no script.
 6. **Record the build** in the staff console:
    - the build identity from `@SYS/build.json`;
    - the script checksums;
@@ -204,13 +206,11 @@ ArduPilot 4.7: see the
 | `GRIP_TYPE` | 0 | Upstream, plus 3: MAVLink, a payload board that releases on `MAV_CMD_DO_GRIPPER` |
 | `GRIP_MAV_COMPID` | 26 | The component id of that payload board |
 | `MAVn_OPTIONS` | 0 | Upstream bitmask, plus bit 14: this link is the companion's, so it is restricted. A link that had bit 0 (accept unsigned messages) since the boot is restricted also |
-| `VDCA_ENABLE` | 0 | Cloud arming lock (script). 1 refuses arming until the ground station authorises it. Cleared at every boot |
-| `VDCA_STATE` | 0 | Written by the script: 1 while the lock is in force |
 | `NTF_BOOT_TUNE` | 1 | -1 silent, 0 ArduPilot's tune, 1 the Vortex tune, 2 the first line of `APM/boot_tune.txt` |
 
-The companion reads each parameter. It writes only the permitted
-parameters, on DDS and on MAVLink, and only while disarmed. The value 0 of
-`DDS_UPD_LOCK` is permitted at all times. The list is in
+The companion reads each parameter. It writes only `DDS_UPD_LOCK`, on DDS
+and on MAVLink, and only while disarmed. The value 0 is permitted at all
+times. Only the station and USB write tuning values. The rule is in
 [the developer guide](docs/vortex/developer-guide/03-2-mavlink-rules.md#the-permitted-parameters-r1).
 `SCR_LD_CHECKSUM` pins the script set: with a wrong value no script of the
 microSD card runs.
@@ -219,7 +219,7 @@ microSD card runs.
 
 | What | Where | Runs |
 |---|---|---|
-| Upstream ArduPilot CI plus the Vortex autotests (`Vortex*` in [arducopter.py](Tools/autotest/arducopter.py), [arduplane.py](Tools/autotest/arduplane.py) and [quadplane.py](Tools/autotest/quadplane.py)): the companion is never RC input, the restricted companion link, signing exemptions, signed MAVLink through a lossy 57600 baud radio, the cloud arming lock, the companion events, the simulation additions | [.github/workflows](.github/workflows) | GitHub Actions, every push |
+| Upstream ArduPilot CI plus the Vortex autotests (`Vortex*` in [arducopter.py](Tools/autotest/arducopter.py), [arduplane.py](Tools/autotest/arduplane.py) and [quadplane.py](Tools/autotest/quadplane.py)): the companion is never RC input, the restricted companion link, signing exemptions, signed MAVLink through a lossy 57600 baud radio, the normal arm, the companion events, the simulation additions | [.github/workflows](.github/workflows) | GitHub Actions, every push |
 | Companion control unit tests | [libraries/AP_ExternalControl/tests](libraries/AP_ExternalControl/tests) | `test unit tests and sitl building` |
 | Cube Orange+ image: fits, no failure creation | `test dds`, job `cube` | every push that touches the firmware |
 | Cube Orange+ release image: two builds in a pinned container, byte for byte the same, SHA-256 | [vortex_release_image.yml](.github/workflows/vortex_release_image.yml) | every push to `vortex/**` |
@@ -251,7 +251,6 @@ Tools/autotest/autotest.py build.Copter test.Copter.VortexCompanionLinkRestricte
 | [Tools/ros2/companion_setup/README.md](Tools/ros2/companion_setup/README.md) | Wiring and setting up a Raspberry Pi 5 or Jetson companion |
 | [Tools/ros2/companion_setup/radio_signing_bench.md](Tools/ros2/companion_setup/radio_signing_bench.md) | Proving signed MAVLink through a telemetry radio |
 | [Tools/ros2/companion_control_tests/README.md](Tools/ros2/companion_control_tests/README.md) | Running the end-to-end companion flights |
-| [libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md](libraries/AP_Scripting/applets/vortex_cloud_arm_auth.md) | The cloud arming lock |
 | [libraries/AP_BuildIdentity/README.md](libraries/AP_BuildIdentity/README.md) | Build identity and the release record |
 | [README.ArduPilot.md](README.ArduPilot.md) | Upstream ArduPilot's README |
 

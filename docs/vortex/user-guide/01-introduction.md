@@ -86,10 +86,11 @@ The Vortex commits add these functions to ArduPilot `Copter-4.7.3`:
   detector detects the landing. Then the automatic disarm and the stick
   disarm operate. Refer to
   [chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16).
-- **Cloud arming lock.** The Lua script `vortex_cloud_arm_auth.lua` is in the
-  Cube Orange+ image. While `VDCA_ENABLE` is 1, only the ground station can
-  authorise an arm. The pilot's sticks and switches always arm. Refer to
-  [chapter 4](04-arming.md).
+- **One normal arm** (owner ruling of 2026-12-24). The pilot arms with the
+  sticks or an RC switch. The ground station arms on its signed link, also
+  for a cloud flight. The companion never arms. The cloud arming lock of
+  earlier builds is gone. Refer to
+  [chapter 4](04-arming.md#the-normal-arm).
 - **Build identity.** The autopilot reports the full commit, a dirty flag and
   the SHA-256 of the image that runs. Refer to
   [chapter 2](02-versions-and-build-identity.md).
@@ -119,11 +120,10 @@ F-26, F-11, F-29 and F-30. Steps 2 and 3 add the merges of their items.
   the Cube image. SITL keeps them for tests.
 - **No release signing.** Staff admit each build by hand in the staff
   console. Release signing comes later.
-- **No airframe scripts in the image.** Only the cloud arming lock script
-  and its MAVLink modules are in the Cube Orange+ image. The airframe scripts
-  stay on the microSD card.
-- **No later items.** The items F-27 and F-28 are not in this build. The
-  proposed item F-15 has no branch. Refer to
+- **No scripts in the image.** The Cube Orange+ image has no Lua script and
+  no Lua module. The scripts of the aircraft stay on the microSD card.
+- **No later items.** The items F-27 (cancelled) and F-28 (closed) are not in
+  this build. Refer to
   [chapter 10](10-limits-and-pending-changes.md).
 - **No airframe models in simulation.** The simulator flies a generic quad,
   not a SENTINEL or a Ranger model.

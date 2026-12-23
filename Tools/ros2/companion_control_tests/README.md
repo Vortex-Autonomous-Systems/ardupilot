@@ -18,20 +18,23 @@ the pilot or the station takes it back. There is no grant, no session
 number, no latch and no waiting request. In flight the companion selects a
 safety mode only while it is in control, or from a safety mode that it
 selected itself. On the ground it selects a safety mode or GUIDED, and the
-sticks of the pilot do not arm in that GUIDED. The companion writes only the
-parameters of the permitted list, while the vehicle is disarmed (the value
-0 of the update lease `DDS_UPD_LOCK` also in flight). `DDS_IF_VER` is 3.
+sticks of the pilot do not arm in that GUIDED. The companion writes no tuning
+parameter (owner ruling 2026-12-24). It writes only the update lease
+`DDS_UPD_LOCK`, while the vehicle is disarmed (the value 0 also in flight).
+`DDS_IF_VER` is 4.
+The setpoints have the stamp 0 (no check of the age), with the exception of
+the scenario for a late target.
 
 ## What is flown
 
 | Flight | Scenarios |
 |---|---|
-| `copter` | The state on the ground (no control, the arm of the companion refused), the control request and its text (one in 10 s), the parameters that are not on the permitted list and a tuning parameter that the companion writes, the arming check for the cut-off channel with the arm of the station, a repeated heartbeat counter, the mode rule on the ground, the sticks that do not arm in the GUIDED of the companion, take-off, every setpoint type in both axis conventions, malformed setpoints, the limits of the vehicle for each setpoint, the altitude floor, the arm and the disarm refused in flight, the mode rule in flight (only a safety mode; GUIDED and AUTO refused; no safety mode in a mode of the pilot, the station, a failsafe or the loss action), a safety mode of the companion that ends its control, vehicle commands, servo limits, a burst of control requests, the mode switch of the pilot that takes and gives the control, the mode change of the station, the refusals with no control, the choice of GUIDED by the station, station targets in GUIDED that do not end the control, RC cut-off (RESULT_CUT_OFF, the control back at the end of the cut-off), a position target stopped when control ends, the companion is never RC input, RC-loss failsafe (reason FAILSAFE) while the companion flies, both watchdog stages with each loss action, no loss action on a target of the station when there is no companion, the next heartbeat or the choice of GUIDED by the station after each loss, loss and recovery of the DDS link, return and landing. Then two missions of the station (F-19, `scenarios_copter_mission.py`): two companion segments one after the other, with control and no request, a new start of control in the second segment and the reason SEGMENT_END at the end, and a NAV_SCRIPT_TIME item of a Lua script, in which the companion is not in control and gets NOT_READY |
+| `copter` | The state on the ground (no control, the arm of the companion refused), the control request and its text (one in 10 s), the parameters that are not on the permitted list (the tuning parameters also) and the update lease that the companion writes, the arming check for the cut-off channel with the arm of the station, a repeated heartbeat counter, the mode rule on the ground, the sticks that do not arm in the GUIDED of the companion, take-off, every setpoint type in both axis conventions, malformed setpoints, the limits of the vehicle for each setpoint, the altitude floor, the arm and the disarm refused in flight, the mode rule in flight (only a safety mode; GUIDED and AUTO refused; a safety mode in FLTMODE_GCSBLOCK refused; no safety mode in a mode of the pilot, the station, a failsafe or the loss action), a safety mode of the companion that ends its control, vehicle commands, servo limits, a burst of control requests, the mode switch of the pilot that takes and gives the control, the mode change of the station, the refusals with no control, the choice of GUIDED by the station, station targets in GUIDED that do not end the control, RC cut-off (RESULT_CUT_OFF, the control back at the end of the cut-off), a position target stopped when control ends, the companion is never RC input, RC-loss failsafe (reason FAILSAFE) while the companion flies, both watchdog stages with each loss action, no loss action on a target of the station when there is no companion, the next heartbeat or the choice of GUIDED by the station after each loss, loss and recovery of the DDS link, return and landing. Then two missions of the station (F-19, `scenarios_copter_mission.py`): two companion segments one after the other, with control and no request, a new start of control in the second segment and the reason SEGMENT_END at the end, and a NAV_SCRIPT_TIME item of a Lua script, in which the companion is not in control and gets NOT_READY |
 | `copter_implicit` | A simple client that never calls the request service and sends no heartbeat (`DDS_HB_TIMEOUT` 0; `DDS_OPTIONS` bit 0 stays set and has no effect). The station selects GUIDED and arms, and the client flies. The setpoint watchdog, the mode changes of the pilot and the station, the parameter writes in flight (only the end of the update lease), a heartbeat watchdog that the operator turns on in flight, and a take-off with a rangefinder below the ceiling of a fence |
 | `copter_latch` | The failsafe and crash cases (there is no latch now): invalid setpoints do not end the control, the fence action of the operator ends it with the reason FAILSAFE and the station gives it back, an emergency stop of the station (reason DISARMED) after which the companion cannot arm and the station arms the next flight, and a parachute release. The parachute release is the last scenario |
 | `copter_failsafe` | A failsafe takes the vehicle from the companion while it streams setpoints in GUIDED (F-24). Each scenario has the fleet failsafe values (`FS_OPTIONS` 24, `FS_EKF_ACTION` 2, `FS_DR_ENABLE` 4, `BATT_FS_LOW_ACT` 2, `BATT_FS_CRT_ACT` 1, battery limits with the scale 0.5). The causes: RC loss, GPS loss, EKF failsafe (a low `FS_EKF_THRESH`), a breach of the circle fence, a low battery, and a critical battery. In each scenario the failsafe mode wins, the control status gives the reason FAILSAFE, each setpoint gets NOT_READY, the companion cannot select GUIDED (DENIED), and the control does not come back when the cause is gone. The station then selects GUIDED, and the companion flies again. Three scenarios have two faults: the DDS link stops in the take-off climb (the vehicle holds), and the companion and the RC link stop in each sequence. The critical battery is the last scenario: the vehicle lands and disarms. The dead-reckoning action is not in this flight: neither airframe sets the drag parameters that start dead reckoning |
-| `rover` | The state with no control, the arm of the station in GUIDED, the arming check for the cut-off channel, velocity with heading and turn rate, position target, refused setpoints, the fence check of a position target, the mode rule while armed, pilot takeover, both watchdog stages. After a heartbeat loss the next heartbeat gives the control back; in the return of the loss action each mode of the companion is refused, the station selects GUIDED, the companion selects HOLD, and it disarms the rover |
-| `quadplane` | With `Q_GUIDED_MODE` 1: the state with no control, the arming check for the cut-off channel, vertical take-off after the arm of the station, position target, the altitude floor and the fence check of a position target, refused setpoints, the mode rule in flight, hold command, pilot takeover, return as a VTOL on heartbeat loss with the control back from the station, landing as a VTOL on heartbeat loss, and the early end of two companion segments one after the other (`CMD_END_SEGMENT`). In a segment the companion is in control with no request; the end of the last segment gives the reason SEGMENT_END |
+| `rover` | The state with no control, the arm of the station in GUIDED, the arming check for the cut-off channel, velocity with heading and turn rate, position target, refused setpoints, the fence check of a position target, the mode rule while armed (a mode in FLTMODE_GCSBLOCK refused also), pilot takeover, both watchdog stages. After a heartbeat loss the next heartbeat gives the control back; in the return of the loss action each mode of the companion is refused, the station selects GUIDED, the companion selects HOLD, and it disarms the rover |
+| `quadplane` | With `Q_GUIDED_MODE` 1: the state with no control, the arming check for the cut-off channel, vertical take-off after the arm of the station, position target, the altitude floor and the fence check of a position target, refused setpoints, the mode rule in flight (a mode in FLTMODE_GCSBLOCK refused also), hold command, pilot takeover, return as a VTOL on heartbeat loss with the control back from the station, landing as a VTOL on heartbeat loss, and the early end of two companion segments one after the other (`CMD_END_SEGMENT`). In a segment the companion is in control with no request; the end of the last segment gives the reason SEGMENT_END |
 | `quadplane_fw` | With the default `Q_GUIDED_MODE` 0: a hold and a lost companion leave a hovering aircraft hovering, the next heartbeat gives the control back, a position target takes it into forward flight, hold and heartbeat loss in forward flight, the return of the fence (`FENCE_ACTION` GUIDED) that the companion cannot stop, the return that the companion cannot end and the station can, vertical landing from forward flight |
 
 The same flights over the other links:
@@ -42,11 +45,12 @@ The same flights over the other links:
 | `copter_ppp`, `rover_ppp`, `quadplane_ppp` | DDS and MAVLink sharing one serial port over PPP, with `pppd` on the companion |
 
 `copter_ppp` adds the link itself: MAVLink in both directions beside DDS, the
-companion's MAVLink link, which has the permitted list (R1: it writes a
-tuning parameter and uploads a mission; it cannot change the signing key, a
+companion's MAVLink link, which has the permitted list (R1: it writes the
+update lease and uploads a mission; it cannot change the signing key, a
 different parameter, home or the fence, upload a servo item, arm, or select
 GUIDED or AUTO in flight), the gripper command with the RC
-cut-off (S-101), the connector pulled in flight and put back with nothing
+cut-off (S-101), a short loss of the link with old setpoints and with a late
+position target (CR-0023), the connector pulled in flight and put back with nothing
 restarted, and `pppd` killed and restarted. After each loss of the link the
 next heartbeat gives the control back in GUIDED (S-122). `pppd` runs with
 the options that `../companion_setup/setup_companion.sh` installs on a real
@@ -122,16 +126,15 @@ waits for the text "setpoint timeout, holding".
 The flight `copter` has `SCR_ENABLE` 1 and `AUTO_OPTIONS` 3. `run.py` puts
 the Lua scripts of a flight (`SCRIPTS` of its scenario module, here
 `scripts/e2e_nav_script_time.lua`) in the scripts directory of the SITL
-before the start. The flights `copter_serial`, `copter_ppp` and
-`copter_vdca` do not fly the two missions.
+before the start. The flights `copter_serial` and `copter_ppp` do not fly
+the two missions.
 
 Each flight gives one result for each scenario and one for the stall check
-(`harness_never_stalled`). `copter_vdca` gives one more, for its script.
-The counts are: `copter` 59, `copter_implicit` 10, `copter_latch` 6,
+(`harness_never_stalled`). The counts are: `copter` 59, `copter_implicit` 10, `copter_latch` 6,
 `copter_failsafe` 11, `rover` 17, `quadplane` 14, `quadplane_fw` 12,
-`copter_serial` 57, `rover_serial` 17, `copter_ppp` 68, `rover_ppp` 17,
-`quadplane_ppp` 14 and `copter_vdca` 58. The suite has 360: companion 203,
-ppp 99 and vdca 58. Before the rulings of 2026-12-23 it had 341.
+`copter_serial` 57, `rover_serial` 17, `copter_ppp` 69, `rover_ppp` 17 and
+`quadplane_ppp` 14. The suite has 303: companion 203 and ppp 100. Before
+2026-12-24 it had 360, with the flight of the cloud arming lock.
 `python3 run.py --list` gives the names.
 Two runs on one network see each other's DDS traffic: run one at a time, or
 in separate containers on separate networks.
@@ -164,16 +167,16 @@ Since Vortex F-23 a flight is complete only when these are true:
 
 `run.py` removes the `results.json` of an earlier run at the start.
 
-Each of the 13 flights of the fw-e2e job has one more result, the stall
+Each of the 12 flights of the fw-e2e job has one more result, the stall
 result (F-23). Each phase total is the sum of the flight counts above:
 companion is `copter`, `copter_implicit`, `copter_latch`, `copter_failsafe`,
 `rover`, `quadplane`, `quadplane_fw`, `copter_serial` and `rover_serial`; ppp
-is `copter_ppp`, `rover_ppp` and `quadplane_ppp`; vdca is `copter_vdca`.
+is `copter_ppp`, `rover_ppp` and `quadplane_ppp`.
 
 ## The fw-e2e job
 
 `aws/fw_e2e_job.sh` runs the flights on AWS for vortex-sim, in the phases
-companion, ppp and vdca (`PHASES`). Since Vortex F-23 the job gives its own
+companion and ppp (`PHASES`). Since Vortex F-23 the job gives its own
 verdict:
 
 - It refuses an unknown phase name, and a `PHASES` value with no name, at
@@ -201,7 +204,7 @@ inherits DDS discovery, sockets or threads from the one before it. `--same-proce
 ## In GitHub CI
 
 The workflow `.github/workflows/vortex_companion_flights.yml` flies the same
-13 flights on each push to a `vortex/**` branch, in 8 jobs. It uses ROS 2
+12 flights on each push to a `vortex/**` branch, in 7 jobs. It uses ROS 2
 Humble. The fw-e2e job uses ROS 2 Jazzy and stays the gate.
 
 - `ci/run_flights.sh <phase> <flight> ...` flies the flights of one job. A

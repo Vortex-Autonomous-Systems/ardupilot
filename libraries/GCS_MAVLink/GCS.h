@@ -30,6 +30,7 @@
 #include <AP_Airspeed/AP_Airspeed_config.h>
 #include <AP_Follow/AP_Follow.h>
 #include <AP_Vehicle/ModeReason.h>
+#include <AP_Vehicle/AP_Vehicle_ModeStatus.h>
 
 #include "ap_message.h"
 
@@ -558,6 +559,10 @@ public:
     // A payload board's link is never the companion's. See
     // GCS_Companion.cpp.
     bool is_companion_link() const;
+    // Vortex CR-0022: true if this channel is a signed link of the station:
+    // an unrestricted link that loaded the signing key. Never channel 0 and
+    // never a high latency link. See GCS_Companion.cpp.
+    bool is_signed_station_link() const;
 
 protected:
 
@@ -968,13 +973,18 @@ private:
     uint16_t restricted_refused_count;
     uint32_t restricted_refused_text_ms;
 
-    // Vortex (F-13): send VX_FENCE and VX_CRASH (NAMED_VALUE_INT) on the
-    // companion's link. See GCS_Companion.cpp.
-    void send_vortex_companion_events();
+    // Vortex (F-13, CR-0022): send VX_FENCE, VX_MODE, VX_FSAFE and VX_FWAIT
+    // (NAMED_VALUE_INT) on the companion's link and on a signed link of the
+    // station, and VX_CRASH on the companion's link. See GCS_Companion.cpp.
+    void send_vortex_events();
     void send_vortex_named_int(const char *name, uint32_t time_boot_ms, int32_t value);
+    void send_vortex_state(AP_Vehicle_ModeStatus::Repeat &repeat, const char *name, uint32_t now_ms,
+                           uint32_t time_boot_ms, int32_t value, uint32_t stamp_ms);
     struct {
-        uint32_t fence_last_ms;         // time of the last VX_FENCE
-        int32_t fence_last_value = -1;  // value of the last VX_FENCE, -1 for none
+        AP_Vehicle_ModeStatus::Repeat fence;        // the last VX_FENCE
+        AP_Vehicle_ModeStatus::Repeat mode;         // the last VX_MODE
+        AP_Vehicle_ModeStatus::Repeat failsafes;    // the last VX_FSAFE
+        AP_Vehicle_ModeStatus::Repeat fence_wait;   // the last VX_FWAIT
         uint32_t crash_count;           // count of the VX_CRASH event in progress
         uint32_t crash_last_ms;         // time of the last VX_CRASH
         uint8_t crash_sends_left;       // sends of that event still to do
@@ -1365,14 +1375,6 @@ public:
     uint8_t num_gcs() const { return _num_gcs; };
 
 #if AP_MAVLINK_SIGNING_ENABLED
-    // Vortex: true if MAVLink channel chan_num drops unsigned messages,
-    // i.e. a signing key is loaded for it. Channel 0 accepts unsigned
-    // messages whatever this says.
-    bool channel_signing_active(uint8_t chan_num) const {
-        const GCS_MAVLINK *c = chan(chan_num);
-        return c != nullptr && c->signing_enabled();
-    }
-
     // Vortex (F-5): false, with the reason in failure_msg, if signing is
     // provisioned and a MAVLink channel other than 0 accepts unsigned
     // messages on a port that is not declared exempt (MAV_CC_PORT or

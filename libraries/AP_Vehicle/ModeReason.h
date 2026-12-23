@@ -84,3 +84,14 @@ constexpr bool mode_reason_is_companion(const ModeReason reason)
 {
     return reason == ModeReason::DDS_COMMAND || reason == ModeReason::COMPANION_COMMAND;
 }
+
+/*
+  Vortex F-18, F-19 (R2): true for a mode that FLTMODE_GCSBLOCK can stop:
+  a mode that the station or the companion selected, over MAVLink or over
+  DDS. The pilot, each failsafe, the fence and the loss action of the
+  companion (FAILSAFE) have a different reason. The block never stops them.
+ */
+constexpr bool mode_reason_obeys_gcs_block(const ModeReason reason)
+{
+    return reason == ModeReason::GCS_COMMAND || mode_reason_is_companion(reason);
+}

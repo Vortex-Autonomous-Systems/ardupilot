@@ -75,7 +75,7 @@ Tools/ros2/companion_control_tests/aws/fw_e2e_verdict.py)
 
  1. The fork_commit of each run is the gated commit.
  2. The status of each run is "succeeded".
- 3. One run carries all the phases: companion, ppp and vdca.
+ 3. One run carries all the phases: companion and ppp.
  4. Each phase exit code is 0. A value that is null or absent is a failure.
  5. Each set of each phase that a run carries is in "sets". Each set has
     passed equal to total, and total more than 0.
@@ -146,7 +146,6 @@ AWS_PHASE_SETS = {
         "rover_serial",
     ],
     "ppp": ["copter_ppp", "rover_ppp", "quadplane_ppp"],
-    "vdca": ["copter_vdca"],
 }
 AWS_RUN_KEYS = ("run_id", "image_tag", "image_digest", "fork_commit", "status", "phases", "sets", "stalls", "item_tests")
 AWS_TOP_KEYS = ("runs", "locks", "accepted_failures", "flight_code_changes", "operator_note")

@@ -57,7 +57,6 @@
 #include "GCS.h"
 #include "GCS_Companion_Tables.h"
 
-#include <ctype.h>
 #include <string.h>
 #include <AP_HAL/AP_HAL.h>
 #include <AP_Math/AP_Math.h>
@@ -72,6 +71,7 @@
 #include <AP_Scripting/AP_Scripting.h>
 #endif
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
+#include <AP_Vehicle/AP_Vehicle.h>
 
 // the companion control over DDS: the RC cut-off and the mode rule
 #ifndef GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
@@ -133,6 +133,29 @@ bool GCS_MAVLINK::is_companion_link() const
     }
     const int8_t port = gcs().companion_port();
     return port >= 0 && uartstate != nullptr && int16_t(uartstate->idx) == port;
+}
+
+/*
+  Vortex CR-0022: true if this channel is a signed link of the station. The
+  link checks and makes signatures now, so the station knows that a value
+  comes from this vehicle. Channel 0 (USB) accepts unsigned messages: it is
+  not a link for the flight. A high latency link has no space for a value
+  each second.
+ */
+bool GCS_MAVLINK::is_signed_station_link() const
+{
+#if HAL_HIGH_LATENCY2_ENABLED
+    if (is_high_latency_link) {
+        return false;
+    }
+#endif
+#if AP_MAVLINK_SIGNING_ENABLED
+    return chan != MAVLINK_COMM_0 &&
+           link_class() == SourceClass::UNRESTRICTED &&
+           signing_enabled();
+#else
+    return false;
+#endif
 }
 
 /*
@@ -494,26 +517,15 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
     return GateResult::REFUSE_SILENT;
 }
 
-bool GCS_MAVLINK::companion_parameter_permitted(const char *name_in, float value, bool armed)
+bool GCS_MAVLINK::companion_parameter_permitted(const char *name, float value, bool armed)
 {
-    // AP_Param::find() ignores the case of the letters. This test also
-    // does: it uses the name in capital letters. A name of 16 characters
-    // can have no zero at its end
-    char name[AP_MAX_NAME_SIZE+1] {};
-    for (uint8_t i = 0; i < AP_MAX_NAME_SIZE && name_in[i] != '\0'; i++) {
-        name[i] = toupper((unsigned char)name_in[i]);
-    }
     for (const auto &row : companion_parameters) {
-        const size_t len = strlen(row.name);
-        if (strncmp(name, row.name, len) != 0) {
-            continue;
+        // AP_Param::find() ignores the case of the letters, so this test
+        // also does. A name of 16 characters can have no zero at its end
+        if (strncasecmp(name, row.name, AP_MAX_NAME_SIZE) == 0) {
+            // a value that is not a number is not zero
+            return !armed || is_zero(value);
         }
-        // a name ends here, a prefix does not
-        if ((name[len] == '\0') != (row.match == ParameterMatch::NAME)) {
-            continue;
-        }
-        // a value that is not a number is not zero
-        return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));
     }
     return false;
 }
@@ -860,14 +872,23 @@ bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const
 #endif  // AP_MAVLINK_SIGNING_ENABLED
 
 /*
-  Vortex (F-13): companion events. The companion's link (and only that
-  link) gets two NAMED_VALUE_INT messages, so the companion knows the
-  fence state and a crash without parsing STATUSTEXT:
+  Vortex (F-13, CR-0022): the state of the vehicle as NAMED_VALUE_INT
+  messages, so that a program does not parse STATUSTEXT. The companion's
+  link gets all of them. A signed link of the station gets all of them but
+  VX_CRASH. No other link gets one:
 
   - VX_FENCE: bits 0-7 are the enabled fences (AC_Fence::get_enabled_fences),
     bits 8-15 the fences present (AC_Fence::present), in the AC_FENCE_TYPE_*
     bits; 0 when the vehicle has no fence. Sent at 1 Hz always, and at
     once when the value changes, with at least 100 ms between two sends.
+  - VX_MODE: why the vehicle is in its mode. Bits 0-7 are the class of the
+    reason, bits 8-15 the mode before, bits 16-23 the mode now, bits 24-30
+    the last ModeReason. time_boot_ms is the start of the reason.
+  - VX_FSAFE: one bit for each active failsafe. AP_Vehicle_ModeStatus.h has
+    the classes, the bits and the priority. The rate of the two is the rate
+    of VX_FENCE. A vehicle with no such status sends none of them.
+  - VX_FWAIT: the seconds to the return after a fence stop (Copter), only
+    while the vehicle waits, then the value 0 one time.
   - VX_CRASH: (cause << 24) | count, see GCS::VortexCrashCause. The count
     is 0 at boot and goes up by one at each event, so the first event has
     count 1. time_boot_ms is the time of the event. Each event is sent
@@ -904,9 +925,23 @@ void GCS_MAVLINK::send_vortex_named_int(const char *name, uint32_t time_boot_ms,
     mavlink_msg_named_value_int_send(chan, time_boot_ms, nul_filled_name, value);
 }
 
-void GCS_MAVLINK::send_vortex_companion_events()
+// Send a value at 1 Hz always, and at once at a change, but not more often
+// than one time in 100 ms, so that a burst of changes (for example a fence
+// upload) cannot flood the link (R-3). A change inside the 100 ms goes out
+// when they end. stamp_ms is a part of the value for the test of a change
+void GCS_MAVLINK::send_vortex_state(AP_Vehicle_ModeStatus::Repeat &repeat, const char *name, uint32_t now_ms,
+                                    uint32_t time_boot_ms, int32_t value, uint32_t stamp_ms)
 {
-    if (!is_companion_link()) {
+    if (repeat.due(now_ms, value, stamp_ms) && HAVE_PAYLOAD_SPACE(chan, NAMED_VALUE_INT)) {
+        send_vortex_named_int(name, time_boot_ms, value);
+        repeat.sent(now_ms, value, stamp_ms);
+    }
+}
+
+void GCS_MAVLINK::send_vortex_events()
+{
+    const bool companion = is_companion_link();
+    if (!companion && (!is_signed_station_link() || telemetry_delayed())) {
         return;
     }
     const uint32_t now_ms = AP_HAL::millis();
@@ -918,16 +953,25 @@ void GCS_MAVLINK::send_vortex_companion_events()
         fence_value = int32_t(fence->get_enabled_fences()) | (int32_t(fence->present()) << 8);
     }
 #endif
-    // 1 Hz always, and at once on a change, but not more often than once
-    // in 100 ms, so that a burst of fence changes (an upload) cannot flood
-    // the link (R-3). A change inside the 100 ms is sent when it ends
-    const uint32_t fence_since_ms = now_ms - vortex_events.fence_last_ms;
-    const bool fence_changed = fence_value != vortex_events.fence_last_value;
-    if (((fence_changed && fence_since_ms >= 100) || fence_since_ms >= 1000) &&
-        HAVE_PAYLOAD_SPACE(chan, NAMED_VALUE_INT)) {
-        send_vortex_named_int("VX_FENCE", now_ms, fence_value);
-        vortex_events.fence_last_value = fence_value;
-        vortex_events.fence_last_ms = now_ms;
+    send_vortex_state(vortex_events.fence, "VX_FENCE", now_ms, now_ms, fence_value, 0);
+
+#if AP_VEHICLE_ENABLED
+    const AP_Vehicle *vehicle = AP::vehicle();
+    if (vehicle != nullptr && vehicle->get_mode_status().valid()) {
+        const AP_Vehicle_ModeStatus &status = vehicle->get_mode_status();
+        const uint32_t start_ms = status.mode_start_ms();
+        send_vortex_state(vortex_events.mode, "VX_MODE", now_ms, start_ms, status.mode_value(), start_ms);
+        send_vortex_state(vortex_events.failsafes, "VX_FSAFE", now_ms, now_ms, status.failsafe_value(), 0);
+        const int32_t wait_s = status.fence_wait_value();
+        if (wait_s != 0 || vortex_events.fence_wait.sent_nonzero()) {
+            send_vortex_state(vortex_events.fence_wait, "VX_FWAIT", now_ms, now_ms, wait_s, 0);
+        }
+    }
+#endif
+
+    if (!companion) {
+        // the station reads the text of a crash
+        return;
     }
 
     uint32_t count = 0;

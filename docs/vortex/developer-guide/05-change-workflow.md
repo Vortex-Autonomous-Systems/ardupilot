@@ -254,7 +254,7 @@ form of one run of this record. The AWS rules:
 
 1. The fork commit of each run is the gated commit.
 2. The status of each run is "succeeded".
-3. One run carries all the phases: companion, ppp and vdca.
+3. One run carries all the phases: companion and ppp.
 4. Each phase exit code is 0. A value that is null or absent is a failure.
 5. Each flight of each phase that a run carries is in "sets". Each one has
    passed equal to total, and total more than 0.

@@ -52,10 +52,11 @@ reports.
    - `SETUP_SIGNING` has no effect: the signed station link continues to
      operate, and an unsigned message on that link gets no answer;
    - `ARMING_SKIPCHK -1` is refused: the answer has the value that did not
-     change, and the station reads the same value. `ARMING_*` is on the
-     operator-only list, and the result is the same for each other name on
-     it. A tuning parameter is the positive control: the companion writes it
-     and the station reads the new value (S-121, S-128);
+     change, and the station reads the same value. The result is the same
+     for each other parameter that is not on the permitted list, a tuning
+     parameter also (owner ruling 2026-12-24). `DDS_UPD_LOCK` is the
+     positive control: disarmed, the companion writes 600 and the station
+     reads the lease. Then the companion writes 0;
    - `MAV_CMD_DO_FENCE_ENABLE 0` gets the result DENIED;
    - the fence reads back, but a fence upload or clear gets the mission
      result "denied", on the ground and armed. The fence that the station

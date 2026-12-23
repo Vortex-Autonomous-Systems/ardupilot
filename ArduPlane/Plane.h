@@ -1100,6 +1100,7 @@ private:
     void failsafe_long_on_event(enum failsafe_state fstype, ModeReason reason);
     void rc_failsafe_short_off_event();
     void failsafe_long_off_event(ModeReason reason);
+    bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const override;
     void handle_battery_failsafe(const char* type_str, const int8_t action);
     bool failsafe_in_landing_sequence() const;  // returns true if the vehicle is in landing sequence.  Intended only for use in failsafe code.
 
@@ -1309,6 +1310,7 @@ private:
     bool ekf_over_threshold();
     void failsafe_ekf_event();
     void failsafe_ekf_off_event(void);
+    bool ekf_failsafe_active() const;
 
     enum class CrowMode {
         NORMAL,

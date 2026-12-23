@@ -142,26 +142,8 @@ public:
 #if AP_ARMING_AUX_AUTH_ENABLED
     // auxiliary authorisation methods
     bool get_aux_auth_id(uint8_t& auth_id);
-    // Vortex: as get_aux_auth_id, but if no id is free it only returns false,
-    // instead of refusing every arm with "Too many auxiliary authorisers"
-    bool get_aux_auth_id_if_free(uint8_t& auth_id);
     void set_aux_auth_passed(uint8_t auth_id);
     void set_aux_auth_failed(uint8_t auth_id, const char* fail_msg);
-    // Vortex: arming with the sticks or an RC switch skips this authoriser
-    void set_aux_auth_pilot_exempt(uint8_t auth_id);
-    // Vortex: a time limit for the "passed" state of this authoriser. If it
-    // does not call set_aux_auth_passed() again in this time, its state is
-    // "no response", as before its first answer. So the permission ends
-    // when its script stops. 0 is no limit, the default
-    void set_aux_auth_timeout(uint8_t auth_id, uint16_t timeout_ms);
-    // true if a "passed" state of pass_ms is too old at now_ms
-    static bool aux_auth_pass_expired(uint16_t timeout_ms, uint32_t pass_ms, uint32_t now_ms)
-    {
-        return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;
-    }
-    // Vortex: RC_Channel sets this around an aux-switch arm that a physical
-    // RC switch triggered (not MAVLink, a script or a button)
-    void set_physical_switch_arming(bool physical) { physical_switch_arming = physical; }
     void reset_all_aux_auths();
 #endif
 
@@ -273,10 +255,6 @@ protected:
 
 #if AP_ARMING_AUX_AUTH_ENABLED
     bool aux_auth_checks(bool display_failure);
-    // true while the pilot is arming with the sticks or an RC switch
-    bool pilot_arming_in_progress() const;
-    // true if the pilot is arming and auth_id has asked to be skipped for that
-    bool aux_auth_skipped_for_pilot(uint8_t auth_id) const;
 #endif
 
     bool generator_checks(bool report) const;
@@ -360,10 +338,6 @@ private:
         AUTH_PASSED
     } aux_auth_state[aux_auth_count_max] = {};  // state of each auxiliary authorisation
     uint8_t aux_auth_count;     // number of auxiliary authorisers
-    uint8_t aux_auth_pilot_exempt_mask; // Vortex: bit per auth_id that stick/RC switch arming skips
-    uint16_t aux_auth_timeout_ms[aux_auth_count_max]; // Vortex: see set_aux_auth_timeout()
-    uint32_t aux_auth_pass_ms[aux_auth_count_max];    // Vortex: time of the last set_aux_auth_passed()
-    bool physical_switch_arming;        // Vortex: see set_physical_switch_arming()
     uint8_t aux_auth_fail_msg_source;   // authorisation id who set aux_auth_fail_msg
     char* aux_auth_fail_msg;    // buffer for holding failure messages
     bool aux_auth_error;        // true if too many auxiliary authorisers
@@ -379,7 +353,6 @@ private:
 
     uint32_t last_prearm_display_ms;  // last time we send statustexts for prearm failures
     bool running_arming_checks;  // true if the arming checks currently being performed are being done because the vehicle is trying to arm the vehicle
-    Method arming_method_in_progress = Method::UNKNOWN;  // how the vehicle is being armed, while running_arming_checks
     
     bool last_prearm_checks_result; // result of last prearm check
     bool report_immediately; // set to true when check goes from true to false, to trigger immediate report

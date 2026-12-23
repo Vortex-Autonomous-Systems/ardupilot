@@ -457,7 +457,8 @@ public:
     // record a setpoint or a request that the request check refused: a
     // frame or a value that cannot be converted, a value out of range or
     // above a limit of the vehicle, a target below the altitude floor
-    // (why INVALID), or a command that is not known (why UNSUPPORTED).
+    // (why INVALID), a command that is not known (why UNSUPPORTED), or a
+    // setpoint that is late (why DENIED).
     // Returns why
     Result companion_malformed(Result why = Result::INVALID);
 

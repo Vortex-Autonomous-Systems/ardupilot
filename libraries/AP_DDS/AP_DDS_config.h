@@ -194,11 +194,14 @@
 //   companion itself. The present mode is refused
 // - on the ground only the safety modes and GUIDED
 // - in a GUIDED that the companion selected only the station arms
-// - /ap/set_parameters writes only the parameters of the permitted list.
-//   A full save queue gives "Busy, try again"
+// - /ap/set_parameters writes only the parameters of the permitted list,
+//   which has only DDS_UPD_LOCK (owner ruling 2026-12-24). A full save
+//   queue gives "Busy, try again"
 // - the RC cut-off ends after 0.5 s of low values
+// 4: DDS control 0.4.x and MAVLink profile 0.7.x (CR-0023): the stamp in the
+// header of each setpoint is the vehicle time or 0. A late setpoint is refused
 #ifndef AP_DDS_COMPANION_INTERFACE_VERSION
-#define AP_DDS_COMPANION_INTERFACE_VERSION 3
+#define AP_DDS_COMPANION_INTERFACE_VERSION 4
 #endif
 
 #ifndef AP_DDS_COMPANION_CONTROL_ENABLED

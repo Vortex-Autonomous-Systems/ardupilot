@@ -48,16 +48,8 @@ case "$PHASE" in
         cmd=(python3 run.py --ardupilot "$AP" --out "$RESULTS/$PHASE" --ppp-build "$PPP_BUILD" "$@")
         list=(python3 run.py --list "$@")
         ;;
-    vdca)
-        if [ "$FLIGHTS" != "copter_vdca" ]; then
-            echo "run_flights: the phase vdca has only the flight copter_vdca, not '$FLIGHTS'" >&2
-            exit 2
-        fi
-        cmd=(python3 aws/vdca_flight.py --ardupilot "$AP" --out "$RESULTS/$PHASE")
-        list=(python3 aws/vdca_flight.py --list)
-        ;;
     *)
-        echo "run_flights: unknown phase '$PHASE'; the phases are: companion ppp vdca" >&2
+        echo "run_flights: unknown phase '$PHASE'; the phases are: companion ppp" >&2
         exit 2
         ;;
 esac

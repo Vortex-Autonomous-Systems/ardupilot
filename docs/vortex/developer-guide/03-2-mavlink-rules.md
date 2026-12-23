@@ -46,13 +46,12 @@ the table are these:
 - A number: the note with that number gives the rule.
 
 The station is a signed link of `MAV_GCS_SYSID`. The cloud has no link to
-the vehicle: it acts only through the station. The cloud arming lock
-([section 3.4](03-4-cloud-arm-auth.md)) limits the arm of the station while
-a cloud session is on.
+the vehicle: it acts only through the station. The station checks the signed
+command of the cloud and does a normal arm ([section 3.4](03-4-arming.md)).
 
 | Right | Pilot RC | Station | USB | Companion MAVLink | Companion DDS | Payload board | ADS-B | Unsigned link | Installed script | Cloud (by the station) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| Arm | 1 | Yes | Yes | No | No | No | No | No | Yes | 2 |
+| Arm | 1 | Yes | Yes | No | No | No | No | No | Yes | As the station (2) |
 | Disarm | Yes | Yes | Yes | 3 | 4 | No | No | No | Yes | As the station |
 | Mode | Yes | Yes | Yes | 5 | 5 | No | No | No | Yes | As the station |
 | Flight control | Yes (sticks) | Yes | Yes | No | 6 | No | No | No | Yes | As the station |
@@ -72,8 +71,8 @@ Notes:
    selected (R2). The text is "Companion selected GUIDED". The same rule
    applies to each aux function, to toy mode and to the automatic arm of a
    Rover. It applies to a forced arm also.
-2. While `VDCA_ENABLE` is 1, the station arm needs the authorisation of the
-   cloud (3001).
+2. The arm of a cloud flight is the normal arm of the station. The cloud
+   arming lock was replaced on 2026-12-24 ([section 3.4](03-4-arming.md)).
 3. A disarm that is not forced, with the upstream disarm checks, and not
    with the cut-off on.
 4. Only on the ground, never forced, and not while the RC cut-off is on.
@@ -82,8 +81,8 @@ Notes:
 6. Setpoints, take-off, hold, land, return and the servos of
    `DDS_SERVO_MASK`. A setpoint needs control ([section 3.1](03-1-companion-control.md)).
 7. The mission rule (R3), below. Only the permitted mission items.
-8. Only the permitted parameters, and only while disarmed. While armed,
-   only the value 0 of `DDS_UPD_LOCK`. Each parameter is readable.
+8. Only `DDS_UPD_LOCK`, and only while disarmed. While armed, only its
+   value 0. No tuning parameter. Each parameter is readable.
 9. Read: the file paths of the table. Write: the scripts folder, only while
    disarmed.
 10. Copy a file into the scripts folder only while disarmed. The companion
@@ -299,8 +298,15 @@ modes: the companion selects no mode.
 
 A mode that the companion selects over MAVLink has the mode reason
 COMPANION_COMMAND (56). A mode of DDS has DDS_COMMAND.
-FLTMODE_GCSBLOCK also acts on COMPANION_COMMAND. It does not act on
-DDS_COMMAND ([chapter 8](08-open-work.md#816-the-access-model-of-2026-12-23)).
+
+FLTMODE_GCSBLOCK acts on the station and on the companion, over MAVLink
+and over DDS. The rule is `mode_reason_obeys_gcs_block()` in
+`libraries/AP_Vehicle/ModeReason.h`, for Copter, Plane and Rover. A blocked
+mode gets DENIED over DDS and FAILED over MAVLink. The present mode and the
+control stay. The pilot, each failsafe, the fence and the loss action of the
+companion have a different mode reason. Thus the block never stops a safety
+action. When `CMD_RTL` with param1 1 finds SMART_RTL blocked, Copter and
+Rover try RTL.
 
 **The mission rule (R3).** `AP_ExternalControl::companion_mission_rule()`
 refuses a mission write, clear or item selection of the companion in these
@@ -362,18 +368,23 @@ is removed. The station takes control with a mode change.
 parameter service (`AP_DDS_Client.cpp`) use it. The test ignores the letter
 case, as `AP_Param::find()` does.
 
-| Names | What they are |
+| Name | What it is |
 |---|---|
-| `ATC_ANG_RLL_P`, `ATC_ANG_PIT_P`, `ATC_ANG_YAW_P`, `ATC_ACC_R_MAX`, `ATC_ACC_P_MAX`, `ATC_ACC_Y_MAX`, `ATC_INPUT_TC`, `ATC_THR_MIX_MIN`, `ATC_THR_MIX_MAX`, `ATC_THR_MIX_MAN` | Attitude tune |
-| `ATC_RAT_RLL_*`, `ATC_RAT_PIT_*`, `ATC_RAT_YAW_*` | Rate tune |
-| `PSC_NE_POS_*`, `PSC_NE_VEL_*`, `PSC_D_POS_*`, `PSC_D_VEL_*`, `PSC_D_ACC_*` | Position and altitude tune |
-| `INS_GYRO_FILTER`, `INS_ACCEL_FILTER`, `INS_HNTCH_*`, `INS_HNTC2_*`, `FFT_*` | Filters |
-| `AUTOTUNE_*`, `INS_LOG_BAT_*` | Settings of the autotune and of the vibration log |
-| `MOT_THST_HOVER`, `MOT_THST_EXPO`, `MOT_HOVER_LEARN` | Thrust |
 | `DDS_UPD_LOCK` | The update lock (S-150). While armed, only the value 0 |
 
-Each row acts only while the vehicle is disarmed. The one exception is the
-value 0 of `DDS_UPD_LOCK`, which ends the lock at each time. A
+Owner ruling of 2026-12-24: no tuning by the companion. Only the station and
+USB write tuning values. The rows of the first list of R1 for the attitude,
+rate, position, filter, autotune and thrust parameters are removed. The
+companion reads each parameter, as before. The effects:
+
+- A tool on the companion, for example `cube-params`, cannot write a tuning
+  value.
+- An OTA update cannot write `FFT_ENABLE` and `MOT_HOVER_LEARN`. The station
+  writes them.
+
+A row acts only while the vehicle is disarmed. Its value 0 is permitted at
+each time, which ends the lock. Each row of this table gets this rule. Thus a
+parameter that must not become 0 in flight needs more than a new row. A
 refused PARAM_SET gets the permission error and PARAM_VALUE with the value
 that did not change, and the refusal counts. A source on an UNSIGNED link
 writes no parameter.
@@ -407,11 +418,12 @@ station approves the script set with `SCR_LD_CHECKSUM`
   and has no final XOR, as `Tools/scripts/crc32.py` gives it.
 - The scripts in ROMFS load before the scripts on the microSD.
 - With a pin that does not agree, no script of the microSD runs. The ROMFS
-  scripts run, the cloud lock also. The text is "Lua: SD scripts refused:
-  <found> want <wanted>".
+  scripts run. The Cube Orange+ image has no script in ROMFS. The text is
+  "Lua: SD scripts refused: <found> want <wanted>".
 - A pin that is corrected while the scripting engine runs gives the pre-arm
   text "Scripting: SD scripts refused, restart".
-- With a pin, a script loads modules only from ROMFS.
+- With a pin, a script loads modules only from ROMFS. The Cube Orange+ image
+  has no module there. Thus a pinned script cannot use `require`.
 - With `SCR_LD_CHECKSUM` -1 there is no check.
 
 CAUTION: The pin has 23 bits of a CRC32. It finds faults. It is not a
@@ -620,7 +632,7 @@ gate record of a commit gives their result: built, gate pending.
 | `VortexCompanionIsNeverRCInput` | S-64 |
 | `VortexSigningExemption` | F-5 |
 | `VortexCompanionLinkRestricted` | S-125, S-127, R1, R3, R5: the permitted list on the companion's link and on each onboard-computer component id. The signed station writes the fence and changes the key |
-| `VortexCompanionProtectedParameters` | R1 (Copter and Plane): a dangerous parameter is refused and stays. A tuning parameter is written only while disarmed |
+| `VortexCompanionProtectedParameters` | R1 (Copter and Plane): a dangerous parameter and a tuning parameter are refused and stay, disarmed and armed |
 | `VortexCompanionPortWithoutBit14` | The port in `MAV_CC_PORT` has the companion rules with no bit 14: no RC input, only the permitted parameters, no station failsafe credit |
 | `VortexRestrictedMessages` | The messages that stay refused have no effect and get no answer. The refusal text counts them, one text each 5 s. A permitted message is processed |
 | `VortexRestrictedFlightRefused` | S-104, S-123, S-125, R2: no flight command and no setpoint. No arm, forced disarm or take-off. The mode rule on the ground and in flight |

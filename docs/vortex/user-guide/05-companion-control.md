@@ -136,6 +136,10 @@ The companion selects a mode under one rule, over DDS and over MAVLink:
 Thus the companion never replaces a mode that the pilot, the ground station
 or a failsafe selected.
 
+FLTMODE_GCSBLOCK stops the modes in its list for the ground station and
+for the companion, over DDS and over MAVLink. It does not stop the pilot, a
+failsafe or the action of the watchdog.
+
 | Aircraft | Safety modes |
 |---|---|
 | Copter (SENTINEL, Ranger) | LAND, RTL, SMART_RTL, BRAKE, LOITER |
@@ -157,6 +161,15 @@ not a stream: the aircraft flies to it.
 When the ground station gives a new target after the last setpoint of the
 companion, the aircraft keeps that target. It does not replace it with a
 hold.
+
+**Late setpoints.** After a short loss of the link (less than 2 s), old
+messages of the companion can arrive. The aircraft refuses a setpoint that is
+more than 0.5 s old, if the companion wrote the vehicle time into it. It
+does not refuse an old setpoint with no time.
+
+CAUTION: The aircraft cannot refuse an old take-off command of the companion.
+After a link loss on the ground, an armed aircraft can take off up to
+2.4 s after the command. Stay clear of an armed aircraft.
 
 **Companion lost.** If the companion heartbeat stops for `DDS_HB_TIMEOUT`,
 or the DDS link stops for about 2 s, the aircraft does `DDS_LOSS_ACT` one
@@ -207,13 +220,14 @@ While the cut-off switch is off, the companion can also:
 - disarm, only on the ground;
 - drive a servo output in `DDS_SERVO_MASK`. It cannot drive a motor, a
   control surface or the steering;
-- write the [permitted parameters](#permitted-parameters), only while the
-  aircraft is disarmed;
+- start the update lock `DDS_UPD_LOCK`, only while the aircraft is disarmed.
+  It writes no other parameter ([Permitted parameters](#permitted-parameters));
 - make and change missions and rally points, also in flight. Refer to
   [How to change a mission in flight](07-safety-and-operating-rules.md#how-to-change-a-mission-in-flight).
 
 The autopilot checks each setpoint before use. It does not accept:
 
+- a setpoint that is late, or that has a wrong time;
 - a value that is not a number, or a value that is very large;
 - a group of values where only some are given;
 - a velocity or an acceleration above the limits of the aircraft (`WP_SPD`,
@@ -237,6 +251,7 @@ It is not a fence. It does not act on the pilot or on the ground station.
 - Change the fence, the failsafes, the arming checks, the links or the
   signing key.
 - Approve a script.
+- Change a tuning parameter (owner ruling of 2026-12-24).
 
 ### Never RC input
 
@@ -254,7 +269,7 @@ receiver.
 The companion has a list of permitted items (R1). Each item that is not on
 the list is refused. With this list the companion can:
 
-- read each parameter, and write the permitted parameters while disarmed;
+- read each parameter, and write `DDS_UPD_LOCK` while disarmed;
 - upload and clear missions and rally points, and select a mission item,
   under the mission rule;
 - download logs;
@@ -282,21 +297,20 @@ parameter, arm and change the mode. The list does not apply to it. Set
 
 ### Permitted parameters
 
-The companion writes only these parameters, and only while the aircraft is
-disarmed (R1). The ground station and USB write all parameters.
+The companion writes one parameter, and only while the aircraft is disarmed
+(R1). The ground station and USB write all parameters.
 
-| Parameters | What they set |
+| Parameter | What it sets |
 |---|---|
-| The angle, acceleration, input, throttle mix and rate values of the attitude controller (`ATC_ANG_RLL_P`, `ATC_INPUT_TC`, `ATC_RAT_RLL_P` and the others) | Attitude tune |
-| The position and velocity values of the position controller | Position and altitude tune |
-| Gyro and accelerometer filters, harmonic notches, FFT | Filters |
-| `AUTOTUNE_*`, `INS_LOG_BAT_*` | Settings of the autotune and of the vibration log |
-| `MOT_THST_HOVER`, `MOT_THST_EXPO`, `MOT_HOVER_LEARN` | Thrust |
 | `DDS_UPD_LOCK` | The update lock. While armed, only the value 0 |
 
-The developer guide gives each name
-([chapter 3.2](../developer-guide/03-2-mavlink-rules.md#the-permitted-parameters-r1)).
-The permitted tune values have only their upstream limits.
+The companion writes no tuning parameter (owner ruling of 2026-12-24). Thus:
+
+- A tool on the companion, for example `cube-params`, cannot write a tuning
+  value. The autopilot refuses the write, and the value stays.
+- An OTA update cannot write `FFT_ENABLE` and `MOT_HOVER_LEARN`. Write them
+  from the ground station or over USB.
+- The companion can read each parameter.
 
 ### The fence
 
@@ -328,14 +342,15 @@ sends two NAMED_VALUE_INT messages, with the names VX_FENCE and VX_CRASH.
 
 ### Which link gets the events
 
-Only the companion link gets the events. The companion link is one of these:
+Only the companion link gets the crash events. The fence state also goes to
+the ground station, but only on a signed link. The companion link is one of
+these:
 
 - the link on the port in `MAV_CC_PORT`;
 - a link with bit 14 of `MAVn_OPTIONS` set.
 
-A payload board's link is never the companion link. The ground station, USB
-and the other links do not get the events. Thus the ground station sees no
-change.
+A payload board's link is never the companion link. USB and the other links do
+not get the events.
 
 ### VX_FENCE
 
@@ -369,6 +384,20 @@ circle and polygon fences are present and enabled.
 - Each parachute release gives one event. A new release after the first one
   ended gives a new event with the next count.
 - The text `Crash: Disarming` to the ground station does not change.
+
+### The reason of the mode and the active failsafes (CR-0022)
+
+The companion link and a signed link of the ground station also get these
+values:
+
+| Name | What it tells |
+|---|---|
+| VX_MODE | Why the aircraft is in its mode, the mode before and the mode now |
+| VX_FSAFE | Each failsafe that is active now |
+| VX_FWAIT | After a fence stop, the seconds to the return |
+
+[Chapter 8](08-logs-and-troubleshooting.md#why-the-aircraft-is-in-its-mode)
+has the list of the reasons.
 
 ## What the pilot sees
 

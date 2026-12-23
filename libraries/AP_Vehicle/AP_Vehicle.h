@@ -24,6 +24,7 @@
  */
 
 #include "ModeReason.h" // reasons can't be defined in this header due to circular loops
+#include "AP_Vehicle_ModeStatus.h"
 
 #include <AP_AHRS/AP_AHRS.h>
 #include <AP_AccelCal/AP_AccelCal.h>
@@ -127,6 +128,15 @@ public:
     ModeReason get_control_mode_reason() const {
         return control_mode_reason;
     }
+
+    // Vortex CR-0022: the reason of the mode and the active failsafes, for the
+    // station and the companion (GCS_Companion.cpp). mode_status_update()
+    // takes the present mode and its reason: GCS::update_send() calls it, and
+    // each set_mode() at its start. mode_status_note() is for a source that
+    // selects the present mode when the vehicle keeps the older reason
+    void mode_status_update();
+    void mode_status_note(ModeReason reason);
+    const AP_Vehicle_ModeStatus &get_mode_status() const { return mode_status; }
 
     virtual bool current_mode_requires_mission() const { return false; }
 
@@ -540,6 +550,12 @@ protected:
 
     ModeReason control_mode_reason = ModeReason::UNKNOWN;
 
+    // Vortex CR-0022: the active failsafes of the links, the navigation and
+    // the terrain data, and the time to the return after a fence stop.
+    // AP_Vehicle adds the battery and the fence. False for a vehicle that
+    // has no such status: it sends nothing
+    virtual bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &) const { return false; }
+
 #if AP_SIM_ENABLED
     SITL::SIM sitl;
 #endif
@@ -593,6 +609,10 @@ private:
     // run the external control authority watchdog
     void update_external_control();
 #endif
+
+    // Vortex CR-0022
+    bool get_mode_status_input(AP_Vehicle_ModeStatus::Vehicle &v) const;
+    AP_Vehicle_ModeStatus mode_status;
 
     bool likely_flying;         // true if vehicle is probably flying
     uint32_t _last_flying_ms;   // time when likely_flying last went true

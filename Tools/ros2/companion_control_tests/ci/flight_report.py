@@ -12,10 +12,10 @@ all the flight jobs, and expects each flight of the release gate
 (AWS_PHASE_SETS of Tools/scripts/vortex_fleet_gate.py). Thus a flight that
 is not in the workflow is a failure, not a flight that nobody sees.
 
-The script reads the results.json files of run.py and aws/vdca_flight.py. If
-a time-out stopped run.py, it reads the results_<flight>.json files of the
-flights that ended. It writes each result that is not PASS as an error line
-with the name and the text, and a table for the summary of the job.
+The script reads the results.json files of run.py. If a time-out stopped
+run.py, it reads the results_<flight>.json files of the flights that ended.
+It writes each result that is not PASS as an error line with the name and the
+text, and a table for the summary of the job.
 
 It also compares the clock of the vehicle with the clock of the runner
 (flight.csv has the two). The simulator runs in real time. If it was slower,
@@ -206,7 +206,7 @@ def self_test():
     rows += [(20 + i / 10, 20 + i / 20) for i in range(1, 101)]
     expect("half the speed", [round(value, 3) for value in clock_ratio(rows)], [0.833, 0.5])
     expect("a short flight", clock_ratio(rows[:10]), None)
-    expect("the flights of the gate", "copter_vdca" in gate_flights() and "copter" in gate_flights(), True)
+    expect("the flights of the gate", "copter_ppp" in gate_flights() and "copter" in gate_flights(), True)
     return faults
 
 

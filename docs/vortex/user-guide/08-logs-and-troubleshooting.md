@@ -58,7 +58,6 @@ some upstream messages that the Vortex setup makes important.
 |---|---|---|
 | `PreArm: MAV<n> unsigned, SERIAL<p> not exempt port` | With a signing key, channel MAV<n> on port SERIAL<p> accepts unsigned messages, and the port is not declared | [Chapter 4](04-arming.md#what-to-do-when-the-check-fails) |
 | `PreArm: MAV<n> unsigned, NET_P<p> not exempt port` | The same, for the network port NET_P<p> | [Chapter 4](04-arming.md#what-to-do-when-the-check-fails) |
-| `PreArm: Cloud: launch not authorised` | `VDCA_ENABLE` is not 0 and no 3001 window is open | The station sends 3001. A pilot arms with the sticks. At take-back, the station writes `VDCA_ENABLE` 0 |
 | `PreArm: Scripting: loaded CRC incorrect want: 0x<value>` | The scripts are not the pinned set | [Chapter 4](04-arming.md#the-script-checksum-pin) |
 | `PreArm: Scripting: SD scripts refused, restart` | The pin is correct now, but it was wrong when the scripts started | Reboot |
 | `Lua: SD scripts refused: <found> want <wanted>` | The scripts on the microSD card are not the pinned set. None of them runs | [Chapter 3](03-from-build-to-aircraft.md#how-to-approve-a-script) |
@@ -77,29 +76,19 @@ some upstream messages that the Vortex setup makes important.
 | `Build <commit> dirty img <hash>` | The build came from a changed work tree | Do not fly. The staff console does not admit a dirty build |
 | `Build <commit> img hash failed` | The image hash failed | Do not fly. Tell the firmware team |
 
-### Cloud arming lock
+### Messages of the old cloud arming lock
 
-| Message | Cause | Remedy |
+Owner ruling of 2026-12-24: this build has no cloud arming lock. A message
+that starts with "Cloud:", "Cloud arming" or "VDCA" comes from an older
+build. Read the build identity
+([chapter 2](02-versions-and-build-identity.md#how-to-identify-the-build-on-an-aircraft)).
+
+If a station reports these answers, it still has the steps of the old lock:
+
+| Answer | Cause | Remedy |
 |---|---|---|
-| `Cloud arming authorisation loaded` | The script started | Nothing |
-| `Cloud arming lock cleared at boot` | `VDCA_ENABLE` was not 0 at boot | The station applies the cloud session again |
-| `Cloud: arming lock on` | `VDCA_ENABLE` changed to a value other than 0 | The station confirms `VDCA_STATE` 1 |
-| `Cloud: arming lock off` | `VDCA_ENABLE` changed to 0 | Nothing |
-| `Cloud: launch authorised` | A valid 3001 opened a 5-second window | Arm within 5 seconds |
-| `VDCA not started: <error>` | The script could not start. Arming is not changed | Tell the firmware team. Cloud launches are not possible |
-| `VDCA: arming unaffected, cloud launch refused` | Follows the message above | As above |
-| `VDCA: <error>` | A Lua error. While `VDCA_ENABLE` is not 0, arms stop | Tell the firmware team |
-
-If the station gets DENIED for a 3001, examine these items:
-
-1. `VDCA_ENABLE` is not 0.
-2. The station sends on a signed link, not on USB.
-3. Bit 0 of the `MAVn_OPTIONS` of that link is clear.
-4. The sender system ID is `MAV_GCS_SYSID`.
-5. The target system and param1 are the `MAV_SYSID` of the aircraft.
-
-If the station gets no answer, the script does not run. Make sure that
-`SCR_ENABLE` is 1.
+| "Does not exist" for VDCA_ENABLE or VDCA_STATE | These parameters are not in this build | Update the station. It arms with `MAV_CMD_COMPONENT_ARM_DISARM` |
+| UNSUPPORTED for the command 3001 | This build has no arm authorisation | The same |
 
 ### Failsafes in a landing
 
@@ -108,6 +97,57 @@ If the station gets no answer, the script does not run. Make sure that
 | `Fence Failsafe - Continuing Landing` | A fence breach came in a landing, and `FS_OPTIONS` bit 3 is set. The aircraft continues to land | Examine the landing place. Take control if it is not safe |
 | `Dead Reckoning Failsafe - Continuing Landing` | The aircraft has no GPS position in a landing. It continues to land in LAND | Take control. The aircraft can drift with the wind |
 | `Terrain Failsafe - Continuing Landing` | Terrain data is missing in a landing. The aircraft continues to land in LAND | Monitor the landing |
+
+### The wait at a fence
+
+These texts come with `FENCE_ACTION` 4 only. [Chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence)
+gives the rule.
+
+| Message | Cause | Remedy |
+|---|---|---|
+| `Fence: select a mode, else return in <n> s` | The aircraft stopped at a fence and waits in BRAKE | Select a mode. The sticks do nothing in BRAKE |
+| `Fence: select a mode, return in <n> s` | 60 s or 10 s are left | Select a mode, or let the aircraft return |
+| `Fence: wait ended, stays in Brake, no return` | A person selected BRAKE again, or the rule was switched off in the wait | Select a mode before the battery is low |
+| `Fence: link lost, return in <n> s` | The RC link or the ground station was lost in the wait. The wait continues | Get the link back, or let the aircraft return |
+| `Fence: link lost, the return continues` | A link was lost on the way back. The way does not change | Monitor the return |
+| `Fence: return on the same way (SmartRTL)` | No person selected a mode in the wait | Monitor the return |
+| `Fence: SmartRTL not possible` | There is no saved way: `SRTL_POINTS` is 0, the way was too long, or the position was lost before | The aircraft tries RTL. Make sure that the straight line is safe |
+| `Fence: straight return (RTL)` | The battery is low, or SmartRTL is not possible | Make sure that the straight line is safe. If not, select a mode |
+| `Fence: return continues, no stop` | The return met a fence. It does not stop there | Monitor the return |
+| `Fence: no return, landing` | The aircraft lands: the return is not possible, or the battery needs a landing | Examine the landing place. Take control if it is not safe |
+
+### Why the aircraft is in its mode
+
+The aircraft sends the reason of its mode and its active failsafes as values,
+each second and at each change. The ground station gets them only on a signed
+link, and it can show them. No text comes with them.
+
+| Reason (class) | What it tells | What you do |
+|---|---|---|
+| none (0) | The autopilot started | Nothing |
+| battery_low (1), battery_critical (2) | The battery failsafe selected the mode | Monitor the return or the landing |
+| fence (3) | The aircraft stopped at a fence, or it returns from a fence | [Chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence) |
+| navigation (4) | The position estimate has a fault | Take control |
+| rc_lost (5), station_link_lost (6) | A link is lost, or it was lost at the start of this mode | Monitor. Select a mode when the link is back |
+| pilot_stick (7), pilot_switch (8) | The pilot changed the mode with the throttle stick or a switch | Nothing |
+| station_command (9) | The ground station selected the mode | Nothing |
+| companion (10) | The companion selected the mode, or the aircraft acts after the loss of the companion | Examine the message about the companion |
+| mission (11), script (12) | The mission or a script changed the mode | Nothing |
+| terrain (13) | Terrain data is missing | Monitor the return |
+| other (14), unknown (255) | The autopilot changed the mode by itself | Read the messages |
+| avoidance (15) | The ADS-B avoidance selected the mode | Monitor |
+
+- The failsafe that changes the mode is the reason. If a second failsafe does
+  not change the mode, the more serious one is the reason. For example, a low
+  battery return that also loses the RC link shows battery_low.
+- The reason stays while the mode stays, also after the end of the failsafe.
+  The list of the active failsafes shows if the failsafe is active now.
+- An active failsafe does not always change the mode. For example, `FS_OPTIONS`
+  can continue a mission.
+- After a fence stop, the ground station can also show the seconds to the
+  return.
+- If the ground station shows no reason, make sure that its link has the
+  signing key.
 
 ### Restricted links
 
@@ -138,6 +178,8 @@ and again. Change the setup of that program.
 | `Update lock cleared` | A link wrote 0 to `DDS_UPD_LOCK`, or the autopilot cleared the lock after a watchdog reset in flight. The aircraft can arm | Nothing, but examine the log after a reset |
 | `Guided segment: ended, failsafe` | A failsafe or the fence flies the mission. The companion segment ended, and the mission continues | Monitor the aircraft |
 | `PreArm: Companion cut-off channel has no input` | The receiver gives no value on the cut-off channel | Examine the receiver and the channel number in `DDS_RC_CUT_CH` |
+| `rejected_count` of `/ap/control_status` increases, `last_result` 5 (DENIED), directly after a short loss of the link | The aircraft refused late setpoints. This is correct | Nothing. If it occurs with no loss of the link, examine the link and the time that the companion writes |
+| `rejected_count` increases with each setpoint, `last_result` 3 (INVALID) | The time in the setpoints is not the vehicle time, or a value is wrong | Examine the companion software. It must use `/ap/time`, not its own clock |
 | `DDS: Control request : SENT` | The companion asked for control. The text went to the station | Select GUIDED to give control |
 | `DDS: Control request : TOO SOON` | The companion asked again within 10 s | Nothing |
 | `DDS: service reply dropped` | A DDS service answer was lost | The companion calls the service again |

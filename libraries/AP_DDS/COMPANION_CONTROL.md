@@ -10,8 +10,9 @@ The model is simple, as in upstream ArduPilot, PX4 and DJI: **the flight
 mode is the authority.** There is no grant, session number, latch or
 request state. The control request is only a text to the station (S-126).
 The owner rulings are S-122 to S-129 and the rulings of 2026-12-23. The
-interface version is `DDS_IF_VER` 3 (DDS control 0.3.x and MAVLink profile
-0.6.x). The rules of 2026-12-23 are built, gate pending.
+interface version is `DDS_IF_VER` 4 (DDS control 0.4.x and MAVLink profile
+0.7.x). The rules of 2026-12-23 and the stamp check (CR-0023) are built, gate
+pending.
 
 History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
 write ban (S-89) and the DDS authority protocol (S-81, S-112: request,
@@ -101,6 +102,11 @@ Each other mode gives `RESULT_DENIED`. The present mode is also refused: a
 repeat would change the owner of the mode. The commands `CMD_LAND` and
 `CMD_RTL` have no mode number: a repeat of them is accepted.
 
+FLTMODE_GCSBLOCK is a list of modes that the operator stops for the station
+and for the companion, over DDS and over MAVLink. A mode in this list gives
+`RESULT_DENIED`, and the present mode and the control stay. The list has no
+effect on the pilot, a failsafe or the loss action.
+
 A safety mode of the companion belongs to a failsafe when a radio, battery,
 station or EKF failsafe is active. It belongs to the pilot or the station
 when they select the same mode again. The companion cannot leave it then.
@@ -189,6 +195,13 @@ agent kept from the session before it has no effect: the vehicle does not
 count it and gives no result. Thus an old setpoint does not fly the vehicle
 when the link comes back. Send the setpoint again.
 
+**Late messages after a short loss.** A loss of less than 1.5 s to 2 s does
+not end the session. The agent then sends the messages that it kept, up to
+2.4 s old. The stamp of a setpoint tells the vehicle its age: refer to
+[The stamp of a setpoint](#the-stamp-of-a-setpoint). A service request has
+no stamp. The vehicle cannot know its age, so a late take-off request can
+still run.
+
 **Script items.** A `MAV_CMD_NAV_SCRIPT_TIME` item of a mission is not a
 companion segment: a Lua script flies the vehicle there. While the vehicle
 is armed in such an item, each setpoint and each command of the companion
@@ -246,6 +259,9 @@ What each vehicle accepts on `/ap/cmd_traj`:
 The autopilot makes the checks in this sequence. The first check that
 fails gives the result.
 
+0. **Stamp.** `RESULT_DENIED` for a late setpoint. `RESULT_INVALID` for a
+   stamp that is not the vehicle time. A stamp of 0 has no check. Refer to
+   the next section.
 1. **Values.** `RESULT_INVALID` if a value is not finite or very large
    (more than 1000 km, 1000 m/s, 1000 m/s/s or 100 rad/s), if a group has
    one or two NaN values, if the frame is not known, if the message
@@ -274,6 +290,47 @@ More rules:
 - A refused setpoint is not a refresh of the stream.
 - With a body-rate setpoint the Copter goes level when its lean angle is
   more than the lean angle limit.
+
+### The stamp of a setpoint
+
+`header.stamp` of `/ap/cmd_traj`, `/ap/cmd_attitude`, `/ap/cmd_vel` (also an
+airspeed) and `/ap/cmd_gps_pose` is the vehicle time at which the companion
+made the setpoint (CR-0023). The vehicle compares it with its clock:
+
+| Stamp | Result |
+|---|---|
+| 0 (`sec` 0 and `nanosec` 0) | No check |
+| At most 0.5 s old, or at most 0.5 s ahead | The other checks follow |
+| More than 0.5 s old, at most 10 s old | `RESULT_DENIED`: the setpoint is late |
+| More than 10 s old, more than 0.5 s ahead, or `nanosec` 1000000000 or more | `RESULT_INVALID`: this is not the vehicle time |
+
+A refusal counts in `rejected_count`. It does not refresh the stream, and it
+does not change the target. The limits are constants
+(`AP_DDS_Stamp_Check.h`), not parameters.
+
+How to make the stamp:
+
+1. For each `/ap/time` message, calculate the vehicle time minus the
+   monotonic clock of the companion.
+2. Keep the largest value of the last 5 s. A message can only be late, so
+   the largest value is the best one.
+3. Stamp each setpoint with the monotonic clock plus this value.
+4. If the value falls by more than 5 s, the autopilot started again. Remove
+   all values from before.
+5. With no `/ap/time` message from this session, send 0.
+
+- Do not use the wall time of the companion. The two clocks are not
+  synchronised.
+- `/ap/time` is the time since the boot until the first GPS time. Then it
+  is the UTC time. This step can occur in flight. The vehicle accepts a fresh
+  stamp of each of the two clocks, so no setpoint is lost at the step.
+- After `RESULT_DENIED` for a setpoint near a gap of the link, read the
+  control status. If the setpoint is still correct, send it one time with a
+  new stamp. A second `RESULT_DENIED` has a different cause, for example the
+  fence.
+- `BRD_RTC_TYPES` must stay 1 (GPS only). With a different source, the UTC
+  time can step when the GPS time comes in flight. The stamps are then wrong
+  until the next `/ap/time` message.
 
 ### QuadPlane
 
@@ -336,7 +393,7 @@ segment uses `WP_LOITER_RAD`.
 | `/ap/mode_switch` | `ardupilot_msgs/srv/ModeSwitch` | Select a mode, with the mode rule |
 | `/ap/experimental/takeoff` | `ardupilot_msgs/srv/Takeoff` | Take off. Needs control |
 | `/ap/arm_motors` | `ardupilot_msgs/srv/ArmMotors` | The arm always fails (S-125). The disarm operates on the ground only |
-| `/ap/set_parameters` | `rcl_interfaces/srv/SetParameters` | Write the parameters of the permitted list |
+| `/ap/set_parameters` | `rcl_interfaces/srv/SetParameters` | Write the update lease `DDS_UPD_LOCK`. No other parameter |
 | `/ap/get_parameters` | `rcl_interfaces/srv/GetParameters` | Upstream: read parameters |
 | `/ap/prearm_check` | `std_srvs/srv/Trigger` | Upstream: the result of the pre-arm checks |
 
@@ -348,9 +405,9 @@ The result codes (field `result` of the vehicle command response, and
 | `RESULT_ACCEPTED` | 0 | Done |
 | `RESULT_CUT_OFF` | 1 | The pilot's RC cut-off switch is on |
 | `RESULT_NOT_READY` | 2 | Not in control now: not armed, not in GUIDED or its segment, a script item, or the companion was lost. Try again when the state changes |
-| `RESULT_INVALID` | 3 | A value is not finite, out of range, above a limit of the vehicle or below the altitude floor |
+| `RESULT_INVALID` | 3 | A value is not finite, out of range, above a limit of the vehicle or below the altitude floor. Or the stamp is not the vehicle time |
 | `RESULT_UNSUPPORTED` | 4 | This vehicle or this firmware does not have the function |
-| `RESULT_DENIED` | 5 | The vehicle refused: the arm, a mode that the mode rule refuses, a fence, or a rule of the vehicle |
+| `RESULT_DENIED` | 5 | The vehicle refused: the arm, a mode that the mode rule refuses, a fence, a late setpoint, or a rule of the vehicle |
 
 The services `/ap/arm_motors`, `/ap/mode_switch` and
 `/ap/experimental/takeoff` give only true or false. The result code is
@@ -410,10 +467,15 @@ request come before the checks of the state.
 
 ### Parameters over DDS
 
-The companion writes only the parameters of a permitted list, and only
-while the vehicle is disarmed. The value 0 of `DDS_UPD_LOCK` is permitted at
-all times. The list is `GCS_MAVLINK::companion_parameter_permitted()`, for DDS and MAVLink.
-A read-only parameter, for example `DDS_IF_VER`, stays read only.
+The companion writes only the update lease `DDS_UPD_LOCK`, and only while the
+vehicle is disarmed. Its value 0 is permitted at all times. The list is
+`GCS_MAVLINK::companion_parameter_permitted()`, for DDS and MAVLink. The
+companion reads each parameter.
+
+The companion writes no tuning parameter (owner ruling 2026-12-24). A tool on
+the companion, for example `cube-params`, cannot write a tuning value. An OTA
+update cannot write `FFT_ENABLE` and `MOT_HOVER_LEARN`. The station writes
+them.
 
 | `reason` | Description |
 |---|---|
@@ -548,7 +610,7 @@ Notes on the fields:
 | `DDS_RC_CUT_CH` | 0 | 0 to 16 | RC channel of the pilot's cut-off switch. 0: no switch, and the vehicle does not arm while companion control is on |
 | `DDS_ALT_MIN` | 2 m | -1 to 1000 | Altitude floor of the companion's position targets, above home. A negative value disables it |
 | `DDS_SERVO_MASK` | 0 | bit mask | Output channels that the companion can drive |
-| `DDS_IF_VER` | 3 | read only | The companion interface version (S-120). 3 = DDS control 0.3.x and MAVLink profile 0.6.x. The firmware sets it at each boot. The companion does not fly the vehicle with a value that it does not know |
+| `DDS_IF_VER` | 4 | read only | The companion interface version (S-120). 4 = DDS control 0.4.x and MAVLink profile 0.7.x. The firmware sets it at each boot. The companion does not fly the vehicle with a value that it does not know |
 | `DDS_UPD_LOCK` | 0 s | 0 to 1800 | The update lock (S-150): the lease of an update install. Above 0, the vehicle does not arm, with each method of arming, the RC included. Refer to "The update lock" below |
 | `DDS_IMU_MS` | 100 ms | | Period of `/ap/imu/experimental/data` (upstream 5 ms). Never shorter than 5 ms |
 | `DDS_TIME_MS` | 100 ms | | Period of `/ap/time` (upstream 10 ms). Never shorter than 10 ms |
@@ -646,7 +708,7 @@ The parameter list is the same for `/ap/set_parameters`.
 
 | Item | Rule |
 |---|---|
-| Parameters | Write: the permitted list, and only while disarmed. The value 0 of `DDS_UPD_LOCK` at all times. Read: each parameter |
+| Parameters | Write: only `DDS_UPD_LOCK`, and only while disarmed. Its value 0 at all times. No tuning parameter. Read: each parameter |
 | Missions | The companion makes and changes missions, also in flight. Not while the RC cut-off is on, and not while a failsafe flies the mission (AUTO or AUTO RTL of a failsafe, RTL_AUTOLAND, a landing sequence that a failsafe continues). Some items are refused. No fence |
 | Arm | No arm and no forced disarm (S-125). A normal disarm has the upstream checks |
 | Mode | The mode rule (SET_MODE and MAV_CMD_DO_SET_MODE). NAV_RETURN_TO_LAUNCH, NAV_LAND and NAV_VTOL_LAND count as safety modes. MISSION_START, DO_LAND_START and DO_RETURN_PATH_START are always refused |
@@ -672,7 +734,7 @@ The full rules are in the
   with a fake vehicle and a clock that the test drives.
 - `libraries/AP_DDS/tests/test_ap_dds_frames.cpp`: the axis conversions.
 - `libraries/AP_DDS/tests/test_ap_dds_params.cpp`: the value of a parameter
-  write and the limit of the texts.
+  write, the limit of the texts and the stamp check.
 - `libraries/AP_DDS/tests/test_ap_dds_external_control.cpp`: each setpoint
   message, from the DDS message to a fake vehicle.
 - `Tools/ros2/companion_control_tests`: simulated flights of Copter, Rover

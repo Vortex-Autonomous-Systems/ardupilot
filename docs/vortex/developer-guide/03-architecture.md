@@ -46,12 +46,12 @@ Rules that follow from this model:
 | [3.1](03-1-companion-control.md) | Companion control over DDS | `libraries/AP_ExternalControl/AP_ExternalControl.cpp`, `libraries/AP_DDS/AP_DDS_ExternalControl.cpp`, `libraries/AP_DDS/AP_DDS_Client.cpp` |
 | [3.2](03-2-mavlink-rules.md) | MAVLink rules | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `libraries/GCS_MAVLink/GCS_Signing.cpp`, `libraries/GCS_MAVLink/GCS_Common.cpp` |
 | [3.3](03-3-build-identity.md) | Build identity | `libraries/AP_BuildIdentity/AP_BuildIdentity.cpp` |
-| [3.4](03-4-cloud-arm-auth.md) | Cloud arming lock | `libraries/AP_Scripting/applets/vortex_cloud_arm_auth.lua`, `libraries/AP_Arming/AP_Arming.cpp` |
+| [3.4](03-4-arming.md) | Arming: one normal arm and its rules | `libraries/AP_Arming/AP_Arming.cpp` |
 | [3.5](03-5-payload-and-gripper.md) | Payload port and MAVLink gripper | `libraries/GCS_MAVLink/GCS_Payload.cpp`, `libraries/AP_Gripper/AP_Gripper_MAVLink.cpp` |
 | [3.6](03-6-plane-nav-guided.md) | Plane companion segments in AUTO | `ArduPlane/commands_logic.cpp` |
 | [3.7](03-7-other-changes.md) | Boot tune, SITL, F-14 fixes, F-12 Aeron frame checks, build system | `libraries/AP_Notify/ToneAlarm.cpp`, `libraries/SITL`, `libraries/AP_HAL_SITL`, `libraries/AP_ExternalAHRS/AP_ExternalAHRS_Aeron_plx.cpp`, `Tools/ardupilotwaf` |
 | [3.8](03-8-ros2-packages.md) | ROS 2 packages | `Tools/ros2` |
-| [3.9](03-9-companion-events.md) | Companion events (F-13) | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `ArduCopter/crash_check.cpp`, `libraries/AP_Parachute/AP_Parachute.cpp` |
+| [3.9](03-9-companion-events.md) | Companion events (F-13) and the status values (CR-0022) | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h`, `ArduCopter/crash_check.cpp`, `libraries/AP_Parachute/AP_Parachute.cpp` |
 | [3.10](03-10-land-detector.md) | Land detector ground contact and the armed ground hold (F-16, F-20) | `ArduCopter/land_detector.cpp`, `ArduCopter/motors.cpp`, `libraries/AC_AttitudeControl/AC_PosControl.cpp` |
 
 ## Compile-time switches

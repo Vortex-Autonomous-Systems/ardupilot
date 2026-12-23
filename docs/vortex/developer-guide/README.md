@@ -13,12 +13,14 @@ is for pilots, operators and the staff who prepare and admit an aircraft.
 
 On 2026-12-23 the access model of the owner rulings R1 to R7 came on top
 of this tree. It is built, gate pending
-([chapter 3.2](03-2-mavlink-rules.md#the-access-model)).
+([chapter 3.2](03-2-mavlink-rules.md#the-access-model)). On 2026-12-24 the
+owner removed the cloud arming lock: one normal arm
+([section 3.4](03-4-arming.md)).
 
 The book describes the tree of step 3: the items F-20, F-21, F-26 and the
 fault tests of F-24 (with the companion failsafe flight), on step 2. Step 2
 has the items F-18, F-19 and F-22, with the owner rulings S-113 to S-129 and
-the cloud arming lock rule of 2026-12-22. This tree is step 3 on step 2. The
+the cloud arming lock rule of 2026-12-22 (replaced on 2026-12-24). This tree is step 3 on step 2. The
 fleet branch takes it only after its gate record is GREEN and the owner
 approves. Its gate record is not in this book. A book cannot name the commit
 that contains it. Step 2 goes into the fleet branch first. Chapters 3.1, 3.2
@@ -53,12 +55,12 @@ to write a page that passes it.
 | 3.1 [Companion control over DDS](03-1-companion-control.md) | `AP_ExternalControl`, `AP_DDS`, the mode rule, the watchdog, topics, parameters |
 | 3.2 [MAVLink rules](03-2-mavlink-rules.md) | Signing exemptions, the access model, the link classes, the companion's permitted lists, refused RC input, `MAVn_OPTIONS` bit 14, no failure creation |
 | 3.3 [Build identity](03-3-build-identity.md) | `AP_BuildIdentity`, the hash thread, `@SYS/build.json`, the VBLD log message |
-| 3.4 [Cloud arming lock](03-4-cloud-arm-auth.md) | The `vortex_cloud_arm_auth.lua` applet and its `AP_Arming` bindings |
+| 3.4 [Arming](03-4-arming.md) | One normal arm: who can arm, and the rules that can refuse it |
 | 3.5 [Payload port and MAVLink gripper](03-5-payload-and-gripper.md) | `MAV_PAY_PORTS`, `GCS_Payload.cpp`, `AP_Gripper_MAVLink` |
 | 3.6 [Plane companion segments in AUTO](03-6-plane-nav-guided.md) | F-10: NAV_GUIDED_ENABLE and DO_GUIDED_LIMITS on Plane and QuadPlane |
-| 3.7 [Other changes](03-7-other-changes.md) | `AP_Notify`, SITL and HAL_SITL, the F-14 flight code fixes, the F-12 Aeron frame checks, the build system |
+| 3.7 [Other changes](03-7-other-changes.md) | `AP_Notify`, SITL and HAL_SITL, the F-14 flight code fixes, the F-12 Aeron frame checks, the wait in BRAKE at a fence, the build system |
 | 3.8 [ROS 2 packages](03-8-ros2-packages.md) | The packages under `Tools/ros2` |
-| 3.9 [Companion events](03-9-companion-events.md) | F-13: VX_FENCE and VX_CRASH on the companion's link, `GCS_Companion.cpp` |
+| 3.9 [Companion events and status values](03-9-companion-events.md) | F-13 and CR-0022: VX_FENCE, VX_MODE, VX_FSAFE, VX_FWAIT and VX_CRASH, `GCS_Companion.cpp`, `AP_Vehicle_ModeStatus.h` |
 | 3.10 [Land detector ground contact](03-10-land-detector.md) | F-16, F-20: `ground_contact_maybe`, LDET bit 11, `AC_PosControl::NE_set_ground_contact()`, the armed ground hold `GUID_LAND_HOLD` |
 | 4. [Tests](04-tests.md) | The Vortex autotests, unit tests, ROS 2 tests, the fw-e2e job and its verdict, the CI workflows, the release image workflow, how to read a CI failure |
 | 5. [How to make a change](05-change-workflow.md) | Branch, commit, CI, evidence, the gate rule, the gate record tool, the merge gate, the merge, both remotes, documents |

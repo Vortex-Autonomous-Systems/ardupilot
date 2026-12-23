@@ -15321,28 +15321,6 @@ switch value'''
                 total += (zlib.crc32(f.read(), 0xFFFFFFFF) ^ 0xFFFFFFFF) + 1
         return total & 0x007FFFFF
 
-    def vortex_install_cloud_arm_auth(self):
-        """install vortex_cloud_arm_auth.lua and the MAVLink modules it uses,
-        as the Cube Orange+ build embeds them in ROMFS"""
-        self.install_applet_script_context("vortex_cloud_arm_auth.lua")
-        dest = os.path.join("scripts", "modules", "MAVLink")
-        os.makedirs(dest, exist_ok=True)
-        for name in ("mavlink_msgs.lua", "mavlink_msg_COMMAND_LONG.lua", "mavlink_msg_COMMAND_ACK.lua"):
-            shutil.copy(self.script_modules_source_path(os.path.join("MAVLink", name)), dest)
-        self.context_get().installed_modules.append("MAVLink")
-
-    def vortex_wait_cloud_arm_auth_loaded(self, timeout=60):
-        """the script adds VDCA_ENABLE when it starts"""
-        tstart = self.get_sim_time()
-        while True:
-            if self.get_sim_time_cached() - tstart > timeout:
-                raise NotAchievedException("vortex_cloud_arm_auth.lua did not start (no VDCA_ENABLE)")
-            try:
-                self.get_parameter("VDCA_ENABLE", timeout=2, verbose=False)
-                return
-            except Exception:  # noqa: BLE001
-                self.delay_sim_time(1)
-
     VORTEX_SIGNING_KEY = bytes(range(1, 33))
 
     def vortex_vehicle_signature(self, keys=()):
@@ -15426,31 +15404,6 @@ switch value'''
         timestamp = self.vortex_signing_timestamp() if any(key) else 0
         self.mav.mav.setup_signing_send(self.sysid_thismav(), 1, key, timestamp)
         self.delay_sim_time(1)
-
-    def vortex_arm_auth_request(self, conn, param1, expected_result, expected_param2=0, timeout=10):
-        """send MAV_CMD_ARM_AUTHORIZATION_REQUEST (3001) on conn and check the
-        script's COMMAND_ACK. expected_result None: no answer must come (the
-        vehicle dropped the message)"""
-        conn.mav.command_long_send(self.sysid_thismav(), 1, 3001, 0, param1, 0, 0, 0, 0, 0, 0)
-        if expected_result is None:
-            timeout = 3
-        tstart = time.time()
-        while time.time() - tstart < timeout:
-            m = conn.recv_match(type="COMMAND_ACK", blocking=True, timeout=1)
-            if m is None or m.command != 3001:
-                continue
-            self.progress("3001 answered: %s" % str(m))
-            if expected_result is None:
-                raise NotAchievedException("3001 answered, but it should have been dropped")
-            if m.result != expected_result:
-                raise NotAchievedException("3001 result %u, want %u" % (m.result, expected_result))
-            if m.result_param2 != expected_param2:
-                raise NotAchievedException("3001 result_param2 %d, want %d" % (m.result_param2, expected_param2))
-            return
-        if expected_result is None:
-            self.progress("3001 dropped, as expected")
-            return
-        raise NotAchievedException("no COMMAND_ACK for 3001")
 
     def vortex_service_own_link(self, conn=None):
         """the service that the autotest's own link gets in each of its
@@ -15963,13 +15916,34 @@ switch value'''
                 "DDS_UPD_LOCK": 0,
             })
 
-    # owner ruling R1 (2026-12-23): a parameter of the permitted list that
-    # each vehicle has. The positive control of a refused write uses it
+    # owner ruling 2026-12-24, no tuning by the companion: a tuning
+    # parameter that each vehicle has. Only the station writes it
     VORTEX_TUNING_PARAMETER = "INS_GYRO_FILTER"
 
     def vortex_tuning_value(self):
         """a value for VORTEX_TUNING_PARAMETER that is not its present value"""
         return 21 if abs(self.get_parameter(self.VORTEX_TUNING_PARAMETER, verbose=False) - 21) > 0.001 else 22
+
+    def vortex_assert_no_tuning(self, conn, where):
+        """owner ruling 2026-12-24: the vehicle is disarmed, and conn, a link with the rules of the companion, cannot
+        write a tuning parameter. The station writes the same value (positive control). A build with DDS has the one
+        parameter that the companion writes: conn starts an update lease and ends it. The caller has
+        VORTEX_TUNING_PARAMETER in its context"""
+        value = self.vortex_tuning_value()
+        self.vortex_assert_param_write_refused(conn, self.VORTEX_TUNING_PARAMETER, value, where)
+        self.vortex_assert_param_write_accepted(self.mav, self.VORTEX_TUNING_PARAMETER, value, "the station")
+        if self.vortex_parameter_exists("DDS_UPD_LOCK"):
+            self.vortex_write_update_lock(conn, 600)
+            self.vortex_write_update_lock(conn, 0)
+
+    def vortex_assert_companion_commands(self, conn, where, permitted=True):
+        """MAV_CMD_DO_SEND_BANNER is on the list of the companion, and not on the list of an unsigned link. The two
+        links write no tuning parameter, so this command shows which class a link has"""
+        mav = mavutil.mavlink
+        want = mav.MAV_RESULT_ACCEPTED if permitted else mav.MAV_RESULT_DENIED
+        result = self.vortex_command_result(conn, mav.MAV_CMD_DO_SEND_BANNER)
+        if result != want:
+            raise NotAchievedException("%s: MAV_CMD_DO_SEND_BANNER gave %s, want %s" % (where, result, want))
 
     def vortex_protected_parameter_samples(self):
         """return a list of (name, value) for the current vehicle (R1):
@@ -16010,6 +15984,9 @@ switch value'''
             sample("BRD_SAFETY_DEFLT", 1, 0),
             sample("SCR_ENABLE", 1, 0),
             sample("LOG_DISARMED", 1, 0),
+            # no tuning by the companion (owner ruling 2026-12-24)
+            sample("INS_ACCEL_FILTER", 15, 25),
+            sample("INS_HNTCH_ENABLE", 1, 0),
         ]
         if self.is_plane():
             samples.extend([
@@ -16023,11 +16000,20 @@ switch value'''
             samples.extend([
                 sample("FS_GCS_ENABLE", 3, 0),
                 sample("FS_THR_ENABLE", 2, 1),
+                sample("FENCE_BRK_WAIT", 0, 300),
                 sample("MOT_SPIN_ARM", 0.3, 0.2),
                 sample("MOT_SPIN_MIN", 0.4, 0.3),
                 sample("ATC_ANGLE_MAX", 60, 70),
                 sample("GUID_TIMEOUT", 5, 6),
                 sample("FLTMODE_CH", 6, 7),
+                # no tuning by the companion (owner ruling 2026-12-24)
+                sample("ATC_INPUT_TC", 0.25, 0.3),
+                sample("ATC_RAT_RLL_P", 0.2, 0.25),
+                sample("PSC_NE_POS_P", 1.5, 2),
+                sample("AUTOTUNE_AGGR", 0.07, 0.08),
+                sample("FFT_ENABLE", 1, 0),
+                sample("MOT_THST_EXPO", 0.5, 0.6),
+                sample("MOT_HOVER_LEARN", 1, 0),
             ])
         elif self.is_rover():
             samples.extend([
@@ -16061,10 +16047,10 @@ switch value'''
 
     def VortexCompanionProtectedParameters(self):
         """F-18, F-19 (R1): the companion's link cannot write a dangerous parameter: the failsafes, the fence, the
-        arming checks, the ports, the outputs, the RC switches, the motors, the scripts. The companion gets the value
-        that did not change, the value stays, the outputs and the armed state do not change, and the refusal text
-        counts each refusal. While disarmed the companion writes a tuning parameter (positive control). While the
-        vehicle is armed that write is refused also"""
+        arming checks, the ports, the outputs, the RC switches, the motors, the scripts. It cannot write a tuning
+        parameter (owner ruling 2026-12-24), disarmed and armed; the station can (positive control). The companion
+        gets the value that did not change, the value stays, the outputs and the armed state do not change, and the
+        refusal text counts each refusal. In a build with DDS the companion writes the update lease"""
         self.context_push()
         self.context_collect("STATUSTEXT")
         companion = None
@@ -16076,7 +16062,7 @@ switch value'''
                 "MAV3_OPTIONS": 16385,
                 # the battery failsafe parameters exist only with a monitor
                 "BATT_MONITOR": 4,
-                # in the context: the companion changes it
+                # in the context: the station changes it
                 self.VORTEX_TUNING_PARAMETER: self.get_parameter(self.VORTEX_TUNING_PARAMETER),
             })
             self.vortex_set_dds_cutoff_channel()
@@ -16105,9 +16091,8 @@ switch value'''
             if self.armed():
                 raise NotAchievedException("a parameter write of the companion armed the vehicle")
 
-            self.progress("positive control: the companion writes a tuning parameter")
-            self.vortex_assert_param_write_accepted(companion, self.VORTEX_TUNING_PARAMETER, self.vortex_tuning_value(),
-                                                    "companion link")
+            self.progress("while the vehicle is disarmed the station writes a tuning parameter, the companion does not")
+            self.vortex_assert_no_tuning(companion, "companion link")
 
             self.progress("while the vehicle is armed the companion cannot write the tuning parameter")
             self.wait_ready_to_arm()
@@ -16118,17 +16103,14 @@ switch value'''
             if not self.armed():
                 raise NotAchievedException("test error: the vehicle did not stay armed")
             self.disarm_vehicle()
-            self.progress("positive control: after the disarm the companion writes it again")
-            self.vortex_assert_param_write_accepted(companion, self.VORTEX_TUNING_PARAMETER,
-                                                    self.get_parameter(self.VORTEX_TUNING_PARAMETER) + 5,
-                                                    "companion link, disarmed again")
 
             self.progress("the refusal texts count each refused write")
-            # the last count comes 5 s at most after the last text
+            # the last count comes 5 s at most after the last text. The
+            # samples, then the tuning parameter disarmed and armed
             self.delay_sim_time(6)
-            if refusals.count(3) != len(samples) + 1:
+            if refusals.count(3) != len(samples) + 2:
                 raise NotAchievedException("the refusal texts count %u refusals on MAV3, %u writes were refused" %
-                                           (refusals.count(3), len(samples) + 1))
+                                           (refusals.count(3), len(samples) + 2))
         finally:
             if companion is not None:
                 companion.close()
@@ -16208,58 +16190,25 @@ switch value'''
             raise NotAchievedException("the write of DDS_UPD_LOCK %s got no answer with this value, only %s" %
                                        (value, seen))
 
-    # owner ruling R1 (2026-12-23): the parameters that the companion can
-    # write, over MAVLink and DDS. A copy of the permitted list of the
-    # firmware (companion_parameters[] in GCS_Companion.cpp) and of the
-    # contract autopilot-mavlink-profile. It is a copy by design: the test
-    # does not read the list of the firmware, thus a change of that list
-    # fails the test until this copy changes in the same step. Each regular
-    # expression must match the complete name
+    # owner rulings R1 and "no tuning by the companion" (2026-12-24): the
+    # parameters that the companion can write, over MAVLink and DDS. A copy
+    # of the permitted list of the firmware (companion_parameters[] in
+    # GCS_Companion_Tables.h) and of the contract autopilot-mavlink-profile.
+    # It is a copy by design: the test does not read the list of the
+    # firmware, thus a change of that list fails the test until this copy
+    # changes in the same step. While the vehicle is armed the companion
+    # writes only the value 0 of the lease. VortexAccessLeaseInFlight has
+    # the other values
     VORTEX_COMPANION_PARAMETERS = (
-        r"ATC_ANG_RLL_P",
-        r"ATC_ANG_PIT_P",
-        r"ATC_ANG_YAW_P",
-        r"ATC_ACC_R_MAX",
-        r"ATC_ACC_P_MAX",
-        r"ATC_ACC_Y_MAX",
-        r"ATC_INPUT_TC",
-        r"ATC_THR_MIX_MIN",
-        r"ATC_THR_MIX_MAX",
-        r"ATC_THR_MIX_MAN",
-        r"ATC_RAT_RLL_.+",
-        r"ATC_RAT_PIT_.+",
-        r"ATC_RAT_YAW_.+",
-        r"PSC_NE_POS_.+",
-        r"PSC_NE_VEL_.+",
-        r"PSC_D_POS_.+",
-        r"PSC_D_VEL_.+",
-        r"PSC_D_ACC_.+",
-        r"INS_GYRO_FILTER",
-        r"INS_ACCEL_FILTER",
-        r"INS_HNTCH_.+",
-        r"INS_HNTC2_.+",
-        r"INS_LOG_BAT_.+",
-        r"FFT_.+",
-        r"AUTOTUNE_.+",
-        r"MOT_THST_HOVER",
-        r"MOT_THST_EXPO",
-        r"MOT_HOVER_LEARN",
-        r"DDS_UPD_LOCK",
-    )
-    # the one name of the list that the companion writes while the vehicle
-    # is armed, and only with the value 0: the end of the update lease. The
-    # test writes the present value, which is 0. VortexAccessLeaseInFlight
-    # has the other values
-    VORTEX_COMPANION_PARAMETERS_ARMED = (
-        r"DDS_UPD_LOCK",
+        "DDS_UPD_LOCK",
     )
 
     def VortexOperatorOnlyList(self):
         """CR-0003 (R1): the parameters that the companion can write are exactly the permitted list. The companion
         writes each parameter of the vehicle with the value that it has. While the vehicle is disarmed the vehicle
-        must accept exactly the names of the list. While it is armed it must accept only the value 0 of the update
-        lease (a build with DDS), and nothing in a build with no DDS. A parameter that is read only for each source is not a
-        difference"""
+        must accept exactly the names of the list, thus no tuning parameter. The list has only the update lease, which
+        is 0 here and thus accepted also while the vehicle is armed. A build with no DDS accepts nothing. A parameter
+        that is read only for each source is not a difference"""
         PERMISSION_DENIED = mavutil.mavlink.MAV_PARAM_ERROR_PERMISSION_DENIED
         REAL32 = mavutil.mavlink.MAV_PARAM_TYPE_REAL32
         target = self.sysid_thismav()
@@ -16302,19 +16251,16 @@ switch value'''
                         raise NotAchievedException("no answer to the write of %s" % sorted(waiting))
                 return refused
 
-            def on_list(name, patterns):
-                return any(re.fullmatch(pattern, name) for pattern in patterns)
-
             # a float holds each integer below 2^24: a larger value would
             # change in the write
             names = sorted(n for n in parameters
-                           if on_list(n, self.VORTEX_COMPANION_PARAMETERS) or abs(parameters[n]) < 2**24)
+                           if n in self.VORTEX_COMPANION_PARAMETERS or abs(parameters[n]) < 2**24)
 
-            def assert_accepted_names(patterns, where):
+            def assert_accepted_names(where):
                 self.progress("%s: the companion writes %u of %u parameters with their present values" %
                               (where, len(names), len(parameters)))
                 accepted = set(names) - refused_names(companion, names)
-                want = set(n for n in names if on_list(n, patterns))
+                want = set(n for n in names if n in self.VORTEX_COMPANION_PARAMETERS)
                 extra = sorted(accepted - want)
                 if extra:
                     raise NotAchievedException("%s: not on the permitted list, but the vehicle accepts the write: %s" %
@@ -16328,21 +16274,18 @@ switch value'''
                 self.progress("%s: accepted %u names; read only for each source: %s" %
                               (where, len(accepted), sorted(read_only)))
 
-            assert_accepted_names(self.VORTEX_COMPANION_PARAMETERS, "disarmed")
-
-            unused = [pattern for pattern in self.VORTEX_COMPANION_PARAMETERS
-                      if not any(re.fullmatch(pattern, n) for n in names)]
-            self.progress("rows of the list with no parameter in this build: %s" % unused)
-            if [pattern for pattern in unused if pattern != "DDS_UPD_LOCK"] or \
-                    ("DDS_UPD_LOCK" in unused and "DDS_ENABLE" in parameters):
-                raise NotAchievedException("each row of the list must have a parameter, none for %s" % unused)
-
-            self.progress("the vehicle is armed: only the value 0 of the update lease")
             if parameters.get("DDS_UPD_LOCK", 0) != 0:
                 raise NotAchievedException("test error: the update lease is %s, want 0" % parameters["DDS_UPD_LOCK"])
+            unused = [name for name in self.VORTEX_COMPANION_PARAMETERS if name not in names]
+            self.progress("rows of the list with no parameter in this build: %s" % unused)
+            if unused and "DDS_ENABLE" in parameters:
+                raise NotAchievedException("each row of the list must have a parameter, none for %s" % unused)
+            assert_accepted_names("disarmed")
+
+            self.progress("the vehicle is armed: only the value 0 of the update lease")
             self.wait_ready_to_arm()
             self.arm_vehicle()
-            assert_accepted_names(self.VORTEX_COMPANION_PARAMETERS_ARMED, "armed")
+            assert_accepted_names("armed")
             if not self.armed():
                 raise NotAchievedException("test error: the vehicle did not stay armed")
             self.disarm_vehicle()
@@ -16519,10 +16462,10 @@ switch value'''
 
     def VortexCompanionLinkRestricted(self):
         """F-18 (S-79, S-125, S-127, R1, R3, R5): the companion's link (MAV_CC_PORT) and each onboard-computer
-        component id have the permitted list of the companion. The companion writes a tuning parameter, uploads and
-        clears the mission and the rally points (also while the vehicle is armed), downloads the mission, the fence
-        and the rally points, reads files, writes a file in the scripts folder and restarts the vehicle. It cannot
-        write a parameter that is not on the list or a parameter file, upload or clear the fence, change the signing
+        component id have the permitted list of the companion. The companion uploads and clears the mission and the
+        rally points (also while the vehicle is armed), downloads the mission, the fence and the rally points, reads
+        files, writes a file in the scripts folder and restarts the vehicle. It cannot write a tuning parameter, any
+        other parameter that is not on the list or a parameter file, upload or clear the fence, change the signing
         key, arm, or send a fence, home, reset, switch or motor command. The station's signed link writes the fence
         and changes the key"""
         mav = mavutil.mavlink
@@ -16651,9 +16594,8 @@ switch value'''
                     raise NotAchievedException("item 0 of type %u did not come on the companion's link (%s)" %
                                                (mission_type, m))
 
-            self.progress("(3) R1: the companion writes a tuning parameter")
-            self.vortex_assert_param_write_accepted(companion, self.VORTEX_TUNING_PARAMETER, self.vortex_tuning_value(),
-                                                    "companion link")
+            self.progress("(3) owner ruling 2026-12-24: the companion cannot write a tuning parameter")
+            self.vortex_assert_no_tuning(companion, "companion link")
 
             self.progress("(4) R1: the companion cannot write a parameter that is not on the list")
             for name, value in (("FENCE_ENABLE", 1), ("MAV3_OPTIONS", 1), ("SERIAL2_BAUD", baud),
@@ -16876,8 +16818,9 @@ switch value'''
 
     def VortexCompanionPortWithoutBit14(self):
         """F-18 (S-79, R1): the link on MAV_CC_PORT is the companion's link with no bit 14 in its MAVn_OPTIONS. It
-        gives no RC input, writes a tuning parameter and no other parameter (R1), and its heartbeat with the
-        station's system id gives no credit to the station failsafe"""
+        gives no RC input, writes no tuning parameter and no other parameter that is not on the list (R1), sends a
+        command that an unsigned link cannot send, and its heartbeat with the station's system id gives no credit to
+        the station failsafe"""
         mav = mavutil.mavlink
         target = self.sysid_thismav()
         self.context_push()
@@ -16892,7 +16835,7 @@ switch value'''
                 "MAV_GCS_SYSID": 250,   # the autotest's own system id
                 "FS_GCS_ENABLE": 1,
                 # in the context, so that context_pop sets them back. The
-                # vehicle must refuse the write of the first one
+                # vehicle must refuse a write of the port
                 "SERIAL2_BAUD": self.get_parameter("SERIAL2_BAUD"),
                 self.VORTEX_TUNING_PARAMETER: self.get_parameter(self.VORTEX_TUNING_PARAMETER),
             })
@@ -16913,9 +16856,10 @@ switch value'''
 
             self.progress("PARAM_SET of a parameter that is not on the list is refused")
             self.vortex_assert_param_write_refused(conn, "SERIAL2_BAUD", baud, "the link on MAV_CC_PORT", settle=2)
-            self.progress("PARAM_SET of a tuning parameter is accepted")
-            self.vortex_assert_param_write_accepted(conn, self.VORTEX_TUNING_PARAMETER, self.vortex_tuning_value(),
-                                                    "the link on MAV_CC_PORT")
+            self.progress("PARAM_SET of a tuning parameter is refused (owner ruling 2026-12-24)")
+            self.vortex_assert_no_tuning(conn, "the link on MAV_CC_PORT")
+            self.progress("the link has the commands of the companion, not of an unsigned link")
+            self.vortex_assert_companion_commands(conn, "the link on MAV_CC_PORT")
 
             self.progress("the station's heartbeat stops; a heartbeat with its system id on the port does not replace it")
             # the vehicle has seen the station: the failsafe timer runs
@@ -17400,8 +17344,8 @@ switch value'''
         bit 14, of its own MAVn_OPTIONS: the link keeps its class until the reboot, and the pre-arm text "MAVn: port
         settings changed, reboot" comes until the value is back. After a reboot with the key stored and no changed
         value, the signed link is not restricted. After a reboot the new class applies: bit 0 gives an unsigned link,
-        bit 14 the companion's link (R1: a tuning parameter is written, a parameter that is not on the list is
-        refused)"""
+        bit 14 the companion's link. The two write no tuning parameter (R1); only the companion's link sends a
+        command of the list of the companion"""
         mav = mavutil.mavlink
         target = self.sysid_thismav()
         REAL32 = mav.MAV_PARAM_TYPE_REAL32
@@ -17460,6 +17404,7 @@ switch value'''
             station.wait_heartbeat(timeout=10)
             self.vortex_assert_param_write_refused(station, "LOG_DISARMED", 1 - self.get_parameter("LOG_DISARMED"),
                                                    "bit 0 at boot")
+            self.vortex_assert_companion_commands(station, "bit 0 at boot", permitted=False)
 
             self.progress("after a reboot with bit 14 the link is the companion's link")
             station.close()
@@ -17469,8 +17414,8 @@ switch value'''
             station = self.vortex_station_link(signed=True)
             if station.recv_match(type="HEARTBEAT", blocking=True, timeout=5) is None:
                 raise NotAchievedException("no signed heartbeat on the station's link")
-            self.vortex_assert_param_write_accepted(station, self.VORTEX_TUNING_PARAMETER, self.vortex_tuning_value(),
-                                                    "bit 14 at boot")
+            self.vortex_assert_no_tuning(station, "bit 14 at boot")
+            self.vortex_assert_companion_commands(station, "bit 14 at boot")
             self.vortex_assert_param_write_refused(station, "LOG_DISARMED", 1 - self.get_parameter("LOG_DISARMED"),
                                                    "bit 14 at boot")
             self.vortex_assert_param_write_refused(station, "MAV2_OPTIONS", 0, "bit 14 at boot")
@@ -18242,156 +18187,132 @@ switch value'''
         self.context_pop()
         self.reboot_sitl()
 
-    def VortexCloudArmAuth(self):
-        """vortex_cloud_arm_auth.lua: a cloud launch arms only after a valid 3001 from a signed link"""
-        ACCEPTED = mavutil.mavlink.MAV_RESULT_ACCEPTED
-        DENIED = mavutil.mavlink.MAV_RESULT_DENIED
-        NOT_AUTHORISED = "Cloud: launch not authorised"
-
+    def VortexNormalArm(self):
+        """owner ruling 2026-12-24: one normal arm. The station arms with MAV_CMD_COMPONENT_ARM_DISARM on its signed link,
+        directly after a boot, and only the pre-arm checks can refuse it. The pilot arms with the sticks and with an RC
+        switch. The same command with no signature gets no answer, and the companion gets DENIED. The cloud arming lock
+        does not exist: no VDCA_ parameter, and 3001 gets UNSUPPORTED"""
+        mav = mavutil.mavlink
+        ARM = mav.MAV_CMD_COMPONENT_ARM_DISARM
+        ARM_AUTHORIZATION_REQUEST = 3001
+        ARM_CHANNEL = 10
+        ARMDISARM = 153
+        FORCE_ARM = 2989
+        target = self.sysid_thismav()
         self.context_push()
-        conn = None
+        station = None
+        companion = None
         try:
+            # SERIAL1 (TCP 5762, MAV2) is the station's radio link, SERIAL2
+            # (TCP 5763, MAV3) the companion's
             self.set_parameters({
                 "SCR_ENABLE": 1,
-                "MAV_GCS_SYSID": 250,   # the autotest's own system id
+                "MAV_GCS_SYSID": 250,
+                "MAV_CC_PORT": 2,
+                "MAV3_OPTIONS": 16385,
+                "RC%u_OPTION" % ARM_CHANNEL: ARMDISARM,
             })
-            self.vortex_install_cloud_arm_auth()
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-            vehicle_sysid = int(self.get_parameter("MAV_SYSID"))
-
-            # SERIAL1 is MAVLink channel 1 (MAV2_OPTIONS): it stands for the
-            # station's radio link. The autotest's own connection is channel
-            # 0, which always accepts unsigned messages.
-            conn = self.vortex_station_link(signed=False)
-
-            self.progress("VDCA_ENABLE 0: GCS (MAVLink) and stick arming are unaffected, 3001 is refused")
-            self.wait_ready_to_arm()
-            self.arm_vehicle()
-            self.disarm_vehicle()
-            self.wait_ready_to_arm()
-            self.arm_motors_with_rc_input()
-            self.disarm_vehicle()
-            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
-
-            self.progress("VDCA_ENABLE 1: the script confirms the lock, then arming is refused")
-            self.context_collect("STATUSTEXT")
-            self.set_parameter("VDCA_ENABLE", 1)
-            self.wait_statustext("Cloud: arming lock on", check_context=True, timeout=5)
-            self.assert_parameter_value("VDCA_STATE", 1)
-            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
-
-            self.progress("VDCA_ENABLE 1: the pilot's sticks still arm, and disarm always works")
-            self.wait_ready_to_arm(check_prearm_bit=False)
-            self.arm_motors_with_rc_input()
-            self.disarm_vehicle()
-            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
-
-            self.progress("no signing key: channel 1 accepts unsigned messages, so its 3001 is refused")
-            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
-
-            self.progress("signing key installed: channel 1 now drops unsigned messages")
+            self.vortex_set_dds_cutoff_channel()
+            self.set_rc(ARM_CHANNEL, 1000)
+            # the vehicle keeps the key over the reboot
             self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
-            conn.close()
-            conn = self.vortex_station_link(signed=True)
-            conn.mav.signing.sign_outgoing = False
-            self.vortex_arm_auth_request(conn, vehicle_sysid, None)
-            conn.mav.signing.sign_outgoing = True
-
-            self.progress("3001 on channel 0 (USB) is refused")
-            self.vortex_arm_auth_request(self.mav, vehicle_sysid, DENIED)
-            self.progress("3001 naming another vehicle is refused")
-            self.vortex_arm_auth_request(conn, vehicle_sysid + 1, DENIED)
-            self.progress("3001 from a system other than MAV_GCS_SYSID is refused")
-            conn.mav.srcSystem = 99
-            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
-            conn.mav.srcSystem = 250
-            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
-
-            self.progress("a valid signed 3001 allows one arm")
-            self.vortex_arm_auth_request(conn, vehicle_sysid, ACCEPTED, expected_param2=5)
-            self.arm_vehicle()
-            self.disarm_vehicle()
-            self.progress("the arm used the authorisation up, well inside its 5 seconds")
-            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False, timeout=2)
-
-            self.progress("the authorisation expires after 5 seconds")
-            self.vortex_arm_auth_request(conn, vehicle_sysid, ACCEPTED, expected_param2=5)
-            self.delay_sim_time(6)
-            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
-
-            self.progress("VDCA_ENABLE 0 (take-back) is confirmed and restores normal arming")
-            self.set_parameter("VDCA_ENABLE", 0)
-            self.wait_statustext("Cloud: arming lock off", check_context=True, timeout=5)
-            self.assert_parameter_value("VDCA_STATE", 0)
+            self.reboot_sitl()
             self.wait_ready_to_arm()
-            self.arm_vehicle()
-            self.disarm_vehicle()
+            station = self.vortex_station_link(signed=True)
+            companion = self.vortex_link(5763)
 
-            self.progress("a channel exempted from signing (MAV2_OPTIONS bit 0, read at boot) is refused")
-            self.set_parameter("MAV2_OPTIONS", 1)
-            conn.close()
-            conn = None
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-            conn = self.vortex_station_link(signed=False)
-            self.set_parameter("VDCA_ENABLE", 1)
-            self.vortex_arm_auth_request(conn, vehicle_sysid, DENIED)
-            self.set_parameter("MAV2_OPTIONS", 0)
+            def command(conn, what, want, number, *params, timeout=5):
+                result = self.vortex_command_result(conn, number, *params, timeout=timeout)
+                if result != want:
+                    raise NotAchievedException("%s gave %s, want %s" % (what, result, want))
 
-            self.progress("a lock left on by a power loss is cleared at boot: the pilot can arm")
-            conn.close()
-            conn = None
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-            if self.get_parameter("VDCA_ENABLE") != 0:
-                raise NotAchievedException("VDCA_ENABLE was not cleared at boot")
+            def station_arms_and_disarms():
+                command(station, "the arm of the signed station", mav.MAV_RESULT_ACCEPTED, ARM, 1)
+                self.wait_armed()
+                command(station, "the disarm of the signed station", mav.MAV_RESULT_ACCEPTED, ARM, 0)
+                self.wait_disarmed()
+
+            def assert_stays_disarmed(what):
+                self.delay_sim_time(2)
+                if self.armed():
+                    self.disarm_vehicle(force=True)
+                    raise NotAchievedException("%s armed the vehicle" % what)
+
+            self.start_subtest("directly after the boot the signed station arms")
+            station_arms_and_disarms()
+
+            self.start_subtest("the pilot arms with the sticks and with an RC switch")
             self.wait_ready_to_arm()
             self.arm_motors_with_rc_input()
             self.disarm_vehicle()
+            self.wait_ready_to_arm()
+            self.arm_motors_with_switch(ARM_CHANNEL)
+            self.disarm_vehicle()
+            self.set_rc(ARM_CHANNEL, 1000)
+
+            self.start_subtest("a pre-arm check that fails refuses the arm of the station, with its text")
+            # there is no script, so this value is wrong
+            self.set_parameter("SCR_LD_CHECKSUM", 1)
+            self.vortex_assert_arm_refused(
+                "the signed station",
+                lambda: command(station, "the refused arm of the station", mav.MAV_RESULT_FAILED, ARM, 1),
+                "Scripting: loaded CRC incorrect")
+            self.set_parameter("SCR_LD_CHECKSUM", -1)
+            self.wait_ready_to_arm()
+
+            self.start_subtest("the station's link gives no answer to an arm with no signature")
+            station.mav.signing.sign_outgoing = False
+            command(station, "the unsigned arm", None, ARM, 1, timeout=2)
+            command(station, "the unsigned forced arm", None, ARM, 1, FORCE_ARM, timeout=2)
+            assert_stays_disarmed("an unsigned source")
+            station.mav.signing.sign_outgoing = True
+
+            self.start_subtest("the companion cannot arm")
+            self.vortex_assert_answers(companion, "the companion's link")
+            for (what, number, params) in (
+                    ("the arm", ARM, (1,)),
+                    ("the forced arm", ARM, (1, FORCE_ARM)),
+                    ("the aux function", mav.MAV_CMD_DO_AUX_FUNCTION, (ARMDISARM, 2)),
+                    ("the command 3001", ARM_AUTHORIZATION_REQUEST, (target,)),
+            ):
+                command(companion, "%s of the companion" % what, mav.MAV_RESULT_DENIED, number, *params)
+            assert_stays_disarmed("the companion")
+
+            self.start_subtest("no cloud arming lock: no VDCA_ parameter, and 3001 is not a command of the vehicle")
+
+            def assert_does_not_exist(name, send):
+                self.vortex_drain(station)
+                send()
+                m = self.vortex_wait_on(station, ["PARAM_ERROR", "PARAM_VALUE"], 5, lambda m: m.param_id == name)
+                if m is None or m.get_type() != "PARAM_ERROR" or m.error != mav.MAV_PARAM_ERROR_DOES_NOT_EXIST:
+                    raise NotAchievedException("%s: the answer is %s, want PARAM_ERROR 'does not exist'" % (name, m))
+
+            for name in ("VDCA_ENABLE", "VDCA_STATE"):
+                encoded = name.encode("ascii")
+                assert_does_not_exist(name, lambda n=encoded: station.mav.param_request_read_send(target, 1, n, -1))
+                assert_does_not_exist(name, lambda n=encoded: station.mav.param_set_send(
+                    target, 1, n, 1, mav.MAV_PARAM_TYPE_REAL32))
+            command(station, "the command 3001 of the station", mav.MAV_RESULT_UNSUPPORTED, ARM_AUTHORIZATION_REQUEST, target)
+            self.vortex_drain(station)
+            station.mav.command_int_send(target, 1, mav.MAV_FRAME_GLOBAL, ARM_AUTHORIZATION_REQUEST, 0, 0,
+                                         target, 0, 0, 0, 0, 0, 0)
+            m = self.vortex_wait_on(station, "COMMAND_ACK", 5, lambda m: m.command == ARM_AUTHORIZATION_REQUEST)
+            if m is None or m.result != mav.MAV_RESULT_UNSUPPORTED:
+                raise NotAchievedException("3001 as COMMAND_INT: the answer is %s, want UNSUPPORTED" % m)
+
+            self.start_subtest("positive control: the signed station arms again")
+            self.wait_ready_to_arm()
+            station_arms_and_disarms()
         finally:
-            if conn is not None:
-                conn.close()
+            for conn in (station, companion):
+                if conn is not None:
+                    conn.close()
+            self.set_rc(ARM_CHANNEL, 1000)
+            self.disarm_vehicle(force=True)
             # remove the signing key: it is kept across reboots
             self.vortex_set_signing_key(bytes(32))
             self.context_pop()
             self.reboot_sitl()
-
-    def vortex_override_rc(self, channels):
-        """send RC_CHANNELS_OVERRIDE: channels maps channel number to PWM;
-        the rest are left alone (UINT16_MAX)"""
-        values = [65535] * 18
-        for chan, pwm in channels.items():
-            values[chan - 1] = pwm
-        self.mav.mav.rc_channels_override_send(self.sysid_thismav(), 1, *values)
-
-    def vortex_stick_pwm(self, chan, high):
-        """the PWM for a stick at its high (or low) end, honouring RCn_REVERSED"""
-        reversed_ = self.get_parameter("RC%u_REVERSED" % chan) != 0
-        top = int(self.get_parameter("RC%u_MAX" % chan))
-        bottom = int(self.get_parameter("RC%u_MIN" % chan))
-        return top if high != reversed_ else bottom
-
-    def vortex_try_override_stick_arm(self, seconds=6):
-        """hold the sticks in the arming position through RC overrides (as a
-        GCS joystick would); return whether it armed"""
-        arming_channel = self.get_stick_arming_channel()
-        # the same positions arm_motors_with_rc_input uses, as overrides
-        sticks = {3: self.vortex_stick_pwm(3, False), arming_channel: self.vortex_stick_pwm(arming_channel, True)}
-        tstart = self.get_sim_time()
-        armed = False
-        while self.get_sim_time_cached() - tstart < seconds:
-            self.vortex_override_rc(sticks)
-            self.delay_sim_time(0.1)
-            if self.armed():
-                armed = True
-                break
-        # back to centre, then release every override (0 releases 1..8)
-        trim = int(self.get_parameter("RC%u_TRIM" % arming_channel))
-        self.vortex_override_rc({3: sticks[3], arming_channel: trim})
-        self.mav.mav.rc_channels_override_send(self.sysid_thismav(), 1, *([0] * 8 + [65535] * 10))
-        self.delay_sim_time(4)  # longer than RC_OVERRIDE_TIME
-        return armed
 
     def vortex_try_aux_function_arm(self, function):
         """MAV_CMD_DO_AUX_FUNCTION with the switch HIGH; return whether it armed"""
@@ -19826,202 +19747,6 @@ switch value'''
                     conn.close()
             self.set_rc(RC_GRIPPER_CHANNEL, 1500)
             self.vortex_set_signing_key(bytes(32))
-            self.context_pop()
-            self.reboot_sitl()
-
-    def VortexCloudArmAuthPilotOnly(self):
-        """only the physical receiver outranks the cloud arming lock: DO_AUX_FUNCTION and RC overrides do not"""
-        NOT_AUTHORISED = "Cloud: launch not authorised"
-        ARMDISARM = 153
-        ARM_EMERGENCY_STOP = 165
-        self.context_push()
-        try:
-            self.set_parameters({
-                "SCR_ENABLE": 1,
-                "MAV_GCS_SYSID": 250,   # RC overrides are only taken from the GCS
-            })
-            self.vortex_install_cloud_arm_auth()
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-
-            self.progress("VDCA_ENABLE 0 (positive control): each of these paths arms")
-            for function in (ARMDISARM, ARM_EMERGENCY_STOP):
-                self.wait_ready_to_arm()
-                if not self.vortex_try_aux_function_arm(function):
-                    raise NotAchievedException("DO_AUX_FUNCTION %u did not arm with the lock off" % function)
-                self.disarm_vehicle()
-            self.wait_ready_to_arm()
-            if not self.vortex_try_override_stick_arm():
-                raise NotAchievedException("RC-override stick arming did not arm with the lock off")
-            self.disarm_vehicle()
-
-            self.progress("VDCA_ENABLE 1: none of them gets past the lock")
-            self.set_parameter("VDCA_ENABLE", 1)
-            self.assert_prearm_failure(NOT_AUTHORISED, other_prearm_failures_fatal=False)
-            for function in (ARMDISARM, ARM_EMERGENCY_STOP):
-                if self.vortex_try_aux_function_arm(function):
-                    self.disarm_vehicle(force=True)
-                    raise NotAchievedException("DO_AUX_FUNCTION %u armed past the cloud lock" % function)
-            if self.vortex_try_override_stick_arm():
-                self.disarm_vehicle(force=True)
-                raise NotAchievedException("RC-override stick arming armed past the cloud lock")
-
-            self.progress("the physical sticks still arm, and disarm always works")
-            self.wait_ready_to_arm(check_prearm_bit=False)
-            self.arm_motors_with_rc_input()
-            self.disarm_vehicle()
-        finally:
-            self.context_pop()
-            self.reboot_sitl()
-
-    def VortexCloudArmAuthChecksum(self):
-        """with SCR_LD/RUN_CHECKSUM pinned, an extra SD script that passes every aux auth does not run, and the vehicle
-        does not arm (R5). In SITL the cloud lock is an SD script also, so with the wrong set it does not run either"""
-        self.context_push()
-        self.context_collect("STATUSTEXT")
-        try:
-            self.vortex_install_cloud_arm_auth()
-            lock = self.installed_script_path("vortex_cloud_arm_auth.lua")
-            pin = self.vortex_script_checksum([lock])
-            self.progress("pinned script checksum 0x%06x" % pin)
-            self.set_parameters({
-                "SCR_ENABLE": 1,
-                "SCR_LD_CHECKSUM": pin,
-                "SCR_RUN_CHECKSUM": pin,
-            })
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-
-            self.progress("the expected script set passes the checksum checks")
-            self.wait_ready_to_arm()
-            self.arm_vehicle()
-            self.disarm_vehicle()
-
-            self.progress("an extra script that passes every aux auth id: no script of the SD card runs, and no arm")
-            self.install_test_script_context("vdca_rogue_aux_auth.lua")
-            found = self.vortex_script_checksum([lock, self.installed_script_path("vdca_rogue_aux_auth.lua")])
-            self.context_clear_collection("STATUSTEXT")
-            self.reboot_sitl()
-            self.wait_statustext("Lua: SD scripts refused: %u want %u" % (found, pin), timeout=30, check_context=True)
-            if self.vortex_parameter_exists("VDCA_ENABLE"):
-                raise NotAchievedException("a script of the SD card runs with a wrong pin")
-            self.assert_prearm_failure("Scripting: loaded CRC incorrect", other_prearm_failures_fatal=False)
-            self.try_arm(result=False, expect_msg="Scripting: loaded CRC incorrect")
-        finally:
-            self.context_pop()
-            self.reboot_sitl()
-
-    def VortexCloudArmAuthFailOpen(self):
-        """if vortex_cloud_arm_auth.lua cannot start, it says so and arming is unaffected"""
-        self.context_push()
-        try:
-            self.set_parameters({
-                "SCR_ENABLE": 1,
-                # bit 0: no scripts and no modules from ROMFS. The SITL
-                # build has the MAVLink modules of the lock there
-                "SCR_DIR_DISABLE": 1,
-            })
-            # without the MAVLink modules it needs, the script cannot start
-            self.install_applet_script_context("vortex_cloud_arm_auth.lua")
-            self.context_collect('STATUSTEXT')
-            self.reboot_sitl()
-            self.wait_statustext("VDCA not started", check_context=True)
-            # no scripting error is left behind to fail the pre-arm checks
-            self.wait_ready_to_arm()
-            self.arm_vehicle()
-            self.disarm_vehicle()
-            self.wait_ready_to_arm()
-            self.arm_motors_with_rc_input()
-            self.disarm_vehicle()
-        finally:
-            self.context_pop()
-            self.reboot_sitl()
-
-    def vortex_assert_rc_arming_refused(self, text):
-        '''the sticks must not arm the vehicle, and the refusal has the text'''
-        self.vortex_assert_arm_refused("the sticks", self.vortex_stick_arm_attempt, text)
-
-    def VortexCloudArmAuthCompanion(self):
-        """CR-0003 (owner ruling 2026-12-22): the companion cannot remove the cloud arming lock. While VDCA_ENABLE is 1,
-        a write of VDCA_ENABLE 0 from the companion's link is refused, and MAV_CMD_SCRIPTING from it gets DENIED. The
-        script continues, the lock stays and a station arm is refused. The station's write of 0 removes the lock"""
-        mav = mavutil.mavlink
-        self.context_push()
-        companion = None
-        try:
-            # SERIAL2 (TCP 5763, MAV3) is the companion's link
-            self.set_parameters({
-                "SCR_ENABLE": 1,
-                "MAV_CC_PORT": 2,
-                "MAV3_OPTIONS": 16385,
-            })
-            self.vortex_install_cloud_arm_auth()
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-            self.wait_ready_to_arm()
-            companion = self.vortex_link(5763)
-            companion.wait_heartbeat(timeout=10)
-            self.vortex_assert_answers(companion, "the companion's link at the start")
-
-            self.set_parameter("VDCA_ENABLE", 1)
-            self.wait_parameter_value("VDCA_STATE", 1, timeout=10)
-
-            self.progress("the companion cannot write the lock")
-            self.vortex_assert_param_write_refused(companion, "VDCA_ENABLE", 0, "companion link")
-
-            self.progress("the companion cannot write the parameters of the scripts (R5)")
-            for (name, value) in (("SCR_ENABLE", 0), ("SCR_LD_CHECKSUM", 1), ("SCR_RUN_CHECKSUM", 1), ("SCR_DIR_DISABLE", 2)):
-                self.vortex_assert_param_write_refused(companion, name, value, "companion link")
-
-            for (what, value) in (("restart", mav.SCRIPTING_CMD_STOP_AND_RESTART), ("stop", mav.SCRIPTING_CMD_STOP)):
-                self.progress("the companion cannot %s the scripts" % what)
-                result = self.vortex_command_result(companion, mav.MAV_CMD_SCRIPTING, value)
-                if result != mav.MAV_RESULT_DENIED:
-                    raise NotAchievedException("the %s of the scripts gave %s, want DENIED" % (what, result))
-
-            self.progress("the lock stays: the script did not restart")
-            # a restart clears VDCA_ENABLE in less time than this
-            self.delay_sim_time(10)
-            self.assert_parameter_value("VDCA_ENABLE", 1)
-            self.assert_parameter_value("VDCA_STATE", 1)
-            self.try_arm(result=False, expect_msg="Cloud: launch not authorised")
-
-            self.progress("positive control: the station removes the lock")
-            self.set_parameter("VDCA_ENABLE", 0)
-            self.wait_parameter_value("VDCA_STATE", 0, timeout=10)
-            self.wait_ready_to_arm()
-            self.arm_vehicle()
-            self.disarm_vehicle()
-        finally:
-            if companion is not None:
-                companion.close()
-            self.context_pop()
-            self.reboot_sitl()
-
-    def VortexCloudArmAuthPilotScope(self):
-        """the sticks skip only the cloud arming lock: other scripts' arming checks still apply to them"""
-        OTHER_REFUSAL = "VDCA test: other check refused"
-        self.context_push()
-        try:
-            self.set_parameter("SCR_ENABLE", 1)
-            self.vortex_install_cloud_arm_auth()
-            self.install_test_script_context("vdca_other_aux_auth.lua")
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-
-            self.progress("VDCA_ENABLE 0: the other check refuses GCS and stick arming")
-            self.wait_ready_to_arm(check_prearm_bit=False)
-            self.assert_prearm_failure(OTHER_REFUSAL, other_prearm_failures_fatal=False)
-            self.vortex_assert_rc_arming_refused(OTHER_REFUSAL)
-
-            self.progress("VDCA_ENABLE 1: the sticks skip the cloud lock, not the other check")
-            self.set_parameter("VDCA_ENABLE", 1)
-            self.wait_parameter_value("VDCA_STATE", 1, timeout=10)
-            # AP_Arming keeps only the text of the check with the lowest id.
-            # If that is the cloud lock, which the sticks skip, the refusal of
-            # the other check has the general text (aux_auth_checks())
-            self.vortex_assert_rc_arming_refused((OTHER_REFUSAL, "Auxiliary authorisation refused"))
-        finally:
             self.context_pop()
             self.reboot_sitl()
 

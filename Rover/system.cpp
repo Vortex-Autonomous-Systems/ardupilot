@@ -251,6 +251,9 @@ uint32_t Rover::get_available_mode_enabled_mask() const
 
 bool Rover::set_mode(Mode &new_mode, ModeReason reason)
 {
+    // Vortex CR-0022: take the present mode and its reason before they change
+    mode_status_update();
+
     if (control_mode == &new_mode) {
         // don't switch modes if we are already in the correct mode.
         // Vortex F-19: a pilot, a station or a failsafe that selects the
@@ -258,12 +261,15 @@ bool Rover::set_mode(Mode &new_mode, ModeReason reason)
         if (mode_reason_is_companion(control_mode_reason)) {
             control_mode_reason = reason;
         }
+        // Vortex CR-0022: a more serious failsafe can select the same mode
+        mode_status_note(reason);
         return true;
     }
 
     // Check if GCS mode change is disabled via parameter
-    // Vortex F-18: the block also applies to the companion on MAVLink
-    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && !gcs_mode_enabled((Mode::Number)new_mode.mode_number())) {
+    // Vortex F-18, F-19 (R2): the block also applies to the companion, on
+    // MAVLink and on DDS
+    if (mode_reason_obeys_gcs_block(reason) && !gcs_mode_enabled((Mode::Number)new_mode.mode_number())) {
         GCS_SEND_TEXT(MAV_SEVERITY_NOTICE,"Mode change to %s denied, GCS entry disabled (FLTMODE_GCSBLOCK)", new_mode.name());
         return false;
     }
