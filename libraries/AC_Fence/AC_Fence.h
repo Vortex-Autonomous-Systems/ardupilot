@@ -11,6 +11,7 @@
 #include <AP_Math/AP_Math.h>
 #include <AC_Fence/AC_PolyFence_loader.h>
 #include <AC_Fence/AC_Fence_TypeChange.h>
+#include <AC_Fence/AC_Fence_BrakeWait.h>
 
 // bit masks for enabled fence types.  Used for TYPE parameter
 #define AC_FENCE_TYPE_ALT_MAX                       1       // high alt fence which usually initiates an RTL
@@ -155,6 +156,9 @@ public:
 
     /// get_action - getter for user requested action on limit breach
     Action get_action() const { return _action; }
+
+    /// get_brake_wait_s - Vortex: the time in seconds that a Copter waits in BRAKE after a breach, 0 if no return follows
+    uint16_t get_brake_wait_s() const { return AC_Fence_BrakeWait::limit_wait_s(_brake_wait_s.get()); }
 
     /// get_relative_safe_alt_max_m - returns maximum safe altitude in relative frame
     float get_relative_safe_alt_max_m() const { return _safe_relhome_alt_max_m ; }
@@ -322,6 +326,7 @@ private:
     AP_Float        _notify_freq;       // margin notification frequency
     AP_Enum<Location::AltFrame> _alt_max_type;  // altitude max frame type
     AP_Enum<Location::AltFrame> _alt_min_type;  // altitude min frame type
+    AP_Int16        _brake_wait_s;      // Vortex: wait time in BRAKE before the return, see get_brake_wait_s()
 
     AC_Fence_TypeChange _type_change;   // rules for a change of _configured_fences
 

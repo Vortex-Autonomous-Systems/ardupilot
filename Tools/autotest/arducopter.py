@@ -39,6 +39,7 @@ from vehicle_test_suite import WaitModeTimeout
 from pymavlink.rotmat import Vector3, Matrix3
 from vortex_access_tests import VortexAccessTests
 from vortex_fault_tests import VortexFaultTests
+from vortex_fence_wait_tests import VortexFenceWaitTests
 from vortex_mission_tests import VortexMissionTests
 
 # get location of scripts
@@ -59,7 +60,8 @@ SITL_START_LOCATION = mavutil.location(
 #   switch 6 = Stabilize
 
 
-class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexMissionTests, vehicle_test_suite.TestSuite):
+class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, VortexMissionTests,
+                     vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return ["AUTO", "AUTOTUNE", "BRAKE", "CIRCLE", "FLIP", "LAND", "RTL", "SMART_RTL", "AVOID_ADSB", "FOLLOW"]
@@ -15661,6 +15663,8 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexMissionTests, ve
              self.TakeoffCheck,
              self.GainBackoffTakeoff,
         ])
+        # Vortex: the wait in BRAKE at a fence. This is the group with the shortest run time
+        ret.extend(self.vortex_fence_wait_tests_copter())
         return ret
 
     def tests1d(self):

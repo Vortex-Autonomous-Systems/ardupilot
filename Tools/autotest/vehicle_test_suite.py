@@ -16023,6 +16023,7 @@ switch value'''
             samples.extend([
                 sample("FS_GCS_ENABLE", 3, 0),
                 sample("FS_THR_ENABLE", 2, 1),
+                sample("FENCE_BRK_WAIT", 0, 300),
                 sample("MOT_SPIN_ARM", 0.3, 0.2),
                 sample("MOT_SPIN_MIN", 0.4, 0.3),
                 sample("ATC_ANGLE_MAX", 60, 70),

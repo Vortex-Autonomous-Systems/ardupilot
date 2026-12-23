@@ -5543,6 +5543,544 @@
       "in_test": true
     },
     {
+      "id": "fence-wait-default",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "WAIT_S_DEFAULT = 300;",
+      "new": "WAIT_S_DEFAULT = 30;",
+      "reason": "the default of FENCE_BRK_WAIT is 300 s (owner ruling of 2026-12-24)",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-min",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "WAIT_S_MIN = 10;",
+      "new": "WAIT_S_MIN = 1;",
+      "reason": "the shortest wait is 10 s: a pilot needs this time to select a mode",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-max",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "WAIT_S_MAX = 900;",
+      "new": "WAIT_S_MAX = 9000;",
+      "reason": "the longest wait is 900 s",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-parameter-zero",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (parameter == 0) {",
+      "new": "if (false) {",
+      "reason": "the value 0 switches the rule off",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-parameter-negative",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (parameter < 0) {",
+        "            return uint16_t(WAIT_S_DEFAULT);"
+      ],
+      "new": [
+        "if (parameter < 0) {",
+        "            return 0;"
+      ],
+      "reason": "a negative value does not switch the return off",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-start-zero",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (wait_s == 0 || waiting) {",
+      "new": "if (waiting) {",
+      "reason": "with the value 0 no wait starts",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-start-again",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (wait_s == 0 || waiting) {",
+      "new": "if (wait_s == 0) {",
+      "reason": "a new breach in the wait does not start the time again",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-start-reminders",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "reminders = 0;",
+        "        return true;"
+      ],
+      "new": "return true;",
+      "reason": "a new wait has its own reminders",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-time",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (now_ms - start_ms >= wait_s * 1000U) {",
+      "new": "if (now_ms - start_ms > wait_s * 1000U) {",
+      "reason": "the return comes at the end of the wait",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-time-wrap",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (now_ms - start_ms >= wait_s * 1000U) {",
+      "new": "if (now_ms >= start_ms + wait_s * 1000U) {",
+      "reason": "the wait works when the time in milliseconds starts again at 0",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-one-return",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "waiting = false;",
+        "            return Step::SAME_WAY;"
+      ],
+      "new": "return Step::SAME_WAY;",
+      "reason": "the return starts one time",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-same-way",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return Step::SAME_WAY;",
+      "new": "return Step::STRAIGHT;",
+      "reason": "the way home after the wait is the same way back",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-in-wait",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (battery != Battery::GOOD) {",
+        "            waiting = false;",
+        "            return low_battery(v, battery);",
+        "        }",
+        "        if (now_ms"
+      ],
+      "new": [
+        "if (false) {",
+        "            waiting = false;",
+        "            return low_battery(v, battery);",
+        "        }",
+        "        if (now_ms"
+      ],
+      "reason": "a low battery ends the wait at once",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-in-wait-end",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (battery != Battery::GOOD) {",
+        "            waiting = false;",
+        "            return"
+      ],
+      "new": [
+        "if (battery != Battery::GOOD) {",
+        "            return"
+      ],
+      "reason": "the wait ends when the return of a low battery starts",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-on-way-back",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (battery != Battery::GOOD && returns(v, wait_s) && v.flight",
+      "new": "if (false && returns(v, wait_s) && v.flight",
+      "reason": "a low battery on the way back gives the straight line",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-on-way-back-good",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (battery != Battery::GOOD && returns(v, wait_s) && v.flight",
+      "new": "if (returns(v, wait_s) && v.flight",
+      "reason": "with a good battery the vehicle stays on the same way",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-on-way-back-mode",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "returns(v, wait_s) && v.flight == Flight::SMART_RTL && !v.landing",
+      "new": "returns(v, wait_s) && !v.landing",
+      "reason": "a low battery does not change the straight return or the landing",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-on-way-back-landing",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "v.flight == Flight::SMART_RTL && !v.landing) {",
+      "new": "v.flight == Flight::SMART_RTL) {",
+      "reason": "a low battery does not change the landing at the end of the way back",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-on-way-back-own",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "returns(v, wait_s) && v.flight == Flight::SMART_RTL && !v.landing",
+      "new": "v.flight == Flight::SMART_RTL && !v.landing",
+      "reason": "the rule does not change a SmartRTL of a different source",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-ended",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (!waits(v, wait_s)) {",
+        "            waiting = false;"
+      ],
+      "new": "if (!waits(v, wait_s)) {",
+      "reason": "a mode change ends the wait: no return comes later",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-ended-text",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return (v.flies && v.flight == Flight::BRAKE) ? Step::WAIT_ENDED : Step::NOTHING;",
+      "new": "return Step::NOTHING;",
+      "reason": "the pilot who selects BRAKE gets the text that no return comes",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-ended-text-mode",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return (v.flies && v.flight == Flight::BRAKE) ?",
+      "new": "return v.flies ?",
+      "reason": "the text that the vehicle stays in BRAKE is only for BRAKE",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-ended-text-ground",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return (v.flies && v.flight == Flight::BRAKE) ?",
+      "new": "return v.flight == Flight::BRAKE ?",
+      "reason": "no text about the wait on the ground",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-breach-zero",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (wait_s == 0) {",
+        "            return Step::NOTHING;",
+        "        }",
+        "        if (returns"
+      ],
+      "new": "if (returns",
+      "reason": "with the value 0 a low battery also gives the upstream action",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-breach-return",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (returns(v, wait_s)) {",
+        "            return Step::KEEP_MODE;"
+      ],
+      "new": [
+        "if (false) {",
+        "            return Step::KEEP_MODE;"
+      ],
+      "reason": "the return after the wait does not stop at a second fence",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-breach-low",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (battery != Battery::GOOD) {",
+        "            return low_battery(v, battery);",
+        "        }",
+        "        return Step::NOTHING;",
+        "    }",
+        "",
+        "    // True"
+      ],
+      "new": [
+        "return Step::NOTHING;",
+        "    }",
+        "",
+        "    // True"
+      ],
+      "reason": "with a low battery there is no wait at a fence",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-holds-active",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (!waits(v, wait_s) && !returns(v, wait_s)) {",
+      "new": "if (false) {",
+      "reason": "a failsafe outside the wait and the return has its action",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-holds-wait",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (!waits(v, wait_s) && !returns(v, wait_s)) {",
+      "new": "if (!returns(v, wait_s)) {",
+      "reason": "a lost link in the wait does not start an earlier return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-holds-return",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (!waits(v, wait_s) && !returns(v, wait_s)) {",
+      "new": "if (!waits(v, wait_s)) {",
+      "reason": "a lost link on the way back does not change the way",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-holds-link-return",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return action == Action::RETURN || action == Action::BRAKE;",
+      "new": "return action == Action::BRAKE;",
+      "reason": "a configured return of a lost link does not make the wait shorter",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-holds-link-brake",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return action == Action::RETURN || action == Action::BRAKE;",
+      "new": "return action == Action::RETURN;",
+      "reason": "a configured hold of a lost link does not end the wait or stop the return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-holds-link-land",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return action == Action::RETURN || action == Action::BRAKE;",
+      "new": "return true;",
+      "reason": "a configured landing of a lost link has its upstream effect",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-holds-battery-brake",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "case Source::BATTERY:",
+        "            return action == Action::BRAKE;"
+      ],
+      "new": [
+        "case Source::BATTERY:",
+        "            return false;"
+      ],
+      "reason": "a configured hold of a low battery does not stop the return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-holds-battery-return",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "case Source::BATTERY:",
+        "            return action == Action::BRAKE;"
+      ],
+      "new": [
+        "case Source::BATTERY:",
+        "            return action != Action::OTHER;"
+      ],
+      "reason": "the configured return of a low battery comes in the wait",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-left",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (!waiting || time_ms >= wait_s * 1000U) {",
+      "new": "if (time_ms >= wait_s * 1000U) {",
+      "reason": "no time is left while the vehicle does not wait",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-left-end",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (!waiting || time_ms >= wait_s * 1000U) {",
+      "new": "if (!waiting) {",
+      "reason": "the time that is left stops at 0",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-left-round",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "time_ms + 999U) / 1000U",
+      "new": "time_ms) / 1000U",
+      "reason": "the time that is left has complete seconds, not less than 1",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-reminder-10",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (left_s <= 10 &&",
+      "new": "if (left_s <= 5 &&",
+      "reason": "a reminder comes 10 s before the return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-reminder-60",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (left_s <= 60 &&",
+      "new": "if (left_s <= 30 &&",
+      "reason": "a reminder comes 60 s before the return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-reminder-10-short",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "wait_s > 10 &&",
+      "new": "true &&",
+      "reason": "no reminder at the start of a wait of 10 s",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-reminder-60-short",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "wait_s > 60 &&",
+      "new": "true &&",
+      "reason": "no reminder of 60 s in a shorter wait",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-reminder-10-once",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "&& reminders < 2)",
+      "new": "&& true)",
+      "reason": "the last reminder comes one time",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-reminder-60-once",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "&& reminders < 1)",
+      "new": "&& true)",
+      "reason": "the first reminder comes one time",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-state-ground",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return waiting && wait_s != 0 && v.flies && v.fence_reason",
+      "new": "return waiting && wait_s != 0 && v.fence_reason",
+      "reason": "a landing or a disarm ends the wait",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-state-person",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return waiting && wait_s != 0 && v.flies && v.fence_reason",
+      "new": "return waiting && wait_s != 0 && v.flies",
+      "reason": "a person who selects BRAKE again ends the wait",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-state-mode",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "v.fence_reason && v.flight == Flight::BRAKE;",
+      "new": "v.fence_reason;",
+      "reason": "a different mode ends the wait",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-state-zero",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return waiting && wait_s != 0 &&",
+      "new": "return waiting &&",
+      "reason": "the value 0 ends the wait",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-return-person",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return wait_s != 0 && v.flies && v.fence_reason &&",
+      "new": "return wait_s != 0 && v.flies &&",
+      "reason": "a return of a person, the companion or a lost link stops at its first fence",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-return-ground",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return wait_s != 0 && v.flies && v.fence_reason &&",
+      "new": "return wait_s != 0 && v.fence_reason &&",
+      "reason": "a landing or a disarm ends the return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-return-zero",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return wait_s != 0 && v.flies && v.fence_reason &&",
+      "new": "return v.flies && v.fence_reason &&",
+      "reason": "with the value 0 a lost link has its upstream action",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-return-smart",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "(v.flight == Flight::SMART_RTL || v.flight == Flight::RTL ||",
+      "new": "(v.flight == Flight::RTL ||",
+      "reason": "SmartRTL with the fence reason is a return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-return-rtl",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "(v.flight == Flight::SMART_RTL || v.flight == Flight::RTL ||",
+      "new": "(v.flight == Flight::SMART_RTL ||",
+      "reason": "RTL with the fence reason is a return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-return-land",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "|| v.flight == Flight::LAND);",
+      "new": ");",
+      "reason": "LAND with the fence reason is the end of a return",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-landing",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (v.landing) {",
+        "            return Step::LAND;"
+      ],
+      "new": [
+        "if (false) {",
+        "            return Step::LAND;"
+      ],
+      "reason": "a landing with a low battery continues",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-keep",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": [
+        "if (v.flight == Flight::RTL) {",
+        "            return Step::KEEP_MODE;"
+      ],
+      "new": [
+        "if (false) {",
+        "            return Step::KEEP_MODE;"
+      ],
+      "reason": "an active RTL with a low battery continues",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-land",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return battery == Battery::LAND ? Step::LAND : Step::STRAIGHT;",
+      "new": "return Step::STRAIGHT;",
+      "reason": "after a battery failsafe that demands a landing the vehicle lands",
+      "in_test": true
+    },
+    {
+      "id": "fence-wait-low-straight",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return battery == Battery::LAND ? Step::LAND : Step::STRAIGHT;",
+      "new": "return Step::LAND;",
+      "reason": "a low battery gives the straight return, not a landing",
+      "in_test": true
+    },
+    {
       "id": "fence-names-limit",
       "file": "libraries/AC_Fence/AC_Fence_Names.h",
       "old": "fences &= (1U << ARRAY_SIZE(names)) - 1U;",

@@ -420,6 +420,7 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
         fence.get_breaches() &&
         motors->armed() &&
         get_control_mode_reason() == ModeReason::FENCE_BREACHED &&
+        !fence_wait_sets_mode &&    // Vortex: the return after the wait in BRAKE is not a choice of a person
         !ap.land_complete) {
         mode_change_failed(new_flightmode, "in fence recovery");
         return false;

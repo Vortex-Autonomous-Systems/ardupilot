@@ -183,6 +183,16 @@ const AP_Param::GroupInfo AC_Fence::var_info[] = {
     // @Values: 0:Above sea level, 1:Above Home, 2: Above Origin, 3: Above Terrain
     AP_GROUPINFO_FRAME("ALT_MIN_TP", 15, AC_Fence, _alt_min_type, float(Location::AltFrame::ABOVE_HOME), AP_PARAM_FRAME_COPTER | AP_PARAM_FRAME_SUB | AP_PARAM_FRAME_TRICOPTER | AP_PARAM_FRAME_HELI | AP_PARAM_FRAME_PLANE),
 
+    // Vortex: the index 50 is far from the upstream indexes
+    // @Param{Copter}: BRK_WAIT
+    // @DisplayName: Fence wait time in Brake
+    // @Description: With FENCE_ACTION 4 (Brake or Land), the time that the vehicle waits in Brake after a breach for the pilot to select a mode. If no mode comes, the vehicle returns with SmartRTL. If SmartRTL is not possible it uses RTL, else Land. With a low battery the vehicle does not wait: it uses RTL at once. On this return it does not stop at a fence. The value 0 sets this function to off: the vehicle stays in Brake. Values from 1 to 9 give 10 s.
+    // @Units: s
+    // @Range: 0 900
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO_FRAME("BRK_WAIT", 50, AC_Fence, _brake_wait_s, AC_Fence_BrakeWait::WAIT_S_DEFAULT, AP_PARAM_FRAME_COPTER | AP_PARAM_FRAME_TRICOPTER | AP_PARAM_FRAME_HELI),
+
     AP_GROUPEND
 };
 

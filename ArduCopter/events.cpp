@@ -504,6 +504,13 @@ bool Copter::should_disarm_on_failsafe() {
 
 void Copter::do_failsafe_action(FailsafeAction action, ModeReason reason){
 
+#if AP_FENCE_ENABLED
+    // Vortex: the vehicle waits after a fence breach, or it is on the return that follows
+    if (fence_wait_holds(action, reason)) {
+        return;
+    }
+#endif
+
     // Execute the specified desired_action
     switch (action) {
         case FailsafeAction::NONE:
