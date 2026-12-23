@@ -836,6 +836,7 @@ private:
     void set_mode_brake_or_land_with_pause(ModeReason reason);
     bool should_disarm_on_failsafe();
     void do_failsafe_action(FailsafeAction action, ModeReason reason);
+    bool landing_continues_in_failsafe() const;
     void announce_failsafe(const char *type, const char *action_undertaken=nullptr);
 
     // failsafe.cpp

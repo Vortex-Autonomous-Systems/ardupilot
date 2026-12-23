@@ -1035,6 +1035,340 @@ class VortexFaultTests:
             self.context_pop()
             self.reboot_sitl()
 
+    # ---- a failsafe in a landing ----
+    #
+    # The rule: with FS_OPTIONS bit 3 (8), a failsafe does not change a landing
+    # into a return, a climb or a hold. The function is
+    # Copter::landing_continues_in_failsafe() (ArduCopter/events.cpp).
+    #
+    # The descent: 1.5 m/s (WP_SPD_DN) down to 10 m (LAND_ALT_LOW_M), then
+    # 0.5 m/s (LAND_SPD_MS). From 80 m a landing thus takes 47 s + 20 s.
+
+    def vortex_fault_start_landing(self, distance=2, timeout=20):
+        '''wait until the landing goes down distance m. Returns the place of the landing'''
+        self.vortex_fault_wait_lower(self.vortex_fault_true_alt(), distance, timeout)
+        return self.sim_location()
+
+    def vortex_fault_landing_continues(self, place):
+        '''the mode is LAND, the vehicle goes 3 m lower, and it stays at its place. A failsafe that changes the mode to
+        LAND waits 4 s (LAND_WITH_DELAY_MS), and 3 m take 6 s at 0.5 m/s: 10 s, so the limit is 20 s. A landing holds
+        its position within 1 m with no wind, and a return moves with up to 10 m/s: the limit is 3 m'''
+        self.wait_mode("LAND", timeout=5)
+        self.vortex_fault_wait_lower(self.vortex_fault_true_alt(), 3, 20)
+        self.vortex_fault_hold(1, "LAND")
+        moved = self.get_distance(self.sim_location(), place)
+        self.progress("the landing continues, %.2f m from its start" % moved)
+        if moved > 3:
+            raise NotAchievedException("the vehicle moved %.1f m in the landing" % moved)
+
+    def VortexFaultLandingFence(self):
+        '''F-24: a fence breach in a landing. With FS_OPTIONS bit 3 the landing continues at its place, with each fence
+        action. Without bit 3 the fence action comes, as in ArduPilot.
+
+        The vehicle lands 60 m north of home. The circle fence has a radius of 100 m. The station makes it 40 m, so the
+        breach is 20 m deep. This is less than the 100 m at which ArduPilot always lands. The cases:
+        1. LAND of the station from 80 m, FS_OPTIONS 8 and 10, FENCE_ACTION 1 (RTL), 3 (SmartRTL) and 4 (brake): LAND
+           continues. FENCE_ACTION 0: only the breach text comes.
+        2. Positive control in the same landing: FS_OPTIONS 2 and FENCE_ACTION 1 give RTL. VortexFaultFence is the
+           second control: FS_OPTIONS 24, but GUIDED and not a landing, gives RTL.
+        3. A critical battery starts the landing, then the breach comes, with FS_OPTIONS 8. The vehicle lands and disarms
+           less than 3 m from the place where the descent started.
+        4. The landing item of a mission, with FS_OPTIONS 10: the mode becomes LAND. The station can then select LOITER.
+
+        LIMIT: the breach comes from a parameter, not from a movement. fence_check() (ArduCopter/fence.cpp) gets the same
+        new breach. AVOID_ENABLE is 0, as in VortexFaultFence. An exclusion zone has no flight here'''
+        CONTINUES = "Fence Failsafe - Continuing Landing"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"FENCE_ENABLE": 0, "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V}
+
+        def set_up(options, action):
+            self.set_parameters({
+                "FS_OPTIONS": options,
+                "FENCE_ACTION": action,
+                "FENCE_RADIUS": 100,
+                "FENCE_ENABLE": 1,
+            })
+
+        def breach():
+            self.vortex_fault_mark()
+            self.set_parameter("FENCE_RADIUS", 40)
+            self.vortex_fault_wait_text("Circle fence breached", 10)
+
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameters(self.vortex_fault_battery_params())
+            self.set_parameters({"FENCE_TYPE": 2, "FENCE_OPTIONS": 0, "AVOID_ENABLE": 0, "AUTO_OPTIONS": 3})
+            self.set_parameters(clear)
+
+            self.start_subtest("LAND: the landing continues with each fence action")
+            set_up(8, 1)
+            self.vortex_fault_fly_away(80, 60)
+            self.change_mode("LAND")
+            place = self.vortex_fault_start_landing()
+            for (options, action) in ((8, 1), (10, 3), (10, 4), (8, 0)):
+                self.progress("FS_OPTIONS %u, FENCE_ACTION %u" % (options, action))
+                set_up(options, action)
+                breach()
+                if action == 0:
+                    self.vortex_fault_hold(2, "LAND")
+                    self.vortex_fault_assert_no_text("Continuing")
+                else:
+                    self.vortex_fault_wait_text(CONTINUES, 5)
+                    self.vortex_fault_landing_continues(place)
+                self.set_parameter("FENCE_RADIUS", 100)
+                self.vortex_fault_wait_text("Fence breach cleared", 10)
+
+            self.start_subtest("positive control: without bit 3 the breach gives RTL")
+            set_up(2, 1)
+            breach()
+            self.wait_mode("RTL", timeout=10)
+            self.vortex_fault_assert_no_text("Continuing")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("a critical battery, then the breach: the landing continues to the ground")
+            set_up(8, 1)
+            self.vortex_fault_fly_away(30, 60)
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_CRIT_V)
+            self.vortex_fault_wait_text("Battery 1 is critical", 40)
+            self.wait_mode("LAND", timeout=10)
+            place = self.vortex_fault_start_landing()
+            breach()
+            self.vortex_fault_wait_text(CONTINUES, 5)
+            self.vortex_fault_landing_continues(place)
+            # the guard for the mode ends with its own context
+            self.context_push()
+            try:
+                self.vortex_fault_mode_guard("LAND")
+                self.wait_landed_and_disarmed(timeout=180)
+            finally:
+                self.context_pop()
+            moved = self.get_distance(self.sim_location(), place)
+            if moved > 3:
+                raise NotAchievedException("the vehicle landed %.1f m from the start of its landing" % moved)
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the landing item of a mission: LAND, and the station can select LOITER")
+            set_up(10, 1)
+            self.set_rc(3, 1000)
+            self.wait_ready_to_arm()
+            self.upload_simple_relhome_mission([
+                (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 40),
+                (mavutil.mavlink.MAV_CMD_NAV_LAND, 60, 0, 0),
+            ])
+            self.change_mode("AUTO")
+            self.arm_vehicle()
+            self.wait_current_waypoint(2, timeout=120)
+            place = self.vortex_fault_start_landing(distance=3, timeout=60)
+            self.assert_mode_is("AUTO")
+            breach()
+            self.vortex_fault_wait_text(CONTINUES, 5)
+            self.vortex_fault_landing_continues(place)
+            self.set_rc(3, 1500)
+            self.change_mode("LOITER")
+            self.vortex_fault_hold(3, "LOITER")
+        finally:
+            self.set_parameters(clear)
+            self.set_rc(3, 1000)
+            self.disarm_vehicle(force=True)
+            self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultLandingDeadReckoning(self):
+        '''F-24: dead reckoning starts in the landing part of RTL, with FS_DR_ENABLE 4 (SmartRTL or land). With FS_OPTIONS
+        10 the mode becomes LAND and the descent continues, also after FS_DR_TIMEOUT (30 s): the EKF failsafe stops the
+        position control of LAND, and it does not change the mode. Positive control: with FS_OPTIONS 2 the mode becomes
+        SMART_RTL. VortexFaultDeadReckoning is the second control: bit 3 is set, but LOITER is not a landing.
+
+        The set-up is the set-up of VortexFaultDeadReckoning (drag values of the SITL model, wind 5 m/s, 60 s to learn
+        the wind). RTL starts above home at 70 m, so its landing starts there. The dead reckoning starts about 8 s after
+        the GPS loss, at about 55 m. With the pause of 4 s the vehicle is at about 16 m at the timeout.
+
+        LIMIT: the test stops the flight before the touchdown: with no position the vehicle drifts with the wind'''
+        CONTINUES = "Dead Reckoning Failsafe - Continuing Landing"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_GPS1_ENABLE": 1}
+        try:
+            self.set_parameters(dict(self.vortex_fault_airframe_params(), **{
+                "EK3_DRAG_BCOEF_X": 9.5,
+                "EK3_DRAG_BCOEF_Y": 9.5,
+                "EK3_DRAG_MCOEF": 0.082,
+                "SIM_WIND_DIR": 0,
+                "SIM_WIND_SPD": 5,
+            }))
+            # the drag values need a new start of the EKF
+            self.reboot_sitl()
+            for (options, continues) in ((10, True), (2, False)):
+                self.start_subtest("dead reckoning in the landing of RTL, FS_OPTIONS %u" % options)
+                self.set_parameter("FS_OPTIONS", options)
+                self.takeoff(70, mode="LOITER")
+                self.delay_sim_time(60, reason="the EKF learns the wind from the drag")
+                self.change_mode("RTL")
+                # RTL_LOIT_TIME is 5 s
+                self.vortex_fault_start_landing(distance=3, timeout=40)
+                self.vortex_fault_mark()
+                self.set_parameter("SIM_GPS1_ENABLE", 0)
+                self.vortex_fault_wait_text("Dead Reckoning started", 40)
+                if continues:
+                    self.vortex_fault_wait_text(CONTINUES, 5)
+                    self.wait_mode("LAND", timeout=5)
+                    self.vortex_fault_wait_lower(self.vortex_fault_true_alt(), 3, 20)
+                    self.vortex_fault_wait_text("EKF Failsafe", 45)
+                    self.vortex_fault_hold(2, "LAND")
+                    self.vortex_fault_wait_lower(self.vortex_fault_true_alt(), 2, 15)
+                    self.assert_mode_is("LAND")
+                else:
+                    self.wait_mode("SMART_RTL", timeout=10)
+                    self.vortex_fault_assert_no_text("Continuing", "SmartRTL Unavailable")
+                self.vortex_fault_end_flight(clear)
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultLandingTerrain(self):
+        '''F-24: terrain data is missing in the landing item of a mission. With FS_OPTIONS 10 the mode becomes LAND and the
+        landing continues. Positive controls in the same flight: the same loss in AUTO, but not in a landing, gives RTL,
+        and the same loss in the landing with FS_OPTIONS 2 gives RTL.
+
+        A landing itself uses no terrain altitude. The failsafe comes when an item with a terrain altitude starts:
+        ModeAuto::do_nav_wp() calls failsafe_terrain_on_event(). TERRAIN_ENABLE is 0 (the method of the upstream test
+        TerrainFailsafe), and the station selects the item 3 in the landing. The mission starts at 60 m, 60 m north.
+
+        LIMIT: the landing part of RTL has no flight here'''
+        MISSING = "Failsafe: Terrain"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.install_terrain_handlers_context()
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameters({"AUTO_OPTIONS": 3, "FS_OPTIONS": 10})
+            self.set_rc(3, 1000)
+            self.upload_simple_relhome_mission([
+                (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 60),
+                (mavutil.mavlink.MAV_CMD_NAV_LAND, 60, 0, 0),
+                (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 120, 0, 0, {
+                    "frame": mavutil.mavlink.MAV_FRAME_GLOBAL_TERRAIN_ALT,
+                }),
+            ])
+            self.change_mode("AUTO")
+            self.wait_ready_to_arm(timeout=200)
+            self.set_parameter("TERRAIN_ENABLE", 0)
+            # the arm check needs the terrain data for the item 3
+            self.arm_vehicle(force=True)
+
+            self.start_subtest("FS_OPTIONS 10, in the landing: the landing continues")
+            self.wait_current_waypoint(2, timeout=120)
+            place = self.vortex_fault_start_landing(distance=3, timeout=60)
+            self.assert_mode_is("AUTO")
+            self.vortex_fault_mark()
+            self.set_current_waypoint(3, check_afterwards=False)
+            self.vortex_fault_wait_text(MISSING, 10)
+            self.vortex_fault_wait_text("Terrain Failsafe - Continuing Landing", 5)
+            self.vortex_fault_landing_continues(place)
+
+            self.start_subtest("positive control: FS_OPTIONS 10, not in a landing: RTL")
+            self.vortex_fault_mark()
+            # AUTO starts the item 3 again and changes to RTL at once: change_mode() would not see AUTO
+            self.send_cmd_do_set_mode("AUTO")
+            self.vortex_fault_wait_text(MISSING, 10)
+            self.wait_mode("RTL", timeout=10)
+            self.vortex_fault_assert_no_text("Continuing")
+
+            self.start_subtest("positive control: FS_OPTIONS 2, in the landing: RTL")
+            self.set_parameter("FS_OPTIONS", 2)
+            self.set_current_waypoint(2, check_afterwards=False)
+            self.change_mode("AUTO")
+            self.vortex_fault_start_landing(distance=3, timeout=60)
+            self.assert_mode_is("AUTO")
+            self.vortex_fault_mark()
+            self.set_current_waypoint(3, check_afterwards=False)
+            self.vortex_fault_wait_text(MISSING, 10)
+            self.wait_mode("RTL", timeout=10)
+            self.vortex_fault_assert_no_text("Continuing")
+        finally:
+            self.disarm_vehicle(force=True)
+            self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultLandingFailsafes(self):
+        '''F-24: the RC link, the station and the battery (low) fail one after the other in one landing. With FS_OPTIONS 10
+        each text is "Continuing Landing", and the vehicle continues to go down at its place. Positive control: with
+        FS_OPTIONS 2 each failure gives RTL.
+
+        The source: the three functions in ArduCopter/events.cpp. This is the ArduPilot behaviour. VortexFaultRCLoss and
+        VortexFaultBattery prove it for FS_OPTIONS 24. The time: 1 s for the RC loss, 5 s for the station
+        (FS_GCS_TIMEOUT), 10 s for the battery (BATT_LOW_TIMER), and 3 checks of the descent. The landing starts at 100 m
+        and takes 60 s to 10 m and 20 s more to the ground'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"SIM_RC_FAIL": 0, "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V}
+
+        def rc_lost():
+            self.set_parameter("SIM_RC_FAIL", 1)
+
+        def rc_returns():
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.vortex_fault_wait_text("Radio Failsafe Cleared", 20)
+
+        def station_lost():
+            # it also makes the simulator slower, so that the test does not lose the station by itself
+            self.setGCSfailsafe(1)
+            self.set_heartbeat_rate(0)
+
+        def station_returns():
+            self.set_heartbeat_rate(self.speedup)
+            self.vortex_fault_wait_text("GCS Failsafe Cleared", 60)
+            self.setGCSfailsafe(0)
+
+        def battery_low():
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+
+        faults = (
+            ("Radio Failsafe", rc_lost, rc_returns),
+            ("GCS Failsafe", station_lost, station_returns),
+            # the battery failsafe has no end in flight, so it is the last
+            ("Battery Failsafe", battery_low, None),
+        )
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameters(self.vortex_fault_battery_params())
+            self.set_parameters(clear)
+            self.set_parameter("MAV_GCS_SYSID", self.mav.source_system)
+            for (options, continues) in ((10, True), (2, False)):
+                self.set_parameter("FS_OPTIONS", options)
+                self.vortex_fault_fly_away(100, 100)
+                for (text, start, end) in faults:
+                    self.start_subtest("%s in LAND, FS_OPTIONS %u" % (text, options))
+                    self.change_mode("LAND")
+                    place = self.vortex_fault_start_landing()
+                    self.vortex_fault_mark()
+                    start()
+                    self.vortex_fault_wait_text(text, 40)
+                    if continues:
+                        self.vortex_fault_wait_text(text + " - Continuing Landing", 5)
+                        self.vortex_fault_landing_continues(place)
+                    else:
+                        self.wait_mode("RTL", timeout=10)
+                        self.vortex_fault_assert_no_text("Continuing")
+                    if end is not None:
+                        end()
+                self.vortex_fault_end_flight(clear)
+        finally:
+            self.set_heartbeat_rate(self.speedup)
+            self.setGCSfailsafe(0)
+            self.set_parameters(clear)
+            self.set_rc(3, 1000)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexFaultFenceMarginText(self):
         '''F-24: the station removes a fence type while the vehicle is in the margin of that fence, with the margin texts on
         (FENCE_OPTIONS bit 2). The text names exactly the fence whose margin breach ends, and the vehicle continues to
@@ -1202,6 +1536,11 @@ class VortexFaultTests:
             Test(self.VortexFaultFenceRecovery, speedup=10),
             Test(self.VortexFaultFenceType, speedup=20),
             Test(self.VortexFaultFenceMarginText, speedup=20),
+            # a landing is a fixed time in flight: the checks must fit in it
+            Test(self.VortexFaultLandingFence, speedup=8),
+            Test(self.VortexFaultLandingDeadReckoning, speedup=8),
+            Test(self.VortexFaultLandingTerrain, speedup=8),
+            Test(self.VortexFaultLandingFailsafes, speedup=8),
             Test(self.VortexFaultCutOffInReturn, speedup=20),
             Test(self.VortexFaultCompanionAndRCLoss, speedup=20),
         ]

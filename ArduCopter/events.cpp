@@ -10,6 +10,16 @@ bool Copter::failsafe_option(FailsafeOption opt) const
     return (g2.fs_options & (uint32_t)opt);
 }
 
+// Vortex: true if a landing is in progress and FS_OPTIONS bit 3 is set. A
+// fence breach, dead reckoning or a loss of terrain data must then not start
+// a return, a climb or a hold: the battery can be empty. The caller selects
+// LAND, as the radio, battery and GCS failsafes do. LAND needs no position
+// and no mission item, so a second failure does not stop the landing
+bool Copter::landing_continues_in_failsafe() const
+{
+    return flightmode->is_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING);
+}
+
 void Copter::failsafe_radio_on_event()
 {
     LOGGER_WRITE_ERROR(LogErrorSubsystem::FAILSAFE_RADIO, LogErrorCode::FAILSAFE_OCCURRED);
@@ -297,6 +307,10 @@ void Copter::failsafe_terrain_on_event()
 
     if (should_disarm_on_failsafe()) {
         arming.disarm(AP_Arming::Method::TERRAINFAILSAFE);
+    } else if (landing_continues_in_failsafe()) {
+        // Vortex: this is before the RTL case, because a restart of RTL starts with the climb
+        announce_failsafe("Terrain", "Continuing Landing");
+        set_mode_land_with_pause(ModeReason::TERRAIN_FAILSAFE);
 #if MODE_RTL_ENABLED
     } else if (flightmode->mode_number() == Mode::Number::RTL) {
         mode_rtl.restart_without_terrain();
@@ -379,7 +393,13 @@ void Copter::failsafe_deadreckon_check()
             }
 
             // take user specified action
-            do_failsafe_action((FailsafeAction)g2.failsafe_dr_enable.get(), ModeReason::DEADRECKON_FAILSAFE);
+            FailsafeAction desired_action = (FailsafeAction)g2.failsafe_dr_enable.get();
+            if (landing_continues_in_failsafe()) {
+                // Vortex: allow landing to continue when FS_OPTIONS is set to continue landing
+                announce_failsafe(dr_prefix_str, "Continuing Landing");
+                desired_action = FailsafeAction::LAND;
+            }
+            do_failsafe_action(desired_action, ModeReason::DEADRECKON_FAILSAFE);
         }
     }
 }

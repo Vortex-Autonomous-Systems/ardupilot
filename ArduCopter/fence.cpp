@@ -68,8 +68,15 @@ void Copter::fence_check()
 
             } else {
 
+                if (landing_continues_in_failsafe()) {
+                    // Vortex: a landing at a wrong place is a smaller danger than a climb with an empty
+                    // battery. If the mode is LAND, only its reason changes: the companion cannot stop
+                    // the landing then
+                    announce_failsafe("Fence", "Continuing Landing");
+                    set_mode(Mode::Number::LAND, ModeReason::FENCE_BREACHED);
+
                 // if more than 100m outside the fence just force a land
-                if (fence.get_breach_distance(fence_breaches.new_breaches) > AC_FENCE_GIVE_UP_DISTANCE) {
+                } else if (fence.get_breach_distance(fence_breaches.new_breaches) > AC_FENCE_GIVE_UP_DISTANCE) {
                     set_mode(Mode::Number::LAND, ModeReason::FENCE_BREACHED);
                 } else {
                     switch (fence_act) {
