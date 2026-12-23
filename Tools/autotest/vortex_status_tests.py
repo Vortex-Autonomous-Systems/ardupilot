@@ -232,8 +232,10 @@ class VortexStatusTests:
             companion = self.vortex_access_open({"FENCE_ENABLE": 0})
             links = StatusLinks(self, companion=companion, station=self.vortex_station_link(signed=False))
             assert_links(("companion",))
-            # no failsafe is active after a boot
-            links.expect("VX_FSAFE", 0)
+            # no failsafe is active after a boot. The link of the station has no value in this stage
+            values = [value for (value, _) in links.values("companion", "VX_FSAFE")]
+            if any(values):
+                raise NotAchievedException("VX_FSAFE after a boot is %s, want 0" % values)
 
             self.start_subtest("a signing key")
             links.close()
