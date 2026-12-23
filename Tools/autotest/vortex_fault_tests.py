@@ -959,6 +959,25 @@ class VortexFaultTests:
             self.vortex_fault_assert_no_text("now active")
             self.set_parameter("FENCE_AUTOENABLE", 0)
 
+            self.start_subtest("a value out of range is one change, and the fence can go off")
+            self.set_parameter("FENCE_ENABLE", 2)
+            self.delay_sim_time(1)
+            self.assert_fence_enabled()
+            self.do_fence_disable()
+            self.delay_sim_time(2)
+            self.assert_fence_disabled()
+            self.vortex_fault_mark()
+            STAYS_OFF = "Fence stays off, FENCE_AUTOENABLE changed"
+            self.set_parameter("FENCE_AUTOENABLE", -1)
+            self.vortex_fault_wait_text(STAYS_OFF, 10)
+            self.delay_sim_time(3)
+            texts = [t for t in self.vortex_fault_texts() if STAYS_OFF in t]
+            if len(texts) != 1:
+                raise NotAchievedException("one change of FENCE_AUTOENABLE gave %u texts" % len(texts))
+            self.assert_fence_disabled()
+            self.set_parameters(clear)
+            self.delay_sim_time(1)
+
             def hover_with_circle_fence():
                 self.set_parameters({"FENCE_TYPE": 2, "FENCE_ENABLE": 1})
                 self.takeoff(HOVER_ALT, mode="GUIDED")

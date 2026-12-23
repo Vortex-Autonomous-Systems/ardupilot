@@ -230,9 +230,12 @@ void AC_Fence::update()
 {
     _poly_loader.update();
     // if someone changes the parameter we want to enable or disable everything
-    const bool enable_changed = _enabled != _last_enabled;
+    // Vortex: a value other than 0 and 1 means "enabled". It is one change, not
+    // a new change on each call, else nobody can switch the fence off
+    const bool is_enabled = _enabled != 0;
+    const bool enable_changed = is_enabled != _last_enabled;
     const bool auto_changed = _auto_enabled != _last_auto_enabled;
-    _last_enabled = _enabled;
+    _last_enabled = is_enabled;
     _last_auto_enabled = _auto_enabled;
     bool whole = enable_changed;
     if (enable_changed || auto_changed) {

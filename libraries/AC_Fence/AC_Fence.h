@@ -307,7 +307,7 @@ private:
     bool            _last_enabled;      // value of enabled last time we checked
     AP_Int8         _enabled;           // overall feature control
     AP_Int8         _auto_enabled;      // top level flag for auto enabling fence
-    uint8_t         _last_auto_enabled; // value of auto_enabled last time we checked
+    int8_t          _last_auto_enabled; // value of auto_enabled last time we checked
     AP_Int8         _configured_fences; // bit mask holding which fences are enabled
     AP_Enum<Action> _action;            // recovery action specified by user
     AP_Float        _alt_max_m;         // altitude upper limit in meters
