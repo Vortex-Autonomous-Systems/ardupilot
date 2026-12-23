@@ -5509,31 +5509,31 @@
     {
       "id": "vtol-ground-guided",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
-      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
-      "new": "return !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "old": "return guided && !takeoff && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;",
+      "new": "return !takeoff && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;",
       "reason": "a different mode keeps the upstream check of the landing",
       "in_test": true
     },
     {
       "id": "vtol-ground-takeoff",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
-      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
-      "new": "return guided && ground_idle && throttle <= THROTTLE_MAX;",
+      "old": "return guided && !takeoff && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;",
+      "new": "return guided && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;",
       "reason": "a take-off is a flight from its start",
       "in_test": true
     },
     {
       "id": "vtol-ground-idle",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
-      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
-      "new": "return guided && !takeoff && throttle <= THROTTLE_MAX;",
+      "old": "return guided && !takeoff && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;",
+      "new": "return guided && !takeoff && throttle <= IDLE_THROTTLE_LIMIT;",
       "reason": "motors with power can carry the vehicle",
       "in_test": true
     },
     {
       "id": "vtol-ground-throttle",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
-      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "old": "return guided && !takeoff && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;",
       "new": "return guided && !takeoff && ground_idle;",
       "reason": "motors with a throttle demand can carry the vehicle",
       "in_test": true
@@ -5541,7 +5541,7 @@
     {
       "id": "vtol-ground-off",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
-      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "old": "return guided && !takeoff && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;",
       "new": "return false;",
       "reason": "a QuadPlane that waits in GUIDED on the ground does not fly (S-125, EC-02)",
       "in_test": true

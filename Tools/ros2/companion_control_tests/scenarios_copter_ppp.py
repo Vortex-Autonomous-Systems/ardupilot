@@ -25,7 +25,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import HOLD_TEXT, ensure_control, station_gives_control, stop_and_hold, wait_hold
+from helpers import HOLD_TEXT, ensure_control, refusals_before, station_gives_control, stop_and_hold, wait_hold
 from helpers import status as _status
 from helpers import wait_stopped as _wait_stopped
 from pymavlink import mavutil
@@ -802,6 +802,105 @@ def cable_unplugged_in_flight_and_plugged_back(flight):
     )
 
 
+# The short loss of the link. The vehicle ends the session when three pings in a row have no answer
+# (AP_DDS_Client.cpp, main_loop(): one ping each 0.5 s, DELAY_PING_MS), 1.5 s to 2.0 s after the cut. In a loss
+# shorter than 1.0 s two pings at most have no answer, at each phase of the pings. So the session stays.
+SHORT_LOSS_S = 0.9
+SHORT_LOSS_MAX_S = 1.0
+# the companion stops its stream this time after the cut: 0.3 s before the repair, so each setpoint is old then
+SHORT_LOSS_STREAM_S = 0.6
+OLD_SPEED_MS = 2.0
+# The calculated time from the repair to the last hold is 1.0 s: 0.2 s to the next heartbeat of the agent, which
+# starts the repeat (UAGENT_CONFIG_HEARTBEAT_PERIOD), 0.2 s for one lost frame, 0.5 s of DDS_SP_TIMEOUT, 0.05 s for
+# the 20 Hz watchdog, and 0.05 s for the text. 1.5 s permits two more lost frames
+OLD_HOLD_LIMIT_S = 1.5
+# the demanded speed and 25 % for the overshoot of the speed controller
+OLD_SPEED_LIMIT_MS = OLD_SPEED_MS * 1.25
+# full speed until the hold, then the braking distance v * v / (2 * a) + v * a / (2 * j) with the default
+# acceleration a of 2.5 m/s/s (WP_ACC) and jerk j of 5 m/s/s/s (PSC_NE_JERK): 3.0 m + 0.8 m + 0.5 m
+OLD_DISTANCE_LIMIT_M = OLD_SPEED_MS * OLD_HOLD_LIMIT_S + OLD_SPEED_MS ** 2 / 5.0 + OLD_SPEED_MS * 2.5 / 10.0
+
+
+def short_link_loss_bounds_an_old_setpoint(flight):
+    """The link stops for 0.9 s in flight, and the companion stops its stream in that time. The DDS session stays.
+
+    The vehicle asks the agent for each topic on a reliable stream. So the
+    agent keeps the setpoints of the loss and sends them after it: 16
+    messages of the stream (UAGENT_CONFIG_RELIABLE_STREAM_DEPTH), one that
+    waits in each reader, and 5 in the DDS history of each reader. The
+    vehicle has no knowledge of their age, and it flies them. This scenario
+    proves that DDS_SP_TIMEOUT bounds the effect.
+
+    Before the loss the stream is north. In the loss it is east. So each
+    movement to the east after the repair comes from an old setpoint. A
+    velocity shows the bound. A position target has no time limit, and this
+    scenario does not show it."""
+    companion = flight.companion
+    flight.gcs.param_set("DDS_LOSS_ACT", 0)
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
+    timeout = flight.gcs.param_get("DDS_SP_TIMEOUT") * 0.001
+    check(abs(timeout - 0.5) < 0.01, f"scenario expects DDS_SP_TIMEOUT 500, it is {timeout * 1000:.0f}")
+    ensure_control(flight, GUIDED)
+    _wait_stopped(flight)
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(OLD_SPEED_MS, 0, 0)))
+    wait_until(lambda: flight.gcs.local().vx > 1.5, 10, "vehicle under companion control")
+    accepted = _status(flight).accepted_count
+
+    try:
+        cut = time.monotonic()
+        flight.ppp_cable.unplug()
+        # a byte that the cable already carries arrives before the first setpoint to the east
+        time.sleep(0.05)
+        companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, OLD_SPEED_MS, 0)))
+        time.sleep(max(0.0, cut + SHORT_LOSS_STREAM_S - time.monotonic()))
+        companion.stop_stream()
+        time.sleep(max(0.0, cut + SHORT_LOSS_S - time.monotonic()))
+        held_in_the_loss = flight.gcs.saw_text(HOLD_TEXT, cut)
+        start = flight.gcs.local()
+    finally:
+        companion.stop_stream()
+        flight.ppp_cable.plug()
+    repaired = time.monotonic()
+    loss = repaired - cut
+    check(loss < SHORT_LOSS_MAX_S, f"test error: the loss took {loss:.2f}s, and the session can end after 1.5 s")
+    check(held_in_the_loss, f"no hold in the {loss:.2f}s with no setpoint")
+
+    # what the old setpoints do: 6 s are more than the hold limit and the time to brake from 2 m/s (1.3 s)
+    held = None
+    fastest = furthest = 0.0
+    while time.monotonic() - repaired < 6.0:
+        local = flight.gcs.local()
+        fastest = max(fastest, local.vy)
+        furthest = max(furthest, local.y - start.y)
+        if held is None and flight.gcs.saw_text(HOLD_TEXT, repaired):
+            held = time.monotonic() - repaired
+        time.sleep(0.05)
+
+    for text in ("No ping response", "Init complete", "companion lost"):
+        check(not flight.gcs.saw_text(text, cut), f"the session or the control ended in a loss of {loss:.2f}s: '{text}'")
+    refusals_before(flight)
+    check(_status(flight).in_control, f"the short loss ended the control; {companion.describe()}")
+    arrived = _status(flight).accepted_count - accepted
+    seen = f"largest speed east {fastest:.2f} m/s, distance east {furthest:.2f} m"
+    if held is None:
+        check(fastest < 0.5 and furthest < 1.0, f"the vehicle flew an old setpoint, and no hold came: {seen}")
+        result = f"NO OLD SETPOINT ARRIVED, so this flight does not show the bound; {seen}"
+    else:
+        check(held < OLD_HOLD_LIMIT_S, f"the hold came {held:.2f}s after the repair, limit {OLD_HOLD_LIMIT_S}s; {seen}")
+        check(fastest < OLD_SPEED_LIMIT_MS, f"{seen}, limit {OLD_SPEED_LIMIT_MS:.1f} m/s")
+        check(furthest < OLD_DISTANCE_LIMIT_M, f"{seen}, limit {OLD_DISTANCE_LIMIT_M:.1f} m")
+        result = f"old setpoints flew the vehicle until the hold {held:.2f}s after the repair; {seen}"
+    stays_true(lambda: flight.gcs.speed() < 0.6, 2, "the vehicle holds after the old setpoints")
+
+    # the stream operates again in the same session
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(-OLD_SPEED_MS, 0, 0)))
+    wait_until(lambda: flight.gcs.local().vx < -1.5, 10, "vehicle under companion control in the same session")
+    stop_and_hold(flight)
+    _wait_stopped(flight)
+    # the count can have 5 setpoints from the 0.2 s between the last status and the cut
+    return f"loss {loss:.2f}s, session kept, {arrived} setpoints accepted from the last status; {result}"
+
+
 def pppd_restarts_in_flight(flight):
     """pppd is killed in flight and started again, as its service does: the vehicle holds, and the companion
     is lost. With the link back the next heartbeat gives the control back in GUIDED (S-122)."""
@@ -834,6 +933,7 @@ SCENARIOS = [
     companion_mavlink_mode_rule_in_flight,
     link_budget_and_topic_rates,
     gripper_command_obeys_the_cutoff,
+    short_link_loss_bounds_an_old_setpoint,
     cable_unplugged_in_flight_and_plugged_back,
     pppd_restarts_in_flight,
     copter.SCENARIOS[-1],

@@ -13,7 +13,7 @@ class AP_ExternalControl_VtolGround
 public:
     // the largest throttle demand of a lift motor that gives no lift. It is
     // the limit of QuadPlane::is_flying_vtol()
-    static constexpr float THROTTLE_MAX = 0.01f;
+    static constexpr float IDLE_THROTTLE_LIMIT = 0.01f;
 
     /*
       true when the lift motors do not carry the vehicle in GUIDED:
@@ -26,6 +26,6 @@ public:
      */
     static constexpr bool idle_in_guided(bool guided, bool takeoff, bool ground_idle, float throttle)
     {
-        return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;
+        return guided && !takeoff && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;
     }
 };
