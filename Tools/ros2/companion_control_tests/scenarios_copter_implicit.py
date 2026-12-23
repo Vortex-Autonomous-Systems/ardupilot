@@ -230,6 +230,8 @@ def heartbeat_watchdog_set_by_the_operator(flight):
         companion.stop_stream()
         check(1.6 < took < 3.2, f"the client was lost {took:.2f}s after its first setpoint, expected about 2s")
         flight.gcs.wait_text("companion lost, holding", since, "operator was not told the client was lost")
+        # the vehicle still flies 1 m/s when the text comes, and it must brake first
+        wait_stopped(flight)
         stays_true(
             lambda: flight.gcs.mode() == GUIDED and flight.gcs.speed() < 0.6, 2, "vehicle holds in guided"
         )

@@ -1,13 +1,14 @@
 /*
   Tests for the value of a parameter write over DDS (Vortex F-19), for the
-  limit of the texts of a service (M-5), and for the messages from
-  before a loss of the link. They do not need DDS, so this test runs on
-  every board.
+  limit of the texts of a service (M-5), for the messages from before a
+  loss of the link, and for an output stream with no acknowledge. They do
+  not need DDS, so this test runs on every board.
  */
 #include <AP_gtest.h>
 
 #include <AP_DDS/AP_DDS_Entity_Gate.h>
 #include <AP_DDS/AP_DDS_Param_Value.h>
+#include <AP_DDS/AP_DDS_Stream_Watch.h>
 #include <AP_DDS/AP_DDS_Text_Limit.h>
 #include <AP_HAL/AP_HAL.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
@@ -209,6 +210,93 @@ TEST(AP_DDS_ENTITY_GATE, impossible_id)
     }
     EXPECT_FALSE(gate.is_open(AP_DDS_Entity_Gate::MAX_ENTITIES));
     EXPECT_FALSE(gate.is_open(UINT16_MAX));
+}
+
+// the time from the last progress to the loss of the stream
+static constexpr uint32_t STREAM_LOST_MS = AP_DDS_Stream_Watch::ASK_MS * (AP_DDS_Stream_Watch::ASKS_MAX + 1);
+
+// All messages of the window are lost. The DDS thread runs each 1 ms, and
+// the request must still go out each 200 ms: the library never sends it
+TEST(AP_DDS_STREAM_WATCH, asks_when_the_stream_stops)
+{
+    AP_DDS_Stream_Watch watch;
+    uint16_t asks = 0;
+    for (uint32_t ms = 0; ms < STREAM_LOST_MS; ms++) {
+        const bool ask = watch.ask(1000 + ms, 8, 0);
+        EXPECT_EQ(ask, ms > 0 && ms % AP_DDS_Stream_Watch::ASK_MS == 0) << ms;
+        asks += ask ? 1 : 0;
+        EXPECT_FALSE(watch.lost()) << ms;
+    }
+    EXPECT_EQ(asks, uint16_t(AP_DDS_Stream_Watch::ASKS_MAX));
+    // the last request had no answer: the stream is lost, and it stays lost
+    EXPECT_TRUE(watch.ask(1000 + STREAM_LOST_MS, 8, 0));
+    EXPECT_TRUE(watch.lost());
+    for (uint32_t ms = 1; ms < 100000; ms++) {
+        UNUSED_RESULT(watch.ask(1000 + STREAM_LOST_MS + ms, 8, 0));
+        EXPECT_TRUE(watch.lost());
+    }
+    // a new session starts from the beginning
+    watch.reset();
+    EXPECT_FALSE(watch.lost());
+    EXPECT_FALSE(watch.ask(200000, 8, 0));
+    EXPECT_FALSE(watch.ask(200199, 8, 0));
+    EXPECT_TRUE(watch.ask(200200, 8, 0));
+}
+
+// a slow link: each acknowledge is progress, also when messages wait all the time
+TEST(AP_DDS_STREAM_WATCH, progress_starts_the_time_again)
+{
+    AP_DDS_Stream_Watch watch;
+    uint16_t acknowledged = 65500;
+    // the sequence numbers go through 0
+    for (uint32_t ms = 0; ms < 60000; ms++) {
+        if (ms % 199 == 0) {
+            acknowledged++;
+        }
+        EXPECT_FALSE(watch.ask(ms, uint16_t(acknowledged + 8), acknowledged)) << ms;
+        EXPECT_FALSE(watch.lost()) << ms;
+    }
+    // one acknowledge just before the limit: the count starts again
+    watch.reset();
+    for (uint32_t ms = 0; ms < STREAM_LOST_MS; ms++) {
+        UNUSED_RESULT(watch.ask(ms, 8, 0));
+    }
+    EXPECT_FALSE(watch.ask(STREAM_LOST_MS, 8, 1));
+    for (uint32_t ms = 1; ms < STREAM_LOST_MS; ms++) {
+        UNUSED_RESULT(watch.ask(STREAM_LOST_MS + ms, 8, 1));
+        EXPECT_FALSE(watch.lost()) << ms;
+    }
+}
+
+// with no message that waits there is nothing to ask, for any time
+TEST(AP_DDS_STREAM_WATCH, an_idle_stream_is_not_lost)
+{
+    AP_DDS_Stream_Watch watch;
+    for (uint32_t ms = 0; ms < 60000; ms += 10) {
+        EXPECT_FALSE(watch.ask(ms, 7, 7)) << ms;
+        EXPECT_FALSE(watch.lost()) << ms;
+    }
+    // the time starts at the first message that waits
+    EXPECT_FALSE(watch.ask(60000, 8, 7));
+    EXPECT_FALSE(watch.ask(60199, 8, 7));
+    EXPECT_TRUE(watch.ask(60200, 8, 7));
+    // the stream is idle again, then a message waits with the same number
+    EXPECT_FALSE(watch.ask(60201, 7, 7));
+    EXPECT_FALSE(watch.ask(70000, 8, 7));
+    EXPECT_FALSE(watch.ask(70199, 8, 7));
+}
+
+// a DDS thread that stops for a moment did not ask, so the stream is not lost
+TEST(AP_DDS_STREAM_WATCH, a_stop_of_the_thread_is_not_a_loss)
+{
+    AP_DDS_Stream_Watch watch;
+    // through the wrap of the millisecond counter
+    const uint32_t start_ms = UINT32_MAX - 100;
+    EXPECT_FALSE(watch.ask(start_ms, 8, 0));
+    EXPECT_FALSE(watch.ask(start_ms + 199, 8, 0));
+    EXPECT_TRUE(watch.ask(start_ms + 10000, 8, 0));
+    EXPECT_FALSE(watch.lost());
+    EXPECT_FALSE(watch.ask(start_ms + 10001, 8, 1));
 }
 
 AP_GTEST_MAIN()

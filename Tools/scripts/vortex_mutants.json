@@ -4501,6 +4501,114 @@
       ]
     },
     {
+      "id": "dds-stream-idle",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": "if (sent == acknowledged) {",
+      "new": "if (false) {",
+      "reason": "a stream with no message that waits is not lost",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stream-progress",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": "if (!waiting || acknowledged != last_acknowledged) {",
+      "new": "if (!waiting) {",
+      "reason": "each acknowledge is progress: a slow link is not a lost link",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stream-start",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": "if (!waiting || acknowledged != last_acknowledged) {",
+      "new": "if (acknowledged != last_acknowledged) {",
+      "reason": "the time starts at the first message that waits",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stream-interval",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": "if (time_ms - ask_ms < ASK_MS) {",
+      "new": "if (time_ms - ask_ms <= ASK_MS) {",
+      "reason": "the request goes out 200 ms after the last progress",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stream-timer",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": [
+        "        ask_ms = time_ms;",
+        "        if (asks <= ASKS_MAX) {"
+      ],
+      "new": "        if (asks <= ASKS_MAX) {",
+      "reason": "each request has 200 ms for its answer",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stream-count",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": "if (asks <= ASKS_MAX) {",
+      "new": "if (true) {",
+      "reason": "a lost stream stays lost until a new session",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stream-count-again",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": [
+        "            asks = 0;",
+        "            return false;"
+      ],
+      "new": "            return false;",
+      "reason": "progress starts the count of the requests again",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stream-limit",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": "return asks > ASKS_MAX;",
+      "new": "return asks >= ASKS_MAX;",
+      "reason": "the last request also has time for its answer",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stream-reset",
+      "file": "libraries/AP_DDS/AP_DDS_Stream_Watch.h",
+      "old": [
+        "        waiting = false;",
+        "        asks = 0;"
+      ],
+      "new": "        waiting = false;",
+      "reason": "a new session does not get the count of the last one",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
       "id": "dds-frame-earth",
       "file": "libraries/AP_DDS/AP_DDS_Frames.h",
       "old": "enu_to_ned { 0, M_SQRT1_2, M_SQRT1_2, 0 }",

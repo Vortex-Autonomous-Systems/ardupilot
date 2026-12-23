@@ -877,6 +877,8 @@ def companion_selects_a_safety_mode_in_flight(flight):
     check(companion.set_mode(LOITER), f"the mode service refused LOITER in flight; {companion.describe()}")
     wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode on the ground station")
     companion.wait_control(False, 2, ControlStatus.REASON_COMPANION_MODE_CHANGE)
+    # the vehicle can still brake here if the scenario before this one failed in a movement
+    _wait_stopped(flight)
 
     velocity = companion.trajectory(NED, velocity=(2, 0, 0))
     expect_refused(

@@ -1692,9 +1692,12 @@ void AP_DDS_Client::main_loop(void)
                 had_ping_reply = false;
             }
 
-            if (num_pings_missed > 2) {
+            // Vortex F-19 (stopped stream fault): an agent that answers the
+            // pings but not the stream is lost also. No data can go to it
+            const bool no_ping = num_pings_missed > 2;
+            if (no_ping || stream_watch.lost()) {
                 GCS_SEND_TEXT(MAV_SEVERITY_ERROR,
-                              "%s No ping response, disconnecting", msg_prefix);
+                              "%s %s, disconnecting", msg_prefix, no_ping ? "No ping response" : "No acknowledge");
                 connected = false;
 #if AP_DDS_COMPANION_CONTROL_ENABLED
                 // Vortex F-19 (S-122): the link to the companion stopped.
@@ -1754,6 +1757,7 @@ bool AP_DDS_Client::init_session()
     // replier until create() makes them
     reader_gate.close_all();
     replier_gate.close_all();
+    stream_watch.reset();
 
     // Register topic callbacks
     uxr_set_topic_callback(&session, AP_DDS_Client::on_topic_trampoline, this);
@@ -2421,7 +2425,27 @@ void AP_DDS_Client::update()
     }
 #endif // AP_DDS_STATUS_PUB_ENABLED
 
+    check_output_stream();
     status_ok = uxr_run_session_time(&session, 1);
+}
+
+/*
+  Vortex F-19 (stopped stream fault): ask the agent for an acknowledge. The
+  library sends the heartbeat of a stream at next_heartbeat_timestamp. It
+  moves that time 200 ms ahead in each call, and update() calls it each
+  2 to 3 ms. So the heartbeat never goes out, and a stream whose messages are
+  all lost stays stopped. A time in the past makes the next call send it.
+  The agent then answers which messages are missing, and the library sends
+  them again.
+ */
+void AP_DDS_Client::check_output_stream()
+{
+    uxrOutputReliableStream &stream = session.streams.output_reliable[reliable_out.index];
+    if (!stream_watch.ask(AP_HAL::millis(), stream.last_sent, stream.last_acknown)) {
+        return;
+    }
+    stream.next_heartbeat_tries = 1;
+    stream.next_heartbeat_timestamp = 0;
 }
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS

@@ -814,6 +814,10 @@ OLD_SPEED_MS = 2.0
 # starts the repeat (UAGENT_CONFIG_HEARTBEAT_PERIOD), 0.2 s for one lost frame, 0.5 s of DDS_SP_TIMEOUT, 0.05 s for
 # the 20 Hz watchdog, and 0.05 s for the text. 1.5 s permits two more lost frames
 OLD_HOLD_LIMIT_S = 1.5
+# The calculated time from the repair to the next control status is 0.65 s: 0.2 s to the next request of the vehicle
+# for an acknowledge (AP_DDS_Stream_Watch), 0.2 s for one lost frame, 0.2 s of status period, and 0.05 s for the
+# poll. 1.0 s permits one more lost frame
+STATUS_BACK_LIMIT_S = 1.0
 # the demanded speed and 25 % for the overshoot of the speed controller
 OLD_SPEED_LIMIT_MS = OLD_SPEED_MS * 1.25
 # full speed until the hold, then the braking distance v * v / (2 * a) + v * a / (2 * j) with the default
@@ -830,6 +834,11 @@ def short_link_loss_bounds_an_old_setpoint(flight):
     waits in each reader, and 5 in the DDS history of each reader. The
     vehicle has no knowledge of their age, and it flies them. This scenario
     proves that DDS_SP_TIMEOUT bounds the effect.
+
+    In the other direction the loss takes all messages of the output stream
+    of the vehicle (8). The vehicle must ask the agent for an acknowledge,
+    or no control status and no service answer comes again in this session.
+    So the control status must come back soon after the repair.
 
     Before the loss the stream is north. In the loss it is east. So each
     movement to the east after the repair comes from an old setpoint. A
@@ -861,12 +870,13 @@ def short_link_loss_bounds_an_old_setpoint(flight):
         companion.stop_stream()
         flight.ppp_cable.plug()
     repaired = time.monotonic()
+    count = companion.status_count
     loss = repaired - cut
     check(loss < SHORT_LOSS_MAX_S, f"test error: the loss took {loss:.2f}s, and the session can end after 1.5 s")
     check(held_in_the_loss, f"no hold in the {loss:.2f}s with no setpoint")
 
     # what the old setpoints do: 6 s are more than the hold limit and the time to brake from 2 m/s (1.3 s)
-    held = None
+    held = back = None
     fastest = furthest = 0.0
     while time.monotonic() - repaired < 6.0:
         local = flight.gcs.local()
@@ -874,10 +884,14 @@ def short_link_loss_bounds_an_old_setpoint(flight):
         furthest = max(furthest, local.y - start.y)
         if held is None and flight.gcs.saw_text(HOLD_TEXT, repaired):
             held = time.monotonic() - repaired
+        if back is None and companion.status_count > count:
+            back = time.monotonic() - repaired
         time.sleep(0.05)
 
-    for text in ("No ping response", "Init complete", "companion lost"):
+    for text in ("No ping response", "No acknowledge", "Init complete", "Initialization passed", "companion lost"):
         check(not flight.gcs.saw_text(text, cut), f"the session or the control ended in a loss of {loss:.2f}s: '{text}'")
+    check(back is not None, "no control status came in 6 s after the repair, and the session stays: the stream stopped")
+    check(back < STATUS_BACK_LIMIT_S, f"the control status came {back:.2f}s after the repair, limit {STATUS_BACK_LIMIT_S}s")
     refusals_before(flight)
     check(_status(flight).in_control, f"the short loss ended the control; {companion.describe()}")
     arrived = _status(flight).accepted_count - accepted
@@ -898,7 +912,10 @@ def short_link_loss_bounds_an_old_setpoint(flight):
     stop_and_hold(flight)
     _wait_stopped(flight)
     # the count can have 5 setpoints from the 0.2 s between the last status and the cut
-    return f"loss {loss:.2f}s, session kept, {arrived} setpoints accepted from the last status; {result}"
+    return (
+        f"loss {loss:.2f}s, session kept, control status back after {back:.2f}s, "
+        f"{arrived} setpoints accepted from the last status; {result}"
+    )
 
 
 def pppd_restarts_in_flight(flight):
