@@ -267,7 +267,13 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
             previous_mode = control_mode;
             previous_mode_reason = control_mode_reason;
         }
-        if (mode_reason_is_companion(control_mode_reason) || reason == ModeReason::FENCE_BREACHED) {
+        bool new_owner = mode_reason_is_companion(control_mode_reason) || reason == ModeReason::FENCE_BREACHED;
+#if AP_EXTERNAL_CONTROL_ENABLED
+        // The fence is off and the vehicle stayed in the GUIDED of its
+        // return: a selection of GUIDED gives the companion control (S-123)
+        new_owner |= AP_ExternalControl::person_takes_mode_of_fence(control_mode_reason, reason);
+#endif
+        if (new_owner) {
             control_mode_reason = reason;
         }
         return true;

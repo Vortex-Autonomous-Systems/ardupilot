@@ -85,6 +85,7 @@
 #include <AP_Follow/AP_Follow.h>
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
 #include <AP_ExternalControl/AP_ExternalControl_SegmentLimits.h>
+#include <AP_ExternalControl/AP_ExternalControl_VtolGround.h>
 #if AP_EXTERNAL_CONTROL_ENABLED
 #include "AP_ExternalControl_Plane.h"
 #endif

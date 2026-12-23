@@ -544,6 +544,16 @@ bool AP_ExternalControl::arm_method_allowed(AP_Arming::Method method) const
     return arm_method_rule(companion_guided, method);
 }
 
+/*
+  Vortex F-19 (S-123, R2): the fence is off, and the vehicle is still in the
+  mode of its action. The pilot or the station can select that mode again.
+  A fence action that is not complete (FENCE_BREACHED) keeps the mode.
+ */
+bool AP_ExternalControl::person_takes_mode_of_fence(ModeReason present, ModeReason selected)
+{
+    return present == ModeReason::FENCE_REENABLE && is_pilot_or_gcs_reason(selected);
+}
+
 // raw receiver input for an RC channel (numbered from 1), 0 if not available
 uint16_t AP_ExternalControl::rc_input_pwm(uint8_t channel) const
 {

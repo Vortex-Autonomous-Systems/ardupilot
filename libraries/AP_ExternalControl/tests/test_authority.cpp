@@ -1328,6 +1328,30 @@ TEST(ArmMethodRule, CompleteTable)
     EXPECT_TRUE(AP_ExternalControl::arm_method_rule(true, AP_Arming::Method::MAVLINK));
 }
 
+// ---------------------------------------------------------------------------
+// S-123, R2: who takes the GUIDED of a fence action after the fence is off
+// ---------------------------------------------------------------------------
+
+TEST(FenceMode, OnlyAPersonTakesTheModeAfterTheFenceIsOff)
+{
+    const ModeReason persons[] {
+        ModeReason::RC_COMMAND, ModeReason::AUX_FUNCTION, ModeReason::THROTTLE_LAND_ESCAPE,
+        ModeReason::TOY_MODE, ModeReason::FRSKY_COMMAND, ModeReason::GCS_COMMAND,
+    };
+    for (uint8_t present = 0; present <= uint8_t(ModeReason::COMPANION_COMMAND); present++) {
+        for (uint8_t selected = 0; selected <= uint8_t(ModeReason::COMPANION_COMMAND); selected++) {
+            bool person = false;
+            for (const ModeReason p : persons) {
+                person |= p == ModeReason(selected);
+            }
+            // a fence action that is not complete (FENCE_BREACHED) keeps the mode
+            const bool expected = ModeReason(present) == ModeReason::FENCE_REENABLE && person;
+            EXPECT_EQ(AP_ExternalControl::person_takes_mode_of_fence(ModeReason(present), ModeReason(selected)), expected)
+                << "present " << unsigned(present) << " selected " << unsigned(selected);
+        }
+    }
+}
+
 TEST_F(CompanionControl, PilotDoesNotArmInGuidedOfTheCompanion)
 {
     const AP_Arming::Method sticks = AP_Arming::Method::RUDDER;

@@ -89,6 +89,19 @@ def _height(flight):
     return 0.0 if local is None else -local.z
 
 
+def _start_disarmed(flight):
+    """A scenario before this one can fail and leave the aircraft armed. The station lands it (QLAND). On the ground
+    the station disarms it by force, because the normal disarm can be the fault that the other scenario found."""
+    if not flight.gcs.armed():
+        return
+    if _height(flight) > 2.0:
+        flight.gcs.set_mode(QLAND)
+        wait_until(lambda: not flight.gcs.armed(), 150, "vehicle to land and disarm before the scenario")
+    else:
+        flight.gcs.force_disarm()
+        wait_until(lambda: not flight.gcs.armed(), 5, "the disarm by the station before the scenario")
+
+
 @critical
 def not_in_control_on_the_ground(flight):
     """Owner rulings S-122, S-125: on the ground and disarmed the companion is not in control. Its arm request
@@ -119,12 +132,17 @@ def arming_needs_the_cutoff_switch(flight):
 @critical
 def vtol_takeoff(flight):
     """The companion selects guided on the ground (R2), the station arms (S-125), and the companion takes
-    off vertically."""
+    off vertically.
+
+    The take-off command comes 6 s after the arm. The motors idle on the ground in that time. The upstream
+    landing detector says "flying" after 5 s, and the vehicle must still accept the take-off."""
     companion = flight.companion
     companion.heartbeat_enabled = True
+    _start_disarmed(flight)
     companion_selects_guided_on_the_ground(flight, GUIDED)
     flight.gcs.arm(180)
     companion.wait_control(True, 3)
+    stays_true(lambda: flight.gcs.armed() and _height(flight) < 2.0, 6, "the aircraft waits armed on the ground")
     check(companion.takeoff(TAKEOFF_ALT), f"take-off was refused; {companion.describe()}")
     wait_until(lambda: _height(flight) > TAKEOFF_ALT - 2, 90, "take-off altitude")
     # the pilot centres the throttle stick once airborne
@@ -281,8 +299,13 @@ def heartbeat_loss_lands(flight):
     that comes back cannot stop the landing with GUIDED (R2)."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 2)
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
     ensure_control(flight, GUIDED)
-    wait_until(lambda: status(flight).loss_action == 2, 3, "new loss action to take effect")
+    wait_until(
+        lambda: status(flight).loss_action == 2 and status(flight).heartbeat_timeout_ms == 2000,
+        3,
+        "new watchdog settings",
+    )
 
     died = time.monotonic()
     companion.heartbeat_enabled = False
@@ -345,7 +368,7 @@ def companion_ends_a_mission_segment(flight):
     companion = flight.companion
     request = VehicleCommand.Request
     not_ready = ControlStatus.RESULT_NOT_READY
-    check(not flight.gcs.armed(), "scenario expects a disarmed vehicle")
+    _start_disarmed(flight)
     companion.heartbeat_enabled = True
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)

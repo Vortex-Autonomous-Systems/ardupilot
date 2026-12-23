@@ -66,6 +66,10 @@ void Plane::fence_check()
             case AC_Fence::Action::AUTOLAND_OR_RTL:
                 if (plane.control_mode_reason == ModeReason::FENCE_BREACHED &&
                     control_mode->is_guided_mode()) {
+                    // Vortex F-19: the previous mode can be GUIDED too. Then
+                    // the mode does not start again, and the throttle must
+                    // not stay with the stick of the pilot
+                    guided_throttle_passthru = false;
                     set_mode(*previous_mode, ModeReason::FENCE_RETURN_PREVIOUS_MODE);
                 }
                 break;

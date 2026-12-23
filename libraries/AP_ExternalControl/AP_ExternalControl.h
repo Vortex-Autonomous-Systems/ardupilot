@@ -389,6 +389,12 @@ public:
     static bool arm_method_rule(bool companion_guided, AP_Arming::Method method) WARN_IF_UNUSED;
     bool arm_method_allowed(AP_Arming::Method method) const WARN_IF_UNUSED;
 
+    // Vortex F-19 (S-123, R2): a fence action in GUIDED (Plane) can leave the
+    // vehicle in GUIDED when the fence is set to off. That GUIDED gives no
+    // control. True if a selection of the present mode with the reason
+    // selected gives the mode a new owner: only the pilot or the station
+    static bool person_takes_mode_of_fence(ModeReason present, ModeReason selected) WARN_IF_UNUSED;
+
     // Vortex F-19 (EC-24): the filter of the RC cut-off switch
     enum class CutoffInput : uint8_t {
         NONE,   // no valid input, or a value between low and high

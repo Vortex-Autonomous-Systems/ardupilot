@@ -5458,6 +5458,67 @@
       "new": "off_by_person = by_person || off_by_person;",
       "reason": "an off of a person ends when the fence is on again",
       "in_test": true
+    },
+    {
+      "id": "vtol-ground-guided",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
+      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "new": "return !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "reason": "a different mode keeps the upstream check of the landing",
+      "in_test": true
+    },
+    {
+      "id": "vtol-ground-takeoff",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
+      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "new": "return guided && ground_idle && throttle <= THROTTLE_MAX;",
+      "reason": "a take-off is a flight from its start",
+      "in_test": true
+    },
+    {
+      "id": "vtol-ground-idle",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
+      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "new": "return guided && !takeoff && throttle <= THROTTLE_MAX;",
+      "reason": "motors with power can carry the vehicle",
+      "in_test": true
+    },
+    {
+      "id": "vtol-ground-throttle",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
+      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "new": "return guided && !takeoff && ground_idle;",
+      "reason": "motors with a throttle demand can carry the vehicle",
+      "in_test": true
+    },
+    {
+      "id": "vtol-ground-off",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl_VtolGround.h",
+      "old": "return guided && !takeoff && ground_idle && throttle <= THROTTLE_MAX;",
+      "new": "return false;",
+      "reason": "a QuadPlane that waits in GUIDED on the ground does not fly (S-125, EC-02)",
+      "in_test": true
+    },
+    {
+      "id": "fence-mode-person",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return present == ModeReason::FENCE_REENABLE && is_pilot_or_gcs_reason(selected);",
+      "new": "return present == ModeReason::FENCE_REENABLE;",
+      "reason": "only the pilot or the station takes the mode after a fence action (S-123)"
+    },
+    {
+      "id": "fence-mode-present",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return present == ModeReason::FENCE_REENABLE && is_pilot_or_gcs_reason(selected);",
+      "new": "return is_pilot_or_gcs_reason(selected);",
+      "reason": "a fence action that is not complete keeps the mode (R2)"
+    },
+    {
+      "id": "fence-mode-off",
+      "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
+      "old": "return present == ModeReason::FENCE_REENABLE && is_pilot_or_gcs_reason(selected);",
+      "new": "return false;",
+      "reason": "a choice of the station gives control again after a fence action (S-123)"
     }
   ],
   "required_tables": [
