@@ -10,9 +10,10 @@ The whole Copter flight is flown over that link, then the link itself is
 tested: MAVLink has to work beside DDS, and the vehicle has to cope with the
 cable being pulled in flight and plugged back in.
 
-Vortex F-18, F-19 (owner rulings S-122 to S-129, and R1 to R3 of 2026-12-23):
-the companion's MAVLink link has a permitted list. The companion writes the
-tuning parameters while the vehicle is disarmed, uploads a mission with
+Vortex F-18, F-19 (owner rulings S-122 to S-129, R1 to R3 of 2026-12-23, and
+"no tuning by the companion" of 2026-12-24): the companion's MAVLink link has
+a permitted list. The companion writes the update lease DDS_UPD_LOCK while
+the vehicle is disarmed and no other parameter, uploads a mission with
 permitted items, commands the gripper, and selects a mode that the mode rule
 permits. Everything else is refused: each other parameter, the fence, the
 signing key, the arm, RC input and flight setpoints. After a loss of the link the next heartbeat gives the control
@@ -20,12 +21,21 @@ back in GUIDED: there is no latch.
 """
 
 import json
+import math
 import os
 import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import HOLD_TEXT, ensure_control, refusals_before, station_gives_control, stop_and_hold, wait_hold
+from helpers import (
+    HOLD_TEXT,
+    check_companion_writes_the_lease,
+    ensure_control,
+    refusals_before,
+    station_gives_control,
+    stop_and_hold,
+    wait_hold,
+)
 from helpers import status as _status
 from helpers import wait_stopped as _wait_stopped
 from pymavlink import mavutil
@@ -188,8 +198,8 @@ def _command_int_over(link, command, x, y, z, timeout=5):
 FENCE = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
 
 # S-120: AP_DDS_COMPANION_INTERFACE_VERSION of the firmware under test
-# (3: DDS control 0.3.x and MAVLink profile 0.6.x, owner rulings of 2026-12-23)
-IF_VER = 3
+# (4: DDS control 0.4.x and MAVLink profile 0.6.x, CR-0023)
+IF_VER = 4
 
 
 def _envelope_fence(flight, half_side_deg=0.005):
@@ -287,9 +297,10 @@ def companion_mavlink_link_is_restricted(flight):
     takeoff, with the key provisioned.
 
     Refused: the signing key, a parameter that is not on the list
-    (ARMING_SKIPCHK, SERVO9_FUNCTION, SCR_ENABLE), the fence disable, the arm
-    (S-125), the flight termination, the home position, and a mission with a
-    servo item. Accepted: a tuning parameter and a mission upload (R3).
+    (ARMING_SKIPCHK, SERVO9_FUNCTION, SCR_ENABLE, the tuning parameters), the
+    fence disable, the arm (S-125), the flight termination, the home position,
+    and a mission with a servo item. Accepted: the update lease and a mission
+    upload (R3).
 
     The vehicle sends no text for each refusal, so each refusal is proved by
     the state of the vehicle or the answer of the protocol."""
@@ -310,27 +321,20 @@ def companion_mavlink_link_is_restricted(flight):
         after = flight.gcs.param_get("ARMING_SKIPCHK")
         check(abs(after - before) < 1e-4, f"ARMING_SKIPCHK changed from {before} to {after}")
 
-        for name, value in (("SERVO9_FUNCTION", 51), ("SCR_ENABLE", 1), ("SCR_LD_CHECKSUM", 1)):
+        writes = (("SERVO9_FUNCTION", 51), ("SCR_ENABLE", 1), ("SCR_LD_CHECKSUM", 1)) + copter.TUNING_WRITES
+        for name, value in writes:
             before = flight.gcs.param_get(name)
             reported = _param_set_over(link, name, value)
             check(reported is not None, f"no answer to the write of {name} over the PPP link")
             after = flight.gcs.param_get(name)
             check(before != value and after == before, f"{name} changed from {before} to {after}, the write asked {value}")
 
-        # positive control: a parameter of the permitted list
-        name = copter.TUNING_PARAMETER
-        before = flight.gcs.param_get(name)
-        reported = _param_set_over(link, name, before + 2)
-        check(reported is not None, f"no answer to the write of {name} over the PPP link")
-        after = flight.gcs.param_get(name)
-        check(abs(after - (before + 2)) < 1e-3, f"{name} is {after} after a write of {before + 2}")
-        reported = _param_set_over(link, name, before)
-        check(
-            reported is not None and abs(reported - before) < 1e-3,
-            f"the companion could not write {name} back: the vehicle reports {reported}, expected {before}",
-        )
-        after = flight.gcs.param_get(name)
-        check(abs(after - before) < 1e-3, f"{name} is {after} after a write of {before}")
+        # positive control: the one parameter of the permitted list
+        def write_lease(seconds):
+            answer = _param_set_over(link, "DDS_UPD_LOCK", seconds)
+            check(answer is not None, "no answer to the write of DDS_UPD_LOCK over the PPP link")
+
+        check_companion_writes_the_lease(flight, write_lease, "MAVLink")
         # the companion reads each parameter
         check(_param_read_over(link, "GUID_TIMEOUT") is not None, "the companion could not read a parameter")
 
@@ -364,7 +368,7 @@ def companion_mavlink_link_is_restricted(flight):
         check(result == m.MAV_MISSION_ACCEPTED, f"the mission clear from the companion answered {result}")
     finally:
         link.close()
-    return "signing key, parameters, fence, arm, termination, home and servo item refused; tuning and a mission accepted"
+    return "signing key, parameters, fence, arm, termination, home and servo item refused; lease and a mission accepted"
 
 
 # the fence parameters and values a companion could use to mirror its
@@ -823,6 +827,10 @@ OLD_SPEED_LIMIT_MS = OLD_SPEED_MS * 1.25
 # full speed until the hold, then the braking distance v * v / (2 * a) + v * a / (2 * j) with the default
 # acceleration a of 2.5 m/s/s (WP_ACC) and jerk j of 5 m/s/s/s (PSC_NE_JERK): 3.0 m + 0.8 m + 0.5 m
 OLD_DISTANCE_LIMIT_M = OLD_SPEED_MS * OLD_HOLD_LIMIT_S + OLD_SPEED_MS ** 2 / 5.0 + OLD_SPEED_MS * 2.5 / 10.0
+# each of these texts shows that the session or the control ended
+SESSION_END_TEXTS = ("No ping response", "No acknowledge", "Init complete", "Initialization passed", "companion lost")
+# the distance to the old position target
+OLD_TARGET_M = 10.0
 
 
 def short_link_loss_bounds_an_old_setpoint(flight):
@@ -841,9 +849,9 @@ def short_link_loss_bounds_an_old_setpoint(flight):
     So the control status must come back soon after the repair.
 
     Before the loss the stream is north. In the loss it is east. So each
-    movement to the east after the repair comes from an old setpoint. A
-    velocity shows the bound. A position target has no time limit, and this
-    scenario does not show it."""
+    movement to the east after the repair comes from an old setpoint. The
+    stamp of each setpoint is 0, so the vehicle does not check the age
+    (CR-0023). The next scenario has a position target with a stamp."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
@@ -888,7 +896,7 @@ def short_link_loss_bounds_an_old_setpoint(flight):
             back = time.monotonic() - repaired
         time.sleep(0.05)
 
-    for text in ("No ping response", "No acknowledge", "Init complete", "Initialization passed", "companion lost"):
+    for text in SESSION_END_TEXTS:
         check(not flight.gcs.saw_text(text, cut), f"the session or the control ended in a loss of {loss:.2f}s: '{text}'")
     check(back is not None, "no control status came in 6 s after the repair, and the session stays: the stream stopped")
     check(back < STATUS_BACK_LIMIT_S, f"the control status came {back:.2f}s after the repair, limit {STATUS_BACK_LIMIT_S}s")
@@ -915,6 +923,69 @@ def short_link_loss_bounds_an_old_setpoint(flight):
     return (
         f"loss {loss:.2f}s, session kept, control status back after {back:.2f}s, "
         f"{arrived} setpoints accepted from the last status; {result}"
+    )
+
+
+def short_link_loss_refuses_a_late_target(flight):
+    """The link stops for 0.9 s in flight, and the companion sends a position target in that time (CR-0023).
+
+    The DDS session stays, so the agent sends the target after the loss. The
+    target has the vehicle time in its stamp. It is older than 0.5 s then
+    (AP_DDS_Stamp_Check), and the vehicle refuses it with DENIED: it does not
+    move. The companion then sends the same target with a new stamp, and the
+    vehicle flies to it. So only the age was the cause of the refusal."""
+    companion = flight.companion
+    flight.gcs.param_set("DDS_LOSS_ACT", 0)
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
+    ensure_control(flight, GUIDED)
+    companion.stop_stream()
+    _wait_stopped(flight)
+    start = flight.gcs.local()
+    target = companion.trajectory(NED, position=(start.x, start.y + OLD_TARGET_M, start.z))
+    refused = refusals_before(flight)
+    accepted = _status(flight).accepted_count
+
+    try:
+        cut = time.monotonic()
+        flight.ppp_cable.unplug()
+        # a byte that the cable already carries arrives before the target
+        time.sleep(0.05)
+        target.header.stamp = companion.vehicle_stamp()
+        companion.pub_traj.publish(target)
+        time.sleep(max(0.0, cut + SHORT_LOSS_S - time.monotonic()))
+    finally:
+        flight.ppp_cable.plug()
+    repaired = time.monotonic()
+    loss = repaired - cut
+    check(loss < SHORT_LOSS_MAX_S, f"test error: the loss took {loss:.2f}s, and the session can end after 1.5 s")
+
+    # the old target arrives in this time (the scenario above: 0.7 s at most)
+    furthest = 0.0
+    while time.monotonic() - repaired < 4.0:
+        local = flight.gcs.local()
+        furthest = max(furthest, math.hypot(local.x - start.x, local.y - start.y))
+        time.sleep(0.05)
+    for text in SESSION_END_TEXTS:
+        check(not flight.gcs.saw_text(text, cut), f"the session or the control ended in a loss of {loss:.2f}s: '{text}'")
+    after = refusals_before(flight)
+    status = _status(flight)
+    check(status.accepted_count == accepted, f"the vehicle accepted the late target; {companion.describe()}")
+    check(furthest < 1.0, f"the vehicle moved {furthest:.2f} m after the repair: it flew to the late target")
+    # with no refusal the target did not arrive, and this flight proves nothing
+    check(after > refused, f"no refusal: the late target did not arrive; {companion.describe()}")
+    check(status.last_result == ControlStatus.RESULT_DENIED, f"the late target is not DENIED; {companion.describe()}")
+    check(status.in_control, f"the late target ended the control; {companion.describe()}")
+
+    # the same target with a new stamp
+    target.header.stamp = companion.vehicle_stamp()
+    companion.pub_traj.publish(target)
+    took = wait_until(lambda: abs(flight.gcs.local().y - start.y - OLD_TARGET_M) < 1.0, 20, "vehicle at the new target")
+    refusals_before(flight)
+    check(_status(flight).accepted_count > accepted, f"no accepted target; {companion.describe()}")
+    _wait_stopped(flight)
+    return (
+        f"loss {loss:.2f}s, session kept, late target refused ({after - refused}), moved {furthest:.2f} m; "
+        f"the same target with a new stamp flown in {took:.1f}s"
     )
 
 
@@ -951,6 +1022,7 @@ SCENARIOS = [
     link_budget_and_topic_rates,
     gripper_command_obeys_the_cutoff,
     short_link_loss_bounds_an_old_setpoint,
+    short_link_loss_refuses_a_late_target,
     cable_unplugged_in_flight_and_plugged_back,
     pppd_restarts_in_flight,
     copter.SCENARIOS[-1],

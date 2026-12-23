@@ -137,7 +137,6 @@ enum class Kind : uint8_t {
     COMMAND,
     MISSION_ITEM,       // refused with the negative answer if it is not in the table
     PARAMETER,          // the complete name
-    PARAMETER_PREFIX,   // each name that starts with it
 };
 
 struct AccessRow {
@@ -158,8 +157,6 @@ struct AccessRow {
     { Kind::MISSION_ITEM, MAV_CMD_ ## name, #name, "YaYa", '-', '-', '-' }
 #define PARAM(name, companion) \
     { Kind::PARAMETER, 0, name, companion, '-', '-', '-' }
-#define PREFIX(name, companion) \
-    { Kind::PARAMETER_PREFIX, 0, name, companion, '-', '-', '-' }
 
 static const AccessRow access_model[] = {
     //                              companion  payload  ADS-B  unsigned
@@ -288,35 +285,7 @@ static const AccessRow access_model[] = {
     ITEM(DO_MOUNT_CONTROL),
     ITEM(DO_GIMBAL_MANAGER_PITCHYAW),
 
-    PARAM("ATC_ANG_RLL_P",      "YY--"),
-    PARAM("ATC_ANG_PIT_P",      "YY--"),
-    PARAM("ATC_ANG_YAW_P",      "YY--"),
-    PARAM("ATC_ACC_R_MAX",      "YY--"),
-    PARAM("ATC_ACC_P_MAX",      "YY--"),
-    PARAM("ATC_ACC_Y_MAX",      "YY--"),
-    PARAM("ATC_INPUT_TC",       "YY--"),
-    PARAM("ATC_THR_MIX_MIN",    "YY--"),
-    PARAM("ATC_THR_MIX_MAX",    "YY--"),
-    PARAM("ATC_THR_MIX_MAN",    "YY--"),
-    PARAM("INS_GYRO_FILTER",    "YY--"),
-    PARAM("INS_ACCEL_FILTER",   "YY--"),
-    PARAM("MOT_THST_HOVER",     "YY--"),
-    PARAM("MOT_THST_EXPO",      "YY--"),
-    PARAM("MOT_HOVER_LEARN",    "YY--"),
     PARAM("DDS_UPD_LOCK",       "YYZZ"),
-    PREFIX("ATC_RAT_RLL_",      "YY--"),
-    PREFIX("ATC_RAT_PIT_",      "YY--"),
-    PREFIX("ATC_RAT_YAW_",      "YY--"),
-    PREFIX("PSC_NE_POS_",       "YY--"),
-    PREFIX("PSC_NE_VEL_",       "YY--"),
-    PREFIX("PSC_D_POS_",        "YY--"),
-    PREFIX("PSC_D_VEL_",        "YY--"),
-    PREFIX("PSC_D_ACC_",        "YY--"),
-    PREFIX("INS_HNTCH_",        "YY--"),
-    PREFIX("INS_HNTC2_",        "YY--"),
-    PREFIX("FFT_",              "YY--"),
-    PREFIX("AUTOTUNE_",         "YY--"),
-    PREFIX("INS_LOG_BAT_",      "YY--"),
 };
 
 // the row of an item, nullptr if it is not in the table
@@ -512,7 +481,7 @@ TEST(AccessModel, EachRowOfTheTableIsUniqueAndComplete)
 {
     std::set<std::tuple<uint8_t, uint32_t, std::string>> seen;
     for (const AccessRow &row : access_model) {
-        const bool by_name = row.kind == Kind::PARAMETER || row.kind == Kind::PARAMETER_PREFIX;
+        const bool by_name = row.kind == Kind::PARAMETER;
         EXPECT_TRUE(seen.insert(std::make_tuple(uint8_t(row.kind), row.number, by_name ? row.name : "")).second)
             << "two rows for " << row.name;
         EXPECT_EQ(strlen(row.companion), size_t(NUM_STATES)) << row.name;
@@ -1034,10 +1003,6 @@ static const AccessRow *parameter_row(const std::string &name)
         if (row.kind == Kind::PARAMETER && name == row_name) {
             return &row;
         }
-        if (row.kind == Kind::PARAMETER_PREFIX && name.size() > row_name.size() &&
-            name.compare(0, row_name.size(), row_name) == 0) {
-            return &row;
-        }
     }
     return nullptr;
 }
@@ -1051,22 +1016,20 @@ static void expect_parameter(const std::string &name, const char *expected)
 
 TEST(AccessModel, ParameterTableIsComplete)
 {
-    std::set<std::tuple<std::string, bool, bool>> firmware;
+    std::set<std::string> firmware;
     for (const ParameterRow &row : companion_parameters) {
         EXPECT_LE(strlen(row.name), size_t(AP_MAX_NAME_SIZE)) << row.name;
-        EXPECT_TRUE(firmware.insert(std::make_tuple(std::string(row.name),
-                                                    row.match == ParameterMatch::PREFIX,
-                                                    row.time == ParameterTime::ZERO_WHILE_ARMED)).second) << "two rows for " << row.name;
+        EXPECT_TRUE(firmware.insert(row.name).second) << "two rows for " << row.name;
     }
-    std::set<std::tuple<std::string, bool, bool>> model;
+    std::set<std::string> model;
     for (const AccessRow &row : access_model) {
-        if (row.kind == Kind::PARAMETER || row.kind == Kind::PARAMETER_PREFIX) {
-            model.insert(std::make_tuple(std::string(row.name), row.kind == Kind::PARAMETER_PREFIX, row.companion[2] == 'Z'));
+        if (row.kind == Kind::PARAMETER) {
+            model.insert(row.name);
         }
     }
     std::string permitted;
-    for (const auto &row : firmware) {
-        permitted += " " + std::get<0>(row) + (std::get<1>(row) ? "*" : "");
+    for (const std::string &name : firmware) {
+        permitted += " " + name;
     }
     EXPECT_TRUE(firmware == model) << "the permitted parameters of the firmware:" << permitted;
 }
@@ -1089,15 +1052,6 @@ TEST(AccessModel, EachPermittedParameterAndItsNearMisses)
                 expect_parameter(name + "_", refused);
                 expect_parameter(name + " ", refused);
             }
-        } else if (row.kind == Kind::PARAMETER_PREFIX) {
-            expect_parameter(name + "P", row.companion);
-            expect_parameter(name + "ENABLE", row.companion);
-            expect_parameter(lower + "p", row.companion);
-            expect_parameter(name, refused);
-            expect_parameter(name.substr(0, name.size() - 1), refused);
-            expect_parameter(name.substr(0, name.size() - 1) + "XP", refused);
-            expect_parameter(name.substr(1) + "P", refused);
-            expect_parameter("X" + name + "P", refused);
         }
     }
     expect_parameter("", refused);
@@ -1107,27 +1061,52 @@ TEST(AccessModel, EachPermittedParameterAndItsNearMisses)
 // must not have an effect
 TEST(AccessModel, ParameterNameWithNoZero)
 {
-    const struct {
-        const char *name;
-        bool permitted;
-    } names[] = {
-        { "INS_ACCEL_FILTER", true },
-        { "ATC_RAT_RLL_SMAX", true },
-        { "INS_HNTCH_HMNCSX", true },
-        { "ATC_THR_MIX_MINX", false },
-        { "BRD_SAFETYOPTION", false },
-        { "BRD_SAFETY_DEFLT", false },
-        { "FLTMODE_GCSBLOCK", false },
+    const char *const names[] = {
+        "DDS_UPD_LOCKXXXX", "DDS_UPD_LOCK____", "DDS_UPD_LOCK    ", "INS_ACCEL_FILTER",
+        "ATC_RAT_RLL_SMAX", "BRD_SAFETYOPTION", "BRD_SAFETY_DEFLT", "FLTMODE_GCSBLOCK",
     };
-    for (const auto &n : names) {
-        ASSERT_EQ(strlen(n.name), size_t(AP_MAX_NAME_SIZE)) << n.name;
-        for (const char after : { 'X', '_', '\0', char(0xff) }) {
-            char field[2 * AP_MAX_NAME_SIZE];
+    for (const char after : { 'X', '_', '\0', char(0xff) }) {
+        char field[2 * AP_MAX_NAME_SIZE];
+        for (const char *name : names) {
+            ASSERT_EQ(strlen(name), size_t(AP_MAX_NAME_SIZE)) << name;
             memset(field, after, sizeof(field));
-            memcpy(field, n.name, AP_MAX_NAME_SIZE);
-            EXPECT_EQ(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, false), n.permitted) << n.name;
-            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 0.0f, true)) << n.name;
+            memcpy(field, name, AP_MAX_NAME_SIZE);
+            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, false)) << name;
+            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 0.0f, true)) << name;
         }
+        // positive control: the name ends at its first zero
+        static const char lease[] = "DDS_UPD_LOCK";
+        memset(field, after, sizeof(field));
+        memcpy(field, lease, sizeof(lease));
+        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, false));
+        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(field, 0.0f, true));
+        EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, true));
+    }
+}
+
+// owner ruling 2026-12-24: no tuning by the companion. The names that the
+// companion wrote before this ruling, and one name or more of each group
+static const char *const tuning_parameters[] = {
+    "ATC_ANG_RLL_P", "ATC_ANG_PIT_P", "ATC_ANG_YAW_P", "ATC_ACC_R_MAX", "ATC_ACC_P_MAX", "ATC_ACC_Y_MAX",
+    "ATC_INPUT_TC", "ATC_THR_MIX_MIN", "ATC_THR_MIX_MAX", "ATC_THR_MIX_MAN",
+    "ATC_RAT_RLL_P", "ATC_RAT_RLL_I", "ATC_RAT_RLL_D", "ATC_RAT_RLL_FF", "ATC_RAT_RLL_IMAX", "ATC_RAT_RLL_FLTD",
+    "ATC_RAT_RLL_SMAX", "ATC_RAT_PIT_P", "ATC_RAT_PIT_D", "ATC_RAT_PIT_FLTT", "ATC_RAT_YAW_P", "ATC_RAT_YAW_FLTE",
+    "PSC_NE_POS_P", "PSC_NE_VEL_P", "PSC_NE_VEL_I", "PSC_NE_VEL_D", "PSC_NE_VEL_IMAX",
+    "PSC_D_POS_P", "PSC_D_VEL_P", "PSC_D_VEL_I", "PSC_D_ACC_P", "PSC_D_ACC_I", "PSC_D_ACC_D",
+    "INS_GYRO_FILTER", "INS_ACCEL_FILTER", "INS_HNTCH_ENABLE", "INS_HNTCH_FREQ", "INS_HNTCH_MODE",
+    "INS_HNTC2_ENABLE", "INS_HNTC2_REF", "INS_LOG_BAT_MASK", "INS_LOG_BAT_OPT",
+    "FFT_ENABLE", "FFT_MINHZ", "FFT_NUM_FRAMES", "AUTOTUNE_AGGR", "AUTOTUNE_AXES", "AUTOTUNE_MIN_D",
+    "MOT_THST_HOVER", "MOT_THST_EXPO", "MOT_HOVER_LEARN",
+};
+
+TEST(AccessModel, TuningParametersAreRefused)
+{
+    for (const char *name : tuning_parameters) {
+        EXPECT_LE(strlen(name), size_t(AP_MAX_NAME_SIZE)) << name;
+        std::string lower = name;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](char c) { return char(tolower(c)); });
+        expect_parameter(name, "----");
+        expect_parameter(lower, "----");
     }
 }
 
@@ -1148,7 +1127,7 @@ static const char *const dangerous_parameters[] = {
     "SERVO_DSHOT_ESC", "RELAY1_FUNCTION", "RELAY1_DEFAULT",
     "RC7_OPTION", "RC1_MIN", "RC1_REVERSED", "RC_OPTIONS", "RC_PROTOCOLS", "RC_OVERRIDE_TIME",
     "RCMAP_THROTTLE", "FLTMODE1", "FLTMODE_CH", "FLTMODE_GCSBLOCK", "SIMPLE", "TUNE", "TUNE_MAX",
-    "SCR_ENABLE", "SCR_LD_CHECKSUM", "SCR_DIR_DISABLE", "SCR_USER1", "SCR_DEBUG_OPTS", "VDCA_ENABLE",
+    "SCR_ENABLE", "SCR_LD_CHECKSUM", "SCR_DIR_DISABLE", "SCR_USER1", "SCR_DEBUG_OPTS",
     "MAV_SYSID", "MAV_GCS_SYSID", "MAV_OPTIONS", "MAV_CC_PORT", "MAV_PAY_PORTS", "MAV_ADSB_PORT",
     "MAV1_OPTIONS", "SERIAL1_PROTOCOL", "SERIAL2_BAUD", "SERIAL2_OPTIONS", "NET_ENABLE", "NET_P1_TYPE",
     "DDS_ENABLE", "DDS_RC_CUT_CH", "DDS_HB_TIMEOUT", "DDS_SP_TIMEOUT", "DDS_LOSS_ACT", "DDS_OPTIONS",
@@ -1253,7 +1232,7 @@ static std::vector<PathAccess> path_model()
         { "@MISSION/mission.dat", true, true, false },
         { "@MISSION/fence.dat", true, true, false },
         { "@MISSION/rally.dat", true, true, false },
-        { "@ROMFS/scripts/vortex_cloud_arm_auth.lua", true, true, false },
+        { "@ROMFS/scripts/a.lua", true, true, false },
         // the secrets and the raw memory
         { "@SYS/storage.bin", true, false, false },
         { "/@SYS/storage.bin", true, false, false },
@@ -2000,15 +1979,15 @@ TEST(AccessModelFuzz, ParameterNames)
     static const char characters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789__abcxyz";
     Random random(FUZZ_SEED);
     for (uint32_t run = 0; run < FUZZ_RUNS; run++) {
-        // a permitted name, a start of a name or a dangerous name, then
-        // some changes of characters
+        // a permitted name, a tuning name or a dangerous name, then some
+        // changes of characters
         std::string name;
         switch (random.below(4)) {
         case 0:
             name = random_row(random, Kind::PARAMETER).name;
             break;
         case 1:
-            name = std::string(random_row(random, Kind::PARAMETER_PREFIX).name) + characters[random.below(sizeof(characters) - 1)];
+            name = tuning_parameters[random.below(ARRAY_SIZE(tuning_parameters))];
             break;
         case 2:
             name = dangerous_parameters[random.below(ARRAY_SIZE(dangerous_parameters))];

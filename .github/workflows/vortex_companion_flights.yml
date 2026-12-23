@@ -4,8 +4,8 @@ name: vortex companion flights
 # (Tools/ros2/companion_control_tests) on each push. Before this workflow,
 # only the AWS job of the release gate flew them.
 #
-# The flights are those of aws/fw_e2e_job.sh: 13 flights in the phases
-# companion, ppp and vdca. No flight is left out. The last job reads the
+# The flights are those of aws/fw_e2e_job.sh: 12 flights in the phases
+# companion and ppp. No flight is left out. The last job reads the
 # results of all the flight jobs, and it fails if a flight of the gate has no
 # result. Thus a flight that somebody removes from the matrix is not green.
 #
@@ -13,7 +13,7 @@ name: vortex companion flights
 #   - here ROS 2 Humble, Python 3.10 and the DDS agent v2.4.2 in the container
 #     of "colcon build/test", there ROS 2 Jazzy and Python 3.12;
 #   - here 4 processors for one flight, there 16;
-#   - here the flights run in 8 jobs at the same time, there one after the
+#   - here the flights run in 7 jobs at the same time, there one after the
 #     other.
 #
 # The PPP flights need root, a network interface and the ppp driver of the
@@ -26,7 +26,7 @@ name: vortex companion flights
 # longer): copter 491, copter_implicit 79, copter_latch 119,
 # copter_failsafe 224, rover 133, quadplane 67, quadplane_fw 160,
 # copter_serial 390, rover_serial 128, copter_ppp 506, rover_ppp 137,
-# quadplane_ppp 67, copter_vdca 381.
+# quadplane_ppp 67.
 #
 # A slow runner: the checks of the harness use the clock of the runner, and
 # the watchdogs of the vehicle use the clock of the simulator. The report of
@@ -172,7 +172,6 @@ jobs:
           - {name: copter-serial, phase: companion, flights: 'copter_serial', options: '--user root'}
           - {name: rover, phase: companion, flights: 'rover rover_serial', options: '--user root'}
           - {name: quadplane, phase: companion, flights: 'quadplane quadplane_fw', options: '--user root'}
-          - {name: copter-vdca, phase: vdca, flights: 'copter_vdca', options: '--user root'}
           # pppd makes a network interface: only these jobs are privileged
           - {name: copter-ppp, phase: ppp, flights: 'copter_ppp', options: '--user root --privileged'}
           - {name: rover-quadplane-ppp, phase: ppp, flights: 'rover_ppp quadplane_ppp', options: '--user root --privileged'}

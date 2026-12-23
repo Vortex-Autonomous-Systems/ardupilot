@@ -2322,8 +2322,10 @@ return update, 1000
     def VortexAccessScriptPin(self):
         '''R5: with the pin SCR_LD_CHECKSUM, a script of the SD card that somebody changed does not run, and the vehicle
         does not arm. The companion cannot write the pin or another SCR_ parameter. When the station writes the new
-        pin and restarts the scripts, the script runs. A second restart keeps the checksum correct'''
+        pin and restarts the scripts, the script runs. A second restart keeps the checksum correct. With one more
+        script on the card, no script of the card runs'''
         NAME = "vx_pin.lua"
+        EXTRA = "vx_extra.lua"
 
         def script(marker):
             return """
@@ -2399,23 +2401,46 @@ return update, 1000
                 for m in self.context_collection("STATUSTEXT"):
                     if "SD scripts refused" in m.text:
                         raise NotAchievedException("the restart gave a wrong checksum: %s" % m.text)
+
+            self.start_subtest("the pin of the scripts that run has the same recipe")
+            self.set_parameter("SCR_RUN_CHECKSUM", pin_b)
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+            self.set_parameter("SCR_RUN_CHECKSUM", -1)
+
+            self.start_subtest("one more script on the card: no script of the card runs, and no arm")
+            self.install_script_content_context(EXTRA, script("extra"))
+            found = self.vortex_script_checksum([path, self.installed_script_path(EXTRA)])
+            self.context_clear_collection("STATUSTEXT")
+            self.reboot_sitl()
+            self.wait_statustext("Lua: SD scripts refused: %u want %u" % (found, pin_b), timeout=30, check_context=True)
+            self.delay_sim_time(10)
+            for m in self.context_collection("STATUSTEXT"):
+                if "vx pin marker" in m.text:
+                    raise NotAchievedException("a script of a refused set runs: %s" % m.text)
+            self.try_arm(result=False, expect_msg="loaded CRC incorrect")
         finally:
             self.vortex_access_close(companion)
 
-    def VortexAccessScriptPinLock(self):
-        '''R5: the cloud arming lock in ROMFS runs with a wrong pin of the script set, and it stops the arm. The script of
-        the SD card does not run. This test needs a SITL build with the lock in ROMFS (waf configure
-        --embed-vortex_cloud_arm_auth)'''
+    def VortexAccessScriptPinRomfs(self):
+        '''R5: with a wrong pin of the script set, a script of ROMFS runs and a script of the SD card does not, and the
+        vehicle does not arm. The fleet image has no script in ROMFS. This test needs a SITL build with an applet of
+        ArduPilot there (waf configure --embed-copter_terrain_brake)'''
         mav = mavutil.mavlink
+        APPLET = "copter_terrain_brake.lua"
+        # the applet makes this parameter when it runs
+        APPLET_PARAMETER = "TERR_BRK_ENABLE"
+        SD_NAME = "vx_sd.lua"
         self.context_push()
         self.context_collect("STATUSTEXT")
         try:
-            (op, _) = self.vortex_ftp(self.mav, mav.MAV_FTP_OPCODE_OPENFILERO, b"@ROMFS/scripts/vortex_cloud_arm_auth.lua")
+            (op, _) = self.vortex_ftp(self.mav, mav.MAV_FTP_OPCODE_OPENFILERO, b"@ROMFS/scripts/" + APPLET.encode("ascii"))
             self.vortex_ftp(self.mav, mav.MAV_FTP_OPCODE_TERMINATESESSION)
             if op != mav.MAV_FTP_OPCODE_ACK:
-                raise NotAchievedException("this test needs the lock in ROMFS: configure with --embed-vortex_cloud_arm_auth")
-            lock = self.script_applet_source_path("vortex_cloud_arm_auth.lua")
-            pin = self.vortex_script_checksum([lock])
+                raise NotAchievedException("this test needs %s in ROMFS: configure with --embed-copter_terrain_brake" % APPLET)
+            applet = self.script_applet_source_path(APPLET)
+            pin = self.vortex_script_checksum([applet])
             self.set_parameters({
                 "SCR_ENABLE": 1,
                 "SCR_LD_CHECKSUM": pin,
@@ -2423,59 +2448,33 @@ return update, 1000
             })
             self.reboot_sitl()
 
-            self.start_subtest("the correct pin: only the lock of ROMFS")
-            self.vortex_wait_cloud_arm_auth_loaded()
-            self.set_parameter("VDCA_ENABLE", 0)
+            self.start_subtest("the correct pin: only the script of ROMFS")
             self.wait_ready_to_arm()
+            if not self.vortex_parameter_exists(APPLET_PARAMETER):
+                raise NotAchievedException("the script of ROMFS does not run")
             self.arm_vehicle()
             self.disarm_vehicle()
 
-            self.start_subtest("one more script on the SD card: the lock runs, the script does not")
-            self.install_test_script_context("vdca_rogue_aux_auth.lua")
-            rogue = self.vortex_script_checksum([lock, self.installed_script_path("vdca_rogue_aux_auth.lua")])
+            self.start_subtest("one more script on the SD card: the script of ROMFS runs, the other does not")
+            self.install_script_content_context(SD_NAME, """
+local function update()
+    gcs:send_text(6, "vx sd marker")
+    return update, 1000
+end
+return update, 1000
+""")
+            wrong = self.vortex_script_checksum([applet, self.installed_script_path(SD_NAME)])
             self.context_clear_collection("STATUSTEXT")
             self.reboot_sitl()
-            self.wait_statustext("Lua: SD scripts refused: %u want %u" % (rogue, pin), timeout=30, check_context=True)
-            self.vortex_wait_cloud_arm_auth_loaded()
-            self.set_parameter("VDCA_ENABLE", 1)
-            # the lock operates: its state follows the parameter
-            self.wait_parameter_value("VDCA_STATE", 1, timeout=10)
+            self.wait_statustext("Lua: SD scripts refused: %u want %u" % (wrong, pin), timeout=30, check_context=True)
+            # a script that runs sends its text each second
+            self.delay_sim_time(10)
+            for m in self.context_collection("STATUSTEXT"):
+                if "vx sd marker" in m.text:
+                    raise NotAchievedException("the refused script of the SD card runs")
+            if not self.vortex_parameter_exists(APPLET_PARAMETER):
+                raise NotAchievedException("with a wrong pin the script of ROMFS does not run")
             self.try_arm(result=False, expect_msg="loaded CRC incorrect")
-            self.set_parameter("VDCA_ENABLE", 0)
-            self.wait_parameter_value("VDCA_STATE", 0, timeout=10)
-        finally:
-            self.disarm_vehicle(force=True)
-            self.context_pop()
-            self.reboot_sitl()
-
-    def VortexAccessLockStopped(self):
-        '''CR-0003: when somebody stops the scripts, the permission of the cloud arming lock ends after 2 s: the station
-        cannot arm, but the sticks can (the pilot outranks the cloud). After a restart of the scripts the station arms
-        (positive control)'''
-        mav = mavutil.mavlink
-        self.context_push()
-        try:
-            self.set_parameter("SCR_ENABLE", 1)
-            self.vortex_install_cloud_arm_auth()
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-            self.wait_ready_to_arm()
-            self.arm_vehicle()
-            self.disarm_vehicle()
-
-            self.start_subtest("the scripts are stopped")
-            self.run_cmd_int(mav.MAV_CMD_SCRIPTING, p1=mav.SCRIPTING_CMD_STOP, timeout=5)
-            # the permission is valid for 2 s
-            self.assert_prearm_failure("Waiting for auxiliary authorisation", timeout=20, other_prearm_failures_fatal=False)
-            self.try_arm(result=False, expect_msg="Waiting for auxiliary authorisation")
-            self.arm_motors_with_rc_input()
-            self.disarm_vehicle()
-
-            self.start_subtest("the scripts run again")
-            self.scripting_restart()
-            self.wait_ready_to_arm()
-            self.arm_vehicle()
-            self.disarm_vehicle()
         finally:
             self.disarm_vehicle(force=True)
             self.context_pop()
@@ -2619,7 +2618,7 @@ return update, 1000
         "VortexAccessLeaseInFlight": "runs in test dds (needs --enable-DDS)",
         "VortexAccessLeaseWatchdog": "runs in test dds (needs --enable-DDS)",
         "VortexAccessCutOff": "runs in test dds (needs --enable-DDS)",
-        "VortexAccessScriptPinLock": "needs a build with --embed-vortex_cloud_arm_auth",
+        "VortexAccessScriptPinRomfs": "runs in test dds (needs --embed-copter_terrain_brake)",
     }
 
     def vortex_access_tests_plane(self):
@@ -2655,8 +2654,7 @@ return update, 1000
             self.VortexAccessFiles,
             self.VortexAccessSigningKey,
             self.VortexAccessScriptPin,
-            self.VortexAccessScriptPinLock,
-            self.VortexAccessLockStopped,
+            self.VortexAccessScriptPinRomfs,
             self.VortexAccessUpdateLockSources,
             Test(self.VortexAccessLeaseInFlight, speedup=20),
             Test(self.VortexAccessLeaseWatchdog, speedup=10),

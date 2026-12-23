@@ -176,6 +176,8 @@ void ModeAuto::run()
     const bool auto_rtl_active = mission.get_in_landing_sequence_flag() || mission.get_in_return_path_flag() || mission.state() == AP_Mission::mission_state::MISSION_COMPLETE;
     if (auto_RTL && !auto_rtl_active) {
         auto_RTL = false;
+        // Vortex CR-0022: the mission left the return. The vehicle keeps the older reason
+        copter.mode_status_note(ModeReason::AUTO_RTL_EXIT);
         // log exit from Auto RTL
 #if HAL_LOGGING_ENABLED
         copter.logger.Write_Mode((uint8_t)copter.flightmode->mode_number(), ModeReason::AUTO_RTL_EXIT);
@@ -317,6 +319,8 @@ bool ModeAuto::enter_auto_rtl(ModeReason reason)
     // if not already in auto switch to auto
     if ((copter.flightmode == this) || set_mode(Mode::Number::AUTO, reason)) {
         auto_RTL = true;
+        // Vortex CR-0022: from AUTO, the vehicle can keep the older reason
+        copter.mode_status_note(reason);
 #if HAL_LOGGING_ENABLED
         // log entry into AUTO RTL
         copter.logger.Write_Mode((uint8_t)copter.flightmode->mode_number(), reason);

@@ -1674,8 +1674,8 @@ void GCS_MAVLINK::update_send()
     // check for any in-progress tasks; check_tasks does its own rate-limiting
     GCS_MAVLINK_InProgress::check_tasks();
 
-    // Vortex (F-13): VX_FENCE and VX_CRASH on the companion's link
-    send_vortex_companion_events();
+    // Vortex (F-13, CR-0022): the VX_ values for the companion and the station
+    send_vortex_events();
 
     const uint32_t start = AP_HAL::millis();
     const uint16_t start16 = start & 0xFFFF;
@@ -2865,6 +2865,14 @@ void GCS::update_send()
     mavlink_system.sysid = sysid;
 
     update_send_has_been_called = true;
+
+#if AP_VEHICLE_ENABLED
+    // Vortex CR-0022: the reason of the mode and the active failsafes. Each
+    // link sends them in its update_send()
+    if (AP::vehicle() != nullptr) {
+        AP::vehicle()->mode_status_update();
+    }
+#endif
 
     if (!initialised_missionitemprotocol_objects) {
         initialised_missionitemprotocol_objects = true;

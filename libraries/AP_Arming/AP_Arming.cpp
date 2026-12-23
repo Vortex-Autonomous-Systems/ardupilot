@@ -1511,15 +1511,6 @@ bool AP_Arming::get_aux_auth_id(uint8_t& auth_id)
     return true;
 }
 
-bool AP_Arming::get_aux_auth_id_if_free(uint8_t& auth_id)
-{
-    WITH_SEMAPHORE(aux_auth_sem);
-    if (aux_auth_count >= aux_auth_count_max) {
-        return false;
-    }
-    return get_aux_auth_id(auth_id);
-}
-
 // set auxiliary authorisation passed
 void AP_Arming::set_aux_auth_passed(uint8_t auth_id)
 {
@@ -1531,38 +1522,6 @@ void AP_Arming::set_aux_auth_passed(uint8_t auth_id)
     }
 
     aux_auth_state[auth_id] = AuxAuthStates::AUTH_PASSED;
-    aux_auth_pass_ms[auth_id] = AP_HAL::millis();
-}
-
-// Vortex: see AP_Arming.h
-void AP_Arming::set_aux_auth_timeout(uint8_t auth_id, uint16_t timeout_ms)
-{
-    WITH_SEMAPHORE(aux_auth_sem);
-
-    // sanity check auth_id
-    if (auth_id >= aux_auth_count) {
-        return;
-    }
-
-    aux_auth_timeout_ms[auth_id] = timeout_ms;
-}
-
-/*
-  Vortex: mark an auxiliary authoriser as one the pilot outranks (the cloud
-  arming lock, vortex_cloud_arm_auth.lua). Arming with the sticks or an RC
-  switch skips its result. Every other authoriser still applies to every
-  way of arming.
- */
-void AP_Arming::set_aux_auth_pilot_exempt(uint8_t auth_id)
-{
-    WITH_SEMAPHORE(aux_auth_sem);
-
-    // sanity check auth_id
-    if (auth_id >= aux_auth_count) {
-        return;
-    }
-
-    aux_auth_pilot_exempt_mask |= (1U << auth_id);
 }
 
 // set auxiliary authorisation failed and provide failure message
@@ -1600,15 +1559,12 @@ void AP_Arming::reset_all_aux_auths()
 
     // clear all auxiliary authorisation ids
     aux_auth_count = 0;
-    aux_auth_pilot_exempt_mask = 0;
     // clear any previous allocation errors
     aux_auth_error = false;
 
     // reset states for all auxiliary authorisation ids
     for (uint8_t i = 0; i < aux_auth_count_max; i++) {
         aux_auth_state[i] = AuxAuthStates::NO_RESPONSE;
-        aux_auth_timeout_ms[i] = 0;
-        aux_auth_pass_ms[i] = 0;
     }
 
     // free up the failure message buffer
@@ -1616,50 +1572,6 @@ void AP_Arming::reset_all_aux_auths()
         free(aux_auth_fail_msg);
         aux_auth_fail_msg = nullptr;
     }
-}
-
-/*
-  Vortex: the pilot outranks the cloud arming lock
-  (vortex_cloud_arm_auth.lua). Arming with the sticks or an RC switch skips
-  the auxiliary authorisers marked with set_aux_auth_pilot_exempt; every
-  other check and every other authoriser still applies, and every other way
-  of arming still needs every authorisation.
-
-  "The pilot" means the physical receiver, so all of these must hold:
-  - the arm runs in the main thread (never a script's thread);
-  - no RC override is active: RC_CHANNELS_OVERRIDE and MANUAL_CONTROL drive
-    the same channels as the sticks and switches (upstream's DDS joystick,
-    /ap/joy, is not built);
-  - a switch arm was triggered by a physical RC switch, not by
-    MAV_CMD_DO_AUX_FUNCTION, rc:run_aux_function() or a button, which use
-    the same Method::AUXSWITCH.
- */
-bool AP_Arming::pilot_arming_in_progress() const
-{
-    if (!running_arming_checks || !hal.scheduler->in_main_thread()) {
-        return false;
-    }
-#if AP_RC_CHANNEL_ENABLED
-    if (RC_Channels::has_active_overrides()) {
-        return false;
-    }
-    switch (arming_method_in_progress) {
-    case Method::RUDDER:
-        return true;
-    case Method::AUXSWITCH:
-        return physical_switch_arming;
-    default:
-        return false;
-    }
-#else
-    return false;
-#endif
-}
-
-bool AP_Arming::aux_auth_skipped_for_pilot(uint8_t auth_id) const
-{
-    return pilot_arming_in_progress() &&
-           (aux_auth_pilot_exempt_mask & (1U << auth_id)) != 0;
 }
 
 bool AP_Arming::aux_auth_checks(bool display_failure)
@@ -1681,14 +1593,6 @@ bool AP_Arming::aux_auth_checks(bool display_failure)
     bool failure_msg_sent = false;
     bool waiting_for_responses = false;
     for (uint8_t i = 0; i < aux_auth_count; i++) {
-        if (aux_auth_skipped_for_pilot(i)) {
-            continue;
-        }
-        if (aux_auth_state[i] == AuxAuthStates::AUTH_PASSED &&
-            aux_auth_pass_expired(aux_auth_timeout_ms[i], aux_auth_pass_ms[i], AP_HAL::millis())) {
-            // Vortex: the authoriser does not answer any more
-            aux_auth_state[i] = AuxAuthStates::NO_RESPONSE;
-        }
         switch (aux_auth_state[i]) {
         case AuxAuthStates::NO_RESPONSE:
             waiting_for_responses = true;
@@ -2098,12 +2002,12 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
     }
 
     running_arming_checks = true;  // so we show Arm: rather than Disarm: in messages
-    arming_method_in_progress = method;
 
     if (companion_mode_checks(method) &&
         ((!do_arming_checks && mandatory_checks(true)) || (pre_arm_checks(true) && arm_checks(method)))) {
         armed = true;
         last_arm_time_us = AP_HAL::micros64();
+
         _last_arm_method = method;
 
 #if HAL_LOGGING_ENABLED
@@ -2118,7 +2022,6 @@ bool AP_Arming::arm(AP_Arming::Method method, const bool do_arming_checks)
     }
 
     running_arming_checks = false;
-    arming_method_in_progress = Method::UNKNOWN;
 
     if (armed && do_arming_checks && should_skip_all_checks()) {
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Warning: Arming Checks Disabled");

@@ -17,6 +17,7 @@ from harness import check, critical, stays_true, wait_until
 from helpers import (
     check_arming_needs_the_cutoff,
     check_fence_refuses_a_far_target,
+    check_mode_block,
     check_mode_rule_in_flight,
     companion_selects_guided_on_the_ground,
     east,
@@ -210,9 +211,12 @@ def position_target_outside_the_fence_is_refused(flight):
 
 def mode_service_accepts_only_safety_modes(flight):
     """Owner ruling R2: while the rover is armed the mode service refuses each mode that is not a safety
-    mode, GUIDED and AUTO included."""
+    mode, GUIDED and AUTO included. A safety mode that the operator stops with FLTMODE_GCSBLOCK is refused also."""
     ensure_control(flight, GUIDED)
-    return check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES, last_mode=16)
+    result = check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES, last_mode=16)
+    # bit 8: RTL
+    check_mode_block(flight, 1 << 8, RTL)
+    return f"{result}; RTL refused with FLTMODE_GCSBLOCK"
 
 
 def pilot_mode_switch_takes_control(flight):
@@ -264,7 +268,8 @@ def heartbeat_loss_holds(flight):
 
 
 def heartbeat_loss_returns_home(flight):
-    """With the loss action set to RTL the rover drives home when the companion dies."""
+    """With the loss action set to RTL the rover drives home when the companion dies. FLTMODE_GCSBLOCK stops RTL
+    and SMART_RTL for the companion and the station. It has no effect on the loss action."""
     companion = flight.companion
     flight.gcs.param_set("DDS_LOSS_ACT", 1)
     ensure_control(flight, GUIDED)
@@ -272,12 +277,18 @@ def heartbeat_loss_returns_home(flight):
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
     wait_until(lambda: flight.gcs.ground_speed() > 1.2, 25, "rover under companion control")
 
-    died = time.monotonic()
-    companion.stop_stream()
-    companion.heartbeat_enabled = False
-    wait_until(lambda: flight.gcs.mode() in (RTL, SMART_RTL), 4, "return to launch")
-    companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
-    return f"returning {time.monotonic() - died:.2f}s after the companion died (mode {flight.gcs.mode()})"
+    # bits 8 and 9: RTL and SMART_RTL
+    flight.gcs.param_set("FLTMODE_GCSBLOCK", 3 << 8)
+    try:
+        died = time.monotonic()
+        companion.stop_stream()
+        companion.heartbeat_enabled = False
+        wait_until(lambda: flight.gcs.mode() in (RTL, SMART_RTL), 4, "return to launch")
+        took = time.monotonic() - died
+        companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
+    finally:
+        flight.gcs.param_set("FLTMODE_GCSBLOCK", 0)
+    return f"returning {took:.2f}s after the companion died (mode {flight.gcs.mode()})"
 
 
 def stop_and_disarm(flight):

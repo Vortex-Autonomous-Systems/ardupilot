@@ -845,6 +845,7 @@ private:
     void do_failsafe_action(FailsafeAction action, ModeReason reason);
     bool landing_continues_in_failsafe() const;
     void announce_failsafe(const char *type, const char *action_undertaken=nullptr);
+    bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const override;
 
     // failsafe.cpp
     void failsafe_enable();

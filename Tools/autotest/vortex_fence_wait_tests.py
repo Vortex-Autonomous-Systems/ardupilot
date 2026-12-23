@@ -11,6 +11,7 @@ AP_FLAKE8_CLEAN
 
 from __future__ import annotations
 
+import contextlib
 import math
 
 from pymavlink import mavutil
@@ -77,10 +78,10 @@ class VortexFenceWaitTests:
         return (home, self.vortex_collect_timed_texts())
 
     def vortex_fence_wait_close(self):
-        '''the end of a test, for a finally block'''
+        '''the end of a test, for a finally block. The RC link must come back before the sticks can move'''
+        self.set_parameters(self.VX_WAIT_CLEAR)
         self.set_rc(2, 1500)
         self.set_rc(3, 1000)
-        self.set_parameters(self.VX_WAIT_CLEAR)
         self.disarm_vehicle(force=True)
         self.clear_fence()
         self.context_pop()
@@ -88,6 +89,7 @@ class VortexFenceWaitTests:
 
     def vortex_fence_wait_next_flight(self):
         '''end the flight. A battery failsafe has no other end than a reboot'''
+        self.set_parameters(self.VX_WAIT_CLEAR)
         self.set_rc(2, 1500)
         self.vortex_fault_end_flight(self.VX_WAIT_CLEAR)
 
@@ -114,21 +116,19 @@ class VortexFenceWaitTests:
         '''BRAKE stays until the end of the wait, then SmartRTL starts. It is not early and not late'''
         if wait_s is None:
             wait_s = self.VX_WAIT_S
-        self.context_push()
-        try:
-            self.vortex_fence_wait_mode_guard(("BRAKE", "SMART_RTL"))
+        with self.vortex_fence_wait_mode_guard("BRAKE", "SMART_RTL"):
             self.vortex_fault_wait_text(self.VX_WAIT_SAME_WAY, wait_s + 10)
             self.wait_mode("SMART_RTL", timeout=5)
-        finally:
-            self.context_pop()
         took = self.vortex_fence_wait_time(texts, self.VX_WAIT_SAME_WAY) - \
             self.vortex_fence_wait_time(texts, self.VX_WAIT_START)
         self.progress("the return started after %.1f s, the wait is %u s" % (took, wait_s))
         if took < wait_s - self.VX_WAIT_EARLY_S or took > wait_s + self.VX_WAIT_LATE_S:
             raise NotAchievedException("the return started after %.1f s, want %u s" % (took, wait_s))
 
-    def vortex_fence_wait_mode_guard(self, modes):
-        '''fail if the vehicle sends a HEARTBEAT with a mode that is not in modes. The hook stops at the context pop'''
+    @contextlib.contextmanager
+    def vortex_fence_wait_mode_guard(self, *modes):
+        '''fail if the vehicle sends a HEARTBEAT with a mode that is not in modes, until the end of the with block. It uses
+        no context of its own: a new context does not have the texts of the context of the test'''
         numbers = [self.get_mode_from_mode_mapping(mode) for mode in modes]
         sysid = self.sysid_thismav()
         state = {"raised": False}
@@ -139,8 +139,12 @@ class VortexFenceWaitTests:
             # raise one time only: the clean-up of the test reads messages too
             if m.custom_mode not in numbers and not state["raised"]:
                 state["raised"] = True
-                raise NotAchievedException("The mode is %u, it must be one of %s" % (m.custom_mode, modes))
-        self.install_message_hook_context(guard)
+                raise NotAchievedException("The mode is %u, it must be one of %s" % (m.custom_mode, str(modes)))
+        self.install_message_hook(guard)
+        try:
+            yield
+        finally:
+            self.remove_message_hook(guard)
 
     def vortex_fence_wait_hold(self, mode, seconds):
         '''the mode stays for seconds of vehicle time, and no return starts'''
@@ -273,9 +277,7 @@ class VortexFenceWaitTests:
             self.vortex_fault_zone_fly_to_start(home)
             self.vortex_fence_wait_brake(home, wait_s)
             self.set_parameter("WP_SPD", 3)
-            self.context_push()
-            try:
-                self.vortex_fence_wait_mode_guard(("BRAKE", "SMART_RTL"))
+            with self.vortex_fence_wait_mode_guard("BRAKE", "SMART_RTL"):
                 self.set_parameter("SIM_RC_FAIL", 1)
                 self.vortex_fault_wait_text("Radio Failsafe", 10)
                 self.vortex_fault_wait_text(self.VX_WAIT_LINK_LOST, 2)
@@ -290,19 +292,13 @@ class VortexFenceWaitTests:
                 self.vortex_fence_wait_return(texts, wait_s)
                 self.set_heartbeat_rate(self.speedup)
                 self.vortex_fault_wait_text("GCS Failsafe Cleared", 60)
-            finally:
-                self.context_pop()
 
             self.start_subtest("the RC link is lost on the way back")
             self.vortex_fault_mark()
-            self.context_push()
-            try:
-                self.vortex_fault_mode_guard("SMART_RTL")
+            with self.vortex_fence_wait_mode_guard("SMART_RTL"):
                 self.set_parameter("SIM_RC_FAIL", 1)
                 self.vortex_fault_wait_text(self.VX_WAIT_LINK_RETURN, 10)
                 self.vortex_fault_hold(3, "SMART_RTL")
-            finally:
-                self.context_pop()
         finally:
             self.set_heartbeat_rate(self.speedup)
             self.setGCSfailsafe(0)
@@ -325,19 +321,15 @@ class VortexFenceWaitTests:
         try:
             self.start_subtest("low before the zone")
             self.vortex_fault_zone_fly_to_start(home)
-            self.context_push()
-            try:
-                track = self.vortex_fence_wait_track(home)
-                self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
-                self.vortex_fault_wait_text("Battery Failsafe", 20)
-                self.wait_mode("RTL", timeout=5)
-                self.vortex_fault_mode_guard("RTL")
+            track = self.vortex_fence_wait_track(home)
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery Failsafe", 20)
+            self.wait_mode("RTL", timeout=5)
+            with self.vortex_fence_wait_mode_guard("RTL"):
                 self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 20)
                 self.vortex_fault_wait_text(self.VX_WAIT_NO_STOP, 2)
                 self.vortex_fence_wait_lands_at_home(home, 180)
                 self.vortex_fault_assert_no_text(self.VX_WAIT_START)
-            finally:
-                self.context_pop()
             deepest = max(depth for (_, _, depth) in track)
             sideways = max(abs(east) for (_, east, _) in track)
             self.progress("the way went %.1f m deep into the zone, and %.1f m to the side" % (deepest, sideways))
@@ -370,17 +362,13 @@ class VortexFenceWaitTests:
             self.vortex_fault_zone_back_to_start(home)
             self.change_mode("LOITER")
             self.vortex_fault_mark()
-            self.context_push()
-            try:
-                self.vortex_fence_wait_mode_guard(("LOITER", "RTL"))
+            with self.vortex_fence_wait_mode_guard("LOITER", "RTL"):
                 self.vortex_fault_zone_stick_breach(home, 1650)
                 self.vortex_fault_wait_text(self.VX_WAIT_STRAIGHT, 2)
                 self.wait_mode("RTL", timeout=5)
                 self.set_rc(2, 1500)
                 self.vortex_fence_wait_comes_home(10)
                 self.vortex_fault_assert_no_text(self.VX_WAIT_START)
-            finally:
-                self.context_pop()
         finally:
             self.vortex_fence_wait_close()
 
@@ -554,9 +542,7 @@ class VortexFenceWaitTests:
             self.vortex_fence_wait_return(texts, wait_s)
 
             self.start_subtest("a new breach of more than 100 m in the return")
-            self.context_push()
-            try:
-                self.vortex_fault_mode_guard("SMART_RTL")
+            with self.vortex_fence_wait_mode_guard("SMART_RTL"):
                 self.vortex_fault_wait_text("Fence breach cleared", 40)
                 self.vortex_fault_mark()
                 self.set_parameter("FENCE_RADIUS", 50)
@@ -570,8 +556,6 @@ class VortexFenceWaitTests:
                 self.start_subtest("the companion in the return")
                 self.vortex_access_assert_modes_refused(companion, modes, "in the return after the wait")
                 self.vortex_fence_wait_comes_home(10)
-            finally:
-                self.context_pop()
         finally:
             self.set_parameter("FENCE_ENABLE", 0)
             self.set_rc(3, 1000)

@@ -1,13 +1,15 @@
 /*
   Tests for the value of a parameter write over DDS (Vortex F-19), for the
   limit of the texts of a service (M-5), for the messages from before a
-  loss of the link, and for an output stream with no acknowledge. They do
-  not need DDS, so this test runs on every board.
+  loss of the link, for an output stream with no acknowledge, and for the
+  stamp of a setpoint. They do not need DDS, so this test runs on every
+  board.
  */
 #include <AP_gtest.h>
 
 #include <AP_DDS/AP_DDS_Entity_Gate.h>
 #include <AP_DDS/AP_DDS_Param_Value.h>
+#include <AP_DDS/AP_DDS_Stamp_Check.h>
 #include <AP_DDS/AP_DDS_Stream_Watch.h>
 #include <AP_DDS/AP_DDS_Text_Limit.h>
 #include <AP_HAL/AP_HAL.h>
@@ -297,6 +299,104 @@ TEST(AP_DDS_STREAM_WATCH, a_stop_of_the_thread_is_not_a_loss)
     EXPECT_TRUE(watch.ask(start_ms + 10000, 8, 0));
     EXPECT_FALSE(watch.lost());
     EXPECT_FALSE(watch.ask(start_ms + 10001, 8, 1));
+}
+
+using StampCheck = AP_DDS_Stamp_Check;
+using Verdict = AP_DDS_Stamp_Check::Verdict;
+
+// a vehicle that started 1000 s ago, on 2026-12-24
+static constexpr uint64_t BOOT_US = 1000ULL * 1000000ULL;
+static constexpr uint64_t UTC_US = 1798070400ULL * 1000000ULL;
+
+// the verdict for a stamp with this time in microseconds
+static Verdict stamp_verdict(const uint64_t stamp_us, const uint64_t boot_us, const uint64_t utc_us)
+{
+    return StampCheck::check(int32_t(uint32_t(stamp_us / 1000000ULL)), uint32_t(stamp_us % 1000000ULL) * 1000U,
+                             boot_us, utc_us);
+}
+
+// how old a stamp is in microseconds (negative: ahead of the vehicle), and its verdict
+static const struct {
+    int64_t age_us;
+    Verdict verdict;
+} STAMP_TABLE[] {
+    { 0, Verdict::FRESH },
+    { 1, Verdict::FRESH },
+    { 20000, Verdict::FRESH },
+    { 499999, Verdict::FRESH },
+    { 500000, Verdict::FRESH },
+    { 500001, Verdict::LATE },
+    { 2400000, Verdict::LATE },
+    { 9999999, Verdict::LATE },
+    { 10000000, Verdict::LATE },
+    { 10000001, Verdict::WRONG },
+    { 900000000, Verdict::WRONG },
+    { -1, Verdict::FRESH },
+    { -499999, Verdict::FRESH },
+    { -500000, Verdict::FRESH },
+    { -500001, Verdict::WRONG },
+    { -900000000, Verdict::WRONG },
+};
+
+// each age, on each clock that /ap/time can have
+TEST(AP_DDS_STAMP_CHECK, each_age_on_each_clock)
+{
+    for (const auto &row : STAMP_TABLE) {
+        // before the first GPS time, /ap/time is the time since the boot
+        EXPECT_EQ(stamp_verdict(BOOT_US - row.age_us, BOOT_US, 0), row.verdict) << row.age_us;
+        // after it, /ap/time is the UTC time
+        EXPECT_EQ(stamp_verdict(UTC_US - row.age_us, BOOT_US, UTC_US), row.verdict) << row.age_us;
+        // The clock stepped, and the companion did not see it. Its targets
+        // must fly the vehicle, and its late targets must not
+        EXPECT_EQ(stamp_verdict(BOOT_US - row.age_us, BOOT_US, UTC_US), row.verdict) << row.age_us;
+        // the companion has the UTC time and the vehicle does not
+        EXPECT_EQ(stamp_verdict(UTC_US - row.age_us, BOOT_US, 0), Verdict::WRONG) << row.age_us;
+    }
+}
+
+// a stamp of 0 has no check, at each time of the vehicle. Only the full 0
+TEST(AP_DDS_STAMP_CHECK, zero_is_no_check)
+{
+    for (const uint64_t boot_us : { uint64_t(0), uint64_t(1), uint64_t(300000), BOOT_US }) {
+        EXPECT_EQ(StampCheck::check(0, 0, boot_us, 0), Verdict::NO_CHECK) << boot_us;
+        EXPECT_EQ(StampCheck::check(0, 0, boot_us, UTC_US), Verdict::NO_CHECK) << boot_us;
+    }
+    EXPECT_EQ(StampCheck::check(0, 1, BOOT_US, UTC_US), Verdict::WRONG);
+    EXPECT_EQ(StampCheck::check(1, 0, BOOT_US, UTC_US), Verdict::WRONG);
+    // a UTC time that is not known is not a clock with the time 0
+    EXPECT_EQ(StampCheck::check(0, 1000, BOOT_US, 0), Verdict::WRONG);
+    // the first second after the boot
+    EXPECT_EQ(StampCheck::check(0, 1000, 300000, 0), Verdict::FRESH);
+    EXPECT_EQ(StampCheck::check(0, 100000000, 700000, 0), Verdict::LATE);
+}
+
+// the nanoseconds are less than 1 s. The largest values do not overflow
+TEST(AP_DDS_STAMP_CHECK, malformed_nanoseconds)
+{
+    EXPECT_EQ(StampCheck::check(999, 999999999U, BOOT_US, 0), Verdict::FRESH);
+    // 1000 s, but not as a correct stamp has it
+    EXPECT_EQ(StampCheck::check(999, 1000000000U, BOOT_US, 0), Verdict::WRONG);
+    EXPECT_EQ(StampCheck::check(996, 4000000000U, BOOT_US, 0), Verdict::WRONG);
+    EXPECT_EQ(StampCheck::check(0, 1000000000U, 1000000, 0), Verdict::WRONG);
+    EXPECT_EQ(StampCheck::check(INT32_MAX, UINT32_MAX, BOOT_US, UTC_US), Verdict::WRONG);
+    EXPECT_EQ(StampCheck::check(INT32_MIN, UINT32_MAX, BOOT_US, UTC_US), Verdict::WRONG);
+}
+
+// The seconds of ROS are signed and wrap on 2038-01-19. /ap/time wraps in the
+// same way, so the check continues through the wrap
+TEST(AP_DDS_STAMP_CHECK, the_wrap_of_the_seconds)
+{
+    const uint64_t wrap_us = 2147483648ULL * 1000000ULL;
+    for (const int64_t offset_us : { -2000000, -1, 0, 1, 250000, 2000000 }) {
+        const uint64_t utc_us = wrap_us + offset_us;
+        for (const auto &row : STAMP_TABLE) {
+            EXPECT_EQ(stamp_verdict(utc_us - row.age_us, BOOT_US, utc_us), row.verdict) << offset_us << " " << row.age_us;
+        }
+    }
+    // before 2038 a negative time is wrong
+    EXPECT_EQ(StampCheck::check(-1, 0, BOOT_US, UTC_US), Verdict::WRONG);
+    EXPECT_EQ(StampCheck::check(INT32_MIN, 0, BOOT_US, UTC_US), Verdict::WRONG);
+    EXPECT_EQ(StampCheck::check(INT32_MAX, 0, BOOT_US, UTC_US), Verdict::WRONG);
 }
 
 AP_GTEST_MAIN()

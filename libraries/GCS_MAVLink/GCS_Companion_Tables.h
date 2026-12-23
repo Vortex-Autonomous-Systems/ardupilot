@@ -193,59 +193,22 @@ static const MissionItemRow companion_mission_items[] = {
 };
 
 /*
-  Vortex F-18, F-19 (R1): the parameters that a companion can write, over
-  MAVLink and over DDS. It writes them only while the vehicle is disarmed.
-  While the vehicle is armed it can only end the update lease (the value
-  0): no install runs in flight, and a lease that is saved in flight would
-  be active after a restart in flight. The companion reads each parameter.
+  Vortex F-18, F-19 (R1, and the ruling of 2026-12-24 "no tuning by the
+  companion"): the parameters that a companion can write, over MAVLink and
+  over DDS. Only the station and USB write a tuning value. A row permits
+  each value while the vehicle is disarmed, and only the value 0 while it
+  is armed: no install runs in flight, and a lease that is saved in flight
+  would be active after a restart in flight. A parameter that must not
+  become 0 in flight thus needs more than a row here. The companion reads
+  each parameter.
  */
-enum class ParameterMatch : uint8_t {
-    NAME,       // the complete name
-    PREFIX,     // the start of a name
-};
-
-enum class ParameterTime : uint8_t {
-    DISARMED,           // only while the vehicle is disarmed
-    ZERO_WHILE_ARMED,   // the same, and the value 0 also while it is armed
-};
-
 struct ParameterRow {
-    const char *name;   // in capital letters
-    ParameterMatch match;
-    ParameterTime time;
+    const char *name;   // the complete name, in capital letters
 };
 
 static const ParameterRow companion_parameters[] = {
     // VORTEX-TABLE-BEGIN companion-parameters
-    { "ATC_ANG_RLL_P", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_ANG_PIT_P", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_ANG_YAW_P", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_ACC_R_MAX", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_ACC_P_MAX", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_ACC_Y_MAX", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_INPUT_TC", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_THR_MIX_MIN", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_THR_MIX_MAX", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_THR_MIX_MAN", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: attitude
-    { "ATC_RAT_RLL_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: rate
-    { "ATC_RAT_PIT_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: rate
-    { "ATC_RAT_YAW_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: rate
-    { "PSC_NE_POS_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: position
-    { "PSC_NE_VEL_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: position
-    { "PSC_D_POS_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: altitude
-    { "PSC_D_VEL_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: altitude
-    { "PSC_D_ACC_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: altitude
-    { "INS_GYRO_FILTER", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: filters
-    { "INS_ACCEL_FILTER", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: filters
-    { "INS_HNTCH_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: filters
-    { "INS_HNTC2_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: filters
-    { "INS_LOG_BAT_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: the vibration log
-    { "FFT_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: filters
-    { "AUTOTUNE_", ParameterMatch::PREFIX, ParameterTime::DISARMED }, // tune: the settings of the autotune
-    { "MOT_THST_HOVER", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: thrust
-    { "MOT_THST_EXPO", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: thrust
-    { "MOT_HOVER_LEARN", ParameterMatch::NAME, ParameterTime::DISARMED }, // tune: thrust
-    { "DDS_UPD_LOCK", ParameterMatch::NAME, ParameterTime::ZERO_WHILE_ARMED }, // the update lease (S-150): it only stops an arm
+    { "DDS_UPD_LOCK" }, // the update lease (S-150): it only stops an arm
     // VORTEX-TABLE-END companion-parameters
 };
 

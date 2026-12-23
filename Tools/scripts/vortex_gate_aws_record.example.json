@@ -7,7 +7,7 @@
       "image_digest": null,
       "fork_commit": "0123456789abcdef0123456789abcdef01234567",
       "status": "succeeded",
-      "phases": {"companion": 0, "ppp": 0, "vdca": 0},
+      "phases": {"companion": 0, "ppp": 0},
       "sets": {
         "copter": {"passed": 56, "total": 56},
         "copter_implicit": {"passed": 9, "total": 9},
@@ -20,8 +20,7 @@
         "rover_serial": {"passed": 17, "total": 17},
         "copter_ppp": {"passed": 64, "total": 64},
         "rover_ppp": {"passed": 17, "total": 17},
-        "quadplane_ppp": {"passed": 14, "total": 14},
-        "copter_vdca": {"passed": 55, "total": 55}
+        "quadplane_ppp": {"passed": 14, "total": 14}
       },
       "stalls": {
         "copter": 0,
@@ -35,8 +34,7 @@
         "rover_serial": 0,
         "copter_ppp": 0,
         "rover_ppp": 0,
-        "quadplane_ppp": 0,
-        "copter_vdca": 0
+        "quadplane_ppp": 0
       },
       "item_tests": {}
     },

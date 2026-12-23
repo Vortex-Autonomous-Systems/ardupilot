@@ -2182,51 +2182,30 @@
     {
       "id": "parameter-case",
       "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "name[i] = toupper((unsigned char)name_in[i]);",
-      "new": "name[i] = name_in[i];",
+      "old": "strncasecmp(name, row.name, AP_MAX_NAME_SIZE) == 0",
+      "new": "strncmp(name, row.name, AP_MAX_NAME_SIZE) == 0",
       "reason": "the letters of a name have no case"
-    },
-    {
-      "id": "parameter-length",
-      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "i < AP_MAX_NAME_SIZE && name_in[i]",
-      "new": "i < AP_MAX_NAME_SIZE - 1 && name_in[i]",
-      "reason": "a name can have 16 characters"
     },
     {
       "id": "parameter-start",
       "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "strncmp(name, row.name, len) != 0",
-      "new": "strncmp(name, row.name, len - 1) != 0",
+      "old": "strncasecmp(name, row.name, AP_MAX_NAME_SIZE) == 0",
+      "new": "strncasecmp(name, row.name, strlen(row.name) - 1) == 0",
       "reason": "each letter of the row counts"
     },
     {
       "id": "parameter-exact",
       "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "if ((name[len] == '\\0') != (row.match == ParameterMatch::NAME)) {",
-      "new": "if (name[len] == '\\0' && row.match == ParameterMatch::PREFIX) {",
-      "reason": "a row with a name permits only that name"
-    },
-    {
-      "id": "parameter-prefix",
-      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "if ((name[len] == '\\0') != (row.match == ParameterMatch::NAME)) {",
-      "new": "if (name[len] != '\\0' && row.match == ParameterMatch::NAME) {",
-      "reason": "the prefix alone is not a name"
-    },
-    {
-      "id": "parameter-armed",
-      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
-      "new": "return true;",
-      "reason": "in flight the companion writes no tuning parameter"
+      "old": "strncasecmp(name, row.name, AP_MAX_NAME_SIZE) == 0",
+      "new": "strncasecmp(name, row.name, strlen(row.name)) == 0",
+      "reason": "a row permits only its complete name"
     },
     {
       "id": "parameter-disarmed",
       "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
-      "new": "return row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value);",
-      "reason": "on the ground the companion writes a tuning parameter"
+      "old": "return !armed || is_zero(value);",
+      "new": "return is_zero(value);",
+      "reason": "on the ground the companion starts an update lease"
     },
     {
       "id": "parameter-table",
@@ -2853,23 +2832,16 @@
     {
       "id": "parameter-lease-value",
       "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
-      "new": "return !armed || row.time == ParameterTime::ZERO_WHILE_ARMED;",
+      "old": "return !armed || is_zero(value);",
+      "new": "return true;",
       "reason": "in flight the companion does not start an update lease"
     },
     {
       "id": "parameter-lease-end",
       "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
+      "old": "return !armed || is_zero(value);",
       "new": "return !armed;",
       "reason": "in flight the companion can end the update lease"
-    },
-    {
-      "id": "parameter-zero-each",
-      "file": "libraries/GCS_MAVLink/GCS_Companion.cpp",
-      "old": "return !armed || (row.time == ParameterTime::ZERO_WHILE_ARMED && is_zero(value));",
-      "new": "return !armed || is_zero(value);",
-      "reason": "the value 0 is not permitted for a tuning parameter in flight"
     },
     {
       "id": "forward-signing-key",
@@ -3104,38 +3076,6 @@
       "old": "return pin == NO_PIN || (uint32_t(pin) & PARAM_MASK) == (value & PARAM_MASK);",
       "new": "return pin == NO_PIN || (uint32_t(pin) & PARAM_MASK) == value;",
       "reason": "the lowest 23 bits of the value count",
-      "in_test": true
-    },
-    {
-      "id": "auth-timeout-off",
-      "file": "libraries/AP_Arming/AP_Arming.h",
-      "old": "return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;",
-      "new": "return now_ms - pass_ms > timeout_ms;",
-      "reason": "a limit of 0 is no limit",
-      "in_test": true
-    },
-    {
-      "id": "auth-timeout-limit",
-      "file": "libraries/AP_Arming/AP_Arming.h",
-      "old": "return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;",
-      "new": "return timeout_ms != 0 && now_ms - pass_ms >= timeout_ms;",
-      "reason": "the permission is correct up to the exact limit",
-      "in_test": true
-    },
-    {
-      "id": "auth-timeout-wrap",
-      "file": "libraries/AP_Arming/AP_Arming.h",
-      "old": "return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;",
-      "new": "return timeout_ms != 0 && now_ms > pass_ms + timeout_ms;",
-      "reason": "the limit operates when the millisecond counter starts again",
-      "in_test": true
-    },
-    {
-      "id": "auth-timeout-value",
-      "file": "libraries/AP_Arming/AP_Arming.h",
-      "old": "return timeout_ms != 0 && now_ms - pass_ms > timeout_ms;",
-      "new": "return timeout_ms != 0 && now_ms - pass_ms > 2U * timeout_ms;",
-      "reason": "the permission of a script that stopped ends after the limit",
       "in_test": true
     },
     {
@@ -4650,6 +4590,211 @@
       "in_test": true,
       "tests": [
         "libraries/AP_DDS/tests/test_ap_dds_frames.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-zero",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "if (sec == 0 && nanosec == 0) {",
+      "new": "if (false) {",
+      "reason": "a stamp of 0 has no check: a companion with no vehicle time can fly",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-zero-part",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "if (sec == 0 && nanosec == 0) {",
+      "new": "if (sec == 0) {",
+      "reason": "only the full 0 has no check",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-nanosec",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "if (nanosec >= 1000000000UL) {",
+      "new": "if (nanosec > 1000000000UL) {",
+      "reason": "nanoseconds of 1 s or more are malformed",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-wrap",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "uint64_t(uint32_t(sec))",
+      "new": "uint64_t(sec)",
+      "reason": "the seconds wrap in 2038, as in /ap/time",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-utc",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "if (verdict == Verdict::WRONG && utc_us != 0) {",
+      "new": "if (false) {",
+      "reason": "after the first GPS time /ap/time is the UTC time",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-utc-unknown",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "if (verdict == Verdict::WRONG && utc_us != 0) {",
+      "new": "if (verdict == Verdict::WRONG) {",
+      "reason": "a UTC time that is not known is not a clock",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-step",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "compare(stamp_us, boot_us);",
+      "new": "compare(stamp_us, utc_us != 0 ? utc_us : boot_us);",
+      "reason": "a step of the vehicle time in flight does not refuse the targets of the companion",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-limit",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "AGE_MAX_MS = 500;",
+      "new": "AGE_MAX_MS = 1000;",
+      "reason": "the largest age is 500 ms",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-age",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "if (age_us <= AGE_MAX_MS * 1000ULL) {",
+      "new": "if (age_us < AGE_MAX_MS * 1000ULL) {",
+      "reason": "a stamp at the limit is fresh",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-ahead",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "stamp_us - clock_us <= AHEAD_MAX_MS * 1000ULL ?",
+      "new": "stamp_us > clock_us ?",
+      "reason": "a stamp far ahead of the vehicle is wrong",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-late-limit",
+      "file": "libraries/AP_DDS/AP_DDS_Stamp_Check.h",
+      "old": "age_us <= LATE_MAX_MS * 1000ULL ?",
+      "new": "age_us > 0 ?",
+      "reason": "a very old stamp is a wrong clock, not a late message",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-velocity",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (stamp_refused(*external_control, cmd_vel.header)) {",
+      "new": "if (false) {",
+      "reason": "a late velocity is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-position",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "if (stamp_refused(*external_control, cmd_pos.header)) {",
+      "new": "if (false) {",
+      "reason": "a late global position is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-trajectory",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "if (stamp_refused(*external_control, msg.header)) {",
+        "        return false;",
+        "    }",
+        "",
+        "    const bool enu = "
+      ],
+      "new": [
+        "if (false) {",
+        "        return false;",
+        "    }",
+        "",
+        "    const bool enu = "
+      ],
+      "reason": "a late trajectory is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-attitude",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": [
+        "if (stamp_refused(*external_control, msg.header)) {",
+        "        return false;",
+        "    }",
+        "",
+        "    const bool flu = "
+      ],
+      "new": [
+        "if (false) {",
+        "        return false;",
+        "    }",
+        "",
+        "    const bool flu = "
+      ],
+      "reason": "a late attitude is refused",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-late-result",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "external_control.companion_malformed(Result::DENIED)",
+      "new": "external_control.companion_malformed(Result::INVALID)",
+      "reason": "a late message is not a fault of the companion",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
+      ]
+    },
+    {
+      "id": "dds-stamp-wrong-result",
+      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
+      "old": "external_control.companion_malformed(Result::INVALID)",
+      "new": "external_control.companion_malformed(Result::DENIED)",
+      "reason": "a wrong clock is a fault of the companion",
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
       ]
     },
     {
@@ -6193,6 +6338,50 @@
       "in_test": true
     },
     {
+      "id": "gcs-block-companion",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": "return reason == ModeReason::GCS_COMMAND || mode_reason_is_companion(reason);",
+      "new": "return reason == ModeReason::GCS_COMMAND;",
+      "reason": "FLTMODE_GCSBLOCK stops a mode of the companion on each link (R2)",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
+      "id": "gcs-block-dds",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": "return reason == ModeReason::GCS_COMMAND || mode_reason_is_companion(reason);",
+      "new": "return reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND;",
+      "reason": "FLTMODE_GCSBLOCK stops a mode of the companion over DDS (R2)",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
+      "id": "gcs-block-station",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": "return reason == ModeReason::GCS_COMMAND || mode_reason_is_companion(reason);",
+      "new": "return mode_reason_is_companion(reason);",
+      "reason": "FLTMODE_GCSBLOCK stops a mode of the station",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
+      "id": "gcs-block-failsafe",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": "return reason == ModeReason::GCS_COMMAND || mode_reason_is_companion(reason);",
+      "new": "return reason != ModeReason::RC_COMMAND;",
+      "reason": "FLTMODE_GCSBLOCK never stops a failsafe or the loss action",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
       "id": "fence-mode-person",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
       "old": "return present == ModeReason::FENCE_REENABLE && is_pilot_or_gcs_reason(selected);",
@@ -6212,6 +6401,539 @@
       "old": "return present == ModeReason::FENCE_REENABLE && is_pilot_or_gcs_reason(selected);",
       "new": "return false;",
       "reason": "a choice of the station gives control again after a fence action (S-123)"
+    },
+    {
+      "id": "mode-status-none",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::NONE;",
+      "new": "return Class::OTHER;",
+      "reason": "the start of the autopilot has the class none",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-battery-level",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return (v.failsafes & bit(Class::BATTERY_CRITICAL)) != 0 ? Class::BATTERY_CRITICAL : Class::BATTERY_LOW;",
+      "new": "return Class::BATTERY_LOW;",
+      "reason": "the state of the battery monitor tells the low level from the critical level",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-fence",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::FENCE;",
+      "new": "return Class::OTHER;",
+      "reason": "a mode of the fence action has the class fence",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-navigation",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::NAVIGATION;",
+      "new": "return Class::OTHER;",
+      "reason": "a mode of the EKF failsafe has the class navigation",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-dead-reckoning",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "case ModeReason::GPS_GLITCH:",
+        "        case ModeReason::DEADRECKON_FAILSAFE:",
+        "            return Class::NAVIGATION;"
+      ],
+      "new": [
+        "case ModeReason::GPS_GLITCH:",
+        "            return Class::NAVIGATION;",
+        "        case ModeReason::DEADRECKON_FAILSAFE:",
+        "            return Class::OTHER;"
+      ],
+      "reason": "a mode of the dead-reckoning failsafe has the class navigation",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-terrain",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::TERRAIN;",
+      "new": "return Class::OTHER;",
+      "reason": "a mode of the terrain failsafe has the class terrain",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-rc-lost",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "case ModeReason::RADIO_FAILSAFE:",
+        "            return Class::RC_LOST;"
+      ],
+      "new": [
+        "case ModeReason::RADIO_FAILSAFE:",
+        "            return Class::STATION_LINK_LOST;"
+      ],
+      "reason": "a mode of the RC failsafe has the class rc_lost",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-station-lost",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "case ModeReason::GCS_FAILSAFE:",
+        "            return Class::STATION_LINK_LOST;"
+      ],
+      "new": [
+        "case ModeReason::GCS_FAILSAFE:",
+        "            return Class::RC_LOST;"
+      ],
+      "reason": "a mode of the station failsafe has the class station_link_lost",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-companion-loss",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "if (!v.link_failsafe) {",
+      "new": "if (false) {",
+      "reason": "the general failsafe of Copter and Plane is the lost companion",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-rover-links",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "if (!v.link_failsafe) {",
+      "new": "if (true) {",
+      "reason": "the general failsafe of Rover is a lost link",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-lost-link",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return (v.failsafes & bit(Class::RC_LOST)) != 0 ? Class::RC_LOST : Class::STATION_LINK_LOST;",
+      "new": "return Class::RC_LOST;",
+      "reason": "the state of the links tells which link is lost",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-stick",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::PILOT_STICK;",
+      "new": "return Class::PILOT_SWITCH;",
+      "reason": "the throttle stick in a landing is a stick and not a switch",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-switch",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::PILOT_SWITCH;",
+      "new": "return Class::PILOT_STICK;",
+      "reason": "the mode switch is a switch and not a stick",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-station",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::STATION_COMMAND;",
+      "new": "return Class::PILOT_SWITCH;",
+      "reason": "a mode of the station has its own class",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-companion",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "case ModeReason::COMPANION_COMMAND:",
+        "            return Class::COMPANION;"
+      ],
+      "new": [
+        "case ModeReason::COMPANION_COMMAND:",
+        "            return Class::STATION_COMMAND;"
+      ],
+      "reason": "a mode of the companion does not look as a mode of the station",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-mission",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::MISSION;",
+      "new": "return Class::OTHER;",
+      "reason": "a mode of the mission has its own class",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-script",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::SCRIPT;",
+      "new": "return Class::OTHER;",
+      "reason": "a mode of a script has its own class",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-avoidance",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::AVOIDANCE;",
+      "new": "return Class::OTHER;",
+      "reason": "a mode of the ADS-B avoidance has its own class",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-restored",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "case ModeReason::RADIO_FAILSAFE_RECOVERY:",
+        "        case ModeReason::FENCE_RETURN_PREVIOUS_MODE:"
+      ],
+      "new": [
+        "case ModeReason::RADIO_FAILSAFE_RECOVERY:",
+        "            return Class::RC_LOST;",
+        "        case ModeReason::FENCE_RETURN_PREVIOUS_MODE:"
+      ],
+      "reason": "a mode that comes back after a failsafe is not a failsafe",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-next-part",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::CONTINUES;",
+      "new": "return Class::OTHER;",
+      "reason": "the next part of a return keeps the class of the return",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-next-part-rule",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "if (c == Class::CONTINUES) {",
+        "            return false;"
+      ],
+      "new": [
+        "if (c == Class::CONTINUES) {",
+        "            return mode_changed;"
+      ],
+      "reason": "the next part of a return keeps the class of the return",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-no-row",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return Class::UNKNOWN;",
+      "new": "return Class::OTHER;",
+      "reason": "a reason with no row has the class unknown",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-person-same-mode",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return mode_changed;",
+      "new": "return true;",
+      "reason": "a person who selects the same mode does not replace a failsafe",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-person-new-mode",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return mode_changed;",
+      "new": "return false;",
+      "reason": "a person who selects a new mode replaces each reason",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-less-serious",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
+      "new": "return true;",
+      "reason": "the more serious failsafe stays",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-more-serious",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
+      "new": "return mode_changed && (active & bit(present)) == 0;",
+      "reason": "a more serious failsafe replaces a less serious one",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-ended",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
+      "new": "return severity(c) > severity(present);",
+      "reason": "a failsafe that ended is not the reason of a new mode",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-ended-same-mode",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
+      "new": "return severity(c) > severity(present) || (active & bit(present)) == 0;",
+      "reason": "with no mode change, the first failsafe is the reason of the mode",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-active",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
+      "new": "return severity(c) > severity(present) || mode_changed;",
+      "reason": "a more serious failsafe that is active stays, also in a new mode",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-same-class",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "if (severity(c) != severity(present)) {",
+      "new": "if (true) {",
+      "reason": "a new mode of the same failsafe does not start the reason again",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-order-critical",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return 7;",
+      "new": "return 5;",
+      "reason": "a critical battery is more serious than a low battery",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-order-low",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return 6;",
+      "new": "return 4;",
+      "reason": "a low battery is more serious than the fence",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-order-fence",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return 5;",
+      "new": "return 3;",
+      "reason": "the fence is more serious than the navigation",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-order-navigation",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return 4;",
+      "new": "return 2;",
+      "reason": "the navigation is more serious than the terrain data",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-order-terrain",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return 3;",
+      "new": "return 1;",
+      "reason": "missing terrain data is more serious than the RC loss",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-order-rc",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return 2;",
+      "new": "return 0;",
+      "reason": "the RC loss is a failsafe",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-order-station",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return 1;",
+      "new": "return 0;",
+      "reason": "the station loss is a failsafe",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-bits",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return uint8_t(1U << (uint8_t(c) - 1U));",
+      "new": "return uint8_t(1U << uint8_t(c));",
+      "reason": "the bit of a failsafe is its class minus 1",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-bit-terrain",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return 1U << 6;",
+      "new": "return 1U << 7;",
+      "reason": "the bit of the terrain failsafe is 6",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-set-failsafe",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "if (active) {",
+      "new": "if (true) {",
+      "reason": "only an active failsafe has its bit",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-critical-same-mode",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "if (reason == ModeReason::BATTERY_FAILSAFE) {",
+      "new": "if (false) {",
+      "reason": "the critical level can come with no new mode and no new reason",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-critical-person",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "if (reason == ModeReason::BATTERY_FAILSAFE) {",
+      "new": "if (true) {",
+      "reason": "with no event the class does not change",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-reason-event",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "if (v.mode != mode || v.reason != seen_reason) {",
+      "new": "if (v.mode != mode) {",
+      "reason": "a new reason in the same mode is an event",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-mode-event",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "if (v.mode != mode || v.reason != seen_reason) {",
+      "new": "if (v.reason != seen_reason) {",
+      "reason": "a new mode with the same reason is an event",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-note-event",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "seen_reason = v.reason;",
+        "        reason = new_reason;"
+      ],
+      "new": [
+        "seen_reason = new_reason;",
+        "        reason = new_reason;"
+      ],
+      "reason": "after a note, the older reason of the vehicle is not an event",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-mode-before",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "mode_before = mode;",
+        "            mode = v.mode;"
+      ],
+      "new": [
+        "mode = v.mode;",
+        "            mode_before = mode;"
+      ],
+      "reason": "bits 8 to 15 are the mode before",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-boot-before",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "if (c == Class::NONE) {",
+        "            // the start"
+      ],
+      "new": [
+        "if (false) {",
+        "            // the start"
+      ],
+      "reason": "the initial mode has no mode before",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-start-time",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": [
+        "present = c;",
+        "        start_ms = now_ms;"
+      ],
+      "new": "present = c;",
+      "reason": "time_boot_ms is the start of the reason",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-pack-before",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "(uint32_t(mode_before) << 8)",
+      "new": "(uint32_t(mode_before) << 16)",
+      "reason": "bits 8 to 15 are the mode before",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-pack-now",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "(uint32_t(mode) << 16)",
+      "new": "(uint32_t(mode) << 8)",
+      "reason": "bits 16 to 23 are the mode now",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-pack-sign",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "(uint32_t(reason) & 0x7FU) << 24",
+      "new": "uint32_t(reason) << 24",
+      "reason": "bit 31 is 0: the value is never negative",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-fsafe-value",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return failsafes & 0x7F;",
+      "new": "return failsafes;",
+      "reason": "bits 7 to 31 of VX_FSAFE are 0",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-fsafe-update",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "failsafes = v.failsafes;",
+      "new": "failsafes |= v.failsafes;",
+      "reason": "the bit of a failsafe goes to 0 at its end",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-wait-update",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "fence_wait_s = v.fence_wait_s;",
+      "new": "fence_wait_s = 0;",
+      "reason": "the time to the return goes to VX_FWAIT",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-repeat-gap",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "changed && since_ms >= 100",
+      "new": "changed",
+      "reason": "the time between two sends is 100 ms or more (R-3)",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-repeat-change",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "(changed && since_ms >= 100) || since_ms >= 1000",
+      "new": "(changed && since_ms >= 1000) || since_ms >= 1000",
+      "reason": "a change goes out at once",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-repeat-rate",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "|| since_ms >= 1000;",
+      "new": "|| since_ms >= 2000;",
+      "reason": "each value goes out each second",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-repeat-stamp",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "value != last_value || stamp_ms != last_stamp_ms",
+      "new": "value != last_value",
+      "reason": "a new start of the reason is a change",
+      "in_test": true
+    },
+    {
+      "id": "mode-status-repeat-end",
+      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
+      "old": "return last_value > 0;",
+      "new": "return last_value != 0;",
+      "reason": "with no send before, there is no value 0 to send",
+      "in_test": true
     }
   ],
   "required_tables": [

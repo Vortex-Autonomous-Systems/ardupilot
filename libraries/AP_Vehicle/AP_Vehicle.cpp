@@ -8,6 +8,7 @@
 #include <AP_BLHeli/AP_BLHeli.h>
 #include <AP_Common/AP_FWVersion.h>
 #include <AP_Arming/AP_Arming.h>
+#include <AP_BattMonitor/AP_BattMonitor.h>
 #include <AP_Frsky_Telem/AP_Frsky_Parameters.h>
 #include <AP_Logger/AP_Logger.h>
 #include <AP_Mission/AP_Mission.h>
@@ -1266,6 +1267,45 @@ void AP_Vehicle::fence_init()
     hal.scheduler->register_io_process(FUNCTOR_BIND_MEMBER(&AP_Vehicle::fence_checks_async, void));
 }
 #endif  // AP_FENCE_ENABLED
+
+// Vortex CR-0022: the state that AP_Vehicle_ModeStatus uses
+bool AP_Vehicle::get_mode_status_input(AP_Vehicle_ModeStatus::Vehicle &v) const
+{
+    v = {};
+    if (!get_failsafe_status(v)) {
+        return false;
+    }
+    v.mode = get_mode();
+    v.reason = control_mode_reason;
+#if AP_FENCE_ENABLED
+    v.set_failsafe(AP_Vehicle_ModeStatus::Class::FENCE, fence.get_breaches() != 0);
+#endif
+#if AP_BATTERY_ENABLED
+    const AP_BattMonitor &batteries = AP::battery();
+    for (uint8_t i = 0; i < batteries.num_instances(); i++) {
+        const AP_BattMonitor::Failsafe level = batteries.failsafe_level(i);
+        v.set_failsafe(AP_Vehicle_ModeStatus::Class::BATTERY_LOW, level == AP_BattMonitor::Failsafe::Low);
+        v.set_failsafe(AP_Vehicle_ModeStatus::Class::BATTERY_CRITICAL, level == AP_BattMonitor::Failsafe::Critical);
+    }
+#endif
+    return true;
+}
+
+void AP_Vehicle::mode_status_update()
+{
+    AP_Vehicle_ModeStatus::Vehicle v;
+    if (get_mode_status_input(v)) {
+        mode_status.update(AP_HAL::millis(), v);
+    }
+}
+
+void AP_Vehicle::mode_status_note(ModeReason reason)
+{
+    AP_Vehicle_ModeStatus::Vehicle v;
+    if (get_mode_status_input(v)) {
+        mode_status.note(AP_HAL::millis(), v, reason);
+    }
+}
 
 AP_Vehicle *AP_Vehicle::_singleton = nullptr;
 

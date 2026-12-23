@@ -19,8 +19,8 @@ Copter scenarios. The station uploads the mission, selects AUTO and arms
 (AUTO_OPTIONS 3). The script scripts/e2e_nav_script_time.lua (SCR_ENABLE 1)
 ends a NAV_SCRIPT_TIME item after the time in its first argument.
 
-Only the flight `copter` has these scenarios. The serial, PPP and vdca
-flights fly the scenarios of scenarios_copter only.
+Only the flight `copter` has these scenarios. The serial and PPP flights
+fly the scenarios of scenarios_copter only.
 """
 
 import os

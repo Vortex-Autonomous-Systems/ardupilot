@@ -124,9 +124,9 @@ function run_autotest() {
         # Vortex S-150, U-19: the Vortex autotests that need DDS
         w="$w --enable-DDS"
     fi
-    if [ "$NAME" == "CopterLock" ]; then
-        # Vortex R5: the cloud arming lock in ROMFS, as on the CubeOrangePlus
-        w="$w --embed-vortex_cloud_arm_auth"
+    if [ "$NAME" == "CopterRomfsScript" ]; then
+        # Vortex R5: one script in ROMFS. The CubeOrangePlus image has none
+        w="$w --embed-copter_terrain_brake"
     fi
     if [ "$NAME" == "Examples" ]; then
         w="$w --speedup=5 --timeout=14400 --debug --no-clean"
@@ -460,9 +460,9 @@ for t in $CI_BUILD_TARGET; do
         # in a build with DDS. The copter suites skip these tests for that
         # build reason; they run here, in the image with microxrceddsgen
         run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessLeaseInFlight,VortexAccessLeaseWatchdog,VortexAccessCutOff,VortexFaultCutOffInReturn,VortexFaultSegmentFailsafe,VortexFaultCompanionAndRCLoss"
-        # R5: with a wrong script pin the lock in ROMFS runs. This needs a
-        # build with the lock in ROMFS
-        run_autotest "CopterLock" "build.Copter" "test.Copter.VortexAccessScriptPinLock"
+        # R5: with a wrong script pin a script in ROMFS runs. This needs a
+        # build with a script in ROMFS
+        run_autotest "CopterRomfsScript" "build.Copter" "test.Copter.VortexAccessScriptPinRomfs"
         continue
     fi
 

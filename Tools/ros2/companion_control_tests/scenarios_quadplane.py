@@ -19,6 +19,7 @@ from harness import check, critical, stays_true, wait_until
 from helpers import (
     check_arming_needs_the_cutoff,
     check_fence_refuses_a_far_target,
+    check_mode_block,
     check_mode_rule_in_flight,
     companion_selects_guided_on_the_ground,
     ensure_control,
@@ -204,9 +205,12 @@ def position_target_outside_the_fence_is_refused(flight):
 
 def mode_service_in_flight_accepts_only_safety_modes(flight):
     """Owner ruling R2: in flight the mode service refuses each mode that is not a safety mode, GUIDED and
-    AUTO included."""
+    AUTO included. A safety mode that the operator stops with FLTMODE_GCSBLOCK is refused also."""
     ensure_control(flight, GUIDED)
-    return check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES, last_mode=LAST_MODE)
+    result = check_mode_rule_in_flight(flight, GUIDED, SAFETY_MODES, last_mode=LAST_MODE)
+    # bit 17: QLOITER
+    check_mode_block(flight, 1 << 17, QLOITER)
+    return f"{result}; QLOITER refused with FLTMODE_GCSBLOCK"
 
 
 def unsupported_setpoints_are_refused(flight):

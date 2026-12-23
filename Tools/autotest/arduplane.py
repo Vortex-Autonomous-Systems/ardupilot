@@ -27,6 +27,7 @@ from vehicle_test_suite import MAV_POS_TARGET_TYPE_MASK
 from vortex_access_tests import VortexAccessTests
 from vortex_fault_tests import VortexFaultPlaneTests
 from vortex_mission_tests import VortexMissionTests
+from vortex_status_tests import VortexStatusTests
 
 from pysim import vehicleinfo
 from pysim import util
@@ -39,7 +40,8 @@ SITL_START_LOCATION = mavutil.location(-35.362938, 149.165085, 585, 354)
 WIND = "0,180,0.2"  # speed,direction,variance
 
 
-class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests, vehicle_test_suite.TestSuite):
+class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests, VortexStatusTests,
+                    vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return []
@@ -8465,12 +8467,7 @@ class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests
             self.ForcedDCM,
             self.DCMFallback,
             self.MAVFTP,
-            self.VortexCloudArmAuth,
-            self.VortexCloudArmAuthChecksum,
-            self.VortexCloudArmAuthFailOpen,
-            self.VortexCloudArmAuthPilotScope,
-            self.VortexCloudArmAuthCompanion,
-            self.VortexCloudArmAuthPilotOnly,
+            self.VortexNormalArm,
             self.VortexPlaneNavGuided,
             self.VortexCompanionProtectedParameters,
             self.AUTOTUNE,
@@ -8540,7 +8537,8 @@ class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests
             self.ScriptedArmingChecksAppletRally,
             self.PlaneFollowAppletSanity,
             self.PreflightRebootComponent,
-        ] + self.vortex_access_tests_plane() + self.vortex_mission_tests_plane() + self.vortex_fault_tests_plane()
+        ] + (self.vortex_access_tests_plane() + self.vortex_mission_tests_plane() + self.vortex_fault_tests_plane() +
+             self.vortex_status_tests_plane())
 
     def tests1c(self):
         '''kind of reserved for flapping tests which we still have hopes for'''

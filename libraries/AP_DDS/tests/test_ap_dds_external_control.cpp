@@ -3,8 +3,9 @@
   the DDS message, through the front door of AP_ExternalControl, to a fake
   vehicle. Each good message must give the exact values at the vehicle.
   Each bad message must give INVALID and one count, and nothing may reach
-  the vehicle. The second part has the vehicle commands: the request check,
-  the rules of home, fence and servo, and the path to the front door.
+  the vehicle. A late message must give DENIED. The second part has the
+  vehicle commands: the request check, the rules of home, fence and servo,
+  and the path to the front door.
  */
 #include <AP_gtest.h>
 
@@ -12,6 +13,7 @@
 
 #include <AP_HAL/AP_HAL.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
+#include <unistd.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
 
@@ -23,6 +25,7 @@ GCS_Dummy _gcs;
 #include <AP_DDS/AP_DDS_ExternalControl.h>
 #include <AP_DDS/AP_DDS_Frames.h>
 #include <AP_ExternalControl/AP_ExternalControl.h>
+#include <AP_RTC/AP_RTC.h>
 #include <AP_Scheduler/AP_Scheduler.h>
 #include <AP_ServoRelayEvents/AP_ServoRelayEvents_config.h>
 #include <SRV_Channel/SRV_Channel_config.h>
@@ -31,6 +34,10 @@ using Result = AP_ExternalControl::Result;
 
 // the converters take its semaphore
 static AP_Scheduler scheduler;
+
+// the converters read the UTC time. It is not known in this test, so /ap/time
+// is the time since the boot
+static AP_RTC rtc;
 
 static constexpr uint8_t MODE_LOITER = 5;
 static constexpr uint8_t MODE_GUIDED = 4;
@@ -234,6 +241,145 @@ static void set_vector(geometry_msgs_msg_Vector3 &v, double x, double y, double 
     v.x = x;
     v.y = y;
     v.z = z;
+}
+
+// ---------------------------------------------------------------------------
+// the stamp of each setpoint message (CR-0023)
+// ---------------------------------------------------------------------------
+
+enum class Message : uint8_t { VELOCITY, AIRSPEED, POSITION, TRAJECTORY, ATTITUDE };
+static const Message MESSAGES[] { Message::VELOCITY, Message::AIRSPEED, Message::POSITION,
+                                  Message::TRAJECTORY, Message::ATTITUDE };
+
+class StampedSetpoints : public Converters
+{
+protected:
+    // the stamp of a message that the companion made age_ms ago
+    static std_msgs_msg_Header header(const char *frame_id, int32_t age_ms)
+    {
+        const uint64_t stamp_us = AP_HAL::micros64() - int64_t(age_ms) * 1000;
+        std_msgs_msg_Header result {};
+        set_frame_id(result.frame_id, frame_id);
+        result.stamp.sec = int32_t(stamp_us / 1000000ULL);
+        result.stamp.nanosec = uint32_t(stamp_us % 1000000ULL) * 1000U;
+        return result;
+    }
+
+    // send a message that is good, or bad in one value
+    static bool send(Message type, const std_msgs_msg_Header &stamped, bool good = true)
+    {
+        const double value = good ? 1.0 : 1e300;
+        switch (type) {
+        case Message::VELOCITY:
+        case Message::AIRSPEED: {
+            geometry_msgs_msg_TwistStamped msg {};
+            msg.header = stamped;
+            const double other = type == Message::AIRSPEED ? double(NAN) : 0.0;
+            set_vector(msg.twist.linear, value, other, other);
+            return AP_DDS_External_Control::handle_velocity_control(msg);
+        }
+        case Message::POSITION: {
+            ardupilot_msgs_msg_GlobalPosition msg {};
+            msg.header = stamped;
+            msg.coordinate_frame = 6;
+            msg.latitude = value;
+            msg.longitude = 2.5;
+            msg.altitude = 30;
+            return AP_DDS_External_Control::handle_global_position_control(msg);
+        }
+        case Message::TRAJECTORY: {
+            ardupilot_msgs_msg_TrajectorySetpoint msg {};
+            msg.header = stamped;
+            msg.frame = 1;
+            set_vector(msg.position, value, 2, -30);
+            set_vector(msg.velocity, NAN, NAN, NAN);
+            set_vector(msg.acceleration, NAN, NAN, NAN);
+            msg.yaw = NAN;
+            msg.yaw_rate = NAN;
+            return AP_DDS_External_Control::handle_trajectory(msg);
+        }
+        case Message::ATTITUDE: {
+            ardupilot_msgs_msg_AttitudeSetpoint msg {};
+            msg.header = stamped;
+            msg.frame = 1;
+            msg.orientation.w = value;
+            return AP_DDS_External_Control::handle_attitude(msg);
+        }
+        }
+        return false;
+    }
+
+    static const char *frame_of(Message type)
+    {
+        return type == Message::AIRSPEED ? BASE_LINK_FRAME_ID : MAP_FRAME;
+    }
+
+    void SetUp() override
+    {
+        Converters::SetUp();
+        // the oldest stamp of these tests is 2.4 s old, and a stamp cannot
+        // be from before the boot
+        while (AP_HAL::micros64() < 2500000ULL) {
+            usleep(10000);
+        }
+    }
+
+    // a refusal: one count, the result, and nothing at the vehicle
+    void expect_refused(bool result, Result why, uint32_t count, const char *what)
+    {
+        EXPECT_FALSE(result) << what;
+        EXPECT_EQ(vehicle.status().last_result, why) << what;
+        EXPECT_EQ(vehicle.status().rejected_count, count) << what;
+        EXPECT_EQ(vehicle.status().accepted_count, 0U) << what;
+        EXPECT_EQ(vehicle.status().setpoint_age_ms, UINT32_MAX) << what;
+        EXPECT_EQ(vehicle.calls, 0) << what;
+    }
+};
+
+TEST_F(StampedSetpoints, FreshIsAccepted)
+{
+    for (const Message type : MESSAGES) {
+        expect_accepted(send(type, header(frame_of(type), 0)), "now");
+        expect_accepted(send(type, header(frame_of(type), 200)), "200 ms old");
+        expect_accepted(send(type, header(frame_of(type), -200)), "200 ms ahead");
+    }
+}
+
+// a late message is DENIED, does not refresh the stream and does not fly
+TEST_F(StampedSetpoints, LateIsDenied)
+{
+    uint32_t count = 0;
+    for (const Message type : MESSAGES) {
+        expect_refused(send(type, header(frame_of(type), 700)), Result::DENIED, ++count, "700 ms old");
+        expect_refused(send(type, header(frame_of(type), 2400)), Result::DENIED, ++count, "2.4 s old");
+    }
+}
+
+// a stamp that is not the time of the vehicle is a fault of the companion
+TEST_F(StampedSetpoints, WrongClockIsInvalid)
+{
+    uint32_t count = 0;
+    for (const Message type : MESSAGES) {
+        expect_refused(send(type, header(frame_of(type), -5000)), Result::INVALID, ++count, "5 s ahead");
+        std_msgs_msg_Header wall = header(frame_of(type), 0);
+        wall.stamp.sec = 1798070400;
+        expect_refused(send(type, wall), Result::INVALID, ++count, "the wall time");
+    }
+}
+
+// the stamp comes before the values and before the control check
+TEST_F(StampedSetpoints, SequenceOfTheChecks)
+{
+    uint32_t count = 0;
+    for (const Message type : MESSAGES) {
+        expect_refused(send(type, header(frame_of(type), 700), false), Result::DENIED, ++count, "late and bad");
+        expect_refused(send(type, header(frame_of(type), 0), false), Result::INVALID, ++count, "fresh and bad");
+    }
+    vehicle.mode = MODE_LOITER;
+    for (const Message type : MESSAGES) {
+        expect_refused(send(type, header(frame_of(type), 700)), Result::DENIED, ++count, "late, no control");
+        expect_refused(send(type, header(frame_of(type), 0)), Result::NOT_READY, ++count, "fresh, no control");
+    }
 }
 
 // ---------------------------------------------------------------------------

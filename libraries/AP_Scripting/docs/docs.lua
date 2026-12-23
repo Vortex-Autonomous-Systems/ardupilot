@@ -3044,11 +3044,6 @@ function gcs:last_seen() end
 ---@return boolean
 function gcs:get_allow_param_set() end
 
--- Vortex: true if a MAVLink channel drops unsigned messages (a signing key is loaded for it)
----@param chan integer
----@return boolean
-function gcs:channel_signing_active(chan) end
-
 -- set whether the GCS library is currently allowed to set parameters
 ---@param new_allow_value boolean
 function gcs:set_allow_param_set(new_allow_value) end
@@ -3673,19 +3668,6 @@ function arming:set_aux_auth_failed(auth_id, fail_msg) end
 -- desc
 ---@param auth_id integer
 function arming:set_aux_auth_passed(auth_id) end
-
--- Vortex: arming with the sticks or an RC switch skips this authoriser's result
----@param auth_id integer
-function arming:set_aux_auth_pilot_exempt(auth_id) end
-
--- Vortex: a time limit for the passed state of this authoriser. Without a new set_aux_auth_passed in this time, arming waits for the authorisation again. 0 is no limit, the default
----@param auth_id integer
----@param timeout_ms integer
-function arming:set_aux_auth_timeout(auth_id, timeout_ms) end
-
--- Vortex: like get_aux_auth_id, but when no id is free it returns nil without refusing every arm
----@return integer|nil
-function arming:get_aux_auth_id_if_free() end
 
 -- desc
 ---@return integer|nil

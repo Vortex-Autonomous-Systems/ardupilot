@@ -8,7 +8,7 @@ job. The script reads the files that the phases wrote in the results
 directory. It uses the standard library only and starts no flight.
 
     python3 fw_e2e_verdict.py --results /results --ardupilot /ws/src/ardupilot \\
-        --phases "companion ppp vdca" --flights "companion=copter rover" ...
+        --phases "companion ppp" --flights "companion=copter rover" ...
 
 manifest.json gives the facts of the job:
 

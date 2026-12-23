@@ -502,6 +502,20 @@ bool Copter::should_disarm_on_failsafe() {
 }
 
 
+// Vortex CR-0022: the active failsafes, for the station and the companion.
+// AP_Vehicle adds the battery and the fence
+bool Copter::get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const
+{
+    v.set_failsafe(AP_Vehicle_ModeStatus::Class::RC_LOST, failsafe.radio);
+    v.set_failsafe(AP_Vehicle_ModeStatus::Class::STATION_LINK_LOST, failsafe.gcs);
+    v.set_failsafe(AP_Vehicle_ModeStatus::Class::NAVIGATION, failsafe.ekf || failsafe.deadreckon);
+    v.set_failsafe(AP_Vehicle_ModeStatus::Class::TERRAIN, failsafe.terrain);
+#if AP_FENCE_ENABLED
+    v.fence_wait_s = fence_wait.seconds_left(AP_HAL::millis(), fence_wait_s());
+#endif
+    return true;
+}
+
 void Copter::do_failsafe_action(FailsafeAction action, ModeReason reason){
 
 #if AP_FENCE_ENABLED

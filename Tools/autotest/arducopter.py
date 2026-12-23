@@ -41,6 +41,7 @@ from vortex_access_tests import VortexAccessTests
 from vortex_fault_tests import VortexFaultTests
 from vortex_fence_wait_tests import VortexFenceWaitTests
 from vortex_mission_tests import VortexMissionTests
+from vortex_status_tests import VortexStatusTests
 
 # get location of scripts
 testdir = os.path.dirname(os.path.realpath(__file__))
@@ -61,7 +62,7 @@ SITL_START_LOCATION = mavutil.location(
 
 
 class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, VortexMissionTests,
-                     vehicle_test_suite.TestSuite):
+                     VortexStatusTests, vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return ["AUTO", "AUTOTUNE", "BRAKE", "CIRCLE", "FLIP", "LAND", "RTL", "SMART_RTL", "AVOID_ADSB", "FOLLOW"]
@@ -13767,7 +13768,7 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
         """F-8 (S-59, S-60, S-72): an airframe's pinned parameter file loads in SITL with no unknown or refused
         parameter, pins MAV_GCS_SYSID 255, the admitted MAV_SYSID and its script set's SCR_LD_CHECKSUM, passes
         the pre-arm checks with that script set and a signing key, and arms and disarms with the sticks under
-        signing with the cloud arming lock on.
+        signing.
 
         The fw-e2e airframe job sets:
         - VORTEX_AIRFRAME_PARM: the file, e.g. vortex-ap-firmware/drone-setup/autopilot-setup/params/ranger-cube.parm
@@ -13806,11 +13807,12 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
             raise NotAchievedException("MAV_SYSID is %s, want the admitted %s" % (values.get("MAV_SYSID"), admitted))
 
         self.progress("scripts (S-60): SCR_LD_CHECKSUM pins the script set, SCR_RUN_CHECKSUM is -1")
-        script_set = [self.script_applet_source_path("vortex_cloud_arm_auth.lua")] + scripts
-        expected = self.vortex_script_checksum(script_set)
+        # the firmware image has no script (owner ruling 2026-12-24), so the set is the scripts of the SD card. The
+        # value of an empty set is 0
+        expected = self.vortex_script_checksum(scripts)
         if values.get("SCR_LD_CHECKSUM") != expected:
             raise NotAchievedException("SCR_LD_CHECKSUM is %s, want %u for %s" %
-                                       (values.get("SCR_LD_CHECKSUM"), expected, script_set))
+                                       (values.get("SCR_LD_CHECKSUM"), expected, scripts))
         if values.get("SCR_RUN_CHECKSUM") != -1:
             raise NotAchievedException("SCR_RUN_CHECKSUM is %s, want -1" % values.get("SCR_RUN_CHECKSUM"))
 
@@ -13819,7 +13821,7 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
         # "none": no RC switch stops the motors or disarms (no 31, 165, 81 Disarm or 153 ArmDisarm), because one
         #   tap would drop the aircraft; the sticks disarm on the ground (ARMING_RUDDER 2, pinned in the file), and
         #   the signed station's forced disarm stops the motors in flight.
-        # Both: the sticks arm and disarm under signing with the cloud lock on (checked in SITL below).
+        # Both: the sticks arm and disarm under signing (checked in SITL below).
         self.progress("emergency functions (S-59): RC emergency-stop policy %s" % estop_policy)
         if values.get("ARMING_RUDDER", 2) == 0:
             raise NotAchievedException("ARMING_RUDDER 0: the sticks cannot arm or disarm")
@@ -13907,12 +13909,10 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
                 self.progress("S-77 SITL battery scale %.3f: %s real %.2f V, SITL %.2f V" %
                               (self.VORTEX_SITL_BATT_SCALE, name, float(values[name]), scaled[name]))
             self.set_parameters(scaled)
-            self.vortex_install_cloud_arm_auth()
             for script in scripts:
                 self.install_script(script, os.path.basename(script))
                 self.context_get().installed_scripts.append(os.path.basename(script))
             self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
             if script_params:
                 # F-26: a script makes its parameter table when it loads. Wait
                 # for each name (60 s of simulated time for the set), then
@@ -13949,6 +13949,10 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
                 sitl_ncell = max(1, int(round(ncell * self.VORTEX_SITL_BATT_SCALE)))
                 self.progress("S-77 SITL battery scale %.3f: BSOC_NCELL real %u, SITL %u" %
                               (self.VORTEX_SITL_BATT_SCALE, ncell, sitl_ncell))
+                deadline = self.get_sim_time() + 60
+                while not self.vortex_parameter_exists("BSOC_NCELL"):
+                    if self.get_sim_time() > deadline:
+                        raise NotAchievedException("batt_soc.lua did not start (no BSOC_NCELL)")
                 self.set_parameter("BSOC_NCELL", sitl_ncell)
 
             # The airframe's mode switch (FLTMODE_CH): the SITL default PWM of
@@ -13970,9 +13974,7 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
             self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
             self.wait_ready_to_arm()
 
-            self.progress("S-59: with the cloud lock on, the sticks arm and disarm under signing")
-            self.set_parameter("VDCA_ENABLE", 1)
-            self.wait_ready_to_arm(check_prearm_bit=False)
+            self.progress("S-59: the sticks arm and disarm under signing")
             self.arm_motors_with_rc_input()
             self.disarm_motors_with_rc_input()
 
@@ -13993,7 +13995,6 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
                 if result != mavutil.mavlink.MAV_RESULT_ACCEPTED:
                     raise NotAchievedException("the signed station's forced disarm answered %s" % result)
                 self.wait_disarmed(timeout=10)
-            self.set_parameter("VDCA_ENABLE", 0)
         finally:
             self.vortex_set_signing_key(bytes(32))
             self.set_rc_default()
@@ -14570,30 +14571,6 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
             self.set_rc(3, 1000)
             self.set_rc(9, 1000)
             self.disarm_vehicle(force=True)
-            self.context_pop()
-            self.reboot_sitl()
-
-    def VortexCloudArmAuthRestartInFlight(self):
-        """restarting vortex_cloud_arm_auth.lua in flight clears VDCA_ENABLE and leaves the flight alone"""
-        self.context_push()
-        try:
-            self.set_parameter("SCR_ENABLE", 1)
-            self.vortex_install_cloud_arm_auth()
-            self.reboot_sitl()
-            self.vortex_wait_cloud_arm_auth_loaded()
-            self.takeoff(10, mode="GUIDED")
-            # a cloud session applied while flying
-            self.set_parameter("VDCA_ENABLE", 1)
-            self.scripting_restart()
-            self.wait_parameter_value("VDCA_ENABLE", 0, timeout=30)
-            # only the next arm is affected: the flight carries on as it was
-            self.wait_mode("GUIDED")
-            if not self.armed():
-                raise NotAchievedException("disarmed by a scripting restart")
-            self.wait_altitude(8, 12, relative=True, minimum_duration=10)
-            self.change_mode("LAND")
-            self.wait_disarmed()
-        finally:
             self.context_pop()
             self.reboot_sitl()
 
@@ -15636,6 +15613,8 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
              self.WPArcs,
              self.WPArcs2,
         ])
+        # Vortex: the reason of the mode and the active failsafes. This is the group with the shortest run time
+        ret.extend(self.vortex_status_tests_copter())
         return ret
 
     def tests1c(self):
@@ -15663,7 +15642,7 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
              self.TakeoffCheck,
              self.GainBackoffTakeoff,
         ])
-        # Vortex: the wait in BRAKE at a fence. This is the group with the shortest run time
+        # Vortex: the wait in BRAKE at a fence
         ret.extend(self.vortex_fence_wait_tests_copter())
         return ret
 
@@ -19360,12 +19339,7 @@ return update, 1000
             self.Callisto,
             self.PerfInfo,
             self.BuildIdentity,
-            self.VortexCloudArmAuth,
-            self.VortexCloudArmAuthChecksum,
-            self.VortexCloudArmAuthFailOpen,
-            self.VortexCloudArmAuthPilotScope,
-            self.VortexCloudArmAuthCompanion,
-            self.VortexCloudArmAuthPilotOnly,
+            self.VortexNormalArm,
             self.VortexCompanionIsNeverRCInput,
             self.VortexSimJSONRpmAndMag,
             self.VortexSimImuSaturation,
@@ -19407,7 +19381,6 @@ return update, 1000
             # real time: the radio bridge paces bytes at 57600 baud in wall
             # time, which a vehicle running at the speedup would outrun
             Test(self.VortexSignedOverRadioBridge, speedup=1),
-            self.VortexCloudArmAuthRestartInFlight,
             self.VortexAirframeParameters,
             self.ModeAllowsEntryWhenNoPilotInput,
             self.Replay,

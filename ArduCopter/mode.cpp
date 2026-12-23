@@ -312,6 +312,9 @@ uint32_t Copter::get_available_mode_enabled_mask() const
 // ACRO, STABILIZE, ALTHOLD, LAND, DRIFT and SPORT can always be set successfully but the return state of other flight modes should be checked and the caller should deal with failures appropriately
 bool Copter::set_mode(Mode::Number mode, ModeReason reason)
 {
+    // Vortex CR-0022: take the present mode and its reason before they change
+    mode_status_update();
+
     // update last reason
     const ModeReason last_reason = _last_reason;
     _last_reason = reason;
@@ -331,8 +334,9 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
     }
 
     // Check if GCS mode change is disabled via parameter
-    // Vortex F-18: the block also applies to the companion on MAVLink
-    if ((reason == ModeReason::GCS_COMMAND || reason == ModeReason::COMPANION_COMMAND) && !gcs_mode_enabled(mode)) {
+    // Vortex F-18, F-19 (R2): the block also applies to the companion, on
+    // MAVLink and on DDS
+    if (mode_reason_obeys_gcs_block(reason) && !gcs_mode_enabled(mode)) {
         // Mode disabled, try and grab a mode name to give a better warning.
         const Mode *new_flightmode = mode_from_mode_num(mode);
         if (new_flightmode == nullptr) {
