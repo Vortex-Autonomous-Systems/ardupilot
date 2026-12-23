@@ -3,7 +3,7 @@
 uint8 CMD_HOLD = 1 # stop and hold position in guided mode
 uint8 CMD_LAND = 2 # land at the current position
 uint8 CMD_RTL = 3 # return to launch. param1: 1 to retrace the path where supported
-uint8 CMD_SET_HOME = 4 # param1: 1 to use the current location, else latitude/longitude/altitude
+uint8 CMD_SET_HOME = 4 # always refused: only the station and the pilot set home
 uint8 CMD_FENCE_ENABLE = 5 # refused (DENIED) for each value: only the station writes the fence
 uint8 CMD_SET_SERVO = 6 # param1: output channel from 1, param2: PWM [us]. See DDS_SERVO_MASK
 uint8 CMD_END_SEGMENT = 7 # end the active companion segment of a mission. The mission continues with its next item

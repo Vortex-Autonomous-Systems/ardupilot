@@ -5037,11 +5037,17 @@
       ]
     },
     {
-      "id": "dds-home-armed",
+      "id": "dds-home",
       "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
-      "old": "return armed ? Result::DENIED : Result::ACCEPTED;",
-      "new": "return Result::ACCEPTED;",
-      "reason": "the companion does not move home while the vehicle is armed (EC-03)",
+      "old": [
+        "return point. The companion never sets it, on each link",
+        "        return Result::DENIED;"
+      ],
+      "new": [
+        "return point. The companion never sets it, on each link",
+        "        return Result::ACCEPTED;"
+      ],
+      "reason": "the companion never sets home (EC-03, A-53)",
       "tests": [
         "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
       ]
@@ -5088,16 +5094,6 @@
       "old": "if (rule != Result::ACCEPTED) {",
       "new": "if (false) {",
       "reason": "a home, fence or servo command obeys its rule",
-      "tests": [
-        "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
-      ]
-    },
-    {
-      "id": "dds-command-armed",
-      "file": "libraries/AP_DDS/AP_DDS_ExternalControl.cpp",
-      "old": "other_command_rule(request, hal.util->get_soft_armed(), servo_mask)",
-      "new": "other_command_rule(request, false, servo_mask)",
-      "reason": "the rule of a command reads the armed state (EC-03)",
       "tests": [
         "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
       ]

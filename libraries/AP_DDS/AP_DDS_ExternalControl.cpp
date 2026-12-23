@@ -424,13 +424,13 @@ Result AP_DDS_External_Control::check_vehicle_command(const ardupilot_msgs_srv_V
 
 // the rules of the commands of the companion that are not flight commands
 Result AP_DDS_External_Control::other_command_rule(const ardupilot_msgs_srv_VehicleCommand_Request& request,
-        bool armed, uint32_t servo_mask)
+        uint32_t servo_mask)
 {
     switch (request.command) {
     case VehicleCommand::CMD_SET_HOME:
-        // Vortex F-19 (EC-03): home is the centre of the fences and the
-        // return point. The companion cannot move it while the vehicle is armed
-        return armed ? Result::DENIED : Result::ACCEPTED;
+        // Vortex F-19 (EC-03, A-53): home is the centre of the fences and the
+        // return point. The companion never sets it, on each link
+        return Result::DENIED;
 
     case VehicleCommand::CMD_FENCE_ENABLE:
         // Vortex F-19 (S-121): only the station writes the fence. The
@@ -458,7 +458,7 @@ Result AP_DDS_External_Control::other_command_rule(const ardupilot_msgs_srv_Vehi
  */
 static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& request, uint32_t servo_mask)
 {
-    const Result rule = AP_DDS_External_Control::other_command_rule(request, hal.util->get_soft_armed(), servo_mask);
+    const Result rule = AP_DDS_External_Control::other_command_rule(request, servo_mask);
     if (rule != Result::ACCEPTED) {
         return rule;
     }
@@ -466,19 +466,7 @@ static Result other_command(const ardupilot_msgs_srv_VehicleCommand_Request& req
     if (request.command == VehicleCommand::CMD_SET_SERVO) {
         return set_servo(request.param1, request.param2);
     }
-
-    // CMD_SET_HOME. A unit test has no vehicle
-    AP_Vehicle *vehicle = AP::vehicle();
-    if (vehicle == nullptr) {
-        return Result::UNSUPPORTED;
-    }
-    if (request.param1 >= 0.5) {
-        return vehicle->set_home_to_current_location(false) ? Result::ACCEPTED : Result::DENIED;
-    }
-    // check_vehicle_command() made the range checks. They also keep the
-    // altitude in cm within an int32
-    const Location loc(request.latitude * 1E7, request.longitude * 1E7, request.altitude * 100, Location::AltFrame::ABSOLUTE);
-    return vehicle->set_home(loc, false) ? Result::ACCEPTED : Result::DENIED;
+    return Result::UNSUPPORTED;
 }
 
 void AP_DDS_External_Control::handle_vehicle_command(const ardupilot_msgs_srv_VehicleCommand_Request& request,

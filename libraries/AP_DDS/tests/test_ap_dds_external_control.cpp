@@ -799,9 +799,9 @@ static Result check(const CommandRequest &request)
     return AP_DDS_External_Control::check_vehicle_command(request);
 }
 
-static Result rule(const CommandRequest &request, bool armed, uint32_t servo_mask)
+static Result rule(const CommandRequest &request, uint32_t servo_mask)
 {
-    return AP_DDS_External_Control::other_command_rule(request, armed, servo_mask);
+    return AP_DDS_External_Control::other_command_rule(request, servo_mask);
 }
 
 TEST(VehicleCommandCheck, KnownCommandsAndFiniteValues)
@@ -852,13 +852,13 @@ TEST(VehicleCommandCheck, ServoChannel)
     }
 }
 
-// EC-03: home moves the centre of the fences and the return point
-TEST(VehicleCommandRule, HomeOnlyWhileDisarmed)
+// EC-03, A-53: home is the centre of the fences and the return point. The
+// companion never sets it
+TEST(VehicleCommandRule, HomeIsAlwaysDenied)
 {
     for (const float option : { 0.0f, 1.0f }) {
-        EXPECT_EQ(rule(command(CMD_SET_HOME, option), false, 0), Result::ACCEPTED);
-        EXPECT_EQ(rule(command(CMD_SET_HOME, option), true, 0), Result::DENIED);
-        EXPECT_EQ(rule(command(CMD_SET_HOME, option), true, UINT32_MAX), Result::DENIED);
+        EXPECT_EQ(rule(command(CMD_SET_HOME, option), 0), Result::DENIED);
+        EXPECT_EQ(rule(command(CMD_SET_HOME, option), UINT32_MAX), Result::DENIED);
     }
 }
 
@@ -866,10 +866,8 @@ TEST(VehicleCommandRule, HomeOnlyWhileDisarmed)
 TEST(VehicleCommandRule, FenceIsAlwaysDenied)
 {
     for (const float value : { 0.0f, 1.0f, 2.0f }) {
-        for (const bool armed : { false, true }) {
-            EXPECT_EQ(rule(command(CMD_FENCE_ENABLE, value), armed, 0), Result::DENIED);
-            EXPECT_EQ(rule(command(CMD_FENCE_ENABLE, value), armed, UINT32_MAX), Result::DENIED);
-        }
+        EXPECT_EQ(rule(command(CMD_FENCE_ENABLE, value), 0), Result::DENIED);
+        EXPECT_EQ(rule(command(CMD_FENCE_ENABLE, value), UINT32_MAX), Result::DENIED);
     }
 }
 
@@ -877,7 +875,7 @@ TEST(VehicleCommandRule, FenceIsAlwaysDenied)
 TEST(VehicleCommandRule, OtherCommandsAreUnsupported)
 {
     for (const uint8_t number : { uint8_t(0), CMD_HOLD, CMD_LAND, CMD_RTL, CMD_END_SEGMENT, uint8_t(8), uint8_t(255) }) {
-        EXPECT_EQ(rule(command(number, 1), false, UINT32_MAX), Result::UNSUPPORTED) << unsigned(number);
+        EXPECT_EQ(rule(command(number, 1), UINT32_MAX), Result::UNSUPPORTED) << unsigned(number);
     }
 }
 
@@ -887,13 +885,11 @@ TEST(VehicleCommandRule, ServoOnlyInTheMask)
 {
     for (uint8_t channel = 1; channel <= NUM_SERVO_CHANNELS; channel++) {
         const CommandRequest request = command(CMD_SET_SERVO, channel, 1500);
-        for (const bool armed : { false, true }) {
-            EXPECT_EQ(rule(request, armed, 0), Result::DENIED) << unsigned(channel);
-            EXPECT_EQ(rule(request, armed, UINT32_MAX), Result::ACCEPTED) << unsigned(channel);
-            for (uint8_t bit = 0; bit < 32; bit++) {
-                EXPECT_EQ(rule(request, armed, 1U << bit), bit == channel - 1 ? Result::ACCEPTED : Result::DENIED)
-                        << unsigned(channel) << " bit " << unsigned(bit);
-            }
+        EXPECT_EQ(rule(request, 0), Result::DENIED) << unsigned(channel);
+        EXPECT_EQ(rule(request, UINT32_MAX), Result::ACCEPTED) << unsigned(channel);
+        for (uint8_t bit = 0; bit < 32; bit++) {
+            EXPECT_EQ(rule(request, 1U << bit), bit == channel - 1 ? Result::ACCEPTED : Result::DENIED)
+                    << unsigned(channel) << " bit " << unsigned(bit);
         }
     }
 }
@@ -960,11 +956,10 @@ TEST_F(VehicleCommands, HomeFenceAndServo)
     EXPECT_EQ(send(command(CMD_SET_SERVO, 9, 1500), ~(1U << 8)), Result::DENIED);
 #endif
 
-    // disarmed. This test has no AP_Vehicle: a home that the rule permits
-    // gives UNSUPPORTED here
+    // disarmed: the same answers (A-53)
     hal.util->set_soft_armed(false);
-    EXPECT_EQ(send(home(51.5, -0.25, 100)), Result::UNSUPPORTED);
-    EXPECT_EQ(send(command(CMD_SET_HOME, 1)), Result::UNSUPPORTED);
+    EXPECT_EQ(send(home(51.5, -0.25, 100)), Result::DENIED);
+    EXPECT_EQ(send(command(CMD_SET_HOME, 1)), Result::DENIED);
     EXPECT_EQ(send(command(CMD_FENCE_ENABLE, 1)), Result::DENIED);
 }
 

@@ -68,7 +68,7 @@ public:
     // servo), after the request check. DENIED if the companion must not do
     // it now
     static AP_ExternalControl::Result other_command_rule(const ardupilot_msgs_srv_VehicleCommand_Request& request,
-            bool armed, uint32_t servo_mask) WARN_IF_UNUSED;
+            uint32_t servo_mask) WARN_IF_UNUSED;
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 private:
