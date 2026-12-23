@@ -6637,7 +6637,7 @@
     {
       "id": "mode-status-less-serious",
       "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
-      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
+      "old": "return mode_changed || severity(c) > severity(present);",
       "new": "return true;",
       "reason": "the more serious failsafe stays",
       "in_test": true
@@ -6645,33 +6645,17 @@
     {
       "id": "mode-status-more-serious",
       "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
-      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
-      "new": "return mode_changed && (active & bit(present)) == 0;",
+      "old": "return mode_changed || severity(c) > severity(present);",
+      "new": "return mode_changed;",
       "reason": "a more serious failsafe replaces a less serious one",
       "in_test": true
     },
     {
-      "id": "mode-status-ended",
+      "id": "mode-status-new-mode",
       "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
-      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
+      "old": "return mode_changed || severity(c) > severity(present);",
       "new": "return severity(c) > severity(present);",
-      "reason": "a failsafe that ended is not the reason of a new mode",
-      "in_test": true
-    },
-    {
-      "id": "mode-status-ended-same-mode",
-      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
-      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
-      "new": "return severity(c) > severity(present) || (active & bit(present)) == 0;",
-      "reason": "with no mode change, the first failsafe is the reason of the mode",
-      "in_test": true
-    },
-    {
-      "id": "mode-status-active",
-      "file": "libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h",
-      "old": "return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);",
-      "new": "return severity(c) > severity(present) || mode_changed;",
-      "reason": "a more serious failsafe that is active stays, also in a new mode",
+      "reason": "the failsafe that changes the mode is the reason of the mode",
       "in_test": true
     },
     {

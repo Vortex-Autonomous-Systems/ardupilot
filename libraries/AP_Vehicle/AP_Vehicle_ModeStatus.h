@@ -118,7 +118,7 @@ public:
         reason = new_reason;
 
         const Class c = classify(new_reason, v);
-        if (!replaces(c, mode_changed, v.failsafes)) {
+        if (!replaces(c, mode_changed)) {
             return;
         }
         if (c == Class::NONE) {
@@ -321,7 +321,7 @@ private:
     }
 
     // true if a new reason of class c replaces the present class
-    bool replaces(Class c, bool mode_changed, uint8_t active) const
+    bool replaces(Class c, bool mode_changed) const
     {
         if (c == Class::CONTINUES) {
             return false;
@@ -332,9 +332,11 @@ private:
             return mode_changed;
         }
         if (severity(c) != severity(present)) {
-            // The more serious failsafe stays. But if it is at its end, it
-            // is not the reason of a new mode
-            return severity(c) > severity(present) || (mode_changed && (active & bit(present)) == 0);
+            // The failsafe that changes the mode is the reason of the mode.
+            // An example is a landing of the EKF failsafe in the wait at a
+            // fence: it is not the return after the wait. In the same mode
+            // the more serious failsafe is the reason
+            return mode_changed || severity(c) > severity(present);
         }
         return false;
     }

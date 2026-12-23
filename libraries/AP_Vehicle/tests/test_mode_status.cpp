@@ -426,8 +426,9 @@ TEST(ModeStatus, EachPairOfFailsafes)
                     const uint8_t active = first_ended ? second.bit : first.bit | second.bit;
                     s.update(3000, vehicle(mode_changes ? 9 : 6, second.reason, active));
 
-                    // a less serious failsafe replaces only a failsafe that ended, with a mode change
-                    const bool replaces = k < i || (k > i && mode_changes && first_ended);
+                    // the failsafe that changes the mode is the reason. In the same mode the
+                    // more serious one is. It is not important if the first one is active now
+                    const bool replaces = k < i || (k > i && mode_changes);
                     EXPECT_EQ(cls(s), replaces ? second.cls : first.cls)
                             << "first " << unsigned(first.cls) << " second " << unsigned(second.cls)
                             << " mode changes " << mode_changes << " first ended " << first_ended;
@@ -500,6 +501,31 @@ TEST(ModeStatus, FenceWaitAndReturn)
 
     s.update(303000, vehicle(6, 4, B_LOW));
     EXPECT_EQ(s.mode_value(), 0x04061501);
+}
+
+// in the wait at a fence, and in the return after it, a different failsafe
+// selects LAND. The fence is still active. The class is not the fence, so the
+// landing does not look like the return after the wait
+TEST(ModeStatus, OtherFailsafeEndsTheFenceWait)
+{
+    for (const FailsafeRow &f : failsafes) {
+        if (f.cls == 3) {
+            continue;
+        }
+        for (const uint8_t mode_in_the_breach : { 17, 21 }) {
+            Status s = in_mode_5();
+            s.update(2000, vehicle(17, 10, B_FENCE));
+            s.update(3000, vehicle(mode_in_the_breach, 10, B_FENCE));
+            ASSERT_EQ(cls(s), 3);
+            ASSERT_EQ(s.mode_start_ms(), 2000U);
+
+            s.update(4000, vehicle(9, f.reason, B_FENCE | f.bit));
+            EXPECT_EQ(cls(s), f.cls);
+            EXPECT_EQ(s.mode_start_ms(), 4000U);
+            EXPECT_EQ(before(s), mode_in_the_breach);
+            EXPECT_EQ(now(s), 9);
+        }
+    }
 }
 
 // the critical level can come with no new mode and no new reason

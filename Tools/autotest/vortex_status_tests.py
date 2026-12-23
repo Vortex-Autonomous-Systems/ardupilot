@@ -384,13 +384,32 @@ class VortexStatusTests:
         '''CR-0022 and the wait at a fence: VX_MODE, VX_FSAFE and VX_FWAIT.
         1. The pilot flies into the zone: BRAKE with the class fence. VX_FWAIT counts from 20 s to 0. The return has the
            same class and the same start. The bit of the fence goes to 0 outside the zone. VX_FWAIT stops.
-        2. A low battery gives RTL, and RTL goes across the zone. The class stays battery_low, and the last reason of the
+        2. In the wait, an RC loss with the action LAND: the class is rc_lost and VX_FWAIT is 0. The landing must not look
+           like the return after the wait.
+        3. A low battery gives RTL, and RTL goes across the zone. The class stays battery_low, and the last reason of the
            autopilot is the fence.
 
-        Expected vehicle time: 160 s'''
+        Expected vehicle time: 220 s'''
         links = None
         (home, _) = self.vortex_fence_wait_open()
         # vortex_fence_wait_open() made a context: vortex_status_close() removes it
+
+        def back_to_start():
+            '''the way to the start place can go across the zone, so the fence is off on it. A mode change in a breach
+            starts the manual recovery of the fence, which ignores each breach for 10 s: wait until it ends'''
+            tstart = self.get_sim_time()
+            self.set_parameter("FENCE_ENABLE", 0)
+            self.change_mode("GUIDED")
+            self.fly_guided_move_local(self.VX_ZONE_NORTH + self.VX_ZONE_GAP, 0, self.VX_ZONE_ALT, timeout=60)
+            self.wait_groundspeed(0, 1, timeout=30)
+            self.guided_achieve_heading(0)
+            self.vortex_fault_zone_assert_at_start(home)
+            left = tstart + 12 - self.get_sim_time()
+            if left > 0:
+                self.delay_sim_time(left)
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.delay_sim_time(1)
+
         try:
             links = self.vortex_status_open()
             self.vortex_fault_zone_fly_to_start(home)
@@ -424,17 +443,31 @@ class VortexStatusTests:
                 if links.values(link, "VX_FWAIT"):
                     raise NotAchievedException("VX_FWAIT with no wait on the link %s" % link)
 
-            self.start_subtest("a low battery return goes across the zone")
-            # the way to the start place can go across the zone
-            self.set_parameter("FENCE_ENABLE", 0)
-            self.change_mode("GUIDED")
-            self.fly_guided_move_local(self.VX_ZONE_NORTH + self.VX_ZONE_GAP, 0, self.VX_ZONE_ALT, timeout=60)
-            self.wait_groundspeed(0, 1, timeout=30)
-            self.vortex_fault_zone_assert_at_start(home)
-            self.set_parameter("FENCE_ENABLE", 1)
-            self.delay_sim_time(1)
+            self.start_subtest("an RC loss with the action LAND ends the wait")
+            back_to_start()
+            fs_thr_enable = self.get_parameter("FS_THR_ENABLE")
+            self.set_parameter("FS_THR_ENABLE", 3)
             links.mark()
-            links.expect_mode(STATION_COMMAND, "SMART_RTL", "GUIDED", RAW_GCS_COMMAND)
+            self.vortex_fence_wait_brake(home)
+            stop_ms = links.expect_mode(FENCE, "LOITER", "BRAKE", RAW_FENCE_BREACHED)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            if links.expect_mode(RC_LOST, "BRAKE", "LAND", RAW_RADIO_FAILSAFE, timeout=10) <= stop_ms:
+                raise NotAchievedException("the landing has the start of the fence stop")
+            links.expect("VX_FSAFE", BIT_FENCE | BIT_RC_LOST)
+            # the value 0 comes one time. It can come before VX_MODE
+            self.delay_sim_time(1)
+            links.check()
+            for link in links.got:
+                last = [v for (n, v, _) in links.got[link] if n == "VX_FWAIT"][-1]
+                if last != 0:
+                    raise NotAchievedException("the wait goes on in the landing: %u s on the link %s" % (last, link))
+            self.set_parameters({"SIM_RC_FAIL": 0, "FS_THR_ENABLE": fs_thr_enable})
+            links.expect("VX_FSAFE", BIT_FENCE, timeout=10)
+
+            self.start_subtest("a low battery return goes across the zone")
+            back_to_start()
+            links.mark()
+            links.expect_mode(STATION_COMMAND, "LAND", "GUIDED", RAW_GCS_COMMAND)
             self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
             links.expect("VX_FSAFE", BIT_BATTERY_LOW, timeout=20)
             start_ms = links.expect_mode(BATTERY_LOW, "GUIDED", "RTL", RAW_BATTERY_FAILSAFE)
