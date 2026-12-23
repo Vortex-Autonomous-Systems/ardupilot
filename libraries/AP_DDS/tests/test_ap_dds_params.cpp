@@ -1,10 +1,12 @@
 /*
-  Tests for the value of a parameter write over DDS (Vortex F-19), and for
-  the limit of the texts of a service (M-5). They do not need DDS, so this
-  test runs on every board.
+  Tests for the value of a parameter write over DDS (Vortex F-19), for the
+  limit of the texts of a service (M-5), and for the messages from
+  before a loss of the link. They do not need DDS, so this test runs on
+  every board.
  */
 #include <AP_gtest.h>
 
+#include <AP_DDS/AP_DDS_Entity_Gate.h>
 #include <AP_DDS/AP_DDS_Param_Value.h>
 #include <AP_DDS/AP_DDS_Text_Limit.h>
 #include <AP_HAL/AP_HAL.h>
@@ -158,6 +160,55 @@ TEST(AP_DDS_TEXT_LIMIT, counter_wrap_and_large_count)
     }
     EXPECT_TRUE(limit.allow(start_ms + 5000, 5000, not_sent));
     EXPECT_EQ(not_sent, UINT16_MAX);
+}
+
+// a message for an entity that the session did not make does not count
+TEST(AP_DDS_ENTITY_GATE, only_the_entities_of_the_session)
+{
+    AP_DDS_Entity_Gate gate;
+    for (uint16_t id = 0; id < AP_DDS_Entity_Gate::MAX_ENTITIES; id++) {
+        EXPECT_FALSE(gate.is_open(id)) << id;
+    }
+    // the client makes its entities one after the other
+    for (uint16_t made = 0; made < AP_DDS_Entity_Gate::MAX_ENTITIES; made++) {
+        gate.open(made);
+        for (uint16_t id = 0; id < AP_DDS_Entity_Gate::MAX_ENTITIES; id++) {
+            EXPECT_EQ(gate.is_open(id), id <= made) << made << " " << id;
+        }
+    }
+}
+
+// the link was lost: the setpoints for the readers of the last session do
+// not count in the new session until it makes the reader again
+TEST(AP_DDS_ENTITY_GATE, a_new_session_has_no_entity)
+{
+    AP_DDS_Entity_Gate gate;
+    gate.open(3);
+    gate.open(17);
+    gate.close_all();
+    EXPECT_FALSE(gate.is_open(3));
+    EXPECT_FALSE(gate.is_open(17));
+    gate.open(17);
+    EXPECT_FALSE(gate.is_open(3));
+    EXPECT_TRUE(gate.is_open(17));
+}
+
+// an id that is not possible is never open, and it opens no other id
+TEST(AP_DDS_ENTITY_GATE, impossible_id)
+{
+    AP_DDS_Entity_Gate gate;
+    for (const uint16_t id : { uint16_t(AP_DDS_Entity_Gate::MAX_ENTITIES), uint16_t(AP_DDS_Entity_Gate::MAX_ENTITIES + 1), uint16_t(UINT16_MAX) }) {
+        gate.open(id);
+        EXPECT_FALSE(gate.is_open(id)) << id;
+    }
+    for (uint16_t id = 0; id < AP_DDS_Entity_Gate::MAX_ENTITIES; id++) {
+        EXPECT_FALSE(gate.is_open(id)) << id;
+    }
+    for (uint16_t id = 0; id < AP_DDS_Entity_Gate::MAX_ENTITIES; id++) {
+        gate.open(id);
+    }
+    EXPECT_FALSE(gate.is_open(AP_DDS_Entity_Gate::MAX_ENTITIES));
+    EXPECT_FALSE(gate.is_open(UINT16_MAX));
 }
 
 AP_GTEST_MAIN()

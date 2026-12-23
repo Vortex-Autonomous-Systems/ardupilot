@@ -4454,6 +4454,53 @@
       "in_test": true
     },
     {
+      "id": "dds-gate-session",
+      "file": "libraries/AP_DDS/AP_DDS_Entity_Gate.h",
+      "old": [
+        "        made = 0;",
+        ""
+      ],
+      "new": "",
+      "reason": "a new session has no reader: a setpoint from before a loss of the link does not fly",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-gate-closed",
+      "file": "libraries/AP_DDS/AP_DDS_Entity_Gate.h",
+      "old": "return id < MAX_ENTITIES && (made & (1U << id)) != 0;",
+      "new": "return id < MAX_ENTITIES;",
+      "reason": "a message for an entity that the session did not make does not count",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-gate-own-id",
+      "file": "libraries/AP_DDS/AP_DDS_Entity_Gate.h",
+      "old": "made |= 1U << id;",
+      "new": "made = UINT32_MAX;",
+      "reason": "a new entity does not open the other entities",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
+      "id": "dds-gate-keep",
+      "file": "libraries/AP_DDS/AP_DDS_Entity_Gate.h",
+      "old": "made |= 1U << id;",
+      "new": "made = 1U << id;",
+      "reason": "a new entity keeps the entities before it",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_DDS/tests/test_ap_dds_params.cpp"
+      ]
+    },
+    {
       "id": "dds-frame-earth",
       "file": "libraries/AP_DDS/AP_DDS_Frames.h",
       "old": "enu_to_ned { 0, M_SQRT1_2, M_SQRT1_2, 0 }",

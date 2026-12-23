@@ -962,6 +962,12 @@ void AP_DDS_Client::on_topic(uxrSession* uxr_session, uxrObjectId object_id, uin
     (void) request_id;
     (void) stream_id;
     (void) length;
+    // Vortex F-19 (old message fault): the agent keeps the readers of the
+    // last session and their messages while the link is down. It sends them
+    // in the new session, before create() makes the reader again
+    if (!reader_gate.is_open(object_id.id)) {
+        return;
+    }
     switch (object_id.id) {
 #if AP_DDS_DYNAMIC_TF_SUB_ENABLED
     case topics[to_underlying(TopicIndex::DYNAMIC_TRANSFORMS_SUB)].dr_id.id: {
@@ -1228,6 +1234,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
 {
     (void) request_id;
     (void) length;
+    // Vortex F-19 (old message fault): a request from before a loss of the
+    // link must not run after it. See on_topic()
+    if (!replier_gate.is_open(object_id.id)) {
+        return;
+    }
     switch (object_id.id) {
 #if AP_DDS_ARM_SERVER_ENABLED
     case services[to_underlying(ServiceIndex::ARMING_MOTORS)].rep_id: {
@@ -1739,6 +1750,11 @@ bool AP_DDS_Client::init_session()
         pending.waiting = false;
     }
 
+    // Vortex F-19 (old message fault): this session has no reader and no
+    // replier until create() makes them
+    reader_gate.close_all();
+    replier_gate.close_all();
+
     // Register topic callbacks
     uxr_set_topic_callback(&session, AP_DDS_Client::on_topic_trampoline, this);
 
@@ -1773,6 +1789,9 @@ bool AP_DDS_Client::init_session()
 
 bool AP_DDS_Client::create()
 {
+    static_assert(ARRAY_SIZE(topics) <= AP_DDS_Entity_Gate::MAX_ENTITIES, "too many topics for the entity gate");
+    static_assert(ARRAY_SIZE(services) <= AP_DDS_Entity_Gate::MAX_ENTITIES, "too many services for the entity gate");
+
     WITH_SEMAPHORE(csem);
 
     // Participant
@@ -1883,6 +1902,7 @@ bool AP_DDS_Client::create()
                 return false;
             } else {
                 GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Topic/Sub/Reader session pass for index '%u'", msg_prefix, i);
+                reader_gate.open(topics[i].dr_id.id);
                 uxr_buffer_request_data(&session, reliable_out, topics[i].dr_id, reliable_in, &delivery_control);
             }
         }
@@ -1921,6 +1941,7 @@ bool AP_DDS_Client::create()
                 return false;
             } else {
                 GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Service/Replier session pass for index '%u'", msg_prefix, i);
+                replier_gate.open(rep_id.id);
                 uxr_buffer_request_data(&session, reliable_out, rep_id, reliable_in, &delivery_control);
             }
 

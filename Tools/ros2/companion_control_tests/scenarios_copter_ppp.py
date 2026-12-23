@@ -25,7 +25,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import ensure_control, station_gives_control, stop_and_hold, wait_hold
+from helpers import HOLD_TEXT, ensure_control, station_gives_control, stop_and_hold, wait_hold
 from helpers import status as _status
 from helpers import wait_stopped as _wait_stopped
 from pymavlink import mavutil
@@ -116,28 +116,48 @@ def signing_on_with_the_companion_exempt(flight):
     return "station link signed, companion PPP link exempt"
 
 
-def _param_set_over(link, name, value, timeout=5):
-    """Set a parameter over link; returns the value the vehicle reports back (None if no answer)."""
+def _param_answer(link, name, send, timeout):
+    """Send a request and wait for the PARAM_VALUE of the name; send it again only after 1 s with no answer.
+
+    The answers that wait on the link are from before the request, and they
+    do not count."""
+    while link.recv_match(type="PARAM_VALUE", blocking=False) is not None:
+        pass
     deadline = time.monotonic() + timeout
+    sent = None
     while time.monotonic() < deadline:
-        link.mav.param_set_send(
-            link.target_system, link.target_component, name.encode(), float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32
-        )
-        answer = link.recv_match(type="PARAM_VALUE", blocking=True, timeout=1)
+        if sent is None or time.monotonic() - sent > 1.0:
+            send()
+            sent = time.monotonic()
+        answer = link.recv_match(type="PARAM_VALUE", blocking=True, timeout=0.2)
         if answer is not None and answer.param_id == name:
             return answer.param_value
     return None
+
+
+def _param_set_over(link, name, value, timeout=5):
+    """Set a parameter over link; returns the value the vehicle reports back (None if no answer).
+
+    The vehicle sends a saved parameter to each link, also a parameter that
+    it saves itself. Thus a PARAM_VALUE with a different name is no reason
+    to send the write again: each write has its own answer, and the second
+    answer would go to the next call."""
+
+    def send():
+        link.mav.param_set_send(
+            link.target_system, link.target_component, name.encode(), float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+        )
+
+    return _param_answer(link, name, send, timeout)
 
 
 def _param_read_over(link, name, timeout=5):
     """Read a parameter over link; returns its value (None if no answer)."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+
+    def send():
         link.mav.param_request_read_send(link.target_system, link.target_component, name.encode(), -1)
-        answer = link.recv_match(type="PARAM_VALUE", blocking=True, timeout=1)
-        if answer is not None and answer.param_id == name:
-            return answer.param_value
-    return None
+
+    return _param_answer(link, name, send, timeout)
 
 
 def _command_over(link, command, *params, timeout=5):
@@ -305,7 +325,12 @@ def companion_mavlink_link_is_restricted(flight):
         after = flight.gcs.param_get(name)
         check(abs(after - (before + 2)) < 1e-3, f"{name} is {after} after a write of {before + 2}")
         reported = _param_set_over(link, name, before)
-        check(reported is not None and abs(reported - before) < 1e-3, f"the companion could not write {name} back")
+        check(
+            reported is not None and abs(reported - before) < 1e-3,
+            f"the companion could not write {name} back: the vehicle reports {reported}, expected {before}",
+        )
+        after = flight.gcs.param_get(name)
+        check(abs(after - before) < 1e-3, f"{name} is {after} after a write of {before}")
         # the companion reads each parameter
         check(_param_read_over(link, "GUID_TIMEOUT") is not None, "the companion could not read a parameter")
 
@@ -590,9 +615,15 @@ def _vehicle_holds_without_the_link(flight, since):
     return held, released
 
 
-def _control_works_again(flight):
+def _control_works_again(flight, since):
     """With the link back the next heartbeat ends the state "companion lost". The vehicle is still in
     GUIDED, so the companion is in control again and flies (S-122).
+
+    since: the time when the link was repaired. The companion sent no
+    setpoint after it, and its stream stopped before it. So a hold of a
+    stale stream after `since` proves that the vehicle accepted a setpoint
+    from before the loss: the agent keeps such messages while the link is
+    down.
 
     Inverted by design: before S-122 the companion was locked out until the
     disarm (S-81), and the station landed the vehicle for a new take-off."""
@@ -611,6 +642,10 @@ def _control_works_again(flight):
         f"the loss of the link gave the reason {reason}, expected LINK_LOST or HEARTBEAT_LOST",
     )
     companion.wait_control(True, 5)
+    check(
+        not flight.gcs.saw_text(HOLD_TEXT, since),
+        "the vehicle accepted a setpoint from before the loss of the link, after the link came back",
+    )
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -2, 0)))
     wait_until(lambda: flight.gcs.local().vy < -1.5, 10, "vehicle under companion control over the new link")
     stop_and_hold(flight)
@@ -759,7 +794,7 @@ def cable_unplugged_in_flight_and_plugged_back(flight):
     check(flight.ppp.running(), "pppd gave up while the cable was out")
     flight.ppp.wait_up(90)
     negotiated = time.monotonic() - plugged
-    back = _control_works_again(flight)
+    back = _control_works_again(flight, plugged)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
     return (
         f"hold {held:.2f}s and loss {released:.2f}s after the cut; pppd had dropped the link within {noticed:.0f}s; "
@@ -778,8 +813,9 @@ def pppd_restarts_in_flight(flight):
     held, released = _vehicle_holds_without_the_link(flight, cut)
     companion.stop_stream()
 
+    restarted = time.monotonic()
     negotiated = flight.ppp.start()
-    back = _control_works_again(flight)
+    back = _control_works_again(flight, restarted)
     flight.gcs.param_set("DDS_HB_TIMEOUT", 5000)
     return (
         f"hold {held:.2f}s and loss {released:.2f}s after pppd died; "

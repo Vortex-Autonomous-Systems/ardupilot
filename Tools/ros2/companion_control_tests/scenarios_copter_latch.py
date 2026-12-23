@@ -25,7 +25,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import safety_modes_are_refused, station_gives_control, stop_and_hold
+from helpers import refusals_before, safety_modes_are_refused, station_gives_control, stop_and_hold
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -70,7 +70,7 @@ def _fly_to_height(flight, height, timeout=30):
 def _companion_cannot_arm(flight):
     """Owner ruling S-125: the arm request of the companion is refused (DENIED), also on the ground."""
     companion = flight.companion
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.arm(True), "the companion armed the vehicle")
     wait_until(lambda: _rejected(flight) > before, 2, "the refusal of the arm in the control status")
     result = _status(flight).last_result

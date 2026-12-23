@@ -20,7 +20,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, critical, stays_true, wait_until
-from helpers import east, expect_refused, north, rejected, status, stop_and_hold, wait_stopped
+from helpers import east, expect_refused, north, refusals_before, rejected, status, stop_and_hold, wait_stopped
 
 from ardupilot_msgs.msg import ControlStatus, TrajectorySetpoint
 from ardupilot_msgs.srv import VehicleCommand
@@ -58,6 +58,31 @@ PARAMS = {
 def setup_pilot(flight):
     flight.pilot.set(MODE_CHANNEL, PWM_STABILIZE)
     flight.pilot.set(CUTOFF_CHANNEL, 1100)
+
+
+def _client_in_control(flight):
+    """The precondition of a scenario in flight. The station selects GUIDED if the client is not in control.
+    ensure_control() of the helpers is not for this flight: it starts the heartbeats of the client."""
+    if status(flight).in_control and flight.gcs.mode() == GUIDED:
+        return
+    check(flight.gcs.armed(), "scenario expects an armed vehicle: only the station arms (S-125)")
+    if flight.gcs.mode() == GUIDED:
+        # the client is lost: only a new entry into GUIDED ends that state with no heartbeat
+        flight.gcs.set_mode(LOITER)
+        wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode from the station")
+    flight.gcs.set_mode(GUIDED)
+    flight.companion.wait_control(True, 3)
+    wait_until(lambda: flight.gcs.mode() == GUIDED, 3, "guided mode from the station")
+    wait_stopped(flight)
+
+
+def _on_the_ground(flight):
+    """The precondition of a scenario on the ground. The station lands the vehicle if it flies."""
+    if not flight.gcs.armed():
+        return
+    flight.gcs.set_mode(LAND)
+    wait_until(lambda: flight.gcs.mode() == LAND, 5, "the land mode from the station")
+    wait_until(lambda: not flight.gcs.armed(), 90, "vehicle to land and disarm")
 
 
 @critical
@@ -168,8 +193,12 @@ def pilot_still_outranks_the_client(flight):
     flight.pilot.set(MODE_CHANNEL, PWM_LOITER)
     companion.wait_control(False, 2, ControlStatus.REASON_PILOT_MODE_CHANGE)
     stays_true(lambda: flight.gcs.mode() == LOITER, 2, "vehicle stays in the pilot's mode")
+    before = refusals_before(flight)
     check(not companion.set_mode(GUIDED), "the client took the vehicle back from the pilot")
-    check(status(flight).last_result == ControlStatus.RESULT_DENIED, "GUIDED from the client was not DENIED")
+    # a refusal comes in the next status, up to 200 ms after the answer of the service
+    wait_until(lambda: rejected(flight) > before, 2, "the refusal of GUIDED in the control status")
+    result = status(flight).last_result
+    check(result == ControlStatus.RESULT_DENIED, f"GUIDED from the client gave the result {result}, expected DENIED")
     stays_true(lambda: flight.gcs.mode() == LOITER, 1, "vehicle stays in the pilot's mode")
 
     flight.gcs.set_mode(GUIDED)
@@ -188,7 +217,7 @@ def heartbeat_watchdog_set_by_the_operator(flight):
     stops, the client is lost again after 2 s. With the watchdog off again,
     a new choice of GUIDED by the station ends the state "companion lost"."""
     companion = flight.companion
-    check(status(flight).in_control, f"scenario expects the client in control; {companion.describe()}")
+    _client_in_control(flight)
     since = time.monotonic()
     flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
     try:
@@ -237,6 +266,7 @@ def heartbeat_watchdog_set_by_the_operator(flight):
 def land(flight):
     """Land by command. LAND is a safety mode (R2), and the choice ends the control."""
     companion = flight.companion
+    _client_in_control(flight)
     response = companion.command(VehicleCommand.Request.CMD_LAND)
     check(response.accepted, f"land refused with result {response.result}")
     wait_until(lambda: flight.gcs.mode() == LAND, 3, "land mode")
@@ -262,7 +292,7 @@ def takeoff_with_a_rangefinder_stays_below_the_ceiling(flight):
     scenario puts it."""
     companion = flight.companion
     ground_above_home, ceiling, too_high, permitted = 5.0, 15.0, 12.0, 7.0
-    check(not flight.gcs.armed(), "scenario expects a disarmed vehicle on the ground")
+    _on_the_ground(flight)
     old = {name: flight.gcs.param_get(name) for name in ("FENCE_TYPE", "FENCE_ALT_MAX", "FENCE_ACTION", "WP_RFND_USE")}
 
     def above_home():
@@ -292,7 +322,7 @@ def takeoff_with_a_rangefinder_stays_below_the_ceiling(flight):
         # the arm must not move home
         check(abs(above_home() - ground_above_home) < 0.5, f"the vehicle is {above_home():.1f} m above home after the arm")
 
-        before = rejected(flight)
+        before = refusals_before(flight)
         check(not companion.takeoff(too_high), f"a take-off to {too_high} m above the ground was accepted")
         wait_until(lambda: rejected(flight) > before, 2, "the refusal of the take-off in the control status")
         result = status(flight).last_result

@@ -38,7 +38,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import companion_selects_guided_on_the_ground, safety_modes_are_refused, stop_and_hold
+from helpers import companion_selects_guided_on_the_ground, refusals_before, safety_modes_are_refused, stop_and_hold
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -130,13 +130,17 @@ def _failsafe_wins(flight, modes, timeout, trigger):
 def _control_stays_away(flight):
     """The cause of the failsafe is gone. The companion does not get the control back by itself (S-122, R2).
 
-    The companion cannot select GUIDED in flight. A control request only
-    sends a text to the stations (S-126): it gives no control."""
+    The stream of the companion goes on for 3 s and gives no control. The
+    companion cannot select GUIDED in flight. A control request only sends a
+    text to the stations (S-126): it gives no control."""
     companion = flight.companion
     stays_true(lambda: not _status(flight).in_control, 3, "the companion stays out of control")
+    # The status has only the last result. The stream is refused with NOT_READY 20 times in 1 s, and that
+    # result replaces the DENIED of the mode service. So the stream stops before the mode requests
+    companion.stop_stream()
     mode = flight.gcs.mode()
     check(mode != GUIDED, "the mode is GUIDED, with no choice of the station")
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.set_mode(GUIDED), "the companion took the vehicle from the failsafe with GUIDED")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "GUIDED from the companion in a failsafe")
     # R2: a hold, a return or a landing of the companion does not replace the failsafe
@@ -171,6 +175,8 @@ def _station_gives_control_back(flight, timeout=60):
     wait_until(station_selects, timeout, "the choice of GUIDED by the station", period=1.0)
     companion.wait_control(True, 3)
     took = time.monotonic() - selected
+    # the return flies west also. The vehicle stops first, or its speed is no proof of the stream
+    _wait_stopped(flight)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -1, 0)))
     wait_until(lambda: flight.gcs.local().vy < -0.7, 10, "vehicle under companion control again")
     stop_and_hold(flight)

@@ -111,6 +111,11 @@
       "may_skip": false
     },
     {
+      "name": "vortex companion flights",
+      "path": ".github/workflows/vortex_companion_flights.yml",
+      "may_skip": false
+    },
+    {
       "name": "vortex docs check",
       "path": ".github/workflows/vortex_docs.yml",
       "may_skip": false

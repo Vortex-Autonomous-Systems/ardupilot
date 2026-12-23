@@ -37,12 +37,25 @@ def rejected(flight):
     return status(flight).rejected_count
 
 
+def refusals_before(flight):
+    """The count of refusals before a request, with each earlier refusal in it.
+
+    A refusal does not publish the control status at once: it comes in the
+    next status, up to 200 ms later (AP_DDS_DELAY_CONTROL_STATUS_TOPIC_MS).
+    A count from the last status can thus miss the refusal before this
+    request, and a check then reads the result of that one. The vehicle
+    fills the second new status after this call."""
+    count = flight.companion.status_count
+    wait_until(lambda: flight.companion.status_count >= count + 2, 2, "two new control status messages", period=0.02)
+    return rejected(flight)
+
+
 def expect_refused(flight, publish, expected_result, description):
     """Publish something the vehicle must refuse and check how it was refused.
 
     One message. If the status shows no refusal in 1.5 s the message was
     lost, and it is sent again (two more times at most)."""
-    before = rejected(flight)
+    before = refusals_before(flight)
     for attempt in range(3):
         publish()
         try:
@@ -63,15 +76,20 @@ def wait_hold(flight, since, timeout=2.0):
 
     The reason SETPOINT_TIMEOUT stays in the status from the last timeout,
     so the proof of a new hold is the text of the vehicle after `since`.
+    The text (MAVLink) and the status (DDS) come on two links. The text can
+    come first: the last status is then from before the hold, up to 200 ms
+    old. So the check of the reason waits for the status, 1 s at most.
     Returns the time from `since` to the text."""
     flight.gcs.wait_text(HOLD_TEXT, since, "the hold of a stale stream", timeout=timeout)
-    message = status(flight)
-    check(message.in_control, f"the companion is not in control after the hold; {flight.companion.describe()}")
-    check(
-        message.reason == ControlStatus.REASON_SETPOINT_TIMEOUT,
-        f"the hold gave the reason {message.reason}, expected SETPOINT_TIMEOUT; {flight.companion.describe()}",
-    )
-    return time.monotonic() - since
+    took = time.monotonic() - since
+    try:
+        wait_until(
+            lambda: status(flight).reason == ControlStatus.REASON_SETPOINT_TIMEOUT, 1.0, "the reason SETPOINT_TIMEOUT"
+        )
+    except CheckFailed as error:
+        raise CheckFailed(f"{error} after the hold; {flight.companion.describe()}") from None
+    check(status(flight).in_control, f"the companion is not in control after the hold; {flight.companion.describe()}")
+    return took
 
 
 def stop_and_hold(flight):
@@ -133,7 +151,7 @@ def safety_modes_are_refused(flight, safety_modes, owner):
     companion = flight.companion
     mode = flight.gcs.mode()
     for wanted in safety_modes:
-        before = rejected(flight)
+        before = refusals_before(flight)
         check(not companion.set_mode(wanted), f"mode {wanted} of the companion replaced the mode {mode} of {owner}")
         wait_until(lambda: rejected(flight) > before, 2, f"the refusal of mode {wanted} in the control status")
         result = status(flight).last_result
@@ -201,7 +219,7 @@ def check_arming_needs_the_cutoff(flight, guided_mode, cutoff_channel, options, 
     # arm waits for the estimator and the GPS
     arm_then_disarm("with the cut-off channel set", arm_timeout)
     # S-125: the vehicle is ready to arm, and the companion still cannot arm it
-    before = rejected(flight)
+    before = refusals_before(flight)
     check(not companion.arm(True), "the companion armed the vehicle (S-125: only the pilot or the station arms)")
     wait_until(lambda: rejected(flight) > before, 2, "the refusal of the arm in the control status")
     result = status(flight).last_result
@@ -255,7 +273,7 @@ def check_mode_rule_in_flight(flight, guided_mode, safety_modes, last_mode=28):
     for mode in range(0, last_mode + 1):
         if mode in safety_modes:
             continue
-        before = rejected(flight)
+        before = refusals_before(flight)
         check(not companion.set_mode(mode), f"the mode service accepted mode {mode} in flight")
         try:
             wait_until(lambda: rejected(flight) > before, 2, f"the refusal of mode {mode} in the control status")

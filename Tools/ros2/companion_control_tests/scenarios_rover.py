@@ -23,6 +23,7 @@ from helpers import (
     ensure_control,
     expect_refused,
     north,
+    refusals_before,
     rejected,
     safety_modes_are_refused,
     station_gives_control,
@@ -75,7 +76,7 @@ def not_in_control_on_the_ground(flight):
     companion = flight.companion
     companion.heartbeat_enabled = True
     check(not status(flight).in_control, f"the companion is in control at the start; {companion.describe()}")
-    before = rejected(flight)
+    before = refusals_before(flight)
     check(not companion.arm(True), "the companion armed the vehicle")
     wait_until(lambda: rejected(flight) > before, 2, "the refusal of the arm in the control status")
     check(status(flight).last_result == ControlStatus.RESULT_DENIED, "the arm of the companion was not DENIED")
@@ -197,6 +198,8 @@ def position_target_outside_the_fence_is_refused(flight):
     only Copter made this check."""
     companion = flight.companion
     ensure_control(flight, GUIDED)
+    # the scenario before this one ends 3 m from its target, and the rover still drives to it
+    wait_stopped(flight, limit=0.3, horizontal=True, timeout=20)
     start = flight.gcs.local()
     # 3 km north: outside a circle fence of 1 km around home
     far = companion.trajectory(NED, position=(start.x + 3000, start.y, 0))
@@ -294,7 +297,8 @@ def stop_and_disarm(flight):
     check(companion.set_mode(HOLD), "the companion in control could not select HOLD (R2)")
     wait_until(lambda: flight.gcs.mode() == HOLD, 3, "hold mode")
     wait_stopped(flight, limit=0.3, horizontal=True, timeout=20)
-    check(not status(flight).in_control, f"the companion is in control in HOLD; {companion.describe()}")
+    # the mode of the station link can come before the control status
+    companion.wait_control(False, 2, ControlStatus.REASON_COMPANION_MODE_CHANGE)
     station_gives_control(flight, GUIDED)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
     wait_until(lambda: flight.gcs.ground_speed() > 1.2, 25, "rover under companion control again")

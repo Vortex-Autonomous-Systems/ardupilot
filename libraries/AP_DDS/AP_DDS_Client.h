@@ -73,6 +73,7 @@
 
 #include <AP_Param/AP_Param.h>
 
+#include "AP_DDS_Entity_Gate.h"
 #include "AP_DDS_Text_Limit.h"
 
 #define DDS_MTU             512
@@ -303,6 +304,11 @@ private:
     // connection parametrics
     bool status_ok{false};
     bool connected{false};
+
+    // the readers and the repliers of this session. A message for an entity
+    // that this session did not make is from before a loss of the link
+    AP_DDS_Entity_Gate reader_gate;
+    AP_DDS_Entity_Gate replier_gate;
 
     // subscription callback function
     static void on_topic_trampoline(uxrSession* session, uxrObjectId object_id, uint16_t request_id, uxrStreamId stream_id, struct ucdrBuffer* ub, uint16_t length, void* args);

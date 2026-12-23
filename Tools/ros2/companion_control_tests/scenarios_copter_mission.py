@@ -28,7 +28,7 @@ import time
 
 import scenarios_copter as copter
 from harness import check, stays_true, wait_until
-from helpers import expect_refused, safety_modes_are_refused, status, stop_and_hold
+from helpers import expect_refused, refusals_before, safety_modes_are_refused, status, stop_and_hold
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -163,7 +163,7 @@ def two_segments_one_after_the_other(flight):
     message = status(flight)
     check(message.segment, f"the control status gives no segment; {companion.describe()}")
     check(flight.gcs.mode() == AUTO, f"the mode is {flight.gcs.mode()} in the segment, expected AUTO")
-    before = status(flight).rejected_count
+    before = refusals_before(flight)
     check(not companion.set_mode(GUIDED), "the companion took the vehicle out of the mission of the station")
     wait_until(lambda: status(flight).rejected_count > before, 2, "the refusal of GUIDED in the control status")
     check(status(flight).last_result == ControlStatus.RESULT_DENIED, "GUIDED in the segment was not DENIED")
@@ -272,7 +272,7 @@ def script_item_is_not_the_control_of_the_companion(flight):
     check(not companion.takeoff(5), "the take-off service was accepted in the script item")
     result = status(flight).last_result
     check(result == not_ready, f"the last result is {result}, expected NOT_READY")
-    before = status(flight).rejected_count
+    before = refusals_before(flight)
     check(not companion.set_mode(GUIDED), "the mode service took the vehicle out of the script item")
     wait_until(lambda: status(flight).rejected_count > before, 2, "the refusal of GUIDED in the control status")
     result = status(flight).last_result

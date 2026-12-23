@@ -30,6 +30,7 @@ from helpers import (
     companion_selects_guided_on_the_ground,
     ensure_control,
     expect_refused,
+    refusals_before,
     relaunch,
     safety_modes_are_refused,
     station_gives_control,
@@ -140,7 +141,7 @@ def not_in_control_on_the_ground(flight):
     check(not message.in_control, f"the companion is in control on the ground; {companion.describe()}")
     check(not message.rc_cutoff, "the cut-off is on at the start")
 
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.arm(True), "the companion armed the vehicle")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "the arm of the companion")
     check(not companion.takeoff(5), "take-off was accepted on the ground with no control")
@@ -242,15 +243,37 @@ def operator_only_parameters_are_refused(flight):
     return f"{refused} writes refused; {TUNING_PARAMETER} written and written back ({before})"
 
 
-def set_home_values_are_checked_on_the_ground(flight):
-    """On the ground the set-home command refuses a location that is not possible."""
-    companion = flight.companion
+def set_home_is_refused_on_the_ground(flight):
+    """Owner decision A-53: the companion never sets home. On the ground each valid request is DENIED, and
+    home stays where it is. The request check comes first: a location that is not possible is INVALID.
+
+    The scenario vehicle_commands has the refusal in flight. This scenario
+    runs after the first arm, when the vehicle has a position and a home: a
+    vehicle with no position refuses each home, and that proves nothing."""
     request = VehicleCommand.Request
     check(not flight.gcs.armed(), "scenario expects a disarmed vehicle")
-    response = companion.command(request.CMD_SET_HOME, latitude=200.0, longitude=10.0, altitude=10.0)
-    check(response.result == ControlStatus.RESULT_INVALID, f"impossible home accepted: result {response.result}")
-    response = companion.command(request.CMD_SET_HOME, latitude=float("nan"), longitude=10.0, altitude=10.0)
-    check(response.result == ControlStatus.RESULT_INVALID, f"NaN home accepted: result {response.result}")
+    wait_until(lambda: flight.gcs.get("HOME_POSITION", max_age=600) is not None, 60, "the home of the vehicle")
+    position = flight.gcs.get("GLOBAL_POSITION_INT")
+    check(position is not None and position.lat != 0, "no global position from the vehicle")
+    height = position.relative_alt / 1000.0
+    denied = ControlStatus.RESULT_DENIED
+    invalid = ControlStatus.RESULT_INVALID
+    _refused_command(flight, denied, "set home to the current location", request.CMD_SET_HOME, param1=1)
+    # 50 m below the vehicle: the height above home shows it if the vehicle accepts it
+    _refused_command(
+        flight,
+        denied,
+        "set home to a location",
+        request.CMD_SET_HOME,
+        latitude=position.lat / 1e7,
+        longitude=position.lon / 1e7,
+        altitude=position.alt / 1000.0 - 50.0,
+    )
+    for description, latitude in (("an impossible home", 200.0), ("a NaN home", float("nan"))):
+        _refused_command(
+            flight, invalid, description, request.CMD_SET_HOME, latitude=latitude, longitude=10.0, altitude=10.0
+        )
+    stays_true(lambda: abs((_relative_alt(flight) or 0) - height) < 5.0, 2, "home stays where it was")
 
 
 def takeoff_needs_an_armed_vehicle(flight):
@@ -258,7 +281,7 @@ def takeoff_needs_an_armed_vehicle(flight):
     companion = flight.companion
     check(not flight.gcs.armed(), "scenario expects a disarmed vehicle")
     mode = flight.gcs.mode()
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.takeoff(5), "take-off was accepted on a disarmed vehicle")
     _expect_last_result(flight, before, ControlStatus.RESULT_NOT_READY, "the take-off")
     stays_true(lambda: not flight.gcs.armed() and flight.gcs.mode() == mode, 2, "vehicle stays disarmed in its mode")
@@ -342,7 +365,7 @@ def mode_rule_on_the_ground(flight):
     for mode in range(0, LAST_MODE + 1):
         if mode in SAFETY_MODES or mode == GUIDED:
             continue
-        before = _rejected(flight)
+        before = refusals_before(flight)
         check(not companion.set_mode(mode), f"the mode service accepted mode {mode} on the ground")
         _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, f"mode {mode} on the ground")
         refused += 1
@@ -351,7 +374,7 @@ def mode_rule_on_the_ground(flight):
     for mode in (LOITER, BRAKE, RTL, LAND, GUIDED):
         check(companion.set_mode(mode), f"the companion could not select mode {mode} on the ground")
         wait_until(lambda: flight.gcs.mode() == mode, 3, f"mode {mode} on the ground station")
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.set_mode(GUIDED), "a selection of the present mode was accepted")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "the present mode")
     check(not flight.gcs.armed(), "a mode selection armed the vehicle")
@@ -754,11 +777,18 @@ def attitude_setpoint_envelope(flight):
         ("a thrust of 0.95", companion.attitude(frame, use_thrust=True, thrust=0.95)),
         ("a climb rate of 20 m/s", companion.attitude(frame, climb_rate=20)),
     ]
+    # The vehicle must be level before the first setpoint. The speed below 0.5 m/s of _wait_stopped() does not show
+    # that: the vehicle still brakes. A tilt of 5.2 deg is a braking acceleration of g * tan(5.2 deg) = 0.9 m/s/s, and
+    # with it the last 0.5 m/s take about 0.5 s
+    wait_until(lambda: _tilt_deg(flight) < 2 and flight.gcs.speed() < 0.3, 10, "a level and stopped vehicle")
+    refusals_before(flight)
+    accepted = _status(flight).accepted_count
     start = flight.gcs.local()
     for description, message in cases:
         expect_refused(
             flight, lambda m=message: companion.pub_attitude.publish(m), ControlStatus.RESULT_INVALID, description
         )
+        check(_status(flight).accepted_count == accepted, f"{description} was accepted")
         check(_tilt_deg(flight) < 5, f"{description} tilted the vehicle by {_tilt_deg(flight):.1f} deg")
     stays_true(lambda: _tilt_deg(flight) < 5 and flight.gcs.speed() < 0.6, 2, "vehicle stays level and stopped")
     check(abs(flight.gcs.local().z - start.z) < 1.0, "the refused setpoints changed the height")
@@ -801,7 +831,7 @@ def takeoff_is_refused_in_flight(flight):
     companion = flight.companion
     _ensure_control(flight)
     start = flight.gcs.local()
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.takeoff(5), "take-off was accepted in flight")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "the take-off in flight")
     stays_true(
@@ -816,10 +846,10 @@ def arm_and_disarm_are_refused_in_flight(flight):
     and it is never forced. The refusals do not end the control."""
     companion = flight.companion
     _ensure_control(flight)
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.arm(True), "the arm service accepted an arm in flight")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "an arm in flight")
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.arm(False), "the companion disarmed the vehicle in flight")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "a disarm in flight")
     stays_true(
@@ -852,7 +882,7 @@ def companion_selects_a_safety_mode_in_flight(flight):
     expect_refused(
         flight, lambda: companion.pub_traj.publish(velocity), ControlStatus.RESULT_NOT_READY, "a velocity in LOITER"
     )
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.set_mode(GUIDED), "the companion selected GUIDED in flight")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "GUIDED from the companion in flight")
     stays_true(
@@ -874,8 +904,9 @@ def companion_selects_a_safety_mode_in_flight(flight):
 def vehicle_commands(flight):
     """The command service answers every command with a result code.
 
-    Vortex F-19 (EC-03): the set-home part is inverted by design. Before
-    F-19 the companion could move home in flight."""
+    Vortex F-19 (EC-03, A-53): the set-home part is inverted by design.
+    Before F-19 the companion could move home in flight. Now it never can:
+    set_home_is_refused_on_the_ground has the disarmed case."""
     companion = flight.companion
     request = VehicleCommand.Request
     denied = ControlStatus.RESULT_DENIED
@@ -884,7 +915,7 @@ def vehicle_commands(flight):
     response = companion.command(request.CMD_HOLD)
     check(response.accepted, f"hold refused with result {response.result}")
 
-    # inverted by design (EC-03): home is the centre of the fences and the
+    # inverted by design (EC-03, A-53): home is the centre of the fences and the
     # return point. The proof is the height above home from the vehicle
     position = flight.gcs.get("GLOBAL_POSITION_INT")
     check(position is not None, "no global position from the vehicle")
@@ -1098,7 +1129,7 @@ def not_in_control_refuses_the_companion(flight):
 
     request = VehicleCommand.Request
     not_ready = ControlStatus.RESULT_NOT_READY
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.set_mode(GUIDED), "the mode service accepted GUIDED with no control in flight")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "GUIDED from the companion")
     for command in (request.CMD_HOLD, request.CMD_END_SEGMENT):
@@ -1106,7 +1137,7 @@ def not_in_control_refuses_the_companion(flight):
     # R2: the commands with a safety mode have the rule of the mode service
     for command in (request.CMD_RTL, request.CMD_LAND):
         _refused_command(flight, ControlStatus.RESULT_DENIED, f"command {command} with no control", command)
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.takeoff(5), "the take-off service was accepted with no control")
     _expect_last_result(flight, before, not_ready, "the take-off with no control")
     velocity = companion.trajectory(NED, velocity=(2, 0, 0))
@@ -1243,7 +1274,7 @@ def rc_cutoff_switch_locks_the_companion_out(flight):
 
         response = companion.request_control()
         check(not response.in_control, "the request gave the control while the cut-off switch was on")
-        before = _rejected(flight)
+        before = refusals_before(flight)
         check(not companion.set_mode(LOITER), "mode change accepted while cut off")
         _expect_last_result(flight, before, cut_off, "a safety mode with the cut-off on")
         check(not companion.arm(False), "disarm accepted while cut off")
@@ -1388,6 +1419,8 @@ def rc_loss_failsafe_while_the_companion_flies(flight):
     mode = flight.gcs.mode()
     check(not companion.set_mode(GUIDED), "the companion took the vehicle back from the failsafe with GUIDED")
     given = station_gives_control(flight, GUIDED)
+    # the return flies west also. The vehicle stops first, or its speed is no proof of the stream
+    _wait_stopped(flight)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -2, 0)))
     wait_until(lambda: flight.gcs.local().vy < -1.5, 10, "vehicle under companion control again")
     stop_and_hold(flight)
@@ -1429,6 +1462,14 @@ def next_heartbeat_returns_control(flight):
     Inverted by design: before S-122 the companion was locked out until the
     disarm (S-81)."""
     companion = flight.companion
+    if _status(flight).in_control or flight.gcs.mode() != GUIDED:
+        # heartbeat_loss_holds did not come to its end: this scenario loses the companion itself
+        flight.gcs.param_set("DDS_LOSS_ACT", 0)
+        flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
+        _ensure_control(flight)
+        companion.heartbeat_enabled = False
+        companion.wait_control(False, 4, ControlStatus.REASON_HEARTBEAT_LOST)
+        _wait_stopped(flight)
     check(not _status(flight).in_control, f"scenario expects the companion lost; {companion.describe()}")
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(2, 0, 0)))
     try:
@@ -1516,7 +1557,7 @@ def station_guided_ends_the_return(flight):
         2,
         "the companion stays out of control in the return",
     )
-    before = _rejected(flight)
+    before = refusals_before(flight)
     check(not companion.set_mode(GUIDED), "the companion took the vehicle from the return with GUIDED")
     _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "GUIDED from the companion in the return")
     safety_modes_are_refused(flight, SAFETY_MODES, "the loss action")
@@ -1524,6 +1565,8 @@ def station_guided_ends_the_return(flight):
     stays_true(lambda: flight.gcs.mode() in (RTL, SMART_RTL), 2, "the loss action keeps the vehicle")
     flight.gcs.param_set("DDS_LOSS_ACT", 0)
     took = station_gives_control(flight, GUIDED)
+    # the return flies west also. The vehicle stops first, or its speed is no proof of the stream
+    _wait_stopped(flight)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -2, 0)))
     wait_until(lambda: flight.gcs.local().vy < -1.5, 10, "vehicle under companion control again")
     stop_and_hold(flight)
@@ -1557,10 +1600,10 @@ def heartbeat_loss_lands(flight):
 
         # the companion comes back. It cannot stop the landing with GUIDED
         companion.heartbeat_enabled = True
-        before = _rejected(flight)
+        before = refusals_before(flight)
         check(not companion.set_mode(GUIDED), "the companion stopped the landing with GUIDED")
         _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "GUIDED from the companion in the landing")
-        before = _rejected(flight)
+        before = refusals_before(flight)
         check(not companion.set_mode(LOITER), "the companion stopped the landing with LOITER")
         _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, "LOITER from the companion in the landing")
         check(flight.gcs.mode() == LAND, f"the mode is {flight.gcs.mode()}, expected LAND")
@@ -1683,9 +1726,9 @@ SCENARIOS = [
     not_in_control_on_the_ground,
     control_request_sends_a_text,
     operator_only_parameters_are_refused,
-    set_home_values_are_checked_on_the_ground,
     takeoff_needs_an_armed_vehicle,
     arming_needs_the_cutoff_switch,
+    set_home_is_refused_on_the_ground,
     a_repeated_heartbeat_counter_does_not_count,
     attitude_setpoint_cannot_take_off,
     mode_rule_on_the_ground,
