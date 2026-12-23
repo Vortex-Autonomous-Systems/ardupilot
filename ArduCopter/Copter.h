@@ -862,7 +862,7 @@ private:
     AC_Fence_BrakeWait::Battery fence_wait_battery() const;
     void fence_wait_update();
     void fence_wait_step(AC_Fence_BrakeWait::Step step);
-    bool fence_wait_holds(FailsafeAction action, ModeReason reason) const;
+    bool fence_wait_holds(FailsafeAction action, ModeReason reason);
     bool fence_set_mode(Mode::Number mode);
 #endif
 

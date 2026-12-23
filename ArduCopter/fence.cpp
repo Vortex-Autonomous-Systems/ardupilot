@@ -240,7 +240,7 @@ void Copter::fence_wait_step(AC_Fence_BrakeWait::Step step)
 }
 
 // True if the action of a radio, station or battery failsafe must not come now
-bool Copter::fence_wait_holds(FailsafeAction action, ModeReason reason) const
+bool Copter::fence_wait_holds(FailsafeAction action, ModeReason reason)
 {
     AC_Fence_BrakeWait::Source source = AC_Fence_BrakeWait::Source::OTHER;
     if (reason == ModeReason::RADIO_FAILSAFE || reason == ModeReason::GCS_FAILSAFE) {
