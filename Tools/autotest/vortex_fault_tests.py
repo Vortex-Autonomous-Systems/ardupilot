@@ -11,6 +11,8 @@ AP_FLAKE8_CLEAN
 
 from __future__ import annotations
 
+import math
+
 from pymavlink import mavutil
 
 from vehicle_test_suite import NotAchievedException
@@ -1076,7 +1078,8 @@ class VortexFaultTests:
         4. The landing item of a mission, with FS_OPTIONS 10: the mode becomes LAND. The station can then select LOITER.
 
         LIMIT: the breach comes from a parameter, not from a movement. fence_check() (ArduCopter/fence.cpp) gets the same
-        new breach. AVOID_ENABLE is 0, as in VortexFaultFence. An exclusion zone has no flight here'''
+        new breach. AVOID_ENABLE is 0, as in VortexFaultFence. VortexFaultLandingZone has the
+        movement and an exclusion zone'''
         CONTINUES = "Fence Failsafe - Continuing Landing"
         self.context_push()
         self.context_collect("STATUSTEXT")
@@ -1173,6 +1176,190 @@ class VortexFaultTests:
             self.set_rc(3, 1000)
             self.disarm_vehicle(force=True)
             self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+            self.context_pop()
+            self.reboot_sitl()
+
+    # ---- an exclusion zone between the vehicle and home ----
+    #
+    # The zone is a rectangle north of home. The start place is 6 m north of
+    # the zone, so each straight path from it to home goes through the zone.
+    # The fence is off while the vehicle flies out over the zone.
+
+    VX_ZONE_NORTH = 54      # m north of home: the edge at the start place
+    VX_ZONE_SOUTH = 24      # m north of home: the edge at home
+    VX_ZONE_HALF_WIDTH = 30     # m to the east and to the west
+    VX_ZONE_GAP = 6         # m from the start place to the zone
+    VX_ZONE_ALT = 40        # m: the altitude at the start place
+    VX_ZONE_BREACH = "Polygon fence breached"
+
+    def vortex_fault_zone_upload(self):
+        '''upload the exclusion zone. Call it on the ground. Returns home, for vortex_fault_zone_depth()'''
+        home = self.home_position_as_mav_location()
+        self.upload_fences_from_locations([
+            (mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION, [
+                self.offset_location_ne(home, self.VX_ZONE_SOUTH, -self.VX_ZONE_HALF_WIDTH),
+                self.offset_location_ne(home, self.VX_ZONE_NORTH, -self.VX_ZONE_HALF_WIDTH),
+                self.offset_location_ne(home, self.VX_ZONE_NORTH, self.VX_ZONE_HALF_WIDTH),
+                self.offset_location_ne(home, self.VX_ZONE_SOUTH, self.VX_ZONE_HALF_WIDTH),
+            ]),
+        ])
+        return home
+
+    def vortex_fault_zone_depth(self, home):
+        '''the distance in m from the true position to the nearest edge line of the zone: positive in the zone, negative
+        outside it'''
+        here = self.sim_location()
+        m_per_deg = 111319.5
+        north = (here.lat - home.lat) * m_per_deg
+        east = (here.lng - home.lng) * m_per_deg * math.cos(math.radians(home.lat))
+        return min(self.VX_ZONE_NORTH - north, north - self.VX_ZONE_SOUTH, self.VX_ZONE_HALF_WIDTH - abs(east))
+
+    def vortex_fault_zone_assert_at_start(self, home):
+        '''the vehicle is outside the zone. The gap is 6 m. fly_guided_move_local() stops less than 1 m from its target,
+        and the position error of SITL is less than 2 m'''
+        depth = self.vortex_fault_zone_depth(home)
+        self.progress("the start place is %.1f m from the zone" % -depth)
+        if depth > 3 - self.VX_ZONE_GAP:
+            raise NotAchievedException("test error: the vehicle is not outside the zone (%.1f m)" % depth)
+
+    def vortex_fault_zone_fly_to_start(self, home):
+        '''take off with the fence off, fly to the start place in GUIDED, and switch the fence on. The nose points to the
+        north, so the pitch stick (back) moves the vehicle to the zone and to home'''
+        self.set_parameter("FENCE_ENABLE", 0)
+        self.vortex_fault_fly_away(self.VX_ZONE_ALT, self.VX_ZONE_NORTH + self.VX_ZONE_GAP)
+        self.guided_achieve_heading(0)
+        self.vortex_fault_zone_assert_at_start(home)
+        self.vortex_fault_mark()
+        self.set_parameter("FENCE_ENABLE", 1)
+        self.delay_sim_time(1)
+        self.assert_fence_enabled()
+        self.vortex_fault_assert_no_text("breached")
+
+    def vortex_fault_zone_back_to_start(self, home):
+        '''from the zone back to the start place in GUIDED. The mode change of the station in a breach starts the manual
+        recovery of the fence, which ignores each breach for 10 s: wait until it ends'''
+        self.vortex_fault_mark()
+        self.change_mode("GUIDED")
+        recovery = self.get_sim_time()
+        self.fly_guided_move_local(self.VX_ZONE_NORTH + self.VX_ZONE_GAP, 0, self.VX_ZONE_ALT, timeout=60)
+        self.vortex_fault_wait_text("Fence breach cleared", 10)
+        self.wait_groundspeed(0, 1, timeout=30)
+        self.guided_achieve_heading(0)
+        self.vortex_fault_zone_assert_at_start(home)
+        left = recovery + 12 - self.get_sim_time()
+        if left > 0:
+            self.delay_sim_time(left)
+
+    def vortex_fault_zone_stick_breach(self, home, pwm):
+        '''the pilot pulls the pitch stick until the breach comes. The stick stays there. Returns the depth in the zone'''
+        self.vortex_fault_zone_assert_at_start(home)
+        self.vortex_fault_assert_no_text("breached")
+        self.set_rc(2, pwm)
+        self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 20)
+        depth = self.vortex_fault_zone_depth(home)
+        self.progress("the breach came at %.1f m in the zone" % depth)
+        return depth
+
+    def VortexFaultLandingZone(self):
+        '''F-24: the vehicle moves into an exclusion zone while it lands, with a good battery. With FS_OPTIONS 10 (bit 3)
+        the landing continues in the zone, with FENCE_ACTION 4 (brake) and 1 (RTL), and the vehicle disarms there.
+
+        The movement: in LAND the pilot pulls the pitch stick (LAND_REPOSITION 1). LAND ignores the targets of GUIDED, so
+        the stick is the one command that moves a landing. Its full deflection gives 1.25 m/s (half of WP_ACC 2.5,
+        Mode::land_run_horizontal_control()). The start is 6 m from the zone, and the stick goes back to the middle 5 m
+        in the zone: 11 m, about 10 s. The breach text can come 1 m before the edge (the position error) and 4 m after
+        it (3 s to read the text and the position).
+
+        The descent from 40 m: 20 s to 10 m, and 20 s more to the ground. The stick phase thus ends in the air.
+        The touchdown must be 3 m or more in the zone, and less than 3 m from the place where the stick went back.
+
+        Positive controls, in the same flight with FENCE_ACTION 4:
+        1. FS_OPTIONS 10, the same zone and the same stick, but LOITER and not a landing: BRAKE.
+        2. FS_OPTIONS 2, LAND and the same movement: BRAKE, and the descent stops.
+
+        AVOID_ENABLE is 0. Else the avoidance stops LOITER at the zone, and control 1 has no breach. In LAND no avoidance
+        acts on the stick.
+
+        LIMIT: the zone is one rectangle. The vehicle goes into it less than 10 m deep'''
+        CONTINUES = "Fence Failsafe - Continuing Landing"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.set_parameters(self.vortex_fault_airframe_params())
+            self.set_parameters({
+                "FENCE_ENABLE": 0,
+                "FENCE_TYPE": 4,
+                "FENCE_OPTIONS": 0,
+                "AVOID_ENABLE": 0,
+                "LAND_REPOSITION": 1,
+                "FS_OPTIONS": 10,
+                "FENCE_ACTION": 4,
+            })
+            self.wait_ready_to_arm()
+            home = self.vortex_fault_zone_upload()
+            self.vortex_fault_zone_fly_to_start(home)
+
+            self.start_subtest("positive control: FS_OPTIONS 10, LOITER: the fence action comes")
+            self.vortex_fault_mark()
+            self.change_mode("LOITER")
+            # a quarter of the stick: about 3 m/s at the zone
+            self.vortex_fault_zone_stick_breach(home, 1650)
+            self.wait_mode("BRAKE", timeout=5)
+            self.set_rc(2, 1500)
+            self.vortex_fault_assert_no_text("Continuing")
+
+            def land_into_zone(options, action):
+                self.vortex_fault_zone_back_to_start(home)
+                self.set_parameters({"FS_OPTIONS": options, "FENCE_ACTION": action})
+                self.vortex_fault_mark()
+                self.change_mode("LAND")
+                self.vortex_fault_start_landing()
+                depth = self.vortex_fault_zone_stick_breach(home, 2000)
+                if depth < -1 or depth > 4:
+                    raise NotAchievedException("the breach came at %.1f m in the zone, want -1 m to 4 m" % depth)
+
+            self.start_subtest("positive control: FS_OPTIONS 2, LAND: the fence action comes")
+            land_into_zone(2, 4)
+            self.wait_mode("BRAKE", timeout=5)
+            self.set_rc(2, 1500)
+            self.vortex_fault_assert_no_text("Continuing")
+            # BRAKE needs about 1 s to stop the 1.5 m/s. A landing goes 3 m lower in the 2 s of the check
+            self.delay_sim_time(2)
+            self.vortex_fault_hold(2, "BRAKE", alt_ref=self.vortex_fault_true_alt(), alt_limit=1)
+
+            for action in (1, 4):
+                self.start_subtest("FS_OPTIONS 10, FENCE_ACTION %u: the landing continues in the zone" % action)
+                land_into_zone(10, action)
+                self.vortex_fault_wait_text(CONTINUES, 5)
+                tstart = self.get_sim_time()
+                while self.vortex_fault_zone_depth(home) < 5:
+                    if not self.mode_is("LAND", cached=True):
+                        raise NotAchievedException("the mode is not LAND in the zone")
+                    if self.get_sim_time() - tstart > 20:
+                        raise NotAchievedException("the stick does not move the landing")
+                self.set_rc(2, 1500)
+                place = self.sim_location()
+                self.vortex_fault_landing_continues(place)
+
+            # the last landing goes on to the ground. The guard for the mode ends with its own context
+            self.context_push()
+            try:
+                self.vortex_fault_mode_guard("LAND")
+                self.wait_landed_and_disarmed(timeout=180)
+            finally:
+                self.context_pop()
+            depth = self.vortex_fault_zone_depth(home)
+            moved = self.get_distance(self.sim_location(), place)
+            self.progress("the touchdown is %.1f m in the zone, %.1f m from the last stick input" % (depth, moved))
+            if depth < 3 or moved > 3:
+                raise NotAchievedException("the touchdown is %.1f m in the zone and %.1f m from the last stick input" %
+                                           (depth, moved))
+        finally:
+            self.set_rc(2, 1500)
+            self.set_rc(3, 1000)
+            self.set_parameter("FENCE_ENABLE", 0)
+            self.disarm_vehicle(force=True)
+            self.clear_fence()
             self.context_pop()
             self.reboot_sitl()
 
@@ -1538,6 +1725,7 @@ class VortexFaultTests:
             Test(self.VortexFaultFenceMarginText, speedup=20),
             # a landing is a fixed time in flight: the checks must fit in it
             Test(self.VortexFaultLandingFence, speedup=8),
+            Test(self.VortexFaultLandingZone, speedup=8),
             Test(self.VortexFaultLandingDeadReckoning, speedup=8),
             Test(self.VortexFaultLandingTerrain, speedup=8),
             Test(self.VortexFaultLandingFailsafes, speedup=8),
