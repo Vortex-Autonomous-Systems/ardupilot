@@ -922,7 +922,7 @@
       "id": "mission-state-reason",
       "file": "libraries/AP_ExternalControl/AP_ExternalControl.cpp",
       "old": "rule.safety_reason = is_safety_reason(reason);",
-      "new": "rule.safety_reason = false;",
+      "new": "rule.safety_reason = is_safety_reason(reason) && false;",
       "reason": "the mission rule reads the reason of the mode"
     },
     {
@@ -5148,6 +5148,320 @@
       "tests": [
         "libraries/AP_DDS/tests/test_ap_dds_external_control.cpp"
       ]
+    },
+    {
+      "id": "fence-type-floor",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return on ? added : 0;",
+      "new": "return on ? (added | (type & FLOOR)) : 0;",
+      "reason": "a change of FENCE_TYPE never starts the floor",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-added",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return on ? added : 0;",
+      "new": "return on ? (added & 0) : 0;",
+      "reason": "an added type becomes active while the fence is on",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-off",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return on ? added : 0;",
+      "new": "return added;",
+      "reason": "a change of FENCE_TYPE does not start a fence that is off",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-known",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "known = type;",
+        "        refused"
+      ],
+      "new": [
+        "known |= type;",
+        "        refused"
+      ],
+      "reason": "a type that was removed is new when it comes back",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-all",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "type & ~known & OTHERS;",
+        "        known = type;"
+      ],
+      "new": [
+        "type & OTHERS;",
+        "        known = type;"
+      ],
+      "reason": "a type that a person disabled stays off when a different type comes",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-refused",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "added != 0 && !on;",
+      "new": "!on;",
+      "reason": "the warning comes only for an added type",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-refused-on",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "added != 0 && !on;",
+      "new": "added != 0;",
+      "reason": "no warning while the fence is on",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-boot",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "on = enable;",
+        "        known = type;"
+      ],
+      "new": [
+        "on = enable || true;",
+        "        known = type;"
+      ],
+      "reason": "the boot with FENCE_ENABLE 0 is not a change",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-reset-type",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "on = enable;",
+        "        known = type;"
+      ],
+      "new": [
+        "on = enable;",
+        "        known |= type;"
+      ],
+      "reason": "FENCE_ENABLE applies FENCE_TYPE as a whole",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-reset-floor",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "known = type;",
+        "        off_without_floor = false;"
+      ],
+      "new": "known = type;",
+      "reason": "FENCE_ENABLE permits the automatic start of the floor again",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-command-floor",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "if (value) {",
+        "            off_without_floor = false;",
+        "        }",
+        ""
+      ],
+      "new": "",
+      "reason": "a command that starts a fence permits the automatic start of the floor again",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-floor-starts",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "if (value || !by_person ||",
+      "new": "if (!by_person ||",
+      "reason": "a command for the floor only does not start the other fences",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-floor-landing",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "if (value || !by_person ||",
+      "new": "if (value || (by_person && false) ||",
+      "reason": "the landing stops the floor, and this does not switch the fence off",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-floor-only",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": " || (known & OTHERS) == 0) {",
+      "new": ") {",
+      "reason": "a person who stops the floor does not switch off a fence that had no other type",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-floor-last",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "if (value || !by_person || (known & OTHERS) == 0) {",
+        "                return;",
+        "            }"
+      ],
+      "new": "if (value || !by_person || !value) {\n                return;\n            }",
+      "reason": "a person who stops the last active fence switches the fence off, also if it is the floor",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-off-pending",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "if (!on) {",
+      "new": "if (false) {",
+      "reason": "a type that came while the fence was off stays without effect after a command for one type",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-on",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "on = true;",
+        "            return;"
+      ],
+      "new": "return;",
+      "reason": "a command, the arm or the takeoff switches the fence on",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-command-pending",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": [
+        "known |= type & mask & OTHERS;",
+        ""
+      ],
+      "new": "",
+      "reason": "a command that comes before the update acts on the new type",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-off-mask",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "if ((mask & OTHERS) == OTHERS || (active & ~mask) == 0) {",
+      "new": "if ((active & ~mask) == 0) {",
+      "reason": "a command for all fences but the floor switches the fence off",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-off-last",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "if ((mask & OTHERS) == OTHERS || (active & ~mask) == 0) {",
+      "new": "if ((mask & OTHERS) == OTHERS || (false && active != 0)) {",
+      "reason": "the fence is off after each type was disabled",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-off-one",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "if ((mask & OTHERS) == OTHERS || (active & ~mask) == 0) {",
+      "new": "if (true || active != 0) {",
+      "reason": "a fence is on while one type stays active",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-off-floor",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "off_without_floor = (type & FLOOR) == 0;",
+      "new": "off_without_floor = false;",
+      "reason": "a floor that comes after the fence was switched off does not start",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-off-has-floor",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "off_without_floor = (type & FLOOR) == 0;",
+      "new": "off_without_floor = true;",
+      "reason": "with the floor in FENCE_TYPE, the logic of the floor gives the rule",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-removed",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return on ? type : (type & FLOOR);",
+      "new": "return on ? 0xFF : (type & FLOOR);",
+      "reason": "a type that is removed is not enabled",
+      "in_test": true
+    },
+    {
+      "id": "fence-type-off-active",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return on ? type : (type & FLOOR);",
+      "new": "return type;",
+      "reason": "while the fence is off, only the floor can be active",
+      "in_test": true
+    },
+    {
+      "id": "fence-names-limit",
+      "file": "libraries/AC_Fence/AC_Fence_Names.h",
+      "old": "fences &= (1U << ARRAY_SIZE(names)) - 1U;",
+      "new": "fences &= (2U << ARRAY_SIZE(names)) - 1U;",
+      "reason": "a bit that has no name adds nothing: no read after the end of the list",
+      "in_test": true
+    },
+    {
+      "id": "fence-names-and",
+      "file": "libraries/AC_Fence/AC_Fence_Names.h",
+      "old": "if (!(fences & ~1U)) {",
+      "new": "if (fences == 0) {",
+      "reason": "the last name comes after the word and",
+      "in_test": true
+    },
+    {
+      "id": "fence-names-plural",
+      "file": "libraries/AC_Fence/AC_Fence_Names.h",
+      "old": "if (nfences > 1) {",
+      "new": "if (nfences > 2) {",
+      "reason": "two fences are fences",
+      "in_test": true
+    },
+    {
+      "id": "fence-auto-person",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return !enable || (!on && !off_by_person);",
+      "new": "return !enable || !on;",
+      "reason": "FENCE_AUTOENABLE does not start a fence that a person switched off",
+      "in_test": true
+    },
+    {
+      "id": "fence-auto-on",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return !enable || (!on && !off_by_person);",
+      "new": "return !enable || !off_by_person;",
+      "reason": "FENCE_AUTOENABLE does not start a type that a person disabled",
+      "in_test": true
+    },
+    {
+      "id": "fence-auto-automatic",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return !enable || (!on && !off_by_person);",
+      "new": "return !enable;",
+      "reason": "FENCE_AUTOENABLE starts the fence again after the disarm switched it off",
+      "in_test": true
+    },
+    {
+      "id": "fence-auto-enable-zero",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "return !enable || (!on && !off_by_person);",
+      "new": "return enable && !on && !off_by_person;",
+      "reason": "with FENCE_ENABLE 0 a change of FENCE_AUTOENABLE stops the fence",
+      "in_test": true
+    },
+    {
+      "id": "fence-auto-keeps-person",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "off_by_person = by_person || (!on && off_by_person);",
+      "new": "off_by_person = by_person;",
+      "reason": "a disarm after the off of a person does not change it",
+      "in_test": true
+    },
+    {
+      "id": "fence-auto-old-person",
+      "file": "libraries/AC_Fence/AC_Fence_TypeChange.h",
+      "old": "off_by_person = by_person || (!on && off_by_person);",
+      "new": "off_by_person = by_person || off_by_person;",
+      "reason": "an off of a person ends when the fence is on again",
+      "in_test": true
     }
   ],
   "required_tables": [

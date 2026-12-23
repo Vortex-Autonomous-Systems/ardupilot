@@ -4,7 +4,7 @@ Tests of faults of the payload place and of two faults at the same time
 
 The vehicle test suites use the class VortexFaultTests as a mixin. The
 tests are for Copter: they use the helpers vortex_fault_* of
-arducopter.py.
+arducopter.py. The class VortexFaultPlaneTests has the test for Plane.
 
 AP_FLAKE8_CLEAN
 '''
@@ -549,7 +549,8 @@ class VortexFaultTests:
                 enable,
                 # a DO item runs together with the NAV item before it: with
                 # no NAV item here the second limits replace the first ones
-                (mav.MAV_CMD_NAV_LOITER_TIME, 0, 0, 20, {"p1": 1}),
+                # (not LOITER_TIME: the helper gives it an absolute altitude)
+                (mav.MAV_CMD_NAV_WAYPOINT, 0, 0, 20),
                 limits(300, DISTANCE_M),
                 enable,
                 (mav.MAV_CMD_NAV_LOITER_UNLIM, 0, 0, 20),
@@ -907,6 +908,157 @@ class VortexFaultTests:
             self.set_rc(3, 1000)
             self.vortex_access_close(companion)
 
+    def VortexFaultFenceType(self):
+        '''F-24: a change of FENCE_TYPE in flight. A type that is added while the fence is on becomes active. A fence that
+        was switched off stays off.
+
+        The vehicle hovers at 25 m, and FENCE_ALT_MAX is 15 m. With the circle fence only, there is no breach. After the
+        station adds the ceiling, the breach comes at once, and the vehicle returns and lands. The behaviour proves that the
+        fence is active: a parameter that reads back proves nothing.
+
+        Off: by a command or by the RC switch in flight, and by the disarm with FENCE_AUTOENABLE 3. FENCE_TYPE goes
+        through 0, and FENCE_AUTOENABLE changes too. The positive control: the same source switches the fence on again,
+        and the breach comes.
+
+        LIMIT: the landing with FENCE_AUTOENABLE 1 has no flight here. The unit test proves its rule. AVOID_ENABLE is 0,
+        as in VortexFaultFence'''
+        ACTIVE = "Max Alt fence now active"
+        BREACH = "Max Alt fence breached"
+        REFUSED = "Fence is off, new FENCE_TYPE not active"
+        FENCE_CHANNEL = 9
+        HOVER_ALT = 25
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"FENCE_ENABLE": 0, "FENCE_AUTOENABLE": 0}
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update({
+                "RC%u_OPTION" % FENCE_CHANNEL: 11,  # the fence switch
+                "FENCE_ACTION": 1,
+                "FENCE_TYPE": 2,
+                "FENCE_RADIUS": 100,
+                "FENCE_ALT_MAX": 15,
+                "AVOID_ENABLE": 0,
+            })
+            self.set_rc(FENCE_CHANNEL, 1000)
+            self.set_parameters(parameters)
+
+            self.start_subtest("the disarm switches the fence off, and a new type does not start it")
+            self.set_parameter("FENCE_AUTOENABLE", 3)
+            self.change_mode("GUIDED")
+            self.wait_ready_to_arm()
+            self.vortex_fault_mark()
+            self.arm_vehicle()
+            self.vortex_fault_wait_text("Circle fence auto-enabled", 10)
+            self.assert_fence_enabled()
+            self.disarm_vehicle()
+            self.vortex_fault_wait_text("Circle fence auto-disabled", 10)
+            self.set_parameter("FENCE_TYPE", 3)
+            self.delay_sim_time(2)
+            self.assert_fence_disabled()
+            self.vortex_fault_assert_no_text("now active")
+            self.set_parameter("FENCE_AUTOENABLE", 0)
+
+            def hover_with_circle_fence():
+                self.set_parameters({"FENCE_TYPE": 2, "FENCE_ENABLE": 1})
+                self.takeoff(HOVER_ALT, mode="GUIDED")
+                self.hover()
+                self.assert_fence_enabled()
+
+            def wait_breach_and_return():
+                self.vortex_fault_wait_text(BREACH, 10)
+                self.wait_mode("RTL", timeout=10)
+                self.vortex_fault_wait_lower(alt, 5, 60)
+
+            self.start_subtest("the fence is on: the added ceiling is active")
+            hover_with_circle_fence()
+            alt = self.vortex_fault_true_alt()
+            self.vortex_fault_mark()
+            self.vortex_fault_hold(5, "GUIDED", alt_ref=alt, alt_limit=3)
+            self.vortex_fault_assert_no_text("breached")
+            self.set_parameter("FENCE_TYPE", 3)
+            self.vortex_fault_wait_text(ACTIVE, 10)
+            wait_breach_and_return()
+            self.vortex_fault_end_flight(clear)
+
+            sources = (
+                ("a command", self.do_fence_disable, self.do_fence_enable),
+                ("the RC switch", lambda: self.set_rc(FENCE_CHANNEL, 1000), lambda: self.set_rc(FENCE_CHANNEL, 2000)),
+            )
+            for (name, switch_off, switch_on) in sources:
+                self.start_subtest("%s switches the fence off, and it stays off" % name)
+                # the switch acts on a change of its position
+                self.set_rc(FENCE_CHANNEL, 2000)
+                hover_with_circle_fence()
+                switch_off()
+                self.delay_sim_time(2)
+                self.assert_fence_disabled()
+                alt = self.vortex_fault_true_alt()
+                self.vortex_fault_mark()
+                self.set_parameter("FENCE_TYPE", 0)
+                self.delay_sim_time(1)
+                self.set_parameter("FENCE_TYPE", 3)
+                self.vortex_fault_wait_text(REFUSED, 10)
+                # a write of FENCE_AUTOENABLE does not start it too
+                self.set_parameter("FENCE_AUTOENABLE", 3)
+                self.vortex_fault_wait_text("Fence stays off, FENCE_AUTOENABLE changed", 10)
+                self.vortex_fault_hold(10, "GUIDED", alt_ref=alt, alt_limit=3)
+                self.assert_fence_disabled()
+                self.vortex_fault_assert_no_text("now active", "breached")
+                switch_on()
+                wait_breach_and_return()
+                self.vortex_fault_end_flight(clear)
+        finally:
+            self.set_rc(FENCE_CHANNEL, 1000)
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def VortexFaultFenceMarginText(self):
+        '''F-24: the station removes a fence type while the vehicle is in the margin of that fence, with the margin texts on
+        (FENCE_OPTIONS bit 2). The text names exactly the fence whose margin breach ends, and the vehicle continues to
+        hover. Before the correction the text took names from after the end of the list.
+
+        The numbers: the vehicle hovers at 25 m. FENCE_ALT_MAX is 30 m and FENCE_MARGIN is 10 m, so the margin starts at
+        20 m. The circle (100 m) is far away. AVOID_ENABLE is 0, as in VortexFaultFence'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        clear = {"FENCE_ENABLE": 0}
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update({
+                "FENCE_ENABLE": 1,
+                "FENCE_ACTION": 1,
+                "FENCE_TYPE": 3,
+                "FENCE_RADIUS": 100,
+                "FENCE_ALT_MAX": 30,
+                "FENCE_MARGIN": 10,
+                "FENCE_OPTIONS": 4,
+                "AVOID_ENABLE": 0,
+            })
+            self.set_parameters(parameters)
+            self.takeoff(25, mode="GUIDED")
+            self.hover()
+            self.vortex_fault_wait_text("Max Alt fence in", 10)
+
+            alt = self.vortex_fault_true_alt()
+            self.vortex_fault_mark()
+            self.set_parameter("FENCE_TYPE", 2)
+            self.vortex_fault_wait_text("cleared margin breach", 10)
+            self.vortex_fault_hold(10, "GUIDED", alt_ref=alt, alt_limit=3)
+            texts = [t for t in self.vortex_fault_texts() if "cleared margin breach" in t]
+            if texts != ["Max Alt fence cleared margin breach"]:
+                raise NotAchievedException("the texts for the end of the margin breach are %s" % texts)
+            self.vortex_fault_assert_no_text("fence breached")
+        finally:
+            self.set_rc(3, 1000)
+            self.set_parameters(clear)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
     def VortexFaultCutOffInReturn(self):
         '''F-19, F-24: the pilot switches the RC cut-off on, then off, while a failsafe returns the vehicle (low battery,
         RTL). The return continues, and the companion changes no mode at any time. The cut-off stops only the companion:
@@ -1029,6 +1181,87 @@ class VortexFaultTests:
             self.VortexFaultGPSLossAndBattery,
             Test(self.VortexFaultFenceInSegment, speedup=20),
             Test(self.VortexFaultFenceRecovery, speedup=10),
+            Test(self.VortexFaultFenceType, speedup=20),
+            Test(self.VortexFaultFenceMarginText, speedup=20),
             Test(self.VortexFaultCutOffInReturn, speedup=20),
             Test(self.VortexFaultCompanionAndRCLoss, speedup=20),
+        ]
+
+
+class VortexFaultPlaneTests:
+    '''mixin for the Plane test suite'''
+
+    def VortexFaultPlaneFenceType(self):
+        '''F-24: the station adds the ceiling to the default FENCE_TYPE of Plane (4, the polygon) in flight. The plane then
+        climbs through the ceiling: the breach comes, and the fence action (RTL) takes the plane below the ceiling again.
+
+        The sources: AC_Fence::update_type() and Plane::fence_check(). RTL_ALTITUDE is 60 m, and the ceiling is 100 m.
+        The circle fence becomes active too: its radius is larger than the flight'''
+        CEILING_M = 100
+        mav = mavutil.mavlink
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            # the test needs the default type
+            self.assert_parameter_value("FENCE_TYPE", 4)
+            self.set_parameters({
+                "FENCE_ACTION": 1,
+                "FENCE_ALT_MAX": CEILING_M,
+                "FENCE_RADIUS": 5000,
+                "RTL_ALTITUDE": 60,
+            })
+            self.wait_ready_to_arm()
+            home = self.home_position_as_mav_location()
+            self.upload_fences_from_locations([
+                (mav.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION, [
+                    self.offset_location_ne(home, -5000, -5000),
+                    self.offset_location_ne(home, -5000, 5000),
+                    self.offset_location_ne(home, 5000, 5000),
+                    self.offset_location_ne(home, 5000, -5000),
+                ]),
+            ])
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.takeoff(50, mode="TAKEOFF", timeout=60)
+            self.assert_fence_enabled()
+
+            self.context_clear_collection("STATUSTEXT")
+            self.set_parameter("FENCE_TYPE", 7)
+            self.wait_statustext("Max Alt and Circle fences now active", timeout=10, check_context=True)
+            self.assert_mode_is("TAKEOFF")
+            if self.statustext_in_collections("breached"):
+                raise NotAchievedException("a breach came below the ceiling")
+
+            self.change_mode("FBWA")
+            self.set_rc_from_map({
+                2: 1000,
+                3: 2000,
+            })
+            self.wait_statustext("Max Alt fence breached", timeout=60, check_context=True)
+            alt = self.get_altitude(relative=True)
+            self.wait_mode("RTL", timeout=10)
+            self.set_rc_from_map({
+                2: 1500,
+                3: 1500,
+            })
+            # the climb is less than 15 m/s, and the plane examines the fence 3 times each second
+            if alt < CEILING_M - 5 or alt > CEILING_M + 40:
+                raise NotAchievedException("the breach came at %.1f m, want about %u m" % (alt, CEILING_M))
+            self.wait_altitude(45, CEILING_M - 10, relative=True, timeout=120)
+            self.assert_mode_is("RTL")
+            # in the fence recovery Plane sends no text for the end of the breach
+            self.assert_fence_sys_status(True, True, True)
+        finally:
+            self.set_rc_from_map({
+                2: 1500,
+                3: 1000,
+            })
+            self.set_parameter("FENCE_ENABLE", 0)
+            self.disarm_vehicle(force=True)
+            self.clear_fence()
+            self.context_pop()
+            self.reboot_sitl()
+
+    def vortex_fault_tests_plane(self):
+        return [
+            Test(self.VortexFaultPlaneFenceType, speedup=20),
         ]

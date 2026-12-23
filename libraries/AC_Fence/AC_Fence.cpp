@@ -1,4 +1,5 @@
 #include "AC_Fence.h"
+#include "AC_Fence_Names.h"
 
 #if AP_FENCE_ENABLED
 
@@ -46,6 +47,9 @@ extern const AP_HAL::HAL& hal;
 #define AC_FENCE_NOTIFY_DEFAULT                     1.0f    // default to notifications at 1Hz
 
 //#define AC_FENCE_DEBUG
+
+static_assert(AC_Fence_TypeChange::FLOOR == AC_FENCE_TYPE_ALT_MIN, "the floor bit is different");
+static_assert(AC_Fence_TypeChange::OTHERS == AC_FENCE_ARMING_FENCES, "the bits of the other fences are different");
 
 const AP_Param::GroupInfo AC_Fence::var_info[] = {
 
@@ -195,41 +199,13 @@ AC_Fence::AC_Fence()
     if (_enabled) {
         _enabled_fences = _configured_fences.get() & ~AC_FENCE_TYPE_ALT_MIN;
     }
+    _type_change.reset(_enabled, _configured_fences);
 }
 
 // get a user-friendly list of fences
 void AC_Fence::get_fence_names(uint8_t fences, ExpandingString& msg)
 {
-    if (!fences) {
-        return;
-    }
-    static const char* FENCE_NAMES[] = {
-        "Max Alt",
-        "Circle",
-        "Polygon",
-        "Min Alt",
-    };
-    uint8_t i = 0;
-    uint8_t nfences = 0;
-    while (fences !=0) {
-        if (fences & 0x1) {
-            if (nfences > 0) {
-                if (!(fences & ~1U)) {
-                    msg.printf(" and ");
-                } else {
-                    msg.printf(", ");
-                }
-            }
-            msg.printf("%s", FENCE_NAMES[i]);
-            nfences++;
-        }
-        fences >>= 1;
-        i++;
-    }
-    msg.printf(" fence");
-    if (nfences>1) {
-        msg.printf("s");
-    }
+    AC_Fence_Names::add(fences, msg);
 }
 
 // print a message about the passed in fences
@@ -242,6 +218,10 @@ void AC_Fence::print_fence_message(const char* message, uint8_t fences) const
     char msg[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1];
     ExpandingString e(msg, MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1);
     AC_Fence::get_fence_names(fences, e);
+    if (e.get_length() == 0) {
+        // no bit has a name
+        return;
+    }
     GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "%s %s", e.get_writeable_string(), message);
 }
 
@@ -250,15 +230,33 @@ void AC_Fence::update()
 {
     _poly_loader.update();
     // if someone changes the parameter we want to enable or disable everything
-    if (_enabled != _last_enabled || _auto_enabled != _last_auto_enabled) {
-        // reset the auto mask since we just reconfigured all of fencing
-        _last_enabled = _enabled;
-        _last_auto_enabled = _auto_enabled;
-        if (_enabled) {
-            _enabled_fences = _configured_fences.get() & ~AC_FENCE_TYPE_ALT_MIN;
-        } else {
-            _enabled_fences = 0;
+    const bool enable_changed = _enabled != _last_enabled;
+    const bool auto_changed = _auto_enabled != _last_auto_enabled;
+    _last_enabled = _enabled;
+    _last_auto_enabled = _auto_enabled;
+    bool whole = enable_changed;
+    if (enable_changed || auto_changed) {
+        WITH_SEMAPHORE(_state_sem);
+        // Vortex: but FENCE_AUTOENABLE does not start a fence that a person
+        // switched off
+        if (!enable_changed) {
+            whole = _type_change.auto_enable_applies(_enabled);
         }
+        if (whole) {
+            // reset the auto mask since we just reconfigured all of fencing
+            if (_enabled) {
+                _enabled_fences = _configured_fences.get() & ~AC_FENCE_TYPE_ALT_MIN;
+            } else {
+                _enabled_fences = 0;
+            }
+            _type_change.reset(_enabled, _configured_fences);
+        }
+    }
+    if (!whole) {
+        if (auto_changed && !_type_change.is_on()) {
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Fence stays off, FENCE_AUTOENABLE changed");
+        }
+        update_type();
     }
 #ifdef AC_FENCE_DEBUG
     static uint32_t last_msg_count = 0;
@@ -269,10 +267,54 @@ void AC_Fence::update()
 #endif
 }
 
+// Vortex: apply a change of FENCE_TYPE while FENCE_ENABLE stays the same.
+// While the fence is on, an added type becomes active. The floor has its own
+// logic, see auto_enable_fence_floor()
+void AC_Fence::update_type()
+{
+    bool refused = false;
+    uint8_t now_active = 0;
+    {
+        WITH_SEMAPHORE(_state_sem);
+        const uint8_t type = _configured_fences.get();
+        const uint8_t added = _type_change.update(type, refused);
+        if (added != 0) {
+            now_active = set_enabled(true, added, false);
+        }
+        // A type that is removed is not enabled. Else it is active again when
+        // it comes back, also after the fence was switched off. Do this after
+        // the enable: enabled() stays true if one type replaces a different
+        // type
+        const uint8_t permitted = _type_change.can_be_active(type);
+        if ((_enabled_fences & ~permitted) != 0) {
+            _enabled_fences &= permitted;
+        }
+    }
+    log_enable(true, now_active);
+    // a polygon fence with no polygon is not active
+    print_fence_message("now active", now_active & present());
+    if (refused && (_enabled || enabled())) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Fence is off, new FENCE_TYPE not active");
+    }
+}
+
 // enable or disable configured fences present in fence_types
 // also updates the _min_alt_state enum if update_auto_enable is true
 // returns a bitmask of fences that were changed
 uint8_t AC_Fence::enable(bool value, uint8_t fence_types, bool update_auto_enable)
+{
+    uint8_t fences_changed;
+    {
+        WITH_SEMAPHORE(_state_sem);
+        fences_changed = set_enabled(value, fence_types, update_auto_enable);
+    }
+    log_enable(value, fences_changed);
+    return fences_changed;
+}
+
+// Vortex: the part of enable() that changes the state. The caller holds
+// _state_sem. It takes no other semaphore, and it does no slow work
+uint8_t AC_Fence::set_enabled(bool value, uint8_t fence_types, bool update_auto_enable)
 {
     uint8_t fences = _configured_fences.get() & fence_types;
     uint8_t enabled_fences = _enabled_fences;
@@ -281,6 +323,8 @@ uint8_t AC_Fence::enable(bool value, uint8_t fence_types, bool update_auto_enabl
     } else {
         enabled_fences &= ~fences;
     }
+
+    _type_change.command(value, fence_types, _configured_fences.get(), _enabled_fences, update_auto_enable);
 
     if (update_auto_enable && (fences & AC_FENCE_TYPE_ALT_MIN) != 0) {
         // remember that min-alt fence was manually enabled/disabled
@@ -291,6 +335,27 @@ uint8_t AC_Fence::enable(bool value, uint8_t fence_types, bool update_auto_enabl
 
     if (!fences_to_change) {
         return 0;
+    }
+
+    _enabled_fences = enabled_fences;
+
+    if (!value) {
+        clear_breach(fences_to_change);
+        if (update_auto_enable) {
+            // explicit user disable resets the manual-recovery suppression
+            // window so that a fresh fence enable will check immediately
+            _manual_recovery_start_ms = 0;
+        }
+    }
+
+    return fences_to_change;
+}
+
+// log a change of the enabled fences
+void AC_Fence::log_enable(bool value, uint8_t fences_to_change) const
+{
+    if (!fences_to_change) {
+        return;
     }
 
 #if HAL_LOGGING_ENABLED
@@ -308,19 +373,6 @@ uint8_t AC_Fence::enable(bool value, uint8_t fence_types, bool update_auto_enabl
         AP::logger().Write_Event(value ? LogEvent::FENCE_POLYGON_ENABLE : LogEvent::FENCE_POLYGON_DISABLE);
     }
 #endif
-
-    _enabled_fences = enabled_fences;
-
-    if (!value) {
-        clear_breach(fences_to_change);
-        if (update_auto_enable) {
-            // explicit user disable resets the manual-recovery suppression
-            // window so that a fresh fence enable will check immediately
-            _manual_recovery_start_ms = 0;
-        }
-    }
-
-    return fences_to_change;
 }
 
 /// enable/disable fence floor only
@@ -345,7 +397,10 @@ void AC_Fence::auto_enable_fence_on_arming(void)
 
     // reset min alt state, after an auto-enable the min alt fence can be auto-enabled on
     // reaching altitude
-    _min_alt_state = MinAltState::DEFAULT;
+    {
+        WITH_SEMAPHORE(_state_sem);
+        _min_alt_state = MinAltState::DEFAULT;
+    }
 
     const uint8_t fences = enable(true, AC_FENCE_ARMING_FENCES, false);
     print_fence_message("auto-enabled", fences);
@@ -375,7 +430,10 @@ void AC_Fence::auto_enable_fence_after_takeoff(void)
     }
 
     // reset min-alt state
-    _min_alt_state = MinAltState::DEFAULT;
+    {
+        WITH_SEMAPHORE(_state_sem);
+        _min_alt_state = MinAltState::DEFAULT;
+    }
 
     const uint8_t fences = enable(true, AC_FENCE_ALL_FENCES, false);
     print_fence_message("auto-enabled", fences);
@@ -544,7 +602,7 @@ bool AC_Fence::pre_arm_check(char *failure_msg, const uint8_t failure_msg_len) c
     if (breached_fences) {
         char msg[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1];
         ExpandingString e(msg, MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1);
-        AC_Fence::get_fence_names(_breached_fences, e);
+        AC_Fence::get_fence_names(breached_fences, e);
         hal.util->snprintf(failure_msg, failure_msg_len, "Vehicle breaching %s", e.get_writeable_string());
         return false;
     }
@@ -743,16 +801,26 @@ bool AC_Fence::check_fence_alt_min()
 }
 
 
-/// auto enable fence floor
-bool AC_Fence::auto_enable_fence_floor()
+/// true if the fence floor can be auto-enabled at the correct altitude
+bool AC_Fence::floor_can_auto_enable() const
 {
     // altitude fence check
     if (!(_configured_fences & AC_FENCE_TYPE_ALT_MIN)       // not configured
         || (get_enabled_fences() & AC_FENCE_TYPE_ALT_MIN)   // already enabled
         || _min_alt_state == MinAltState::MANUALLY_DISABLED // user has manually disabled the fence
+        || _type_change.floor_stays_off()                   // the floor type came after the fence was switched off
         || (!_enabled && (auto_enabled() == AC_Fence::AutoEnable::ALWAYS_DISABLED
             || auto_enabled() == AutoEnable::ENABLE_ON_AUTO_TAKEOFF))) {
         // not enabled
+        return false;
+    }
+    return true;
+}
+
+/// auto enable fence floor
+bool AC_Fence::auto_enable_fence_floor()
+{
+    if (!floor_can_auto_enable()) {
         return false;
     }
 
@@ -767,7 +835,17 @@ bool AC_Fence::auto_enable_fence_floor()
 
     // check if we are over the altitude fence
     if (!floor_enabled() && _curr_alt_u_m >= get_safe_alt_min_m()) {
-        enable(true, AC_FENCE_TYPE_ALT_MIN, false);
+        uint8_t fences;
+        {
+            WITH_SEMAPHORE(_state_sem);
+            // this is the IO thread. A person can switch the fence off
+            // after the first check
+            if (!floor_can_auto_enable()) {
+                return false;
+            }
+            fences = set_enabled(true, AC_FENCE_TYPE_ALT_MIN, false);
+        }
+        log_enable(true, fences);
         GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Min Alt fence enabled (auto enable)");
         return true;
     } 
@@ -1087,9 +1165,12 @@ void AC_Fence::clear_breach(uint8_t fence_type)
 /// clear_margin_breach - update margin reach bitmask
 void AC_Fence::clear_margin_breach(uint8_t fence_type)
 {
-    if (_breached_fence_margins & fence_type) {
+    // fence_type can have bits with no margin breach, and bits that are not a
+    // fence (check() gives each bit that is not in FENCE_TYPE)
+    const uint8_t cleared = _breached_fence_margins & fence_type;
+    if (cleared != 0) {
         if (option_enabled(OPTIONS::NOTIFY_MARGIN_BREACH)) {
-            print_fence_message("cleared margin breach", fence_type);
+            print_fence_message("cleared margin breach", cleared);
         }
     }
 

@@ -325,6 +325,9 @@ void HAL_SITL::run(int argc, char * const argv[], Callbacks* callbacks) const
 
 void HAL_SITL::actually_reboot()
 {
+    // Vortex: execv() keeps the alarm of the watchdog, but not its handler.
+    // When BRD_OPTIONS is 0 at the next boot, the alarm ends that process
+    alarm(0);
     execv(new_argv[0], new_argv);
     AP_HAL::panic("PANIC: REBOOT FAILED: %s", strerror(errno));
 }

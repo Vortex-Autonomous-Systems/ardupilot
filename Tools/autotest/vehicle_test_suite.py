@@ -20879,7 +20879,12 @@ SERIAL5_BAUD 128
         """Generate Junit report from the autotest results"""
         from junitparser import TestCase, TestSuite, JUnitXml, Skipped, Failure
         frame = self.vehicleinfo_key()
-        xml_filename = f"autotest_result_{frame}_{test_name}_junit.xml"
+        # Vortex: a list of tests can be longer than a file name permits (255).
+        # The report itself has the complete name
+        file_part = test_name
+        if len(file_part) > 150:
+            file_part = f"{test_name[:150]}_{hashlib.sha256(test_name.encode()).hexdigest()[:10]}"
+        xml_filename = f"autotest_result_{frame}_{file_part}_junit.xml"
         self.progress(f"Writing test result in jUnit format to {xml_filename}\n")
 
         suite = TestSuite(f"Autotest {frame} {test_name}")

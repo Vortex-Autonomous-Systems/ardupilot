@@ -25,6 +25,7 @@ from vehicle_test_suite import Test
 from vehicle_test_suite import WaitModeTimeout
 from vehicle_test_suite import MAV_POS_TARGET_TYPE_MASK
 from vortex_access_tests import VortexAccessTests
+from vortex_fault_tests import VortexFaultPlaneTests
 from vortex_mission_tests import VortexMissionTests
 
 from pysim import vehicleinfo
@@ -38,7 +39,7 @@ SITL_START_LOCATION = mavutil.location(-35.362938, 149.165085, 585, 354)
 WIND = "0,180,0.2"  # speed,direction,variance
 
 
-class AutoTestPlane(VortexAccessTests, VortexMissionTests, vehicle_test_suite.TestSuite):
+class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests, vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return []
@@ -8539,7 +8540,7 @@ class AutoTestPlane(VortexAccessTests, VortexMissionTests, vehicle_test_suite.Te
             self.ScriptedArmingChecksAppletRally,
             self.PlaneFollowAppletSanity,
             self.PreflightRebootComponent,
-        ] + self.vortex_access_tests_plane() + self.vortex_mission_tests_plane()
+        ] + self.vortex_access_tests_plane() + self.vortex_mission_tests_plane() + self.vortex_fault_tests_plane()
 
     def tests1c(self):
         '''kind of reserved for flapping tests which we still have hopes for'''

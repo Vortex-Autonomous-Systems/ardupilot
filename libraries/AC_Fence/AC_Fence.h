@@ -10,6 +10,7 @@
 #include <AP_Param/AP_Param.h>
 #include <AP_Math/AP_Math.h>
 #include <AC_Fence/AC_PolyFence_loader.h>
+#include <AC_Fence/AC_Fence_TypeChange.h>
 
 // bit masks for enabled fence types.  Used for TYPE parameter
 #define AC_FENCE_TYPE_ALT_MAX                       1       // high alt fence which usually initiates an RTL
@@ -73,7 +74,8 @@ public:
 
     /// enable_configured - allows configured fences to be enabled/disabled.
     /// returns a bitmask of fences that were changed
-    uint8_t enable_configured(bool value) { return enable(value, _configured_fences, true); }
+    /// (enable() ignores a type that is not configured. The full mask tells it that this is a command for the whole fence)
+    uint8_t enable_configured(bool value) { return enable(value, AC_FENCE_ALL_FENCES, true); }
 
     /// auto_enabled - automaticaly enable/disable fence depending of flight status
     AutoEnable auto_enabled() const { return static_cast<AutoEnable>(_auto_enabled.get()); }
@@ -253,6 +255,18 @@ private:
     /// check_fence_circle - true if circle fence has been newly breached
     bool check_fence_circle();
 
+    /// apply a change of FENCE_TYPE
+    void update_type();
+
+    /// change the enabled fences. The caller must hold _state_sem
+    uint8_t set_enabled(bool value, uint8_t fence_types, bool update_auto_enable);
+
+    /// log a change of the enabled fences
+    void log_enable(bool value, uint8_t fences_to_change) const;
+
+    /// true if the fence floor can be auto-enabled at the correct altitude
+    bool floor_can_auto_enable() const;
+
     /// update safe alt min
     void update_safe_alt_min();
 
@@ -281,6 +295,13 @@ private:
     // fence floor is enabled
     bool floor_enabled() const { return _enabled_fences & AC_FENCE_TYPE_ALT_MIN; }
 
+    // Vortex: for each read-change-write of _enabled_fences, _type_change and
+    // _min_alt_state. The main thread (update() and the commands) and the IO
+    // thread (check()) change them. check() can hold the semaphore of
+    // _poly_loader when it takes this one. Thus take no other semaphore, and
+    // call no other library, while you hold this one
+    HAL_Semaphore _state_sem;
+
     // parameters
     uint8_t         _enabled_fences;    // fences that are currently enabled/disabled
     bool            _last_enabled;      // value of enabled last time we checked
@@ -301,6 +322,8 @@ private:
     AP_Float        _notify_freq;       // margin notification frequency
     AP_Enum<Location::AltFrame> _alt_max_type;  // altitude max frame type
     AP_Enum<Location::AltFrame> _alt_min_type;  // altitude min frame type
+
+    AC_Fence_TypeChange _type_change;   // rules for a change of _configured_fences
 
     // backup fences
     float           _alt_max_backup_m;          // backup altitude upper limit in meters used to refire the breach if the vehicle continues to move further away
