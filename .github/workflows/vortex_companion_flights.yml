@@ -1,0 +1,255 @@
+name: vortex companion flights
+
+# Vortex: the end-to-end flights of the companion interface
+# (Tools/ros2/companion_control_tests) on each push. Before this workflow,
+# only the AWS job of the release gate flew them.
+#
+# The flights are those of aws/fw_e2e_job.sh: 12 flights in the phases
+# companion and ppp. No flight is left out. The last job reads the
+# results of all the flight jobs, and it fails if a flight of the gate has no
+# result. Thus a flight that somebody removes from the matrix is not green.
+#
+# This workflow does not replace the AWS job. Differences:
+#   - here ROS 2 Humble, Python 3.10 and the DDS agent v2.4.2 in the container
+#     of "colcon build/test", there ROS 2 Jazzy and Python 3.12;
+#   - here 4 processors for one flight, there 16;
+#   - here the flights run in 7 jobs at the same time, there one after the
+#     other.
+#
+# The PPP flights need root, a network interface and the ppp driver of the
+# kernel. A privileged container on this runner has them: the Rover autotest
+# NetworkingWebServerPPP starts pppd in the same way ("test rover").
+#
+# The time. The flights run in real time, so a faster runner does not make
+# them shorter. Measured on AWS on 2026-12-23, in seconds, in a run that had
+# failed results (a failure can end a flight early, so a green flight can be
+# longer): copter 491, copter_implicit 79, copter_latch 119,
+# copter_failsafe 224, rover 133, quadplane 67, quadplane_fw 160,
+# copter_serial 390, rover_serial 128, copter_ppp 506, rover_ppp 137,
+# quadplane_ppp 67.
+#
+# A slow runner: the checks of the harness use the clock of the runner, and
+# the watchdogs of the vehicle use the clock of the simulator. The report of
+# each job compares the two clocks. A harness that stops for more than 1.5 s
+# fails its flight (harness_never_stalled). Do not start a job again to make
+# it green: find the cause.
+
+on:
+  push:
+    branches:
+      - 'vortex/**'
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{github.workflow}}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The binaries and the ROS 2 workspace, one time for all the flight jobs
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false  # do not cancel one build if the other fails
+      matrix:
+        name: [dds, ppp]
+        # the container of vortex_release_image.yml
+        image: ['ardupilot/ardupilot-dev-ros@sha256:b9f5984572a0c5a949856d1f3e83a559455e0af9afb1ade87f623be349615b0a']
+    container:
+      image: ${{ matrix.image }}
+    env:
+      # Micro-XRCE-DDS-Gen tag v4.7.1, as in vortex_release_image.yml
+      GENERATOR_TAG: v4.7.1
+      GENERATOR_COMMIT: f5b96777802bee3b41c3b2a725eeccc8a79dc3f7
+      # micro-ROS-Agent, the head of its branch humble on 2026-12-23
+      AGENT_COMMIT: 7c1290ece7b9ec324957b0a886d5d4e2b12be130
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          submodules: 'recursive'
+          path: src/ardupilot
+
+      - name: Install Micro-XRCE-DDS-Gen at the pinned commit
+        shell: bash
+        run: |
+          set -ex
+          cd /tmp
+          git clone --depth 1 --recurse-submodules --branch "$GENERATOR_TAG" https://github.com/ardupilot/Micro-XRCE-DDS-Gen.git
+          cd Micro-XRCE-DDS-Gen
+          found=$(git rev-parse HEAD)
+          if [ "$found" != "$GENERATOR_COMMIT" ]; then
+            echo "::error::Micro-XRCE-DDS-Gen $GENERATOR_TAG is $found, not the pinned commit $GENERATOR_COMMIT"
+            exit 1
+          fi
+          # A server of the dependencies can fail for a short time (502). Only this
+          # installation has 3 tries. A test has one
+          ./gradlew assemble || { sleep 30; ./gradlew assemble; } || { sleep 60; ./gradlew assemble; }
+
+      # as in colcon.yml, but with a pinned agent and without the SITL package
+      - name: Build the ROS 2 workspace (the DDS agent and ardupilot_msgs)
+        if: matrix.name == 'dds'
+        shell: bash
+        run: |
+          set -e
+          try() { "$@" || { sleep 30; "$@"; } || { sleep 60; "$@"; }; }
+          git init -q src/micro_ros_agent
+          git -C src/micro_ros_agent remote add origin https://github.com/micro-ROS/micro-ROS-Agent.git
+          try git -C src/micro_ros_agent fetch --depth 1 origin "$AGENT_COMMIT"
+          git -C src/micro_ros_agent checkout -q --detach FETCH_HEAD
+          test "$(git -C src/micro_ros_agent rev-parse HEAD)" = "$AGENT_COMMIT"
+          source /opt/ros/humble/setup.bash
+          try apt-get update
+          try rosdep update
+          try rosdep install --from-paths src/micro_ros_agent src/ardupilot/Tools/ros2/ardupilot_msgs \
+            --ignore-src --default-yes --skip-keys microxrcedds_agent
+          colcon build --packages-up-to micro_ros_agent ardupilot_msgs --cmake-args -DBUILD_TESTING=ON
+          tar -czf /tmp/companion-build.tar.gz install
+
+      - name: Build Copter, Plane and Rover SITL with DDS
+        shell: bash
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          set -ex
+          PATH="/tmp/Micro-XRCE-DDS-Gen/scripts:$PATH"
+          which microxrceddsgen
+          cd src/ardupilot
+          if [ "$NAME" = "ppp" ]; then
+            ./waf configure --board sitl --enable-DDS --enable-PPP --out /tmp/build_ppp
+          else
+            ./waf configure --board sitl --enable-DDS
+          fi
+          ./waf copter plane rover
+
+      # One tar file: an artifact does not keep the file modes and the links.
+      # The flight jobs put the files back at the same paths, because the
+      # setup files of the workspace contain them
+      - name: Pack the files for the flight jobs
+        shell: bash
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          set -ex
+          binaries=(sitl/bin/arducopter sitl/bin/arduplane sitl/bin/ardurover)
+          mkdir -p /tmp/out
+          if [ "$NAME" = "ppp" ]; then
+            tar -czf /tmp/out/build-ppp.tar.gz -C /tmp "${binaries[@]/#/build_ppp/}"
+          else
+            tar -czf /tmp/out/build-dds.tar.gz -C src/ardupilot "${binaries[@]/#/build/}"
+            mv /tmp/companion-build.tar.gz /tmp/out/workspace.tar.gz
+          fi
+          ls -l /tmp/out
+
+      - name: Give the files to the flight jobs
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: companion-build-${{ matrix.name }}
+          path: /tmp/out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  flights:
+    name: flights ${{ matrix.name }}
+    needs: build
+    runs-on: ubuntu-22.04
+    # the flights have 30 minutes (run_flights.sh), the rest is the set-up
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false  # each job gives its own failures
+      matrix:
+        # The long flights have a job for each one. The short flights of a job
+        # fly one after the other, each in its own process and ROS 2 domain
+        include:
+          - {name: copter, phase: companion, flights: 'copter', options: '--user root'}
+          - {name: copter-failsafe, phase: companion, flights: 'copter_implicit copter_latch copter_failsafe', options: '--user root'}
+          - {name: copter-serial, phase: companion, flights: 'copter_serial', options: '--user root'}
+          - {name: rover, phase: companion, flights: 'rover rover_serial', options: '--user root'}
+          - {name: quadplane, phase: companion, flights: 'quadplane quadplane_fw', options: '--user root'}
+          # pppd makes a network interface: only these jobs are privileged
+          - {name: copter-ppp, phase: ppp, flights: 'copter_ppp', options: '--user root --privileged'}
+          - {name: rover-quadplane-ppp, phase: ppp, flights: 'rover_ppp quadplane_ppp', options: '--user root --privileged'}
+    container:
+      # the same image as the build job
+      image: 'ardupilot/ardupilot-dev-ros@sha256:b9f5984572a0c5a949856d1f3e83a559455e0af9afb1ade87f623be349615b0a'
+      options: ${{ matrix.options }}
+    env:
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+    steps:
+      # no submodules: the flights use the binaries of the build job
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          path: src/ardupilot
+
+      - name: Get the files of the build jobs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: companion-build-*
+          path: /tmp/in
+          merge-multiple: true
+
+      - name: Install the packages and put the files in their places
+        shell: bash
+        run: |
+          set -ex
+          # Only the installation has 3 tries. A flight has one
+          try() { "$@" || { sleep 30; "$@"; } || { sleep 60; "$@"; }; }
+          try apt-get update
+          try apt-get install -y --no-install-recommends ppp socat ros-humble-geographic-msgs ros-humble-micro-ros-msgs
+          tar -xzf /tmp/in/workspace.tar.gz -C "$GITHUB_WORKSPACE" --no-same-owner
+          tar -xzf /tmp/in/build-dds.tar.gz -C "$GITHUB_WORKSPACE/src/ardupilot" --no-same-owner
+          tar -xzf /tmp/in/build-ppp.tar.gz -C /tmp --no-same-owner
+          rm -r /tmp/in
+
+      - name: Fly
+        shell: bash
+        env:
+          PHASE: ${{ matrix.phase }}
+          FLIGHTS: ${{ matrix.flights }}
+          RESULTS: /tmp/results
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/src/ardupilot"
+          export WS="$GITHUB_WORKSPACE"
+          # shellcheck disable=SC2086
+          src/ardupilot/Tools/ros2/companion_control_tests/ci/run_flights.sh "$PHASE" $FLIGHTS
+
+      # text files only: no dataflash log (.BIN)
+      - name: Keep the text logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: companion-flights-${{ matrix.name }}
+          path: |
+            /tmp/results/**/*.log
+            /tmp/results/**/*.json
+            /tmp/results/**/*.exit_code
+            /tmp/results/**/environment.txt
+            /tmp/results/**/flight.csv
+          retention-days: 14
+
+  # Each flight of the release gate must have a result, and each result must
+  # be PASS. This job also has the full list of the failed results
+  all:
+    name: all flights
+    needs: flights
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+      - name: Get the results of the flight jobs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: companion-flights-*
+          path: results
+      - name: Report the results of all the flights
+        shell: bash
+        run: |
+          mkdir -p results
+          python3 Tools/ros2/companion_control_tests/ci/flight_report.py --results results --all

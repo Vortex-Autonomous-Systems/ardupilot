@@ -21,6 +21,7 @@ import time
 import scenarios_quadplane as quadplane
 from harness import check, stays_true, wait_until
 from helpers import (
+    check_mode_block,
     ensure_control,
     expect_refused,
     rejected,
@@ -34,6 +35,7 @@ from ardupilot_msgs.msg import ControlStatus
 from ardupilot_msgs.srv import VehicleCommand
 
 FBWA, RTL, GUIDED, QLAND = quadplane.FBWA, quadplane.RTL, quadplane.GUIDED, quadplane.QLAND
+LOITER = quadplane.LOITER
 NED = quadplane.NED
 
 # speeds that tell hovering from forward flight
@@ -145,7 +147,8 @@ def position_target_takes_the_aircraft_into_forward_flight(flight):
 
 
 def hold_in_forward_flight_circles(flight):
-    """A hold in forward flight keeps the aircraft flying, circling where it was."""
+    """A hold in forward flight keeps the aircraft flying, circling where it was. LOITER, which the operator stops
+    with FLTMODE_GCSBLOCK, is refused in forward flight also."""
     companion = flight.companion
     here = flight.gcs.local()
     response = companion.command(VehicleCommand.Request.CMD_HOLD)
@@ -162,6 +165,9 @@ def hold_in_forward_flight_circles(flight):
 
     stays_true(flying_nearby, 30, "aircraft circles near where it was told to hold", period=0.5)
     check(flight.gcs.mode() == GUIDED, "mode changed")
+    # bit 10: LOITER
+    check_mode_block(flight, 1 << 10, LOITER)
+    return "LOITER refused with FLTMODE_GCSBLOCK"
 
 
 def _fence_returns_the_aircraft(flight):

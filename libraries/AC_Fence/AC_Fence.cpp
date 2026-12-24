@@ -877,9 +877,15 @@ bool AC_Fence::check_fence_polygon()
         return false;
     }
 
+    if (!_last_fence_check_loc_valid) {
+        // Vortex: nothing changes until the location is known again, as for
+        // the circle fence. Else its return is a new breach in the same zone
+        return false;
+    }
+
     const bool was_breached = _breached_fences & AC_FENCE_TYPE_POLYGON;
 
-    if (_last_fence_check_loc_valid && _poly_loader.breached(_last_fence_check_loc, _polygon_breach_distance_m, _polygon_nearest_point)) {
+    if (_poly_loader.breached(_last_fence_check_loc, _polygon_breach_distance_m, _polygon_nearest_point)) {
         if (!was_breached) {
             record_breach(AC_FENCE_TYPE_POLYGON);
             return true;
