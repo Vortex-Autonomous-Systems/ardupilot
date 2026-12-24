@@ -235,7 +235,7 @@ fails.
 The climb after a failed release can lose up to 1.5 m of height first. The
 decisions are pure functions in `libraries/AP_Gripper/AP_Gripper_Place.h`,
 with the test `libraries/AP_Gripper/tests/test_gripper_place.cpp`. This rule
-is built, gate pending.
+is in the fleet since `0ecdbdd169` (gate GREEN, 2026-12-24).
 
 ## Setup rules that tests enforce
 

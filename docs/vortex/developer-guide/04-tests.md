@@ -7,9 +7,10 @@
 > test on the owner's PC (decision M-50). The commands in this chapter show
 > what CI and the AWS job run.
 
-> **CAUTION:** The rules of 2026-12-23 (R1 to R7) are built, gate pending. This
-> page does not give the result of a run: the gate record of a commit gives
-> it. The rule for each change is in [section 4.9](#49-a-test-for-each-rule-r7).
+> **CAUTION:** The rules of 2026-12-23 (R1 to R7) are in the fleet since
+> `0ecdbdd169` (gate GREEN, 2026-12-24). A green gate is a proof in
+> simulation. No aircraft flew this firmware. This page does not give the
+> result of a run: the gate record of a commit gives it. The rule for each change is in [section 4.9](#49-a-test-for-each-rule-r7).
 
 ## 4.1 The test layers
 
@@ -23,7 +24,7 @@
 | Image checks | Cube image fits, no failure creation, byte-identical after SITL-only changes | GitHub CI, `test dds` (`cube`), `vortex sim-only check` | Merge gate (CI) |
 | Release image | Two builds of the Cube Orange+ image in a pinned container, with a byte compare (F-23, S-83) | GitHub CI, `vortex release image` | Merge gate (CI) |
 | Docs check | Each book page against the code | GitHub CI, `vortex docs check` | Merge gate (CI) |
-| Companion flights in CI | The same 13 end-to-end flights as fw-e2e, on each push | GitHub CI, `vortex companion flights` | Merge gate (CI) |
+| Companion flights in CI | The same 12 end-to-end flights as fw-e2e, on each push | GitHub CI, `vortex companion flights` | Merge gate (CI) |
 | Companion flights (fw-e2e) | The end-to-end flights over UDP, serial and PPP | vortex-sim AWS account | Merge gate for flight code |
 | Item tests | The tests that the item gate names | GitHub CI or AWS | Merge gate for the item |
 | Gate record | The verdict from every run on the gated commit and from the AWS record (F-23) | `Tools/scripts/vortex_fleet_gate.py` ([chapter 5](05-change-workflow.md)) | The merge gate |
@@ -36,7 +37,8 @@ for a generic quad only (S-77).
 
 The tests of the access model and of two faults are in
 [their own table](#tests-of-the-access-model-and-of-two-faults). The gate
-record of a commit gives their result: built, gate pending.
+record of a commit gives their result. The rules are in the fleet since
+`0ecdbdd169` (gate GREEN, 2026-12-24).
 
 These are all the tests with a name that starts with "Vortex" in
 `Tools/autotest`. The docs check requires that each name in this list is a
@@ -170,9 +172,16 @@ on hardware: the vehicle is a generic quad in SITL (S-77).
 | `VortexFaultCompanionAndRCLoss` | fault | Copter, DDS | F-19, F-24 | The companion and the RC link are lost in each sequence, in a segment | A real companion: no heartbeat comes over DDS here |
 | `VortexFenceWaitSameWay` | wait | Copter, T1c | 2026-12-24 | The default of `FENCE_BRK_WAIT` is 300 s. A breach gives BRAKE, the full wait, one reminder and SMART_RTL. The way back leaves the zone where the vehicle went in, does not go into it again and ends at home | The wait of 300 s in flight: the wait is 20 s |
 | `VortexFenceWaitLinkLoss` | wait | Copter, T1c | 2026-12-24 | An RTL of an RC loss stops at the zone and waits. RC loss, RC return and station loss in the wait do not change its time. An RC loss on the way back does not change the way | The other values of `FS_THR_ENABLE` and `FS_GCS_ENABLE` (the GTest has them) |
-| `VortexFenceWaitLowBattery` | wait | Copter, T1c | 2026-12-24 | A low battery before the zone: RTL across it with no stop. A low battery in the wait: RTL at once, also with `BATT_FS_LOW_ACT` 0. A person in LOITER at the zone: RTL at once | The low level on the way back, and the critical level (the GTest has them) |
+| `VortexFenceWaitLowBattery` | wait | Copter, T1c | 2026-12-24 | A low battery before the zone: RTL across it with no stop. A low battery in the wait: RTL at once, also with `BATT_FS_LOW_ACT` 0. A person in LOITER at the zone: RTL at once | The low level on the way back (`VortexFenceWaitRally` has it), and the critical level (`VortexFenceWaitCriticalBattery` has it) |
 | `VortexFenceWaitPerson` | wait | Copter, T1c | 2026-12-24 | LOITER or BRAKE of a person: no return. `FENCE_BRK_WAIT` 0: BRAKE stays. An RC loss with the action Land: LAND | A mode from the RC switch |
-| `VortexFenceWaitNoSmartRTL` | wait | Copter, T1c | 2026-12-24 | With `SRTL_POINTS` 0 and `FENCE_OPTIONS` 1 the return is RTL. A refused mode does not end the wait | LAND after a failed RTL |
+| `VortexFenceWaitNoSmartRTL` | wait | Copter, T1c | 2026-12-24 | With `SRTL_POINTS` 0 and `FENCE_OPTIONS` 1 the return is RTL. A refused mode does not end the wait. With a nearer rally point the vehicle lands at home | LAND after a failed RTL (`VortexFenceWaitNoReturn` has it) |
+| `VortexFenceWaitRally` | wait | Copter, T1c | CR-0026 | A rally point is nearer than home. A low battery in the wait, and in the SMART_RTL after it: the vehicle lands at home. The RTL of an RC loss with no stop flies to the rally point. The RTL of a person in the wait lands there | A rally point of the companion, an RTL of the companion, a mode of the EKF failsafe between the stop and RTL (`VortexFenceWaitPositionLoss` has it) |
+| `VortexFenceWaitCriticalBattery` | wait | Copter, T1c | 2026-12-24 | A critical battery with `BATT_FS_CRT_ACT` 1 gives LAND at once, with no RTL before it. In the wait the vehicle lands and disarms at the place of the stop, with the breach active. In the SMART_RTL after the wait it goes down where it is | A critical level that comes after the low level: RTL starts then, and LAND comes in RTL (`VortexFaultBattery`) |
+| `VortexFenceWaitBatteryMissing` | wait | Copter, T1c | 2026-12-24 | A battery monitor with no data: RTL at once, in the wait and at the breach. The battery failsafe itself does not change the mode | A CAN or SMBus monitor, and a second battery |
+| `VortexFenceWaitNoReturn` | wait | Copter, T1c | 2026-12-24 | The GPS is lost in the wait, with `FS_EKF_ACTION` 0. At the end of the wait SMART_RTL and RTL are refused, and LAND comes | The value 2 of the fleet (`VortexFenceWaitPositionLoss` has it), and the touchdown with no position |
+| `VortexFenceWaitPositionLoss` | wait | Copter, T1c | 2026-12-24, CR-0026 | With the fleet value of `FS_EKF_ACTION`: a lost position in the wait gives ALT_HOLD, and no return comes. The breach stays the same breach when the position comes back in the zone. It ends outside, and the next breach gives BRAKE. After a second loss, the RTL of a low battery goes to home, with a rally point nearer | A position that comes back in a different zone, and a return in SMART_RTL. No GTest has the rule of the breach: `AC_Fence` reads the position from the AHRS and the zone from the storage |
+| `VortexFenceWaitLateBreach` | wait | Copter, T1c | 2026-12-24 | The position comes back in a zone, with no breach before: the breach has one text, then BRAKE and the wait come, and no LAND. `FENCE_OPTIONS` bit 0 refuses a mode with a good position. With a lost position ALT_HOLD of the EKF failsafe and a mode of the station come | A GPS with a bad first fix, an altitude breach with a lost position, a mode of a person in the 2 s and a low battery (`test_fence_brake_wait.cpp` has the rules) |
+| `VortexFenceWaitStation` | wait | Copter, T1c | 2026-12-24 | The station changes `FENCE_ACTION` in the wait: the text comes, BRAKE stays, and no return comes, also when it writes 4 again. A station loss with `FS_GCS_ENABLE` 5: LAND at once | Each other value of `FENCE_ACTION` and `FS_GCS_ENABLE` (the GTest has the actions) |
 | `VortexFenceWaitSecondZone` | wait | Copter, T1c | 2026-12-24 | The return meets a second zone and does not stop | A second zone in RTL |
 | `VortexFenceWaitCompanion` | wait | Copter, T1c | R1, R2 | The companion cannot end the wait, replace the return or write `FENCE_BRK_WAIT`. A new breach of more than 100 m does not stop the return | DDS mode requests |
 | `VortexMissionUploadStopped` | mission | Copter, T3a | R4 | A stopped upload leaves the old mission, and the flight goes on | A power loss |
@@ -182,7 +191,8 @@ on hardware: the vehicle is a generic quad in SITL (S-77).
 | `VortexMissionUploadFile` | mission | Copter, T3a | R4 | A mission file over FTP is all or nothing | A file from a real station |
 | `VortexMissionUploadLarge` | mission | Copter, T3a | R4 | An upload of 250 items gives no long loop in SITL | The loop time on a Cube (`PM.MaxT`, open) |
 | `VortexMissionUploadPlane` | mission | Plane, P1b | R4 | The same on Plane, and an empty mission gives RTL | QuadPlane |
-| `VortexStatusLinks` | status | Copter, T1b | CR-0022 | Which link gets VX_FENCE, VX_MODE and VX_FSAFE, with no key, with a key, and on a link that accepts unsigned messages. The rate is 1 Hz | A payload board, the ADS-B receiver and a high latency link: the rule for them has no autotest |
+| `VortexStatusLinks` | status | Copter, T1b | CR-0022 | Which link gets VX_FENCE, VX_MODE and VX_FSAFE, with no key, with a key, and on a link that accepts unsigned messages. The rate is 1 Hz | A payload board, the ADS-B receiver, a high latency link and VX_CRASH (`VortexStatusOtherLinks` has them) |
+| `VortexStatusOtherLinks` | status | Copter, T1b | CR-0022 | A payload board, the ADS-B receiver and a high latency link get no value, also when the port makes signatures. The signed station gets no VX_CRASH, and the companion gets it | A parachute release, and VX_FWAIT on these links |
 | `VortexStatusModes` | status | Copter, T1b | CR-0022 | VX_MODE and VX_FSAFE on the two links: the station, the RC switch, the mode switch, the companion, AUTO_RTL, an RC loss, a station loss, a low and a critical battery, and the end of each link loss | The EKF, dead-reckoning and terrain failsafes, a script and the ADS-B avoidance (the GTest has their classes) |
 | `VortexStatusFence` | status | Copter, T1b | CR-0022, 2026-12-24 | A fence stop, VX_FWAIT from 20 s to 0 and the return have one class and one start. An RC loss that lands in the wait has the class rc_lost. A low battery return across the zone keeps the class battery_low | A wait that a person ends |
 | `VortexStatusPlane` | status | Plane, P1b | CR-0022 | An RC loss gives CIRCLE and RTL with one start. A low battery in the same RTL changes the class | The station failsafe and the EKF check of Plane |
@@ -199,9 +209,18 @@ In the file column, "access" is `vortex_access_tests.py`, "fault" is
 is `vortex_mission_tests.py` and "status" is `vortex_status_tests.py`.
 
 The status tests did not run when they were written (rule M-50). The authors
-estimate 90 s, 200 s and 160 s of vehicle time for the three Copter tests. They
+estimate 90 s, 120 s, 200 s and 220 s of vehicle time for the four Copter tests. They
 are in `tests1b`, which had the shortest run time (230 s on 2026-12-07, against
 260 s for `tests1c` before the wait tests).
+
+The authors estimate 2400 s of vehicle time for the 14 wait tests in `tests1c`.
+They run at speedup 10. The six newest did not run when they were written.
+
+These tests are new in this tree: `VortexFenceWaitRally`,
+`VortexFenceWaitCriticalBattery`, `VortexFenceWaitBatteryMissing`,
+`VortexFenceWaitNoReturn`, `VortexFenceWaitPositionLoss`,
+`VortexFenceWaitLateBreach`, `VortexFenceWaitStation` and
+`VortexStatusOtherLinks`. Their gate is pending.
 
 The test groups: the Copter tests of the main table are in `tests2b` of `arducopter.py` (CI
 job `sitltest-copter-tests2b`), but the VortexFault tests (F-24, section
@@ -438,7 +457,8 @@ uses the two rules. No test proves the end of the throttle passthrough
 (`FENCE_ACTION` 7).
 
 `test_mode_reason.cpp` tests which mode reasons obey FLTMODE_GCSBLOCK: the
-station and the companion, and no safety action. It does not compile the
+station and the companion, and no safety action. It also tests which reasons
+are a choice of a person or of the companion (CR-0026). It does not compile the
 vehicles. Only the companion flights prove that Copter, Plane and Rover use
 the rule.
 
@@ -451,7 +471,9 @@ It uses the class `AC_Fence_TypeChange` and a copy of the steps of
 `test_fence_brake_wait.cpp` tests the class `AC_Fence_BrakeWait`
 ([section 3.7](03-7-other-changes.md#the-wait-in-brake-at-a-fence-copter)). Its
 tables have each combination of the mode, the mode reason, the landing state
-and the battery. It does not compile `ArduCopter/fence.cpp`: only the SITL
+and the battery. The tests `FenceStopHome` have the target of RTL after a stop
+(CR-0026), with each ModeReason between the stop and the RTL. It does not
+compile `ArduCopter/fence.cpp` and `ArduCopter/mode_rtl.cpp`: only the SITL
 tests prove that code.
 
 `test_mode_status.cpp` tests the class `AP_Vehicle_ModeStatus`
@@ -543,7 +565,8 @@ The scenarios follow the model of S-122 to S-126 and the rules R1 to R3
   parameter and no parameter off the permitted list, over DDS and MAVLink
   (R1, and the ruling of 2026-12-24).
 - FLTMODE_GCSBLOCK stops a safety mode of the companion over DDS (Copter,
-  QuadPlane, Rover). It does not stop the loss action (Copter, Rover).
+  Rover, QuadPlane in hover and in forward flight). It does not stop the loss
+  action (Copter, Rover).
 - A companion segment ends at its limit or with `CMD_END_SEGMENT`. In a
   `MAV_CMD_NAV_SCRIPT_TIME` item each command gets NOT_READY.
 
@@ -677,8 +700,8 @@ The flight does not test these things:
 
 The expected values of this flight come from the code and the parameters
 named in the table. The flight was not built and not run when the item was
-made. The first AWS run can show a time limit that is too short. Do not
-widen a limit without a physical reason with numbers.
+made. It is a part of the AWS gates of fleet `0ecdbdd169` and
+`67859ab324` (GREEN, 2026-12-24). Do not widen a limit without a physical reason with numbers.
 
 A scenario that must now fail by design is changed to expect the refusal,
 and marked "inverted by design" with the ruling id.
@@ -803,7 +826,7 @@ them.
 | test scripting | `test_scripting.yml` | Lua checks |
 | test scripts | `test_scripts.yml` | Python checks of `Tools` |
 | test size | `test_size.yml` | Image size |
-| vortex companion flights | `vortex_companion_flights.yml` | The 13 end-to-end companion flights on each push to `vortex/**`. See [below](#vortex-companion-flights) |
+| vortex companion flights | `vortex_companion_flights.yml` | The 12 end-to-end companion flights on each push to `vortex/**`. See [below](#vortex-companion-flights) |
 | vortex docs check | `vortex_docs.yml` | The docs check ([chapter 6](06-docs-check.md)). Each push to `vortex/**` and each pull request |
 | vortex gtest sanitizers | `vortex_sanitizers.yml` | R7: each GTest with the sanitizers ([section 4.9](#49-a-test-for-each-rule-r7)) |
 | vortex static analysis | `vortex_static.yml` | R7: zero findings on the Vortex code |
@@ -1142,8 +1165,8 @@ because the SITL battery has 12.6 V at most (S-77).
 
 > **CAUTION:** The result is evidence for a generic quad only (S-77). The
 > SITL quad is not a fleet aircraft. These tests did not run when they were
-> written (rule M-50). The first CI run of `sitltest-copter-tests3a` is the
-> first proof. A failure of a new test can be a fault of the test or a fault
+> written (rule M-50). The gate of fleet `67859ab324` (GREEN, 2026-12-24) had
+> a green CI run. A failure of a new test can be a fault of the test or a fault
 > of the flight code. Read the source comment of the expected value first.
 
 ### The coverage table
@@ -1244,8 +1267,8 @@ Owner ruling R7: each rule needs a test that fails when somebody changes the
 rule. The test has a positive case and a negative case.
 
 Three workflows run on each push to `vortex/**` and on each pull request. A
-change of only Markdown files does not start them. They are built, gate
-pending.
+change of only Markdown files does not start them. They are in the fleet since
+`0ecdbdd169` (gate GREEN, 2026-12-24).
 
 | Workflow | What it does |
 |---|---|

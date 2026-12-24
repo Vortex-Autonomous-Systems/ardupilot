@@ -18,7 +18,7 @@ the commit messages or from the owner decisions in the project records.
 pilot how to get control from the companion.
 
 Rules for an aircraft with a companion (S-121 to S-129, and R1 to R7 of
-2026-12-23, built, gate pending):
+2026-12-23, in the fleet since `0ecdbdd169`):
 
 - The flight mode decides who flies. The companion flies only in GUIDED or
   in its mission segment, while armed, with the cut-off switch off. Refer
@@ -58,7 +58,8 @@ on 2026-12-21.
 ## How to change a mission in flight
 
 The pilot, the ground station and the companion can change a mission while
-the aircraft flies it (owner rulings R3 and R4, built, gate pending). The
+the aircraft flies it (owner rulings R3 and R4, in the fleet since
+`0ecdbdd169`). The
 aircraft takes a new mission only when it has all the items. A stopped,
 refused or late upload leaves the old mission. The text ends with
 "mission not changed".
@@ -413,12 +414,16 @@ After a mode change in a breach, the fence does not act for 10 s. Fly out of
 the zone in this time.
 
 CAUTION: With `FENCE_OPTIONS` bit 0, you cannot select a mode while the
-breach stays. The return starts also with this bit. Keep this bit clear.
+breach stays. The return starts also with this bit. If the aircraft has no
+position, you can select a mode (built, gate pending). Keep this bit clear.
 
 ### Limits
 
 - The breach must be less than 100 m deep. At more than 100 m the aircraft
   lands (ArduPilot).
+- BRAKE needs a position. At a breach with no good position, the aircraft waits
+  for the position, 2 s or less, and then it stops. If the position does not come
+  back in this time, the aircraft lands. This rule is built, gate pending.
 - A fence that you switch off in the wait does not end the wait. The return
   comes.
 - If you set `FENCE_BRK_WAIT` to 0 or change `FENCE_ACTION` in the wait, the
@@ -429,10 +434,15 @@ breach stays. The return starts also with this bit. Keep this bit clear.
   aircraft at once, also in the wait.
 - A battery monitor that gives no data has the effect of a low battery. The
   aircraft does not wait: it flies the straight line home.
-- RTL, the straight line, can land at a rally point and not at home. This
-  occurs if a rally point is 300 m or less from the aircraft
-  (`RALLY_LIMIT_KM`) and nearer than home. The same way back (SmartRTL)
-  always goes to the start place.
+- After a stop at the fence, each RTL that the aircraft starts by itself goes
+  to home. It uses no rally point. This rule ends when a person or the
+  companion selects a mode, at the landing and at the disarm. This rule is
+  built, gate pending.
+- An RTL that you select in the wait can land at a rally point. The same
+  applies to an RTL with no stop before it, for example when the battery is
+  low before the fence. The rally point must be 300 m or less from the
+  aircraft (`RALLY_LIMIT_KM`) and nearer than home.
+- The same way back (SmartRTL) always goes to the start place.
 
 ## A failsafe in a landing
 

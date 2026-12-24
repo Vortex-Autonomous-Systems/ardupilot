@@ -6,12 +6,10 @@
 
 - A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the date of
   this book, no release tag exists.
-- This build is step 3 (the items F-20, F-21, F-24 and F-26) on step 2 (the
-  items F-18, F-19 and F-22). The fleet branch has step 1 (commit
-  abf4282edf).
-- This tree is step 3 on step 2. The fleet branch takes it only after its
-  gate record is GREEN and the owner approves. Step 2 goes into the fleet
-  branch first.
+- This build is the next version after fleet commit 67859ab324. The fleet has
+  steps 1 to 3.
+- The fleet branch takes this build only after its gate record is GREEN and
+  the owner approves.
 - The gate record of this build is not in this book. A gate is CI and
   simulation evidence only. Refer to
   [the gate of this build](#the-gate-of-this-build).
@@ -54,6 +52,12 @@ The gate record of step 1 (fleet commit abf4282edf) is GREEN. It was made on
 2026-12-21, from all GitHub workflows on attempt 1 and the AWS run
 `fwe2e-gate-abf-items-20261221T190513Z`. That record is for step 1, not for
 this build.
+
+The gate records of fleet commits 0ecdbdd169 and 67859ab324 (2026-12-24) are
+GREEN. For 67859ab324, 27 GitHub workflows were green, and AWS gave 303 of 303
+results. For 0ecdbdd169, AWS gave 360 of 360 results. The SENTINEL and Ranger
+runs passed for both. A green gate is a proof in simulation. No aircraft flew
+this firmware.
 
 The evidence of the topics, from before the gates:
 
@@ -140,8 +144,9 @@ parameter files do not change.
 
 ## The access model of 2026-12-23
 
-The rules R1 to R7 are built, gate pending. Their tests run in simulation. No
-flight of an aircraft proves them. These parts are open:
+The rules R1 to R7 are in the fleet since 0ecdbdd169 (gate GREEN,
+2026-12-24). Their tests run in simulation. No flight of an aircraft proves
+them. These parts are open:
 
 - a signed firmware image and a signed script list;
 - a measurement of the loop time for a mission of 700 items on a Cube;
@@ -182,23 +187,35 @@ in this build:
 | F-26, the airframe test | The airframe gate test handles script parameters and a battery sensor that the simulator does not have. The flight code does not change | [Chapter 3](03-from-build-to-aircraft.md#the-airframe-gate-test) |
 | F-20, the touchdown | After a touchdown in each position mode, the land detector detects the landing. The new parameter `GUID_LAND_HOLD` can keep the aircraft armed on the ground in GUIDED for a set time. Its default is 0 (off) | [Chapter 7](07-safety-and-operating-rules.md) |
 | F-21, the gripper | Each grab and each release goes to the payload board. A payload place with no confirmed release in 5 s stops the mission. In the air it climbs and holds. After a landing it stays on the ground | [Chapter 6](06-payload-and-plane-guided.md) |
-| The wait at a fence (owner ruling of 2026-12-24) | With `FENCE_ACTION` 4 the aircraft waits 5 minutes in BRAKE for a mode of the pilot. Then it returns. With a low battery it returns at once. Built, gate pending | [Chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence) |
+| The wait at a fence (owner ruling of 2026-12-24) | With `FENCE_ACTION` 4 the aircraft waits 5 minutes in BRAKE for a mode of the pilot. Then it returns. With a low battery it returns at once. In the fleet since `67859ab324` (gate GREEN, 2026-12-24) | [Chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence) |
 | F-26, the mode button | The aircraft does not arm while an RC button that selects a flight mode is high | [Chapter 4](04-arming.md) |
-| One normal arm (owner ruling of 2026-12-24) | The cloud arming lock is gone, with its parameters and messages. The ground station arms on its signed link, also for a cloud flight. Built, gate pending | [Chapter 4](04-arming.md#the-normal-arm) |
+| One normal arm (owner ruling of 2026-12-24) | The cloud arming lock is gone, with its parameters and messages. The ground station arms on its signed link, also for a cloud flight. In the fleet since `67859ab324` | [Chapter 4](04-arming.md#the-normal-arm) |
 | F-18, F-19 and F-22 (step 2) | The flight mode decides who flies (S-122 to S-126, R2). The companion has a list of permitted items (R1). Only a person arms, and only a person selects GUIDED or AUTO in flight. The other restricted links keep their allow lists. The Plane segment faults are closed | [Chapter 3](03-from-build-to-aircraft.md#the-limits-of-a-restricted-link), [chapter 5](05-companion-control.md), [chapter 6](06-payload-and-plane-guided.md) |
+
+## New in this build
+
+These points are built, gate pending:
+
+- After a stop at the fence, the straight return always goes to home
+  (CR-0026).
+- A polygon fence breach stays while the position is not valid.
+- `FENCE_OPTIONS` bit 0 does not lock the mode while the position is not good.
+- The fence action waits for the position, 2 s or less.
+- More flight tests of the wait at a fence.
 
 ## Work not in this build
 
 ### The open items and the three gated steps
 
 Owner ruling S-87 sets the order "gate first". Each step is one candidate
-with a full gate and a gate record. Then the fleet branch takes it.
+with a full gate and a gate record. Then the fleet branch takes it. The fleet
+has all three steps.
 
 | Step | Content |
 |---|---|
 | 1 | F-17, F-23, the corrections of these books, F-11, the test part of F-26, F-29 and F-30. The fleet branch has it |
-| 2 | F-18, F-19 and F-22 are in this build. The cloud arming lock rule of 2026-12-22 was replaced on 2026-12-24 |
-| 3 | F-20, F-21, the other parts of F-26 (with the button pre-arm check), all fault tests of F-24. They are in this build |
+| 2 | F-18, F-19 and F-22. The fleet has them since 0ecdbdd169. The cloud arming lock rule of 2026-12-22 was replaced on 2026-12-24 |
+| 3 | F-20, F-21, the other parts of F-26 (with the button pre-arm check), all fault tests of F-24. The fleet has them since 0ecdbdd169 |
 
 | Item | Subject |
 |---|---|
@@ -240,7 +257,7 @@ says which). The developer guide
 | S-105 | The cut-off pre-arm check for each arm method |
 | S-106 | A time limit for each Plane companion segment |
 | S-107 | Item F-27, the bound arm token for the cloud arming lock. Replaced on 2026-12-24: one normal arm |
-| S-121 to S-129 | The flight mode decides who flies and scripts from the companion. R1 to R7 of 2026-12-23 changed the trust and the script rules (built, gate pending, [chapter 5](05-companion-control.md)) |
+| S-121 to S-129 | The flight mode decides who flies and scripts from the companion. R1 to R7 of 2026-12-23 changed the trust and the script rules (in the fleet since 0ecdbdd169, [chapter 5](05-companion-control.md)) |
 
 [Chapter 7](07-safety-and-operating-rules.md#rules-for-later-builds) gives
 the rules that change what the pilot and the operator do.

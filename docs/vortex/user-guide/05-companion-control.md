@@ -8,8 +8,9 @@ tells the pilot and the operator when the companion flies, how to take
 control from it, and what it can and cannot do. The full interface is in
 [COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md).
 
-> **CAUTION:** The rules of 2026-12-23 in this chapter are built, gate
-> pending. No flight test proves them at the date of this book.
+> **CAUTION:** The rules of 2026-12-23 in this chapter are in the fleet since
+> `0ecdbdd169` (gate GREEN, 2026-12-24). A green gate is a proof in
+> simulation. No aircraft flew this firmware.
 
 At the date of this book, only SENTINEL has a companion computer: a
 Raspberry Pi 5 on TELEM2. Ranger has no companion (`DDS_ENABLE` 0).

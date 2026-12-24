@@ -7,9 +7,9 @@ The Vortex MAVLink rules are in `libraries/GCS_MAVLink`. The main file is
 rules in short form. The permitted items are in the tables of
 `libraries/GCS_MAVLink/GCS_Companion_Tables.h`.
 
-> **CAUTION:** The owner rulings R1 to R7 of 2026-12-23 are built, gate
-> pending. No SITL run and no AWS flight proves them at the date of this
-> page.
+> **CAUTION:** The owner rulings R1 to R7 of 2026-12-23 are in the fleet since
+> `0ecdbdd169` (gate GREEN, 2026-12-24). A green gate is a proof in
+> simulation. No aircraft flew this firmware.
 
 | Request or decision | Rule | Main commits |
 |---|---|---|
@@ -521,8 +521,8 @@ first sees the station. The text does not stop an arm.
 
 The audit of 2026-12-18 found these fault classes in the old deny list.
 The "M" numbers are the audit items. The lists of permitted items (R1)
-close the companion column of the items that S-121 accepted. "Built, gate
-pending" applies to each row that names R1.
+close the companion column of the items that S-121 accepted. Each row that
+names R1 is in the fleet since `0ecdbdd169`.
 
 | Item | Fault class | State | Test |
 |---|---|---|---|
@@ -625,7 +625,8 @@ The unit tests prove each table and each rule with no vehicle:
 
 The SITL autotests use the vehicle. [Chapter 4](04-tests.md#tests-of-the-access-model-and-of-two-faults)
 lists the tests of the access model, with their CI job and their limits. The
-gate record of a commit gives their result: built, gate pending.
+gate record of a commit gives their result. The rules are in the fleet since
+`0ecdbdd169` (gate GREEN, 2026-12-24).
 
 | Test | What it proves |
 |---|---|

@@ -8,7 +8,8 @@ Read it first. This section tells you how the code is arranged behind it.
 
 > **CAUTION:** The owner rulings of 2026-12-23 (mode rule, mission rule, arm
 > rule, permitted parameters) and the stamp check (CR-0023, `DDS_IF_VER` 4)
-> are built, gate pending.
+> are in the fleet since `67859ab324` (gate GREEN, 2026-12-24). A green gate
+> is a proof in simulation. No aircraft flew this firmware.
 
 History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
 write ban (S-89) and the DDS authority protocol (S-81, S-112: request,

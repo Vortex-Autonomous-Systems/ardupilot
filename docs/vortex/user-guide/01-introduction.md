@@ -9,15 +9,17 @@ aircraft. It is ArduPilot `Copter-4.7.3` plus the Vortex commits. The branch
 is `vortex/fleet-4.7`. GitHub and GitLab always show the same commit of this
 branch.
 
-This book describes step 3 of the branch `vortex/fleet-4.7`: the items F-20,
-F-21, F-26 and the fault tests of F-24 (with the companion failsafe flight),
-on step 2 (the items F-18, F-19 and F-22). Step 1 (fleet commit abf4282edf)
-is fleet commit 810072ac39 plus F-17, F-23, F-11, the test part of F-26, F-29
-and F-30. Fleet commit 810072ac39 contains the items F-8, F-9, F-9b, F-10,
-F-12, F-13, F-14 and F-16. This build is not a release. This tree is step 3
-on step 2. The fleet branch takes it only after its gate record is GREEN and
-the owner approves. Its gate record is not in this book. Refer to
-[chapter 10](10-limits-and-pending-changes.md).
+This book describes the next version after fleet commit 67859ab324 of the
+branch `vortex/fleet-4.7`. The fleet has steps 2 and 3 since commit
+0ecdbdd169: the items F-18 to F-22, F-26 and the fault tests of F-24. Step 1
+(fleet commit abf4282edf) is fleet commit 810072ac39 plus F-17, F-23, F-11,
+the test part of F-26, F-29 and F-30. Fleet commit 810072ac39 contains the
+items F-8, F-9, F-9b, F-10, F-12, F-13, F-14 and F-16.
+
+This build is not a release. The fleet branch takes it only after its gate
+record is GREEN and the owner approves. Its gate record is not in this book.
+Its new points are built, gate pending. Refer to
+[chapter 10](10-limits-and-pending-changes.md#new-in-this-build).
 
 Most aircraft models fly the same fleet build. The setup of each model goes
 on the aircraft, not into the firmware. The setup is the parameters, the RC

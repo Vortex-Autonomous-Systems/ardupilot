@@ -34,18 +34,20 @@ without the approval of the owner.
 
 ## Scope of this book
 
-- Firmware: step 3 of the branch `vortex/fleet-4.7`. This is the items F-20,
-  F-21, F-26 and the fault tests of F-24 (with the companion failsafe
-  flight), on step 2 (the items F-18, F-19 and F-22).
+- Firmware: the next version after fleet commit `67859ab324` of the branch
+  `vortex/fleet-4.7`. Its new points are built, gate pending
+  ([chapter 10](10-limits-and-pending-changes.md#new-in-this-build)).
+- Fleet commit `0ecdbdd169` added steps 2 and 3: the items F-18 to F-22, F-26
+  and the fault tests of F-24. Fleet commit `67859ab324` (gate GREEN,
+  2026-12-24) is the present fleet head.
 - Step 1 (fleet commit abf4282edf) is fleet commit 810072ac39 plus F-17 (head
   9c6f2106b5), F-23 (head 296394c934), the test part of F-26 (head
   9a923eea1d), F-11 (head 26000a6071), F-29 and F-30.
 - Fleet commit 810072ac39 is ArduPilot `Copter-4.7.3` plus approximately
   180 Vortex commits. It contains the items F-8, F-9, F-9b, F-10, F-12,
   F-13, F-14 and F-16, test fixes and these books.
-- In this book, "this build" is step 3. This tree is step 3 on step 2. The
-  fleet branch takes it only after its gate record is GREEN and the owner
-  approves. Step 2 goes into the fleet branch first.
+- In this book, "this build" is the next version. The fleet branch takes it
+  only after its gate record is GREEN and the owner approves.
 - A book cannot name the commit that contains it. The gate record of the
   candidate names that commit. Refer to
   [chapter 10](10-limits-and-pending-changes.md).
@@ -57,7 +59,7 @@ without the approval of the owner.
   with a microSD card for the logs.
 - Vehicle: Copter. The Plane and QuadPlane parts apply only to a later Plane
   airframe. At the date of this book, the fleet has no Plane airframe.
-- Date: 2026-12-22.
+- Date: 2026-12-24.
 
 Stock ArduPilot behaviour is not in this book. For it, refer to the
 [Copter documentation](https://ardupilot.org/copter/) and to the

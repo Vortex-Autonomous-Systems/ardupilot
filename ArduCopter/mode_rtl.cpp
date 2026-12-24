@@ -464,11 +464,18 @@ void ModeRTL::build_path()
 void ModeRTL::compute_return_target()
 {
     // set return target to nearest rally point or home position
-#if HAL_RALLY_ENABLED
-    rtl_path.return_target = copter.rally.calc_best_rally_or_home_location(copter.current_loc, ahrs.get_home().alt);
-    rtl_path.return_target.change_alt_frame(Location::AltFrame::ABSOLUTE);
-#else
     rtl_path.return_target = ahrs.get_home();
+#if HAL_RALLY_ENABLED
+#if AP_FENCE_ENABLED
+    // Vortex CR-0026: after a stop at the fence, an RTL of the autopilot uses no rally point
+    const bool rally_permitted = !copter.fence_stop_returns_home();
+#else
+    const bool rally_permitted = true;
+#endif
+    if (rally_permitted) {
+        rtl_path.return_target = copter.rally.calc_best_rally_or_home_location(copter.current_loc, ahrs.get_home().alt);
+        rtl_path.return_target.change_alt_frame(Location::AltFrame::ABSOLUTE);
+    }
 #endif
 
     // get position controller Z-axis offset in cm above EKF origin

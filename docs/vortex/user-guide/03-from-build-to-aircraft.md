@@ -176,7 +176,8 @@ A sender with component ID 191 to 194 has the rules of the companion link
 on each link, USB included.
 
 The companion link has a list of permitted items (owner ruling R1 of
-2026-12-23, built, gate pending). The autopilot refuses each other item.
+2026-12-23, in the fleet since `0ecdbdd169`). The autopilot refuses each other
+item.
 [Chapter 5](05-companion-control.md#the-companions-mavlink-link) gives the
 list. The companion link cannot do these things:
 
@@ -215,7 +216,7 @@ MAV_CMD_USER_5 and the log message VXMW are not in this build.
 ## The script checksum pin
 
 `SCR_LD_CHECKSUM` pins the set of Lua scripts on the aircraft (owner ruling
-R5, built, gate pending). Its value is the sum of (CRC32 + 1) of each loaded
+R5, in the fleet since `0ecdbdd169`). Its value is the sum of (CRC32 + 1) of each loaded
 script, modulo 2^32, then the lowest 23 bits. The set is the scripts on the
 microSD card. The Cube image has no script since 2026-12-24.
 

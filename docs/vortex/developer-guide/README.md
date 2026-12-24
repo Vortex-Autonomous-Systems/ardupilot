@@ -11,26 +11,26 @@ is for pilots, operators and the staff who prepare and admit an aircraft.
 
 ## Scope and state
 
-On 2026-12-23 the access model of the owner rulings R1 to R7 came on top
-of this tree. It is built, gate pending
+The access model of the owner rulings R1 to R7 of 2026-12-23 is in the fleet
+since `0ecdbdd169`
 ([chapter 3.2](03-2-mavlink-rules.md#the-access-model)). On 2026-12-24 the
 owner removed the cloud arming lock: one normal arm
 ([section 3.4](03-4-arming.md)).
 
-The book describes the tree of step 3: the items F-20, F-21, F-26 and the
-fault tests of F-24 (with the companion failsafe flight), on step 2. Step 2
-has the items F-18, F-19 and F-22, with the owner rulings S-113 to S-129 and
-the cloud arming lock rule of 2026-12-22 (replaced on 2026-12-24). This tree is step 3 on step 2. The
-fleet branch takes it only after its gate record is GREEN and the owner
-approves. Its gate record is not in this book. A book cannot name the commit
-that contains it. Step 2 goes into the fleet branch first. Chapters 3.1, 3.2
-and 3.6 give the rules of F-19, F-18 and F-22. Chapters 3.10 and 3.5 give
-the rules of F-20 and F-21.
+The book describes the next version after fleet `67859ab324`. The new points
+of this version are built, gate pending
+([chapter 8](08-open-work.md#new-in-this-tree)). The fleet branch takes it
+only after its gate record is GREEN and the owner approves. Its gate record is
+not in this book. A book cannot name the commit that contains it.
 
-The fleet head is `abf4282edf` (step 1). Step 1 is fleet `810072ac39` plus
-F-17 (head `9c6f2106b5`), F-23 (head `296394c934`), the test part of F-26
-(head `9a923eea1d`), F-11 (head `26000a6071`), F-29 and F-30. Its gate
-record of 2026-12-21 is GREEN ([chapter 8](08-open-work.md)).
+The fleet head is `67859ab324` (gate GREEN, 2026-12-24).
+[Chapter 8](08-open-work.md#fleet-heads-and-their-gates) gives each fleet head
+and its gate. Chapters 3.1, 3.2 and 3.6 give the rules of F-19, F-18 and F-22.
+Chapters 3.10 and 3.5 give the rules of F-20 and F-21.
+
+Step 1 is fleet `810072ac39` plus F-17 (head `9c6f2106b5`), F-23 (head
+`296394c934`), the test part of F-26 (head `9a923eea1d`), F-11 (head
+`26000a6071`), F-29 and F-30.
 
 Fleet `810072ac39` is the fleet code head `9e8e22ea3a` plus three commits
 that change only `docs/vortex`. It contains F-8, F-9, F-9b, F-10, F-12,

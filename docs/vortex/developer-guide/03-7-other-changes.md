@@ -176,6 +176,14 @@ The tests: `test_fence_names.cpp` (the names), `VortexFaultFenceMarginText`
 
 ## The wait in BRAKE at a fence (Copter)
 
+The wait is in the fleet since `67859ab324` (gate GREEN, 2026-12-24). These
+points are new in this tree: built, gate pending.
+
+- After a stop, the straight return always goes to home (CR-0026).
+- A polygon breach stays while the position is not valid.
+- `FENCE_OPTIONS` bit 0 does not lock the mode while the position is not good.
+- The fence action waits for the position, 2 s or less.
+
 Owner ruling of 2026-12-24: "Brake is to wait for the pilot to choose the
 next path, point and course of action. If the pilot does not do anything,
 then we return to home as a failsafe." Upstream stays in BRAKE until the
@@ -190,6 +198,7 @@ the vehicle and do its steps.
 | State | Event | Action |
 |---|---|---|
 | Each mode | A new breach, the battery is good | BRAKE, and the wait starts. At more than 100 m outside: LAND (upstream) |
+| Each mode, the position is not good | A new breach that gives BRAKE, or RTL for a low battery | The action waits for the position, 2 s or less. If the position is then not good: LAND |
 | Wait | A new breach | The wait continues. Its time does not start again |
 | Wait | The time ends | SMART_RTL, else RTL, else LAND |
 | Wait | The low or critical battery level is active | The battery action comes first. If the mode is still BRAKE: RTL, else LAND |
@@ -206,7 +215,8 @@ the vehicle and do its steps.
 
 How the vehicle knows its state: a wait is a flag of the class, plus the mode
 BRAKE with the reason `ModeReason::FENCE_BREACHED`. A return is SMART_RTL, RTL, AUTO_RTL or
-LAND with that reason. There is no flag for the return. `Copter::set_mode()`
+LAND with that reason. There is no flag for the return. (The flag of the stop,
+below, is only for the target of RTL.) `Copter::set_mode()`
 writes the reason of each source, also when the mode stays the same. Thus each
 other mode change ends the wait or the return. A mode that the vehicle refuses
 does not write the reason, so it does not end the wait.
@@ -224,8 +234,27 @@ More facts:
 - The battery level comes from `has_failsafed()`, and not from the action.
   Thus it counts with `BATT_FS_LOW_ACT` 0, which a script can write. A monitor
   that gives no data has the effect of a low battery: the charge is not known.
-- `FENCE_OPTIONS` bit 0 refuses each mode change in a breach.
-  `Copter::fence_set_mode()` lets the return go through.
+- A breach stays while the vehicle has no valid position, for the polygon as for
+  the circle. A valid position outside the zone ends it. The bit fence of VX_FSAFE
+  has the same state.
+- `FENCE_OPTIONS` bit 0 refuses each mode change in a breach, but only while the
+  position is good (`Copter::position_ok()`). With a lost position the EKF
+  failsafe and the pilot get their mode. `Copter::fence_set_mode()` lets the
+  return go through.
+- A GPS that comes back gives a location at once. The EKF failsafe ends after 10
+  good checks at 10 Hz, about 1 s later, and only then can BRAKE start.
+  `AC_Fence_BrakeWait::due_breaches()` keeps the breach for this time
+  (`POSITION_WAIT_MS`, 2 s). The checks of the fence continue, and the text of
+  the breach comes one time.
+- In these 2 s, the end of the breach, a mode of a person, the landing and the
+  disarm end the late action. A mode of the companion does not. A different
+  breach does not start the time again.
+- A breach with a position that stays lost, for example at the altitude limit,
+  gives LAND after 2 s. LAND has no delay at more
+  than 100 m outside, in a landing with `FS_OPTIONS` bit 3, after a critical
+  battery, and with an altitude that is not known.
+- Limit: with a bad first fix, the EKF checks the GPS for 10 s before it uses it.
+  The 2 s are then too short, and LAND comes.
 - SmartRTL saves its points in each armed mode other than SMART_RTL, also in
   RTL and BRAKE. It is off for the flight after 15 s with a full buffer or
   with no position. Then `ModeSmartRTL::init()` fails and RTL comes.
@@ -238,6 +267,37 @@ More facts:
 - Only the main loop uses the class. `Copter::fence_checks_async()` runs in the
   IO thread and does not use it.
 
+### The target of RTL after a stop (CR-0026)
+
+Owner ruling of 2026-12-24: after a stop at the fence, the straight return
+always goes to home. `AC_Fence_BrakeWait::returns_home()` has the rule, and
+`ModeRTL::compute_return_target()` asks it when RTL starts.
+
+| RTL | Target |
+|---|---|
+| The autopilot starts it after a stop: at the end of the wait, for a low battery in the wait or in the SMART_RTL after it, or for a different failsafe | Home |
+| A person or the companion selects it, also in the wait | The rule of ArduPilot: the nearest rally point in `RALLY_LIMIT_KM` and nearer than home, else home |
+| No stop came before it: a failsafe, or a breach with a battery that is low before | The rule of ArduPilot |
+| An RTL item of a mission that a person or the companion started | The rule of ArduPilot |
+| `FENCE_ACTION` 1, 3 or 5 (no stop in BRAKE) | The rule of ArduPilot |
+
+- The stop is a flag of the class. `start()` sets it when the fence action
+  selected BRAKE, also with `FENCE_BRK_WAIT` 0.
+- Three events end it: a mode with a reason of `mode_reason_is_selected()`
+  (a person or the companion), the landing, and the disarm.
+- A mode that the autopilot selects does not end it. An example: the EKF
+  failsafe selects ALT_HOLD in the wait, the position comes back, and then the
+  battery failsafe selects RTL. This RTL goes to home, also when the position
+  comes back in the zone (`VortexFenceWaitPositionLoss`).
+- A script on the autopilot is not a person. Its mode does not end the state.
+- `fence_check()` looks for the end of the state 25 times each second. RTL
+  itself uses the reason at its start, so an RTL of a person has no delay.
+- A mode request for RTL in RTL changes only the reason. The target stays. The
+  terrain failsafe starts RTL again and computes the target again.
+- A failsafe with the action "AUTO_RTL" (`BATT_FS_LOW_ACT` 6) flies the landing
+  sequence of the mission. The fence rule never selects it. If it has no
+  landing sequence, RTL comes, with the target home.
+
 Limits: a return in SMART_RTL that dead reckoning selects again gets a
 different reason, so it stops at the next fence, as in upstream. The ADS-B
 avoidance (`AVD_ENABLE`) ends the wait.
@@ -245,9 +305,15 @@ avoidance (`AVD_ENABLE`) ends the wait.
 The tests: `test_fence_brake_wait.cpp` (each rule, with mutants) and the
 autotests `VortexFenceWaitSameWay`, `VortexFenceWaitLinkLoss`,
 `VortexFenceWaitLowBattery`, `VortexFenceWaitPerson`,
-`VortexFenceWaitNoSmartRTL`, `VortexFenceWaitSecondZone` and
-`VortexFenceWaitCompanion`. No test proves LAND after a failed RTL: a lost
-position starts the EKF failsafe first.
+`VortexFenceWaitNoSmartRTL`, `VortexFenceWaitRally`,
+`VortexFenceWaitCriticalBattery`, `VortexFenceWaitBatteryMissing`,
+`VortexFenceWaitNoReturn`, `VortexFenceWaitPositionLoss`,
+`VortexFenceWaitLateBreach`, `VortexFenceWaitStation`,
+`VortexFenceWaitSecondZone` and `VortexFenceWaitCompanion`.
+
+`VortexFenceWaitNoReturn` proves LAND after a failed RTL with `FS_EKF_ACTION` 0.
+With the value 2 of the fleet, a lost position starts the EKF failsafe first. RTL
+can then fail only in the 1 s before that failsafe.
 
 ## A failsafe in a landing (Copter)
 

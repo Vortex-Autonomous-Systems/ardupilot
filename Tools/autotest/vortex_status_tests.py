@@ -256,6 +256,83 @@ class VortexStatusTests:
         finally:
             self.vortex_status_close(links)
 
+    def VortexStatusOtherLinks(self):
+        '''CR-0022: the links that must not get a value.
+        1. SERIAL2 is a second signed link of the station: it gets the three values. This is the control for stages 2 to 4.
+        2. SERIAL2 is the port of a payload board (MAV_PAY_PORTS).
+        3. SERIAL2 is the port of the ADS-B receiver (MAV_ADSB_PORT).
+        4. SERIAL2 is a high latency link (SERIAL2_PROTOCOL 43), and the station switched its messages on.
+        5. A crash: the link of the companion gets VX_CRASH, the signed link of the station does not.
+
+        In stages 2 to 4 the port makes signatures (MAV3_OPTIONS 0), so only the class of the link stops the values. The
+        link must send a signed message in each stage, and the signed station on SERIAL1 gets the values at the same time.
+        A stage lasts 8 s: a high latency link sends one message each 5 s. The crash is the crash of
+        VortexCompanionCrashEvent. The event has 3 messages in 2 s, and the test reads for 5 s after the disarm.
+
+        Expected vehicle time: 120 s, 6 reboots'''
+        names = ["VX_FENCE", "VX_FSAFE", "VX_MODE"]
+        links = None
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+
+        def names_on(link):
+            return sorted(set(n for (n, _, _) in links.got[link][links.start[link]:]))
+
+        try:
+            self.set_parameters({"MAV_CC_PORT": -1, "MAV3_OPTIONS": 0, "FENCE_ENABLE": 0})
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            for (what, parameters, want) in (
+                    ("a second link of the station", {}, names),
+                    ("a payload board", {"MAV_PAY_PORTS": 1 << 2}, []),
+                    ("the ADS-B receiver", {"MAV_PAY_PORTS": 0, "MAV_ADSB_PORT": 2}, []),
+                    ("a high latency link", {"MAV_ADSB_PORT": -1, "SERIAL2_PROTOCOL": 43}, []),
+            ):
+                self.start_subtest("SERIAL2 is %s" % what)
+                if links is not None:
+                    links.close()
+                self.set_parameters(parameters)
+                self.reboot_sitl()
+                links = StatusLinks(self, signed=("station",), station=self.vortex_signed_station(),
+                                    other=self.vortex_link(5763))
+                # with the key, a message with no signature is BAD_DATA
+                self.vortex_sign(links.conns["other"])
+                types = []
+
+                def keep_type(conn, m, types=types):
+                    types.append(m.get_type())
+                links.conns["other"].message_hooks.append(keep_type)
+                if "SERIAL2_PROTOCOL" in parameters:
+                    self.run_cmd_enable_high_latency(True)
+                links.mark()
+                del types[:]
+                self.delay_sim_time(8)
+                links.check()
+                if not any(t != "BAD_DATA" for t in types):
+                    raise NotAchievedException("test error: no signed message on the link of %s" % what)
+                self.progress("the link of %s has %s" % (what, sorted(set(types))))
+                if names_on("station") != names:
+                    raise NotAchievedException("test error: the station got %s" % names_on("station"))
+                if names_on("other") != want:
+                    raise NotAchievedException("the link of %s got %s, want %s" % (what, names_on("other"), want))
+
+            self.start_subtest("a crash")
+            links.close()
+            links = self.vortex_status_open({"FENCE_ENABLE": 0, "SERIAL2_PROTOCOL": 2, "AHRS_EKF_TYPE": 10})
+            self.vortex_hold_on_tail()
+            links.mark()
+            self.vortex_crash_check_disarm()
+            self.delay_sim_time(5)
+            links.check()
+            events = [value for (value, _) in links.values("companion", "VX_CRASH")]
+            # cause 1 is the crash check, and this is the first event after the boot
+            if len(events) < 3 or any(value != (1 << 24 | 1) for value in events):
+                raise NotAchievedException("the companion got the crash events %s, want 3 times 0x01000001" % events)
+            if names_on("station") != names:
+                raise NotAchievedException("the station got %s after a crash, want %s" % (names_on("station"), names))
+        finally:
+            self.set_rc(3, 1000)
+            self.vortex_status_close(links)
+
     def VortexStatusModes(self):
         '''CR-0022: VX_MODE and VX_FSAFE on the two links in one flight: the station, two switches of the pilot, the
         companion, the mission, an RC loss, a station loss, a low and a critical battery, and the end of each link loss.
@@ -586,6 +663,7 @@ class VortexStatusTests:
         '''the time limits are in vehicle time. At speedup 10 the delay of the computer is a small part of them'''
         return [
             Test(self.VortexStatusLinks, speedup=10),
+            Test(self.VortexStatusOtherLinks, speedup=10),
             Test(self.VortexStatusModes, speedup=10),
             Test(self.VortexStatusFence, speedup=10),
         ]

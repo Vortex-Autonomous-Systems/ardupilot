@@ -171,8 +171,8 @@ In AUTO, the mission item "payload place" lowers the aircraft and then
 releases the load. With `GRIP_TYPE` 3 the board must confirm the release in
 5 seconds. If the board refuses, does not answer, or has no link, the
 aircraft sends the warning `PayloadPlace: release failed, ...`. Then the
-rule depends on the place of the aircraft (owner ruling R6, built, gate
-pending).
+rule depends on the place of the aircraft (owner ruling R6, in the fleet since
+`0ecdbdd169`).
 
 After a good release the mission continues: the aircraft climbs, also when it
 waited on the ground for the answer of the board.

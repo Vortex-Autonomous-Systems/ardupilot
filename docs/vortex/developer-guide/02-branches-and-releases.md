@@ -243,7 +243,11 @@ No head of the fleet branch is released:
 - The gate of the fleet code head `9e8e22ea3a` was not met: a first attempt
   of `test blimp` on that commit failed ([chapter 8](08-open-work.md)).
 - The gate record of step 1 (`abf4282edf`, 2026-12-21) is GREEN. A GREEN
-  record is not a release. The gate record of step 2 is not in this book.
+  record is not a release.
+- The gate records of the fleet heads `0ecdbdd169` and `67859ab324`
+  (2026-12-24) are GREEN
+  ([chapter 8](08-open-work.md#fleet-heads-and-their-gates)). They are not a
+  release.
 - A green merge gate is CI and simulation evidence only. The SITL flight
   results are evidence for a generic quad only (S-77). No frame model
   exists.

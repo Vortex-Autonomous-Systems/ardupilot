@@ -25,8 +25,8 @@ Fleet is what flies, so it changes only like this:
   fleet only after it has been reviewed and the full GitHub CI is green.
 - A change that touches flight code (anything outside `Tools/`, docs and
   tests) also needs a passing end-to-end run on the vortex-sim AWS account
-  (`Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh`: companion, PPP
-  and arming-lock phases) before it merges.
+  (`Tools/ros2/companion_control_tests/aws/fw_e2e_job.sh`: companion and PPP
+  phases) before it merges.
 - Since 2026-12-18 the changes go into fleet in gated steps (owner ruling
   S-87). The items of one step merge into one candidate head. The gate runs
   on that head. Then fleet takes that head with a fast-forward, so the
@@ -121,7 +121,7 @@ Release signing is deferred and will be added to this process later.
   unchecked unsigned link.
 - The MAVLink rules for the sources that are not the station (F-18,
   owner rulings S-79, S-104, S-122 to S-129 and R1 to R7 of 2026-12-23
-  (built, gate pending);
+  (in the fleet since `0ecdbdd169`, gate GREEN, 2026-12-24);
   `libraries/GCS_MAVLink/GCS_Companion.cpp`,
   `docs/vortex/developer-guide/03-2-mavlink-rules.md`):
   - The companion (component ids 191 to 194, or the companion's link:

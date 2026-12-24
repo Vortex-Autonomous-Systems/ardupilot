@@ -860,6 +860,7 @@ private:
     void fence_checks_async() override;
     uint16_t fence_wait_s() const;
     AC_Fence_BrakeWait::Vehicle fence_wait_vehicle() const;
+    bool fence_stop_returns_home() const;
     AC_Fence_BrakeWait::Battery fence_wait_battery() const;
     void fence_wait_update();
     void fence_wait_step(AC_Fence_BrakeWait::Step step);

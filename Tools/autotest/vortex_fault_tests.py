@@ -1235,13 +1235,15 @@ class VortexFaultTests:
         self.assert_fence_enabled()
         self.vortex_fault_assert_no_text("breached")
 
-    def vortex_fault_zone_back_to_start(self, home):
+    def vortex_fault_zone_back_to_start(self, home, alt=None):
         '''from the zone back to the start place in GUIDED. The mode change of the station in a breach starts the manual
         recovery of the fence, which ignores each breach for 10 s: wait until it ends'''
         self.vortex_fault_mark()
         self.change_mode("GUIDED")
         recovery = self.get_sim_time()
-        self.fly_guided_move_local(self.VX_ZONE_NORTH + self.VX_ZONE_GAP, 0, self.VX_ZONE_ALT, timeout=60)
+        if alt is None:
+            alt = self.VX_ZONE_ALT
+        self.fly_guided_move_local(self.VX_ZONE_NORTH + self.VX_ZONE_GAP, 0, alt, timeout=60)
         self.vortex_fault_wait_text("Fence breach cleared", 10)
         self.wait_groundspeed(0, 1, timeout=30)
         self.guided_achieve_heading(0)

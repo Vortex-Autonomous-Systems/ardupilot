@@ -255,6 +255,7 @@ main loop can call it. For example, a Lua script can release the parachute.
 | `VortexCompanionParachuteEvent` | A parachute release in flight gives cause 2, count 1. A crash-check disarm later in the same boot gives cause 1, count 2, and replaces the parachute event |
 | `VortexCompanionParachuteTwoReleases` | F-26 D: two release calls at once give one event (count 1). A release after the first one ended gives cause 2, count 2. `CHUTE_OPTIONS` 2 keeps the vehicle armed in flight |
 | `VortexStatusLinks` | CR-0022: with no key only the companion gets the values. With a key the station gets VX_FENCE, VX_MODE and VX_FSAFE with a signature, at 1 Hz. A link that accepts unsigned messages gets nothing |
+| `VortexStatusOtherLinks` | CR-0022: a payload board, the ADS-B receiver and a high latency link get nothing, also when the port makes signatures. After a crash the companion gets VX_CRASH, and the signed station does not |
 | `VortexStatusModes` | CR-0022: the class, the modes, the reason and the bits for the station, the pilot, the companion, the mission, an RC loss, a station loss, a low and a critical battery, on the two links |
 | `VortexStatusFence` | CR-0022: a fence stop, VX_FWAIT from 20 s to 0 and the return; an RC loss with the action LAND in the wait; a low battery return across the zone |
 | `VortexStatusPlane`, `VortexStatusQuadPlane`, `VortexStatusRover` | CR-0022: the vehicle parts of Plane and Rover |

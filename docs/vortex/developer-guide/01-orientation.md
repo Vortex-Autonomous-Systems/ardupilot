@@ -56,7 +56,7 @@ commits after `Copter-4.7.3`. Before F-14, the fleet head `e6b86ec658` had
 102 commits that are not merges. F-14, F-12, the items of the integration
 branch, the test fixes and the docs books add the others
 ([chapter 8](08-open-work.md)). A later commit on fleet changes these
-numbers. Step 1 (fleet `abf4282edf`) and step 2 have more commits ([chapter 8](08-open-work.md)).
+numbers. Step 1 (fleet `abf4282edf`) and the later fleet heads have more commits ([chapter 8](08-open-work.md)).
 
 The books have about 5000 of the added lines. Of the other added lines, more
 than half are tests: autotests, unit tests and the companion control

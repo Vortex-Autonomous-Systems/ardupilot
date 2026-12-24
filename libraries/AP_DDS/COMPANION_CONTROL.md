@@ -11,8 +11,8 @@ mode is the authority.** There is no grant, session number, latch or
 request state. The control request is only a text to the station (S-126).
 The owner rulings are S-122 to S-129 and the rulings of 2026-12-23. The
 interface version is `DDS_IF_VER` 4 (DDS control 0.4.x and MAVLink profile
-0.7.x). The rules of 2026-12-23 and the stamp check (CR-0023) are built, gate
-pending.
+0.7.x). The rules of 2026-12-23 and the stamp check (CR-0023) are in the fleet
+since `67859ab324` (gate GREEN, 2026-12-24).
 
 History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
 write ban (S-89) and the DDS authority protocol (S-81, S-112: request,
