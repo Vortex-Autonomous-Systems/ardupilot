@@ -28,7 +28,8 @@
 # was compared and exits with 3. This is not a pass.
 #
 # The configuration is the one of the release image (workflow vortex release
-# image): ./waf configure --board BOARD --enable-DDS, plus --consistent-builds.
+# image): ./waf configure --board BOARD --enable-DDS --enable-opendroneid, plus
+# --consistent-builds.
 # That needs Micro-XRCE-DDS-Gen (microxrceddsgen) on the PATH. To build without
 # DDS, set CONFIGURE_ARGS to an empty string.
 #
@@ -50,9 +51,9 @@ BASE=${1:-origin/vortex/fleet-4.7}
 FALLBACK_BASE=${FALLBACK_BASE:-Copter-4.7.3}
 BOARD=${BOARD:-CubeOrangePlus}
 OUT=${OUT:-/tmp/vortex_sim_only}
-# the configuration of the release image: it has DDS
+# the configuration of the release image: it has DDS and Remote ID
 if [ -z "${CONFIGURE_ARGS+x}" ]; then
-    CONFIGURE_ARGS="--enable-DDS"
+    CONFIGURE_ARGS="--enable-DDS --enable-opendroneid"
 fi
 SIM_ONLY=(
     libraries/SITL

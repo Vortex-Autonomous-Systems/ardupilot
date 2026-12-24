@@ -6,6 +6,9 @@ The flight keeps its name from the time of the trust latch (S-81, S-103).
 There is no latch now: the flight mode is the authority. This flight
 proves that:
 
+- the companion has control only while a fence limits the distance (owner
+  ruling 2026-12-24): the circle or an inclusion zone, with a fence action
+  that acts. The arm, the station and the safety actions do not need it;
 - invalid setpoints do not end the control (there is no bad-data latch);
 - a failsafe action of the vehicle (the fence action of the operator) ends
   the control with the reason FAILSAFE. The station gives the control back
@@ -24,13 +27,23 @@ import math
 import time
 
 import scenarios_copter as copter
-from harness import check, stays_true, wait_until
-from helpers import refusals_before, safety_modes_are_refused, station_gives_control, stop_and_hold
+from harness import FENCE_TEXT, check, stays_true, wait_until
+from helpers import (
+    check_fence_off_ends_control,
+    companion_selects_guided_on_the_ground,
+    expect_refused,
+    refusals_before,
+    safety_modes_are_refused,
+    station_gives_control,
+    stop_and_hold,
+)
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
+from ardupilot_msgs.srv import VehicleCommand
 
 GUIDED, RTL, SMART_RTL, LAND = copter.GUIDED, copter.RTL, copter.SMART_RTL, copter.LAND
+LOITER = copter.LOITER
 NED = copter.NED
 
 PARAMS = dict(copter.PARAMS)
@@ -77,6 +90,191 @@ def _companion_cannot_arm(flight):
     check(result == ControlStatus.RESULT_DENIED, f"the arm of the companion gave the result {result}, expected DENIED")
     check(not companion.takeoff(5), "the take-off service was accepted on a disarmed vehicle")
     stays_true(lambda: not flight.gcs.armed(), 2, "the vehicle stays disarmed")
+
+
+def no_control_on_the_ground_without_a_fence(flight):
+    """Owner ruling 2026-12-24: with no fence that limits the distance the station arms the vehicle, and the
+    companion has no control. The reason is FENCE_OFF, and the stations get one text for each arm. A take-off and
+    a velocity get NOT_READY. No fence means: the fence is off, it has only a ceiling, FENCE_ACTION 0 only reports,
+    or FENCE_AUTOENABLE 1 or 2 with FENCE_ENABLE 0 (such a fence starts after a take-off).
+
+    With FENCE_AUTOENABLE 3 the arm starts the fence: the companion has
+    control on the ground, 3 s or less after the arm (positive control). The
+    station disarms the vehicle after each case: a vehicle that waits on the
+    ground disarms after 10 s (DISARM_DELAY)."""
+    companion, gcs = flight.companion, flight.gcs
+    companion.heartbeat_enabled = True
+    velocity = companion.trajectory(NED, velocity=(1, 0, 0))
+    normal = {"FENCE_AUTOENABLE": 0, "FENCE_TYPE": 2, "FENCE_ACTION": 1, "FENCE_ENABLE": 1}
+    cases = (
+        ("the fence is off", {}, False),
+        ("only a ceiling", {"FENCE_TYPE": 1}, False),
+        ("a fence that only reports", {"FENCE_ACTION": 0}, False),
+        ("FENCE_AUTOENABLE 1", {"FENCE_ENABLE": 0, "FENCE_AUTOENABLE": 1}, False),
+        ("FENCE_AUTOENABLE 2", {"FENCE_ENABLE": 0, "FENCE_AUTOENABLE": 2}, False),
+        ("FENCE_AUTOENABLE 3", {"FENCE_ENABLE": 0, "FENCE_AUTOENABLE": 3}, True),
+    )
+
+    def station_disarms():
+        if gcs.armed():
+            gcs.arm_disarm(False)
+        return not gcs.armed()
+
+    try:
+        for what, parameters, control in cases:
+            for name, value in {**normal, **parameters}.items():
+                gcs.param_set(name, value)
+            # the operator switches the fence of the parameters on or off: only the first case has it off
+            if parameters.get("FENCE_ENABLE", 1) == 1:
+                gcs.fence_enable(what != "the fence is off")
+            companion_selects_guided_on_the_ground(flight, GUIDED)
+            # the vehicle counts a fence as off after 0.5 s
+            time.sleep(1.0)
+            since = time.monotonic()
+            # the arm itself needs no fence. The first arm waits for the estimator and the GPS
+            gcs.arm(120, f"the arm from the station: {what}")
+            if control:
+                companion.wait_control(True, 3)
+                check(gcs.count_text(FENCE_TEXT, since) == 0, f"{what}: the stations got the text of the fence")
+            else:
+                companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
+                gcs.wait_text(FENCE_TEXT, since, f"{what}: no text for the fence")
+                before = refusals_before(flight)
+                check(not companion.takeoff(copter.TAKEOFF_ALT), f"{what}: the take-off was accepted")
+                wait_until(lambda: _rejected(flight) > before, 2, "the refusal of the take-off in the control status")
+                result = _status(flight).last_result
+                check(result == ControlStatus.RESULT_NOT_READY, f"{what}: the take-off gave the result {result}")
+                expect_refused(
+                    flight,
+                    lambda: companion.pub_traj.publish(velocity),
+                    ControlStatus.RESULT_NOT_READY,
+                    f"{what}: a velocity setpoint",
+                )
+                texts = gcs.count_text(FENCE_TEXT, since)
+                check(texts == 1, f"{what}: the stations got the text of the fence {texts} times")
+            check(gcs.armed(), f"{what}: the vehicle disarmed")
+            wait_until(station_disarms, 10, f"{what}: the disarm from the station", period=1.0)
+    finally:
+        for name, value in normal.items():
+            gcs.param_set(name, value)
+        gcs.fence_enable(True)
+    wait_until(lambda: gcs.fence_enabled(), 5, "fences reported as enabled")
+    wait_until(station_disarms, 10, "the vehicle disarmed for the take-off", period=1.0)
+    return "5 cases with no control, 1 case with control"
+
+
+def fence_off_in_flight_ends_control(flight):
+    """Owner ruling 2026-12-24: the station switches the fence off in flight. A position target of the companion
+    ends, the vehicle holds, and the old target does not start again with the fence on.
+
+    Then, with the fence off: the station flies the vehicle in GUIDED as
+    before, and the companion selects LOITER and lands (its safety actions
+    need no fence)."""
+    companion, gcs = flight.companion, flight.gcs
+    ended, again = check_fence_off_ends_control(flight, GUIDED, distance_m=150, moving=2.0, stopped=0.6)
+    try:
+        gcs.fence_enable(False)
+        companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
+
+        def station_flies():
+            gcs.send_guided_velocity(-2, 0, 0)
+            return gcs.local().vx < -1.5
+
+        wait_until(station_flies, 15, "the station flies the vehicle in GUIDED with the fence off", period=0.3)
+        for _ in range(10):
+            check(station_flies(), "the vehicle does not follow the station with the fence off")
+            time.sleep(0.3)
+        gcs.send_guided_velocity(0, 0, 0)
+        copter._wait_stopped(flight)
+
+        check(companion.set_mode(LOITER), "LOITER of the companion was refused with the fence off")
+        wait_until(lambda: gcs.mode() == LOITER, 3, "the LOITER of the companion")
+        response = companion.command(VehicleCommand.Request.CMD_LAND)
+        check(response.accepted, f"land with the fence off gave the result {response.result}")
+        wait_until(lambda: gcs.mode() == LAND, 3, "the LAND of the companion")
+    finally:
+        gcs.fence_enable(True)
+    station_gives_control(flight, GUIDED)
+    _fly_to_height(flight, copter.TAKEOFF_ALT)
+    return f"control ended {ended:.2f}s after the fence went off, and came back {again:.2f}s after it was on"
+
+
+def _zone(flight, half_side_deg, command, north_deg=0.0):
+    """The items of a square polygon zone, or of a circle zone with a radius of 20 m, for an upload by the station."""
+    m = mavutil.mavlink
+    here = flight.gcs.get("GLOBAL_POSITION_INT", max_age=5)
+    check(here is not None, "no position for the zone")
+    lat, lon = here.lat + int(north_deg * 1e7), here.lon
+    if command == m.MAV_CMD_NAV_FENCE_CIRCLE_EXCLUSION:
+        return [(m.MAV_FRAME_GLOBAL_INT, command, 20, 0, 0, 0, lat, lon, 0)]
+    side = int(half_side_deg * 1e7)
+    corners = ((-1, -1), (-1, 1), (1, 1), (1, -1))
+    return [
+        (m.MAV_FRAME_GLOBAL_INT, command, len(corners), 0, 0, 0, lat + dy * side, lon + dx * side, 0)
+        for dy, dx in corners
+    ]
+
+
+def an_inclusion_zone_gives_control(flight):
+    """Owner ruling 2026-12-24: an inclusion polygon is a limit of the distance. An exclusion zone alone is not.
+
+    The station uploads an inclusion polygon three times in flight: with the
+    circle also on (FENCE_TYPE 7, two times), then with only the polygon fence
+    (FENCE_TYPE 4). The vehicle replaces the zones in one step, so the
+    control does not end: no change in the status, and no text. Then the
+    station removes the polygon: the control ends. An exclusion zone gives no
+    control. A new inclusion polygon gives control.
+
+    The polygon has its sides 0.005 degrees or more from the vehicle (about
+    500 m). The exclusion circle of 20 m is 0.003 degrees north (333 m)."""
+    companion, gcs = flight.companion, flight.gcs
+    m = mavutil.mavlink
+    fence, accepted = m.MAV_MISSION_TYPE_FENCE, m.MAV_MISSION_ACCEPTED
+    inclusion, exclusion = m.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION, m.MAV_CMD_NAV_FENCE_CIRCLE_EXCLUSION
+
+    def upload(items):
+        result = gcs.mission_upload(items, mission=fence)
+        check(result == accepted, f"the fence upload gave the result {result}")
+        return time.monotonic()
+
+    _ensure_control(flight)
+    try:
+        changes = _status(flight).change_count
+        since = time.monotonic()
+        gcs.param_set("FENCE_TYPE", 7)
+        for fence_type, half_side_deg in ((7, 0.005), (7, 0.006), (4, 0.007)):
+            gcs.param_set("FENCE_TYPE", fence_type)
+            upload(_zone(flight, half_side_deg, inclusion))
+            stays_true(lambda: _status(flight).in_control, 2, f"control after a load, FENCE_TYPE {fence_type}")
+        check(_status(flight).change_count == changes, f"a load of the fence ended the control; {companion.describe()}")
+        check(gcs.count_text(FENCE_TEXT, since) == 0, "a load of the fence gave the text of the fence")
+
+        # FENCE_TYPE 4 and no zone
+        since = time.monotonic()
+        result = gcs.fence_clear()
+        check(result == accepted, f"the fence clear gave the result {result}")
+        companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
+        gcs.wait_text(FENCE_TEXT, since, "no text for the fence with no zone")
+        velocity = companion.trajectory(NED, velocity=(1, 0, 0))
+        upload(_zone(flight, 0, exclusion, north_deg=0.003))
+        stays_true(lambda: not _status(flight).in_control, 2, "no control with only an exclusion zone")
+        expect_refused(
+            flight,
+            lambda: companion.pub_traj.publish(velocity),
+            ControlStatus.RESULT_NOT_READY,
+            "a velocity with only an exclusion zone",
+        )
+        loaded = upload(_zone(flight, 0.005, inclusion))
+        companion.wait_control(True, 3)
+        took = time.monotonic() - loaded
+        texts = gcs.count_text(FENCE_TEXT, since)
+        check(texts == 1, f"the stations got the text of the fence {texts} times")
+    finally:
+        # first the circle, then no zone: the control does not end here
+        gcs.param_set("FENCE_TYPE", 2)
+        gcs.fence_clear()
+    companion.wait_control(True, 3)
+    return f"3 loads with no end of the control; control {took:.2f}s after the upload of an inclusion polygon"
 
 
 def invalid_setpoints_never_end_control(flight):
@@ -133,11 +331,11 @@ def fence_action_ends_control_with_failsafe(flight):
         # an altitude fence 3 m or more below the vehicle. The action is RTL, or land
         limit = max(10.0, math.floor(_relative_alt(flight) - 3.0))
         check(_relative_alt(flight) > limit + 2.0, f"vehicle is at {_relative_alt(flight):.1f} m, fence at {limit} m")
-        flight.gcs.param_set("FENCE_TYPE", 1)
         flight.gcs.param_set("FENCE_ALT_MAX", limit)
         flight.gcs.param_set("FENCE_ACTION", 1)
         since = time.monotonic()
-        flight.gcs.fence_enable(True)
+        # the ceiling in addition to the circle of the flight: the companion has control only with the circle
+        flight.gcs.param_set("FENCE_TYPE", 3)
         wait_until(lambda: flight.gcs.mode() in (RTL, SMART_RTL, LAND), 5, "the fence action")
         took = time.monotonic() - since
         companion.wait_control(False, 2, ControlStatus.REASON_FAILSAFE)
@@ -156,17 +354,15 @@ def fence_action_ends_control_with_failsafe(flight):
         check(result == ControlStatus.RESULT_NOT_READY, f"the stream was refused with result {result}")
     finally:
         companion.stop_stream()
-        flight.gcs.fence_enable(False)
         for name, value in old.items():
             flight.gcs.param_set(name, value)
-    wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
     # R2: the companion cannot take the vehicle from the fence action, with GUIDED or with a safety mode
     check(not companion.set_mode(GUIDED), "the companion took the vehicle from the fence action with GUIDED")
     safety_modes_are_refused(flight, copter.SAFETY_MODES, "the fence action")
     given = station_gives_control(flight, GUIDED)
     _fly_to_height(flight, copter.TAKEOFF_ALT)
     return (
-        f"fence action {took:.2f}s after the fence was enabled; {refused} setpoints refused; "
+        f"fence action {took:.2f}s after the ceiling was on; {refused} setpoints refused; "
         f"control again {given:.2f}s after GUIDED"
     )
 
@@ -236,7 +432,10 @@ def parachute_release_ends_control(flight):
 
 
 SCENARIOS = [
+    no_control_on_the_ground_without_a_fence,
     copter.takeoff,
+    fence_off_in_flight_ends_control,
+    an_inclusion_zone_gives_control,
     invalid_setpoints_never_end_control,
     fence_action_ends_control_with_failsafe,
     emergency_stop_ends_control_and_the_station_arms_again,

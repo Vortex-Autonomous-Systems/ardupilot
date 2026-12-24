@@ -322,6 +322,9 @@ protected:
 
     float ground_height_difference() const;
 
+    // Vortex: the height of the deck of a ship below the vehicle, 0 for no deck
+    float ship_deck_height() const;
+
     virtual bool on_ground() const;
 
     // returns height above ground level in metres

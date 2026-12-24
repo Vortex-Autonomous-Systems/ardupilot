@@ -23,6 +23,9 @@ extern const AP_HAL::HAL& hal;
  # define AC_PRECLAND_ORIENT_DEFAULT Rotation::ROTATION_PITCH_270
 #endif
 
+// Vortex: only Copter has the limits of the landing target
+#define AC_PRECLAND_LIMIT_FRAMES (AP_PARAM_FRAME_COPTER | AP_PARAM_FRAME_HELI | AP_PARAM_FRAME_TRICOPTER)
+
 static const uint32_t EKF_INIT_TIME_MS = 2000; // EKF initialisation requires this many milliseconds of good sensor data
 static const uint32_t EKF_INIT_SENSOR_MIN_UPDATE_MS = 500; // Sensor must update within this many ms during EKF init, else init will fail
 static const uint32_t LANDING_TARGET_TIMEOUT_MS = 2000; // Sensor must update within this many ms, else prec landing will be switched off
@@ -189,6 +192,129 @@ const AP_Param::GroupInfo AC_PrecLand::var_info[] = {
     // @User: Advanced
     // @RebootRequired: True
     AP_GROUPINFO_FRAME("ORIENT", 18, AC_PrecLand, _orient, AC_PRECLAND_ORIENT_DEFAULT, AP_PARAM_FRAME_ROVER), 
+
+    // Vortex: the limits of the landing target. AC_PrecLand_Limit.h has the rules
+
+    // @Param{Copter}: LIM_DIST
+    // @DisplayName: Landing target distance limit
+    // @Description: The largest horizontal distance from the point where a landing or a payload place starts to the landing target. The vehicle does not use a target that is farther away: it lands straight down. A payload place then uses the planned point of the mission. A value outside the range acts as the nearest limit of the range
+    // @Range: 1 10
+    // @Increment: 0.1
+    // @Units: m
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("LIM_DIST", 19, AC_PrecLand, _limit_distance_m, AC_PrecLand_Limit::DISTANCE_M_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: LIM_TIME
+    // @DisplayName: Landing target time limit
+    // @Description: The largest total time in one landing in which the landing target stops or slows the descent. Then the vehicle lands straight down. The time also counts while PLND_STRICT holds the vehicle or starts a retry. A value outside the range acts as the nearest limit of the range
+    // @Range: 1 60
+    // @Increment: 1
+    // @Units: s
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("LIM_TIME", 20, AC_PrecLand, _limit_time_s, AC_PrecLand_Limit::TIME_S_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: LIM_JUMP
+    // @DisplayName: Landing target jump limit
+    // @Description: The largest step of the position of the landing target. After a larger step the vehicle does not use the target again in this landing: it lands straight down. A movement of 0.5 m/s or less is not a step. A value outside the range acts as the nearest limit of the range
+    // @Range: 0.3 5
+    // @Increment: 0.1
+    // @Units: m
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("LIM_JUMP", 21, AC_PrecLand, _limit_jump_m, AC_PrecLand_Limit::JUMP_M_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: LIM_SPD
+    // @DisplayName: Landing target speed limit
+    // @Description: The largest horizontal speed to the landing target. WP_SPD applies too if it is lower. A landing uses the target only after the vehicle was at this speed or slower. A value outside the range acts as the nearest limit of the range
+    // @Range: 0.3 2
+    // @Increment: 0.1
+    // @Units: m/s
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("LIM_SPD", 22, AC_PrecLand, _limit_speed_ms, AC_PrecLand_Limit::SPEED_MS_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: LIM_ALT
+    // @DisplayName: Landing target lowest height
+    // @Description: Below this height above the landing target the vehicle goes straight down. In a payload place and in the landing of a critical battery the last seconds of the descent are also straight: 1.5 times the time to stop PLND_LIM_SPD with WP_ACC and the jerk limit (PSC_NE_JERK, or less if the attitude limits need it), plus 1 second. For a load that hangs below the vehicle, add the length of its line. The value must be lower than the range of the downward rangefinder: above that range the vehicle does not use the target. A value outside the range acts as the nearest limit of the range
+    // @Range: 0.3 30
+    // @Increment: 0.1
+    // @Units: m
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("LIM_ALT", 23, AC_PrecLand, _limit_height_m, AC_PrecLand_Limit::HEIGHT_M_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: LIM_ERR
+    // @DisplayName: Landing target position error limit
+    // @Description: The vehicle reached the landing target if its horizontal error is not larger than this at the start of the straight descent. A landing with a larger error gives a message. A payload place with a larger error does not release there: it uses the planned point of the mission, and it reached that point at the same error. A value outside the range acts as the nearest limit of the range
+    // @Range: 0.3 2
+    // @Increment: 0.1
+    // @Units: m
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("LIM_ERR", 24, AC_PrecLand, _limit_reached_m, AC_PrecLand_Limit::REACHED_M_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: MOV_SPD
+    // @DisplayName: Moving landing target speed limit
+    // @Description: The largest speed of a landing target that moves (PLND_OPTIONS bit 0). With 0 the vehicle does not use the target when that bit is set. PLND_EST_TYPE must be 1, and PLND_MOV_LOST must not be 0. WP_SPD must be larger than the sum of this speed and PLND_LIM_SPD. The source must send 10 measurements or more in each second. The vehicle does not use a target if it needs more than 60 m of its way to stop. A payload place does not use this function
+    // @Range: 0 10
+    // @Increment: 0.1
+    // @Units: m/s
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("MOV_SPD", 25, AC_PrecLand, _moving_speed_ms, 0, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: MOV_DIST
+    // @DisplayName: Moving landing target way limit
+    // @Description: The largest horizontal distance from the point where a landing starts to a landing target that moves. With 0 the value of PLND_LIM_DIST applies. PLND_LIM_DIST is then also the largest distance from the vehicle to the target. The fence must also be on, with a circle or an inclusion zone
+    // @Range: 0 300
+    // @Increment: 1
+    // @Units: m
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("MOV_DIST", 26, AC_PrecLand, _moving_way_m, 0, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: MOV_ACC
+    // @DisplayName: Moving landing target acceleration limit
+    // @Description: The largest change of the velocity of a landing target that moves. The vehicle predicts the place of the target with this limit. A target that is farther than PLND_LIM_JUMP from the predicted place jumped. The estimator also has a limit: with the default PLND_ACC_P_NSE it follows a change of approximately 0.6 m/s/s with 10 measurements in each second, and 1.4 m/s/s with 50. A faster change of the velocity counts as a jump, also if this parameter is larger
+    // @Range: 0.1 3
+    // @Increment: 0.1
+    // @Units: m/s/s
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("MOV_ACC", 27, AC_PrecLand, _moving_accel_mss, AC_PrecLand_Limit::MOVING_ACCEL_MSS_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: MOV_RSPD
+    // @DisplayName: Moving landing target relative speed limit
+    // @Description: The largest horizontal speed relative to a landing target that moves, at PLND_LIM_ALT. With a larger speed the vehicle waits at this height. Below this height the vehicle keeps the velocity of the target and uses no new data
+    // @Range: 0.1 1
+    // @Increment: 0.1
+    // @Units: m/s
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("MOV_RSPD", 28, AC_PrecLand, _moving_relative_ms, AC_PrecLand_Limit::MOVING_RELATIVE_MS_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: MOV_LOST
+    // @DisplayName: Moving landing target lost action
+    // @Description: What the vehicle does if a landing target that moves (PLND_OPTIONS bit 0) is lost, refused or never seen. With 0 no action is selected, and the vehicle does not use a target that moves. The vehicle waits for the first target at PLND_ALT_MAX for PLND_LIM_TIME. A climb goes to the height where the landing started. A return is an RTL to home or to a rally point. One flight has one such return. If the return point is the place of this landing, or if the vehicle cannot return, it lands straight down. This can be at a place where the ground is not good for a landing. So home must be a fixed place
+    // @Values: 0:Not selected,1:Climb hold one new try and return,2:Climb hold and return,3:Climb new tries at the predicted place and return,4:Land straight down,5:Return at once
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("MOV_LOST", 29, AC_PrecLand, _moving_lost, 0, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: MOV_HOLD
+    // @DisplayName: Moving landing target hold time
+    // @Description: The time of the hold after a lost landing target that moves. With a low battery there is no hold. If BATT_FS_CRT_ACT cannot end the hold, 300 s is the longest time
+    // @Range: 1 900
+    // @Increment: 1
+    // @Units: s
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("MOV_HOLD", 30, AC_PrecLand, _moving_hold_s, AC_PrecLand_Lost::HOLD_S_DEFAULT, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: MOV_TRY
+    // @DisplayName: Moving landing target new tries
+    // @Description: The largest number of new tries in one flight, for PLND_MOV_LOST 3
+    // @Range: 1 5
+    // @Increment: 1
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("MOV_TRY", 31, AC_PrecLand, _moving_tries, 1, AC_PRECLAND_LIMIT_FRAMES),
+
+    // @Param{Copter}: MOV_BATT
+    // @DisplayName: Moving landing target critical battery action
+    // @Description: What the vehicle does if a landing target that moves is lost and the battery is critical. This applies only if the landing used the target before. If it never used a target, there is no return: the vehicle lands straight down. While the landing uses a target, it continues
+    // @Values: 0:Land straight down,1:Return
+    // @User: Advanced
+    AP_GROUPINFO_FRAME("MOV_BATT", 32, AC_PrecLand, _moving_battery, 0, AC_PRECLAND_LIMIT_FRAMES),
 
     AP_GROUPEND
 };
@@ -702,7 +828,12 @@ bool AC_PrecLand::construct_pos_meas_using_rangefinder(float rangefinder_alt_m, 
             const Vector3f cam_pos_ned_rel_imu_ned_m = cam_pos_ned_m - accel_pos_ned_m;
 
             // Compute target position relative to IMU
-            _target_pos_rel_meas_ned_m = (target_vec_unit_ned * dist_to_target_m) + cam_pos_ned_rel_imu_ned_m;
+            const Vector3f target_pos_ned_m = (target_vec_unit_ned * dist_to_target_m) + cam_pos_ned_rel_imu_ned_m;
+            if (target_pos_ned_m.is_nan() || target_pos_ned_m.is_inf()) {
+                // Vortex: one such value would stay in the estimator
+                return false;
+            }
+            _target_pos_rel_meas_ned_m = target_pos_ned_m;
 
             // store the current relative down position so that if we need to retry landing, we know at this height landing target can be found
             const AP_AHRS &_ahrs = AP::ahrs();

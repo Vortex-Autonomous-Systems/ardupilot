@@ -62,6 +62,10 @@ public:
     // Used to constrain acceleration changes in trajectory generation.
     float get_shaping_jerk_NE_msss() const { return _shaping_jerk_ne_msss; }
 
+    // Vortex: Returns the jerk limit in use in m/s³: PSC_NE_JERK, or less if the attitude limits need it.
+    // Set by NE_set_max_speed_accel_m().
+    float get_max_jerk_NE_msss() const { return _jerk_max_ne_msss; }
+
 
     ///
     /// 3D position shaper
@@ -144,7 +148,13 @@ public:
     // target. The change is smooth in the two directions. The default is
     // false: then the controller is the upstream controller.
     // See Copter::update_land_detector().
-    void NE_set_ground_contact(bool contact) { _ne_ground_contact = contact; }
+    // ground_vel_ne_ms: the velocity of the ground below the vehicle, 0 for
+    // the earth. On a deck that moves the damping is relative to the deck.
+    void NE_set_ground_contact(bool contact, const Vector2f &ground_vel_ne_ms)
+    {
+        _ne_ground_contact = contact;
+        _ne_ground_vel_ms = ground_vel_ne_ms;
+    }
 
     // Fully initializes the NE controller with current position, velocity, acceleration, and attitude.
     // Intended for normal startup when the full state is known.
@@ -775,6 +785,7 @@ protected:
 
     // Vortex F-20: ground-contact relax, see NE_set_ground_contact()
     bool        _ne_ground_contact = false;         // true while the vehicle is possibly on the ground
+    Vector2f    _ne_ground_vel_ms;                  // the velocity of the ground below the vehicle, 0 for the earth
     AC_GroundContactRelax _ne_ground_relax;         // the scale of the NE acceleration demand
 
     // terrain handling variables

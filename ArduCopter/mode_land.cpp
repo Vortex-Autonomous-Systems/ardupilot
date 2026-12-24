@@ -102,6 +102,8 @@ bool ModeLand::init(bool ignore_checks)
 #if AC_PRECLAND_ENABLED
     // initialise precland state machine
     copter.precland_statemachine.init();
+    // Vortex O3: the limits of the landing target start here. A landing that only changes its mode keeps them
+    copter.precland_landing_start();
 #endif
 
     return true;
@@ -151,6 +153,11 @@ void ModeLand::gps_run()
 void ModeLand::nogps_run()
 {
     float target_roll_rad = 0.0f, target_pitch_rad = 0.0f;
+
+#if AC_PRECLAND_ENABLED
+    // Vortex: with no position there is no climb and no hold for a lost landing target
+    copter.precland_lost.land_straight();
+#endif
 
     // process pilot inputs
     if (rc().has_valid_input()) {

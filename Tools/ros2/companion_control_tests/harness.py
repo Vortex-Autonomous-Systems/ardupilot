@@ -52,6 +52,8 @@ from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
 from sensor_msgs.msg import Joy
 
+import ekf_values
+
 NAN = float("nan")
 
 # ControlStatus constants, by name, for readable failures (owner ruling S-122)
@@ -67,12 +69,17 @@ REASON = {
     8: "COMPANION_MODE_CHANGE",
     9: "SEGMENT_END",
     10: "OTHER_MODE_CHANGE",
+    11: "FENCE_OFF",
 }
 RESULT = {0: "ACCEPTED", 1: "CUT_OFF", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
 # the results of the control request (ControlAuthority.srv, owner ruling S-126)
 REQUEST = {0: "ACCEPTED", 1: "TEMPORARILY_REJECTED"}
 # the text that a control request sends to the stations, at most one time in 10 s (S-126)
 REQUEST_TEXT = "Companion requests control"
+# the text to the stations when the companion has no control because no fence limits the distance
+FENCE_TEXT = "Companion: switch the fence on"
+# the text to the stations when the vehicle skips a companion segment of a mission because of the fence
+SKIP_TEXT = "Guided segment: fence off, skipped"
 
 
 # Vortex F-23: the name of the result that each flight gets from its stall
@@ -672,13 +679,14 @@ class GroundStation(threading.Thread):
                 return entry[1].param_value
         raise CheckFailed(f"parameter {name} could not be read")
 
-    def mission_upload(self, items, timeout=30):
-        """Operator uploads a mission; returns the type of the MISSION_ACK.
+    def mission_upload(self, items, timeout=30, mission=mavutil.mavlink.MAV_MISSION_TYPE_MISSION):
+        """Operator uploads a mission, or a fence with mission MAV_MISSION_TYPE_FENCE; returns the type of the
+        MISSION_ACK.
 
         items: one (frame, command, p1, p2, p3, p4, x, y, z) for each item.
         Item 0 is the home item. The vehicle asks for each item, and this
-        function answers each request, also a request that comes again."""
-        mission = mavutil.mavlink.MAV_MISSION_TYPE_MISSION
+        function answers each request, also a request that comes again. A
+        fence has no home item."""
         start = time.monotonic()
         handled = start
         last_count = 0.0
@@ -723,6 +731,19 @@ class GroundStation(threading.Thread):
                 self.mav.mav.mission_count_send(self.mav.target_system, self.mav.target_component, len(items), mission)
             time.sleep(0.02)
         raise CheckFailed(f"the mission upload of {len(items)} items got no MISSION_ACK in {timeout} s")
+
+    def fence_clear(self, timeout=10):
+        """Operator removes each zone of the polygon fence; returns the type of the MISSION_ACK."""
+        fence = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
+        start = time.monotonic()
+        self.mav.mav.mission_clear_all_send(self.mav.target_system, self.mav.target_component, fence)
+        while time.monotonic() - start < timeout:
+            with self.lock:
+                ack = self.latest.get("MISSION_ACK")
+            if ack is not None and ack[0] > start and ack[1].mission_type == fence:
+                return ack[1].type
+            time.sleep(0.02)
+        raise CheckFailed(f"the fence clear got no MISSION_ACK in {timeout} s")
 
     def mission_current(self):
         """The index of the current mission item, None if unknown."""
@@ -1259,6 +1280,13 @@ class Flight:
             "SIM_SPEEDUP": 1,
             # the vehicle joins the ROS 2 domain this harness is in
             "DDS_DOMAIN_ID": int(os.environ.get("ROS_DOMAIN_ID", "0")),
+            # The companion has control only while a fence limits the distance (owner ruling 2026-12-24). Each
+            # flight starts with this circle around home, and a breach gives RTL. No scenario flies more than 1 km
+            # from home, and each target that the fence must refuse is 3 km or more away
+            "FENCE_ENABLE": 1,
+            "FENCE_TYPE": 2,
+            "FENCE_ACTION": 1,
+            "FENCE_RADIUS": 2000,
         }
         sitl_args = []
         self.cable = None
@@ -1339,6 +1367,15 @@ class Flight:
         # and would rightly end the control of a companion that got in first.
         wait_until(lambda: getattr(self.gcs.get("RC_CHANNELS"), "chancount", 0) >= 8, 60, "RC input on the vehicle")
         time.sleep(3)
+        self.check_ekf()
+
+    def check_ekf(self):
+        """The record shows the EKF of the run. A wrong value stops the flight: run.py then gives an ERROR result."""
+        values = {name: self.gcs.param_get(name) for name in ekf_values.EXPECTED}
+        print(f"  {ekf_values.ekf_line(values)}", flush=True)
+        problems = ekf_values.ekf_problems(values)
+        if problems:
+            raise CheckFailed("; ".join(problems))
 
     def stop(self):
         if self.executor is not None:

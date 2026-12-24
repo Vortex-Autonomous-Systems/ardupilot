@@ -37,6 +37,9 @@ void ModeAvoidADSB::run()
     // Note: this is safe from interference from GCSs and companion computer's whose guided mode
     //       position and velocity requests will be ignored while the vehicle is not in guided mode
     ModeGuided::run();
+
+    // Vortex: a descent away from a different aircraft is no landing
+    copter.landing_descent = {};
 }
 
 #endif  // AP_ADSB_AVOIDANCE_ENABLED

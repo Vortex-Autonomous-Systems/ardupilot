@@ -5859,8 +5859,41 @@ MAV_RESULT GCS_MAVLINK::handle_command_do_follow(const mavlink_command_int_t &pa
 }
 #endif  // AP_MAVLINK_FOLLOW_HANDLING_ENABLED
 
+/*
+  Vortex: the commands that are only for a disarmed vehicle, for each source.
+  They write the program flash, reset the stored parameters, stop the
+  firmware, change the compass or stop the RC receiver. The other commands of
+  this kind have a check in their own code.
+ */
+bool GCS_MAVLINK::command_needs_disarm(const mavlink_command_int_t &packet)
+{
+    switch (packet.command) {
+    case MAV_CMD_FLASH_BOOTLOADER:
+        return true;
+    case MAV_CMD_FIXED_MAG_CAL_YAW:
+        return true;
+    case MAV_CMD_START_RX_PAIR:
+        return true;
+    case MAV_CMD_PREFLIGHT_STORAGE:
+        // the reset of all parameters
+        return is_equal(packet.param1, 2.0f);
+    case MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN:
+        // the DFU mode. handle_preflight_reboot() has the check of the other values
+        return is_equal(packet.param1, 42.0f) && is_equal(packet.param2, 24.0f) &&
+               is_equal(packet.param3, 71.0f) && is_equal(packet.param4, 99.0f);
+    default:
+        break;
+    }
+    return false;
+}
+
 MAV_RESULT GCS_MAVLINK::handle_command_int_packet(const mavlink_command_int_t &packet, const mavlink_message_t &msg)
 {
+    if (hal.util->get_soft_armed() && command_needs_disarm(packet)) {
+        GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Disarm to allow command %u", unsigned(packet.command));
+        return MAV_RESULT_FAILED;
+    }
+
     switch (packet.command) {
 
 #if HAL_INS_ACCELCAL_ENABLED

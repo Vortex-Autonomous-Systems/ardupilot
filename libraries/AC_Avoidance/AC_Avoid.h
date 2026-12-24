@@ -8,6 +8,7 @@
 #include <AP_Param/AP_Param.h>
 #include <AP_Math/AP_Math.h>
 #include <AC_AttitudeControl/AC_AttitudeControl.h> // Attitude controller library for sqrt controller
+#include "AC_Avoid_ObstacleStop.h"
 
 #define AC_AVOID_ACCEL_CMSS_MAX         100.0f  // maximum acceleration/deceleration in cm/s/s used to avoid hitting fence
 
@@ -114,6 +115,36 @@ public:
     // return true if limiting is active
     bool limits_active() const {return (AP_HAL::millis() - _last_limit_time) < AC_AVOID_ACTIVE_LIMIT_TIMEOUT_MS;};
 
+    // Vortex: the distance in m to hold from obstacles
+    float get_margin_m() const { return MAX(_margin_m.get(), 0.0f); }
+
+    // Vortex: AVOID_BACKUP_SPD in m/s, 0 for no flight away from an obstacle
+    float get_backup_speed_ms() const { return MAX(_backup_speed_max_ne_ms.get(), 0.0f); }
+
+    // Vortex: the largest speed in m/s for a range of the obstacle data. accel_mss is the acceleration of the mode
+    float speed_for_range_ms(float range_m, float accel_mss) const {
+        return AC_Avoid_ObstacleStop::speed_for_range(range_m, get_margin_m(), _obs_delay_s.get(), AC_Avoid_ObstacleStop::accel_max(_accel_max_mss.get(), accel_mss));
+    }
+
+    // Vortex: true if the range is too short for a stop at AVOID_MARGIN. The vehicle then flies with 1 m/s or less
+    bool range_is_short(float range_m, float accel_mss) const {
+        return AC_Avoid_ObstacleStop::range_is_short(range_m, get_margin_m(), _obs_delay_s.get(), AC_Avoid_ObstacleStop::accel_max(_accel_max_mss.get(), accel_mss));
+    }
+
+    // Vortex: true if AVOID_OBS_STOP is 1. With 0, obstacles have the effect of ArduPilot
+    bool obstacle_stop_enabled() const { return _obs_stop != 0; }
+
+    // Vortex: true if an obstacle changed the last velocity with AVOID_OBS_STOP 0
+    bool obstacle_slides() const { return _obstacle_slides; }
+
+    // Vortex: true if an obstacle made the last velocity smaller (AVOID_OBS_STOP 1)
+    bool obstacle_slows() const { return _obstacle_slows; }
+
+    // Vortex: the largest horizontal speed in m/s from which the vehicle stops before an obstacle that
+    // comes into the range of the data. accel_mss is the largest acceleration of the mode. FLT_MAX: the stop
+    // at obstacles is off. 0: it is on, and there is no good data
+    float speed_max_for_range_ms(float accel_mss) const;
+
     static const struct AP_Param::GroupInfo var_info[];
 
 private:
@@ -154,6 +185,13 @@ private:
      * Adjusts the desired velocity based on output from the proximity sensor
      */
     void adjust_velocity_proximity(float kP, float accel_cmss, Vector3f &desired_vel_neu_cms, Vector3f &backup_vel, float kP_z, float accel_z_cmss, float dt);
+
+    // Vortex: the largest speed in cm/s toward an obstacle (AVOID_OBS_STOP 1)
+    float obstacle_speed_max_cms(float kP, float accel_cmss, float distance_left_m, float flown_ms, float dt) const;
+
+    // Vortex: make the horizontal velocity smaller, so that the vehicle stops before an
+    // obstacle. It never changes the direction and never pushes (AVOID_OBS_STOP 1)
+    void limit_speed_to_obstacles(float kP, float accel_cmss, Vector3f &desired_vel_neu_cms, float dt);
 
     /*
      * Adjusts the desired velocity given an array of boundary points
@@ -226,6 +264,11 @@ private:
     AP_Float _accel_max_mss;            // maximum acceleration while simple avoidance is active
     AP_Float _backup_deadzone_m;        // distance beyond AVOID_MARGIN parameter, after which vehicle will backaway from obstacles
 
+    AP_Float _obs_delay_s;              // Vortex, Copter only: the time before the deceleration at an obstacle
+    AP_Int8 _obs_stop;                  // Vortex, Copter only: 1 if obstacles only slow or stop the vehicle. 0 is the behaviour of ArduPilot
+
+    bool _obstacle_slows;               // Vortex: an obstacle made the last velocity smaller
+    bool _obstacle_slides;              // Vortex: an obstacle changed the last velocity with _obs_stop 0
     bool _proximity_enabled = true;     // true if proximity sensor based avoidance is enabled (used to allow pilot to enable/disable)
     bool _proximity_alt_enabled = true; // true if proximity sensor based avoidance is enabled based on altitude
     uint32_t _last_limit_time;          // the last time a limit was active

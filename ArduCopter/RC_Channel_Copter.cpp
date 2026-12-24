@@ -757,6 +757,16 @@ bool RC_Channel_Copter::do_aux_function(const AuxFuncTrigger &trigger)
         break;
 #endif  // AP_RC_TRANSMITTER_TUNING_ENABLED
 
+#if AP_AVOIDANCE_ENABLED
+    case AUX_FUNC::AVOID_PROXIMITY: {
+        bool accepted;
+        if (copter.obstacle_switch_command(trigger, accepted)) {
+            return accepted;
+        }
+        return RC_Channel::do_aux_function(trigger);
+    }
+#endif
+
     default:
         return RC_Channel::do_aux_function(trigger);
     }

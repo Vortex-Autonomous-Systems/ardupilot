@@ -224,6 +224,8 @@ jobs:
             sitltest-copter-tests1c,
             sitltest-copter-tests1d,
             sitltest-copter-tests1e,
+            sitltest-copter-tests1f,
+            sitltest-copter-tests1g,
             sitltest-copter-tests2a,
             sitltest-copter-tests2b,
             sitltest-copter-tests3a,

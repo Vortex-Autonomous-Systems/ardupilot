@@ -70,8 +70,19 @@ protected:
     bool in_script_control() const override WARN_IF_UNUSED;
     // Vortex F-19: the identity of the companion segment that runs now
     uint32_t companion_segment_id() const override WARN_IF_UNUSED;
+    // Vortex: the yaw stick turns the vehicle in a guided mode
+    bool pilot_moves_vehicle() const override WARN_IF_UNUSED;
+    // Vortex: a critical battery demands a landing
+    AP_ExternalControl_LossWait::Battery loss_wait_battery() const override WARN_IF_UNUSED;
+    // Vortex: DO_GUIDED_LIMITS gave a time limit
+    bool segment_has_time_limit() const override WARN_IF_UNUSED;
     // Vortex F-18: AUTO, and each return that uses the mission
     bool flies_mission(bool &landing_sequence) const override WARN_IF_UNUSED;
+    // Vortex: the FENCE_ACTION values of fence_check()
+    bool fence_action_acts(int16_t action) const override WARN_IF_UNUSED
+    {
+        return AP_ExternalControl_FenceRule::action_acts(AP_ExternalControl_FenceRule::Vehicle::COPTER, action);
+    }
 
 private:
     /*

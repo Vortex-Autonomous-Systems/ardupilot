@@ -51,6 +51,7 @@ const AP_Param::GroupInfo AP_OpenDroneID::var_info[] = {
     // @DisplayName: Enable ODID subsystem
     // @Description: Enable ODID subsystem
     // @Values: 0:Disabled,1:Enabled
+    // @RebootRequired: True
     AP_GROUPINFO_FLAGS("ENABLE", 1, AP_OpenDroneID, _enable, 0, AP_PARAM_FLAG_ENABLE),
 
     // @Param: MAVPORT
@@ -67,7 +68,7 @@ const AP_Param::GroupInfo AP_OpenDroneID::var_info[] = {
     
     // @Param: OPTIONS
     // @DisplayName: OpenDroneID options
-    // @Description: Options for OpenDroneID subsystem
+    // @Description: Options for OpenDroneID subsystem. Bit 0 refuses an arm while the Remote ID data is not complete. Without bit 0 there are only warning texts. Bit 2 has no effect in this firmware: it does not write the UAS ID into the bootloader sector of the flash.
     // @Bitmask: 0:EnforcePreArmChecks, 1:AllowNonGPSPosition, 2:LockUASIDOnFirstBasicIDRx
     AP_GROUPINFO("OPTIONS", 4, AP_OpenDroneID, _options, 0),
 
@@ -146,20 +147,6 @@ void AP_OpenDroneID::set_basic_id() {
     }
 }
 
-void AP_OpenDroneID::get_persistent_params(ExpandingString &str) const
-{
-    if ((pkt_basic_id.id_type == MAV_ODID_ID_TYPE_SERIAL_NUMBER)
-        && (_options & LockUASIDOnFirstBasicIDRx)
-        && id_len == 0) {
-        static constexpr size_t uas_id_size = sizeof(pkt_basic_id.uas_id);
-        char buffer[uas_id_size+1];
-        memcpy(buffer, pkt_basic_id.uas_id, uas_id_size);
-        buffer[uas_id_size] = '\0'; // make null terminated
-        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "OpenDroneID: ID is locked as %s", buffer);
-        str.printf("DID_UAS_ID=%s\nDID_UAS_ID_TYPE=%u\nDID_UA_TYPE=%u\n", buffer, pkt_basic_id.id_type, pkt_basic_id.ua_type);
-    }
-}
-
 // Perform the pre-arm checks and prevent arming if they are not satisifed
 // Except in the case of an in-flight reboot
 bool AP_OpenDroneID::pre_arm_check(char* failmsg, uint8_t failmsg_len)
@@ -170,8 +157,18 @@ bool AP_OpenDroneID::pre_arm_check(char* failmsg, uint8_t failmsg_len)
         return true;
     }
 
+    // Vortex S-150: the station can start the motors again in flight
+    if (_rules.arm_needs_no_data(hal.util->was_watchdog_armed())) {
+        return true;
+    }
+
     if(_enable == 0) {
         strncpy(failmsg, "DID_ENABLE must be 1", failmsg_len);
+        return false;
+    }
+
+    if (!_initialised) {
+        strncpy(failmsg, "DID_ENABLE changed, reboot", failmsg_len);
         return false;
     }
 
@@ -201,7 +198,8 @@ bool AP_OpenDroneID::pre_arm_check(char* failmsg, uint8_t failmsg_len)
     }
     
     if (arm_status.status != MAV_ODID_ARM_STATUS_GOOD_TO_ARM) {
-        strncpy(failmsg, arm_status.error, failmsg_len);
+        // a text of 50 characters has no zero at its end
+        hal.util->snprintf(failmsg, failmsg_len, "%.50s", arm_status.error);
         return false;
     }
     
@@ -214,19 +212,17 @@ void AP_OpenDroneID::update()
         return;
     }
 
-    if ((pkt_basic_id.id_type == MAV_ODID_ID_TYPE_SERIAL_NUMBER)
-        && (_options & LockUASIDOnFirstBasicIDRx)
-        && id_len == 0
-        && !bootloader_flashed) {
-        hal.util->flash_bootloader();
-        // reset the basic id on next set_basic_id call
-        pkt_basic_id.id_type = MAV_ODID_ID_TYPE_NONE;
-        bootloader_flashed = true;
+    const bool armed = hal.util->get_soft_armed();
+    _rules.update_flight(armed, AP::vehicle()->get_likely_flying());
+    send_text(armed);
+
+    if (!_initialised) {
+        // DID_ENABLE changed after the boot: there is no channel and no ID
+        return;
     }
 
     set_basic_id();
 
-    const bool armed = hal.util->get_soft_armed();
     if (armed && !_was_armed) {
         // use arm location as takeoff location
         AP::ahrs().get_location(_takeoff_location);
@@ -249,6 +245,79 @@ void AP_OpenDroneID::update()
         dronecan_send(dronecan);
     }
 #endif
+}
+
+// Vortex: true if the location message has a good position of the aircraft
+bool AP_OpenDroneID::vehicle_position_good() const
+{
+    Location loc;
+    return AP::ahrs().get_location(loc) &&
+           (AP::gps().status() >= AP_GPS::GPS_Status::GPS_OK_FIX_3D || option_enabled(Options::AllowNonGPSPosition));
+}
+
+/*
+  Vortex: at most one text each 5 s for the station and the pilot. A fault of
+  Remote ID has no other effect in flight.
+
+  DID_OPTIONS bit 2 asks for a permanent ID in the bootloader sector. This
+  firmware refuses it: the write erases that sector first, and a power loss at
+  that moment can stop the board for ever. An ID that is in the sector already
+  is read as before.
+ */
+void AP_OpenDroneID::send_text(bool armed)
+{
+    AP_OpenDroneID_Rules::State state {};
+    state.started = _initialised;
+    state.armed = armed;
+    state.vehicle_position = vehicle_position_good();
+    char module_error[31] {};
+    uint32_t now_ms;
+    {
+        WITH_SEMAPHORE(_sem);
+        // The time comes after the semaphore: the DroneCAN thread can write a
+        // later time before it
+        now_ms = AP_HAL::millis();
+        state.module_age_ms = now_ms - last_arm_status_ms;
+        state.module_good = arm_status.status == MAV_ODID_ARM_STATUS_GOOD_TO_ARM;
+        state.operator_age_ms = now_ms - last_system_ms;
+        state.operator_seen = last_system_ms != 0;
+        state.operator_position = pkt_system.operator_latitude != 0 || pkt_system.operator_longitude != 0;
+        state.have_id = pkt_basic_id.id_type != MAV_ODID_ID_TYPE_NONE;
+        state.permanent_id = option_enabled(Options::LockUASIDOnFirstBasicIDRx);
+        memcpy(module_error, arm_status.error, sizeof(module_error)-1);
+    }
+
+    switch (_rules.next_text(now_ms, state)) {
+    case AP_OpenDroneID_Rules::NOT_STARTED:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: reboot to start Remote ID");
+        break;
+    case AP_OpenDroneID_Rules::MODULE_LOST:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: lost transmitter");
+        break;
+    case AP_OpenDroneID_Rules::MODULE_ERROR:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: transmitter: %s", module_error);
+        break;
+    case AP_OpenDroneID_Rules::OPERATOR_LOST:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: lost operator location");
+        break;
+    case AP_OpenDroneID_Rules::NO_OPERATOR_POSITION:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: operator location is zero");
+        break;
+    case AP_OpenDroneID_Rules::NO_ID:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: no aircraft ID");
+        break;
+    case AP_OpenDroneID_Rules::NO_VEHICLE_POSITION:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: no GPS position");
+        break;
+    case AP_OpenDroneID_Rules::PERMANENT_ID:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: DID_OPTIONS bit 2 has no effect");
+        break;
+    case AP_OpenDroneID_Rules::ALL_GOOD:
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ODID: all data OK");
+        break;
+    default:
+        break;
+    }
 }
 
 // local payload space check which treats invalid channel as having space
@@ -276,24 +345,6 @@ void AP_OpenDroneID::send_static_out()
 {
     const uint32_t now_ms = AP_HAL::millis();
 
-    // we need to notify user if we lost the transmitter
-    if (now_ms - last_arm_status_ms > 5000) {
-        if (now_ms - last_lost_tx_ms > 5000) {
-            last_lost_tx_ms = now_ms;
-            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: lost transmitter");
-        }
-    } else if (last_lost_tx_ms != 0) {
-        // we're OK again
-        last_lost_tx_ms = 0;
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ODID: transmitter OK");
-    }
-
-    // we need to notify user if we lost system msg with operator location
-    if (now_ms - last_system_ms > 5000 && now_ms - last_lost_operator_msg_ms > 5000) {
-        last_lost_operator_msg_ms = now_ms;
-        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ODID: lost operator location");
-    }
-    
     const uint32_t msg_spacing_ms = _mavlink_static_period_ms / 4;
     if (now_ms - last_msg_send_ms >= msg_spacing_ms) {
         // allow update of channel during setup, this makes it easy to debug with a GCS

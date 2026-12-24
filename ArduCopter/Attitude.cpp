@@ -100,6 +100,8 @@ float Copter::get_pilot_desired_climb_rate_ms()
     if (throttle_control < deadband_bottom) {
         // below the deadband
         desired_rate_ms = get_pilot_speed_dn_ms() * (throttle_control - deadband_bottom) / deadband_bottom;
+        // Vortex: this is true for each mode in which the pilot controls the climb rate
+        descends_to_land();
     } else if (throttle_control > deadband_top) {
         // above the deadband
         desired_rate_ms = g2.pilot_speed_up_ms * (throttle_control - deadband_top) / (1000.0 - deadband_top);

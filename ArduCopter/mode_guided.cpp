@@ -285,6 +285,8 @@ void ModeGuided::wp_control_run()
 
     // run waypoint controller
     copter.failsafe_terrain_set_status(wp_nav->update_wpnav());
+    // Vortex: a target can be below the ground
+    copter.descends_to_land(wp_nav->get_wp_destination_NED_m().z);
 
     // call z-axis position controller (wpnav should have already updated it's alt target)
     pos_control->D_update_controller();
@@ -825,6 +827,8 @@ void ModeGuided::pos_control_run()
     if (guided_is_terrain_alt) {
         terrain_margin_m = MIN(copter.wp_nav->get_terrain_margin_m(), 0.5 * fabsF(guided_pos_target_ned_m.z));
     }
+    // Vortex: a target can be below the ground
+    copter.descends_to_land(guided_pos_target_ned_m.z);
     pos_control->input_pos_NED_m(guided_pos_target_ned_m, terrain_d_m, terrain_margin_m);
 
     // run position controllers
@@ -869,6 +873,9 @@ void ModeGuided::accel_control_run()
             // set position errors to zero
             pos_control->NE_stop_pos_stabilisation();
         }
+        if (is_positive(guided_accel_target_ned_mss.z)) {
+            copter.descends_to_land();
+        }
         pos_control->input_accel_D_m(guided_accel_target_ned_mss.z);
     }
 
@@ -904,11 +911,21 @@ void ModeGuided::velaccel_control_run()
         }
     }
 
+    if (is_positive(guided_vel_target_ned_ms.z)) {
+        copter.descends_to_land();
+    }
+
     bool do_avoid = false;
+    Vector3f vel_ned_ms = guided_vel_target_ned_ms;
 #if AP_AVOIDANCE_ENABLED
     // limit the velocity for obstacle/fence avoidance
-    copter.avoid.adjust_velocity_NED_m(guided_vel_target_ned_ms, pos_control->NE_get_pos_p().kP(), pos_control->NE_get_max_accel_mss(), pos_control->D_get_pos_p().kP(), pos_control->D_get_max_accel_mss(), G_Dt);
+    copter.avoid.adjust_velocity_NED_m(vel_ned_ms, pos_control->NE_get_pos_p().kP(), pos_control->NE_get_max_accel_mss(), pos_control->D_get_pos_p().kP(), pos_control->D_get_max_accel_mss(), G_Dt);
     do_avoid = copter.avoid.limits_active();
+    // Vortex: the avoidance does not change the target. Thus a target that comes one time each second has the same effect
+    // as a fast target. Obstacles with AVOID_OBS_STOP 0 have the behaviour of ArduPilot
+    if (copter.avoid.obstacle_slides()) {
+        guided_vel_target_ned_ms = vel_ned_ms;
+    }
 #endif
 
     // update position controller with new target
@@ -916,8 +933,9 @@ void ModeGuided::velaccel_control_run()
     if (!stabilizing_vel_NE() && !do_avoid) {
         // set the current commanded xy vel to the desired vel
         guided_vel_target_ned_ms.xy() = pos_control->get_vel_desired_NED_ms().xy();
+        vel_ned_ms.xy() = guided_vel_target_ned_ms.xy();
     }
-    pos_control->input_vel_accel_NE_m(guided_vel_target_ned_ms.xy(), guided_accel_target_ned_mss.xy(), false);
+    pos_control->input_vel_accel_NE_m(vel_ned_ms.xy(), guided_accel_target_ned_mss.xy(), false);
     if (!stabilizing_vel_NE() && !do_avoid) {
         // set position and velocity errors to zero
         pos_control->NE_stop_vel_stabilisation();
@@ -925,7 +943,7 @@ void ModeGuided::velaccel_control_run()
         // set position errors to zero
         pos_control->NE_stop_pos_stabilisation();
     }
-    pos_control->input_vel_accel_D_m(guided_vel_target_ned_ms.z, guided_accel_target_ned_mss.z, false);
+    pos_control->input_vel_accel_D_m(vel_ned_ms.z, guided_accel_target_ned_mss.z, false);
 
     // call velocity controller which includes z axis controller
     pos_control->NE_update_controller();
@@ -1012,6 +1030,14 @@ void ModeGuided::posvelaccel_control_run()
         INTERNAL_ERROR(AP_InternalError::error_t::flow_of_control);
     }
 
+    // Vortex: a target can be below the ground. A position target with a descent speed moves down, so it is no height that
+    // the vehicle holds. After the timeout of the target the speed is zero
+    if (is_positive(guided_vel_target_ned_ms.z)) {
+        copter.descends_to_land();
+    } else {
+        copter.descends_to_land(guided_pos_target_ned_m.z);
+    }
+
     float pz = guided_pos_target_ned_m.z;
     pos_control->input_pos_vel_accel_D_m(pz, guided_vel_target_ned_ms.z, guided_accel_target_ned_mss.z, false);
     guided_pos_target_ned_m.z = pz;
@@ -1032,6 +1058,9 @@ void ModeGuided::angle_control_run()
     if (!guided_angle_state.use_thrust) {
         // constrain climb rate
         climb_rate_ms = constrain_float(guided_angle_state.climb_rate_ms, -wp_nav->get_default_speed_down_ms(), wp_nav->get_default_speed_up_ms());
+        if (is_negative(climb_rate_ms)) {
+            copter.descends_to_land();
+        }
 
         // get avoidance adjusted climb rate
         climb_rate_ms = get_avoidance_adjusted_climbrate_ms(climb_rate_ms);
@@ -1179,6 +1208,12 @@ void ModeGuided::limit_init_time_and_pos()
     guided_limit.start_pos_ned_m = pos_control->get_pos_estimate_NED_m();
 }
 
+// Vortex: true if the limits have a time limit
+bool ModeGuided::limit_has_timeout() const
+{
+    return guided_limit.timeout_ms > 0;
+}
+
 // limit_check - returns true if guided mode has breached a limit
 //  used when guided is invoked from the NAV_GUIDED_ENABLE mission command
 bool ModeGuided::limit_check()
@@ -1291,6 +1326,10 @@ uint32_t ModeGuided::get_timeout_ms() const
 bool ModeGuided::pause()
 {
     _paused = true;
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: only a person gives a pause
+    copter.external_control.note_person();
+#endif
     return true;
 }
 
@@ -1298,6 +1337,9 @@ bool ModeGuided::pause()
 bool ModeGuided::resume()
 {
     _paused = false;
+#if AP_EXTERNAL_CONTROL_ENABLED
+    copter.external_control.note_person();
+#endif
     return true;
 }
 

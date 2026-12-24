@@ -17,7 +17,24 @@ bool Copter::failsafe_option(FailsafeOption opt) const
 // and no mission item, so a second failure does not stop the landing
 bool Copter::landing_continues_in_failsafe() const
 {
-    return flightmode->is_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING);
+#if AC_PRECLAND_ENABLED
+    if (flightmode->is_landing() && precland_lost.in_last_part()) {
+        // no climb from a deck that moves
+        return true;
+    }
+#endif
+    return failsafe_sees_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING);
+}
+
+// Vortex: true if a landing is in progress. A vehicle that lost its landing target climbs or holds, and this is a flight
+bool Copter::failsafe_sees_landing() const
+{
+#if AC_PRECLAND_ENABLED
+    if (precland_lost.keeps_flying()) {
+        return false;
+    }
+#endif
+    return flightmode->is_landing();
 }
 
 void Copter::failsafe_radio_on_event()
@@ -60,12 +77,12 @@ void Copter::failsafe_radio_on_event()
         arming.disarm(AP_Arming::Method::RADIOFAILSAFE);
         desired_action = FailsafeAction::NONE;
 
-    } else if (flightmode->is_landing() && ((battery.has_failsafed() && battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY))) {
+    } else if (failsafe_sees_landing() && ((battery.has_failsafed() && battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY))) {
         // Allow landing to continue when battery failsafe requires it (not a user option)
         announce_failsafe("Radio + Battery", "Continuing Landing");
         desired_action = FailsafeAction::LAND;
 
-    } else if (flightmode->is_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING)) {
+    } else if (failsafe_sees_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING)) {
         // Allow landing to continue when FS_OPTIONS is set to continue landing
         announce_failsafe("Radio", "Continuing Landing");
         desired_action = FailsafeAction::LAND;
@@ -119,7 +136,7 @@ void Copter::handle_battery_failsafe(const char *type_str, const int8_t action)
         desired_action = FailsafeAction::NONE;
         announce_failsafe("Battery", "Disarming");
 
-    } else if (flightmode->is_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING) && desired_action != FailsafeAction::NONE) {
+    } else if (failsafe_sees_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING) && desired_action != FailsafeAction::NONE) {
         // Allow landing to continue when FS_OPTIONS is set to continue when landing
         desired_action = FailsafeAction::LAND;
         announce_failsafe("Battery", "Continuing Landing");
@@ -215,12 +232,12 @@ void Copter::failsafe_gcs_on_event(void)
         desired_action = FailsafeAction::NONE;
         announce_failsafe("GCS", "Disarming");
 
-    } else if (flightmode->is_landing() && ((battery.has_failsafed() && battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY))) {
+    } else if (failsafe_sees_landing() && ((battery.has_failsafed() && battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY))) {
         // Allow landing to continue when battery failsafe requires it (not a user option)
         announce_failsafe("GCS + Battery", "Continuing Landing");
         desired_action = FailsafeAction::LAND;
 
-    } else if (flightmode->is_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING)) {
+    } else if (failsafe_sees_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING)) {
         // Allow landing to continue when FS_OPTIONS is set to continue landing
         announce_failsafe("GCS", "Continuing Landing");
         desired_action = FailsafeAction::LAND;
@@ -510,8 +527,14 @@ bool Copter::get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const
     v.set_failsafe(AP_Vehicle_ModeStatus::Class::STATION_LINK_LOST, failsafe.gcs);
     v.set_failsafe(AP_Vehicle_ModeStatus::Class::NAVIGATION, failsafe.ekf || failsafe.deadreckon);
     v.set_failsafe(AP_Vehicle_ModeStatus::Class::TERRAIN, failsafe.terrain);
+#if AC_PRECLAND_ENABLED
+    v.landing_target_lost = precland_returns;
+#endif
 #if AP_FENCE_ENABLED
     v.fence_wait_s = fence_wait.seconds_left(AP_HAL::millis(), fence_wait_s());
+#endif
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    mode_rtl.obstacles_status(v.return_value, v.return_start_ms);
 #endif
     return true;
 }
@@ -522,6 +545,28 @@ void Copter::do_failsafe_action(FailsafeAction action, ModeReason reason){
     // Vortex: the vehicle waits after a fence breach, or it is on the return that follows
     if (fence_wait_holds(action, reason)) {
         return;
+    }
+#endif
+
+#if AC_PRECLAND_ENABLED
+    // Vortex: the vehicle lost a landing target that moves, or it is in the last part of the descent to one
+    if (precland_holds_failsafe(action, reason)) {
+        return;
+    }
+#endif
+
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    // Vortex: a stop of the Return at an obstacle goes before BATT_FS_LOW_ACT and BATT_FS_CRT_ACT
+    if (reason == ModeReason::BATTERY_FAILSAFE && action != FailsafeAction::NONE) {
+        switch (mode_rtl.obstacles_battery_action()) {
+        case AC_Avoid_Return::Battery::PARAMETER:
+            break;
+        case AC_Avoid_Return::Battery::NONE:
+            return;
+        case AC_Avoid_Return::Battery::LAND:
+            action = FailsafeAction::LAND;
+            break;
+        }
     }
 #endif
 

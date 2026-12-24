@@ -41,6 +41,10 @@ from vortex_access_tests import VortexAccessTests
 from vortex_fault_tests import VortexFaultTests
 from vortex_fence_wait_tests import VortexFenceWaitTests
 from vortex_mission_tests import VortexMissionTests
+from vortex_obstacle_tests import VortexObstacleTests
+from vortex_precland_tests import VortexPrecLandTests
+from vortex_remoteid_tests import VortexRemoteIdTests
+from vortex_return_tests import VortexReturnTests
 from vortex_status_tests import VortexStatusTests
 
 # get location of scripts
@@ -62,7 +66,8 @@ SITL_START_LOCATION = mavutil.location(
 
 
 class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, VortexMissionTests,
-                     VortexStatusTests, vehicle_test_suite.TestSuite):
+                     VortexObstacleTests, VortexPrecLandTests, VortexRemoteIdTests, VortexReturnTests, VortexStatusTests,
+                     vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return ["AUTO", "AUTOTUNE", "BRAKE", "CIRCLE", "FLIP", "LAND", "RTL", "SMART_RTL", "AVOID_ADSB", "FOLLOW"]
@@ -5335,8 +5340,10 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
 
         self.context_push()
 
+        self.context_collect("STATUSTEXT")
+        # Vortex: keep the first failure. Before, a good second backend removed the failure of the first backend
+        ex = None
         for backend in [4, 2]:  # SITL, SITL-IRLOCK
-            ex = None
             try:
                 self.set_parameters({
                     "PLND_ENABLED": 1,
@@ -5346,9 +5353,10 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
                 self.set_analog_rangefinder_parameters()
                 self.set_parameter("SIM_SONAR_SCALE", 12)
 
-                start = self.mav.location()
-                target = start
-                (target.lat, target.lng) = mavextra.gps_offset(start.lat, start.lng, 4, -4)
+                # Vortex: the reboot below puts the vehicle at this place. Before, the target of the first backend was
+                # relative to the end of the test before. The limit is 5 m (O3), so the target is not at 5.7 m now
+                start = self.sitl_start_location()
+                target = self.offset_location_ne(start, -2, 3)
                 self.progress("Setting target to %f %f" % (target.lat, target.lng))
 
                 self.set_parameters({
@@ -5360,10 +5368,31 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
                     "SIM_PLD_DIST_LMT": 10,
                 })
 
+                # Vortex: SITL keeps these positions as float, and it also multiplies them as float. The steps are 1.4 m and
+                # 1.2 m of longitude here. set_parameters() also keeps an old value that is less than 1.3 m away. So
+                # calculate where the simulator puts its target, and compare the landing with that place
+                (target.lat, target.lng) = (
+                    int(numpy.float32(self.get_parameter(name)) * numpy.float32(1.0e7)) * 1.0e-7
+                    for name in ("SIM_PLD_LAT", "SIM_PLD_LON"))
+                target_distance = self.get_distance(start, target)
+                self.progress("The simulator has its target at %f %f, %f metres from the start" %
+                              (target.lat, target.lng, target_distance))
+                # nearer, a landing with no target could pass. Farther, the vehicle must refuse the target
+                if not 2.5 < target_distance < 4.5:
+                    raise NotAchievedException("test error: the target is %f metres from the start" % target_distance)
+
                 self.reboot_sitl()
 
                 self.progress("Waiting for location")
                 self.zero_throttle()
+                self.change_mode("LOITER")
+                self.wait_ready_to_arm()
+                # Vortex: as for an aircraft, RNGFND1_GNDCLR is the reading on the ground. In SITL the rangefinder uses the
+                # terrain data, and the ground is at the height of home
+                ground_reading = self.get_rangefinder_distance()
+                self.progress("The rangefinder shows %.2f m on the ground" % ground_reading)
+                self.set_parameter("RNGFND1_GNDCLR", max(ground_reading, 0.1))
+                self.context_clear_collection("STATUSTEXT")
                 self.takeoff(10, 1800, mode="LOITER")
                 self.change_mode("LAND")
                 self.zero_throttle()
@@ -5372,16 +5401,28 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
                 new_pos = self.mav.location()
                 delta = self.get_distance(target, new_pos)
                 self.progress("Landed %f metres from target position" % delta)
-                max_delta = 1.5
+                # Vortex: 1.5 m before, with the error of the position of the target. In four landings the vehicle was 0.01 m
+                # from the target of the simulator. Below 0.5 m the vehicle goes straight down with an error of 0.5 m at most
+                max_delta = 0.5
                 if delta > max_delta:
                     raise NotAchievedException("Did not land close enough to target position (%fm > %fm" % (delta, max_delta))
+
+                # Vortex: near the ground a landing that uses the target has 0.25 m/s or less. The last 0.5 m are straight down
+                # with LAND_SPD_MS (0.5 m/s), and 0.12 m are sufficient to get this speed
+                text = self.wait_statustext("SIM Hit ground at", check_context=True, timeout=1)
+                speed = float(re.search(r"at ([0-9.]+) m/s", text.text).group(1))
+                if speed < 0.4:
+                    raise NotAchievedException("The last part was not straight down: %f m/s at the ground" % speed)
 
                 if not self.current_onboard_log_contains_message("PL"):
                     raise NotAchievedException("Did not see expected PL message")
 
             except Exception as e:
                 self.print_exception_caught(e)
-                ex = e
+                if ex is None:
+                    ex = e
+                # a failure in flight leaves the vehicle armed
+                self.disarm_vehicle(force=True)
             self.reboot_sitl()
         self.zero_throttle()
         self.context_pop()
@@ -11724,6 +11765,7 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
 
     def AltEstimation(self):
         '''Test that Alt Estimation is mandatory for ALT_HOLD'''
+        self.context_push()
         # disable barometer so there is no altitude source
         self.set_parameters({
             "SIM_BARO_DISABLE": 1,
@@ -11754,6 +11796,13 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
         if self.mode_is("ALT_HOLD"):
             raise NotAchievedException("Changed to ALT_HOLD with no altitude estimate")
         self.disarm_vehicle(force=True)
+
+        # the vehicle is in the air when it disarms.  Without this reboot it
+        # hits the ground (17 m/s) in the next test, and the impact makes the
+        # accelerometers inconsistent there.  The barometer must operate
+        # before the reboot, so the parameters go back first:
+        self.context_pop()
+        self.reboot_sitl()
 
     def DeadReckoningInWind(self):
         '''ensure copter dead-reckoning on drag does not destabilise the EKF in wind'''
@@ -15688,7 +15737,17 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
              self.BaseLoggingRates,
              self.BodyFrameOdom,
              self.GPSViconSwitching,
+             # speedup 8: the three tests read LDET records, which the logger can drop at a high speedup
+             Test(self.VortexLandDetectorUpdraftLong, speedup=8),
+             Test(self.VortexLandDetectorSecondUpdraft, speedup=8),
+             Test(self.VortexLandDetectorUsualLanding, speedup=8),
+             Test(self.VortexGuidedTakeoffState, speedup=8),
+             Test(self.VortexLandDetectorEndOfDemand, speedup=8),
+             Test(self.VortexLandDetectorConstantRangefinder, speedup=8),
+             self.VortexLandDetectorGroundHeight,
         ])
+        # Vortex: the stop at obstacles in Loiter
+        ret.extend(self.vortex_obstacle_tests_copter())
         return ret
 
     def vortex_fast_touchdown_while_moving(self, final_mode):
@@ -15803,10 +15862,13 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
             elif alt is not None and alt > min_alt_m and m.Flags & self.VORTEX_LDET_GROUND_CONTACT_MAYBE:
                 found.append((m.TimeUS, alt))
 
-    def vortex_assert_in_air_for(self, seconds, what):
-        """for seconds of sim time the land detector reports in the air"""
+    def vortex_assert_in_air_for(self, seconds, what, send=None):
+        """for seconds of sim time the land detector reports in the air. send is a function that sends the target of
+        the vehicle again"""
         tend = self.get_sim_time() + seconds
         while self.get_sim_time() < tend:
+            if send is not None:
+                send()
             m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
             if m.landed_state != mavutil.mavlink.MAV_LANDED_STATE_IN_AIR:
                 raise NotAchievedException("%s: landed_state %s in flight" %
@@ -16136,30 +16198,34 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
         return climb_ms
 
     def vortex_find_motor_limit_updraft(self):
-        """find the updraft (m/s) that lifts the vehicle at 0.4 m/s to
+        """find the updraft (m/s) that lifts the vehicle at 0.6 m/s to
         0.8 m/s with a zero throttle, while the vehicle holds its altitude.
-        The motors are then at the lower limit. A weaker updraft does not
-        put them there. A stronger updraft gives a vertical speed over the
-        1 m/s of the land detector. A calculation from one measurement is
-        not sufficient: in four CI runs a difference of 0.06 m/s changed the
-        time with the signs from 6 s to 0.3 s. So the result is measured"""
+        The motors are then at the lower limit. A stronger updraft gives a
+        vertical speed over the 1 m/s of the land detector. In a weaker
+        updraft the vehicle can hold its altitude with 1 % throttle, and the
+        motors are not at the lower limit. The edge is near a climb of
+        0.5 m/s: at 15.91 m/s and less the vehicle always held its altitude
+        (climb 0.01 m/s), at 15.95 m/s (climb 0.57 m/s) the motors came to
+        the lower limit in three holds and not in the fourth, and at
+        16.06 m/s and more (climb 0.65 m/s to 0.75 m/s) they always came
+        there. So the target is 0.7 m/s, and the result is measured"""
         speed_ms = None
         for first_ms in 18, 19, 20:
             climb_ms = self.vortex_measure_updraft_climb(first_ms)
             if climb_ms is not None:
-                speed_ms = first_ms - climb_ms + 0.5
+                speed_ms = first_ms - climb_ms + 0.7
                 break
         if speed_ms is None:
             raise NotAchievedException("no updraft puts the motors at the lower limit")
         for _ in range(12):
             climb_ms = self.vortex_measure_updraft_climb(speed_ms)
-            if climb_ms is None or climb_ms < 0.4:
-                speed_ms += 0.2
+            if climb_ms is None or climb_ms < 0.6:
+                speed_ms += 0.1
             elif climb_ms > 0.8:
                 speed_ms -= 0.1
             else:
                 return speed_ms
-        raise NotAchievedException("no updraft gives a climb of 0.4 m/s to 0.8 m/s with a zero throttle")
+        raise NotAchievedException("no updraft gives a climb of 0.6 m/s to 0.8 m/s with a zero throttle")
 
     def VortexLandDetectorUpdraftHold(self):
         """Vortex F-20: in an updraft that puts the motors at the lower limit, a vehicle that holds its altitude has all
@@ -16180,6 +16246,7 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
             # refer to VortexLandDetectorNoFalseGroundContact
             self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
             self.takeoff(60, mode="LOITER")
+            self.context_collect("STATUSTEXT")
             # the option "force flying" (RCx_OPTION 159) stops the landing
             # detection in the modes that do not land, so a level vehicle in
             # the updraft stays in flight. The ground-contact signs do not
@@ -16204,6 +16271,7 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
                 if drift_m > 5:
                     raise NotAchievedException("%s: horizontal drift %.2f m, want 5 m or less" % (what, drift_m))
                 self.delay_sim_time(20, reason="the vehicle recovers from the updraft")
+                self.vortex_assert_no_ground_hit(what)
 
             self.start_subtest("LOITER: hold directly after a descent")
             self.set_rc(3, 1000)
@@ -16243,6 +16311,7 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
             self.progress("LAND held for %.1f s" % (self.get_sim_time() - land_s))
             self.set_parameters({"SIM_RC_FAIL": 0, "SIM_WIND_SPD": 0, "SIM_SPEEDUP": speedup})
             self.vortex_assert_in_air_for(5, "after LAND")
+            self.vortex_assert_no_ground_hit("after LAND")
 
             self.run_auxfunc(159, 0)
             self.change_mode("LAND")
@@ -16346,6 +16415,952 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
         finally:
             self.vortex_land_detector_test_end()
 
+    # LDET flag bits of Copter::LandDetectorLoggingFlag
+    VORTEX_LDET_LANDED = 1 << 0
+    VORTEX_LDET_LANDED_MAYBE = 1 << 1
+    VORTEX_LDET_SLOW_LANDING = 1 << 13
+    VORTEX_LDET_GROUND_READING = 1 << 14
+
+    # AC_LandingDemand::SLOW_HEIGHT_M
+    VORTEX_SLOW_LANDING_HEIGHT_M = 0.5
+
+    # the holds of VortexLandDetectorUpdraftLong: the name, the kind, the option "force flying", an increase of the
+    # measured updraft (m/s) and the time (s). The measured updraft lifts the vehicle at 0.6 m/s to 0.8 m/s with zero
+    # throttle, and 0.05 m/s more is still less than the 1 m/s of the land detector. With "force flying" the throttle
+    # mix comes to its minimum when the ratio of the vertical controller is less than 0.0625. The SITL quad needed 19 s
+    # to 21 s for this in 6 of 6 flights, and the landing signs then need 1 s. So 60 s is approximately 3 times the
+    # necessary time. RTL waits only 60 s at home (the maximum of RTL_LOIT_TIME), so its hold is 40 s
+    VORTEX_UPDRAFT_LONG_HOLDS = (
+        ("GUIDED, force flying", "GUIDED", True, 0, 60),
+        ("GUIDED, force flying, more updraft", "GUIDED", True, 0.05, 60),
+        ("GUIDED", "GUIDED", False, 0, 60),
+        ("GUIDED, more updraft", "GUIDED", False, 0.05, 60),
+        ("GUIDED position target, force flying", "GUIDED_POSITION", True, 0, 60),
+        ("GUIDED position target", "GUIDED_POSITION", False, 0, 60),
+        ("LOITER", "LOITER", True, 0, 60),
+        ("LOITER, more updraft", "LOITER", True, 0.05, 60),
+        ("BRAKE", "BRAKE", True, 0, 60),
+        ("AUTO", "AUTO", True, 0, 60),
+        ("RTL", "RTL", True, 0, 40),
+    )
+
+    def vortex_assert_no_ground_hit(self, what):
+        """the vehicle did not touch the ground since the start of the STATUSTEXT collection"""
+        m = self.statustext_in_collections("SIM Hit ground")
+        if m is not None:
+            raise NotAchievedException("%s: %s" % (what, m.text))
+
+    def vortex_loiter_at_altitude(self, alt_m):
+        """LOITER at alt_m above home, 2 m more or less"""
+        self.change_mode("LOITER")
+        alt = self.get_altitude(relative=True)
+        if alt > alt_m + 2:
+            self.set_rc(3, 1000)
+            self.wait_altitude(-10, alt_m + 2, relative=True, timeout=60)
+        elif alt < alt_m - 2:
+            self.set_rc(3, 1700)
+            self.wait_altitude(alt_m - 2, 1000, relative=True, timeout=60)
+        self.set_rc(3, 1500)
+
+    def vortex_start_hold(self, kind):
+        """from LOITER at 60 m: descend, then hold the altitude. Return a function that sends the target again, or
+        None"""
+        if kind == "GUIDED":
+            self.change_mode("GUIDED")
+            tend = self.get_sim_time() + 5
+            while self.get_sim_time_cached() < tend:
+                self.vortex_send_guided_velocity(0, 0, 1.5)
+                self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+            self.vortex_send_guided_velocity(0, 0, 0)
+            return None
+        if kind == "GUIDED_POSITION":
+            loc = self.mav.location()
+
+            def send():
+                self.send_set_position_target_global_int(int(loc.lat * 1e7), int(loc.lng * 1e7), 50)
+            self.change_mode("GUIDED")
+            send()
+            self.wait_altitude(49.7, 50.3, relative=True, timeout=60, minimum_duration=2)
+            return send
+        self.set_rc(3, 1000)
+        self.delay_sim_time(5)
+        self.set_rc(3, 1500)
+        if kind != "LOITER":
+            self.change_mode(kind)
+        if kind == "AUTO":
+            self.wait_current_waypoint(2, timeout=60)
+        return None
+
+    def vortex_landing_signs_in_log(self, windows, min_alt_m):
+        """read the current onboard log. windows is a list of (name, start, end) in s of vehicle time
+        (get_sim_time()). Return for each name the longest period (s) with LANDED_MAYBE above min_alt_m, and a list
+        of the landings (LAND_COMPLETE) above min_alt_m as (TimeUS, Alt)"""
+        self.assert_log_has_no_dropped_blocks(self.current_onboard_log_filepath())
+        dfreader = self.dfreader_for_current_onboard_log()
+        LAND_COMPLETE = 18      # LogEvent::LAND_COMPLETE
+        longest = {name: 0 for (name, _, _) in windows}
+        landings = []
+        alt = None
+        start_us = None     # start of the period with LANDED_MAYBE
+        while True:
+            m = dfreader.recv_match(type=["CTUN", "LDET", "EV"])
+            if m is None:
+                return (longest, landings)
+            if m.get_type() == "EV":
+                if m.Id == LAND_COMPLETE and alt is not None and alt > min_alt_m:
+                    landings.append((m.TimeUS, alt))
+                continue
+            if m.get_type() == "LDET":
+                if not m.Flags & self.VORTEX_LDET_LANDED_MAYBE:
+                    start_us = None
+                elif start_us is None:
+                    start_us = m.TimeUS
+                continue
+            alt = m.Alt
+            if start_us is None or alt <= min_alt_m:
+                continue
+            for (name, start_s, end_s) in windows:
+                if start_s <= m.TimeUS * 1.0e-6 <= end_s:
+                    longest[name] = max(longest[name], (m.TimeUS - max(start_us, start_s * 1.0e6)) * 1.0e-6)
+
+    def vortex_second_updraft(self, what, seconds, height, climb_rate, speeds_ms, limits_ms, send=None):
+        """For a vehicle that holds its height. An updraft lifts it, a weaker updraft lets it go down, and a second updraft
+        stops the descent for some seconds. height and climb_rate are functions. speeds_ms: the three updrafts. limits_ms: the
+        lowest and the highest second updraft. send is a function that sends the target of the vehicle again. Returns
+        (what, start, end) in s.
+
+        While the motors are at the lower limit, AC_PosControl does not move its desired height down, and the desired vertical
+        speed stays as it is. So one updraft alone gives no demanded descent. In the weaker updraft the throttle is above zero,
+        and the desired speed goes to WP_SPD_DN. In the second updraft it stays there, with the motors at the lower limit"""
+        (lift_ms, weak_ms, wind_ms) = speeds_ms
+
+        def wait(part, timeout, until):
+            tstart = self.get_sim_time()
+            while not until():
+                if send is not None:
+                    send()
+                if self.get_sim_time() - tstart > timeout:
+                    raise NotAchievedException("test error: %s: %s: not in %u s. Height %.1f m, climb rate %.2f m/s" %
+                                               (what, part, timeout, height(), climb_rate()))
+
+        start_m = height()
+        self.set_parameter("SIM_WIND_SPD", lift_ms)
+        try:
+            wait("the lift", 20, lambda: height() > start_m + 6)
+            self.set_parameter("SIM_WIND_SPD", weak_ms)
+            wait("the descent in the weaker updraft", 15, lambda: climb_rate() < -0.5)
+            # In a model of the controller and the simulator, the second updraft stops the descent of 1.5 m/s 1 m or more above
+            # the start height. Then the climb rate stays near 0.4 m/s: the vehicle does not come back to its height, and a
+            # landing with no demand cannot come, because the height changes by 0.5 m in less than 10 s
+            self.set_parameter("SIM_WIND_SPD", wind_ms)
+            start_s = self.get_sim_time()
+            while self.get_sim_time() < start_s + seconds:
+                self.vortex_assert_no_false_landing(2, what, start_s, height, send=send)
+                wind_ms = min(max(wind_ms + 0.5 * (0.4 - climb_rate()), limits_ms[0]), limits_ms[1])
+                self.set_parameter("SIM_WIND_SPD", round(wind_ms, 2))
+            end_s = self.get_sim_time()
+        finally:
+            self.set_parameter("SIM_WIND_SPD", 0)
+        self.progress("%s: the second updraft was %.2f m/s at its end, and the vehicle came from %.1f m to %.1f m" %
+                      (what, wind_ms, start_m, height()))
+        return (what, start_s, end_s)
+
+    def vortex_wait_in_air(self, timeout, what):
+        """wait until the vehicle reports that it is in the air: it does not take off, and it does not land"""
+        tstart = self.get_sim_time()
+        while True:
+            m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+            time_s = self.get_sim_time_cached() - tstart
+            if m.landed_state == mavutil.mavlink.MAV_LANDED_STATE_IN_AIR:
+                self.progress("%s: in the air after %.1f s" % (what, time_s))
+                return
+            if time_s > timeout:
+                raise NotAchievedException("%s: landed_state %s after %.1f s, want IN_AIR" %
+                                           (what, self.landed_state_name(m.landed_state), time_s))
+
+    def vortex_assert_no_false_landing(self, seconds, what, start_s, height, send=None):
+        """the vehicle stays in flight for some seconds. After a different state, print the conditions since start_s. The log
+        shows if it was a landing"""
+        try:
+            self.vortex_assert_in_air_for(seconds, what, send=send)
+        except NotAchievedException as e:
+            (height_m, end_s) = (height(), self.get_sim_time())
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.delay_sim_time(2, reason="the log gets its last records")
+            (_, landings) = self.vortex_landing_conditions((what, start_s, end_s))
+            if not landings and "ON_GROUND" not in str(e):
+                raise NotAchievedException("no landing in the log, at a height of %.1f m: %s" % (height_m, e))
+            raise NotAchievedException("FALSE LANDING at a height of %.1f m: %s" % (height_m, e))
+
+    def vortex_landing_conditions(self, window):
+        """Read the current onboard log for (name, start, end) in s of vehicle time, and print the time of each condition of
+        the land detector. Returns the longest period in s in which all signs, the motors at the lower limit, the minimum mix
+        and a demanded descent of the controller were there, and the landings above 2 m. LDET has no flag for a height target
+        that the vehicle holds: a demanded descent that does not permit a landing for more than 3 s shows it
+        (AC_LandingDemand::HOLD_MS)"""
+        (what, start_s, end_s) = window
+        self.assert_log_has_no_dropped_blocks(self.current_onboard_log_filepath())
+        dfreader = self.dfreader_for_current_onboard_log()
+        LAND_COMPLETE = 18          # LogEvent::LAND_COMPLETE
+        DESCENT_MIN_MS = 0.05       # AC_LandingDemand
+        BITS = ((5, "no rangefinder height of 2 m or more"), (6, "vertical speed"), (7, "acceleration"),
+                (9, "motors at the lower limit"), (10, "minimum mix"), (12, "landing permitted by the demand"),
+                (13, "time of the landing with no demand"))
+        SIGNS = self.VORTEX_LDET_CONTACT_SIGNS | 1 << 10
+        LARGE_ANGLE = 1 << 8
+        times = {}
+        landings = []
+        (flags, desired_ms, height, last_s) = (0, 0.0, None, None)
+        longest = period = 0.0
+        while True:
+            m = dfreader.recv_match(type=["CTUN", "LDET", "PSCD", "EV"])
+            if m is None:
+                break
+            now_s = m.TimeUS * 1.0e-6
+            if last_s is not None and start_s <= last_s and now_s <= end_s:
+                # the last records stay valid until the next ones
+                dt = now_s - last_s
+                signs = flags & (SIGNS | LARGE_ANGLE) == SIGNS
+                descends = desired_ms < -DESCENT_MIN_MS
+                states = [name for (bit, name) in BITS if flags & (1 << bit)]
+                states += ["all signs, motors and mix"] if signs else []
+                states += ["descent demanded by the controller"] if descends else []
+                states += ["a held height target (descent demanded, landing not permitted)"] if (
+                    descends and not flags & (1 << 12 | self.VORTEX_LDET_LANDED)) else []
+                for name in states:
+                    times[name] = times.get(name, 0.0) + dt
+                period = period + dt if signs and descends else 0.0
+                longest = max(longest, period)
+            last_s = now_s
+            if m.get_type() == "LDET":
+                flags = m.Flags
+            elif m.get_type() == "PSCD":
+                desired_ms = -m.DVD
+            elif m.get_type() == "CTUN":
+                height = m.Alt
+            elif m.Id == LAND_COMPLETE and now_s >= start_s and height is not None and height > 2:
+                landings.append("%.1f m at %.1f s" % (height, now_s))
+        self.progress("%s: the conditions of the land detector in %.1f s:" % (what, end_s - start_s))
+        for (name, time_s) in times.items():
+            self.progress("    %s: %.1f s" % (name, time_s))
+        self.progress("%s: longest period with all signs and a demanded descent %.1f s, landings above 2 m: %s" %
+                      (what, longest, landings or "none"))
+        return (longest, landings)
+
+    def VortexLandDetectorUpdraftLong(self):
+        """Vortex: a vehicle that holds its altitude for 60 s in an updraft, with the motors at the lower limit, stays in
+        flight, and it flies on after the updraft. The holds are in GUIDED (a velocity target and a position target),
+        LOITER, BRAKE, AUTO and RTL, each directly after a descent. A descent at the end of the updraft does not land
+        the vehicle in the air. The log must show that the landing signs were true for more than the 1 s of the land
+        detector in the two holds in GUIDED with a velocity target and "force flying", so that the test proves the demand rule
+        and not the weather. The test prints the time of the signs in the other holds. One updraft gives no demanded descent:
+        for the rule of the height target refer to VortexLandDetectorSecondUpdraft"""
+        self.context_push()
+        try:
+            self.set_parameters({
+                "PILOT_SPD_DN": 3,
+                "RNGFND1_TYPE": 0,
+                "RTL_ALT_M": 15,            # RTL holds at the present altitude, which is higher
+                "RTL_LOIT_TIME": 60000,
+                "SIM_WIND_T": 1,            # the same wind at every altitude
+                "SIM_WIND_SPD": 0,
+                "SIM_WIND_DIR_Z": 90,       # straight up
+            })
+            self.wait_ready_to_arm()        # the mission needs the home position
+            self.upload_simple_relhome_mission([
+                (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 0, 55),
+                (mavutil.mavlink.MAV_CMD_NAV_LOITER_UNLIM, 0, 0, 55),
+            ])
+            # refer to VortexLandDetectorNoFalseGroundContact
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+            self.takeoff(60, mode="LOITER")
+            self.context_collect("STATUSTEXT")
+            self.run_auxfunc(159, 2)
+            wind_ms = self.vortex_find_motor_limit_updraft()
+
+            windows = []
+            for (name, kind, force_flying, more_ms, hold_s) in self.VORTEX_UPDRAFT_LONG_HOLDS:
+                self.start_subtest(name)
+                self.vortex_loiter_at_altitude(60)
+                self.run_auxfunc(159, 2 if force_flying else 0)
+                send = self.vortex_start_hold(kind)
+                self.delay_sim_time(3, reason="the descent stops")
+                self.set_parameter("SIM_WIND_SPD", wind_ms + more_ms)
+                start_s = self.get_sim_time()
+                self.vortex_assert_in_air_for(hold_s, name, send=send)
+                windows.append((name, start_s, self.get_sim_time()))
+                self.set_parameter("SIM_WIND_SPD", 0)
+                # the throttle mix ratio recovers at 0.05 per s, so it needs 20 s
+                self.vortex_assert_in_air_for(20 if kind != "RTL" else 10, "%s, after the updraft" % name, send=send)
+                self.vortex_assert_no_ground_hit(name)
+                alt = self.get_altitude(relative=True)
+                self.progress("%s: altitude %.1f m after the updraft" % (name, alt))
+                if alt < 30:
+                    raise NotAchievedException("%s: altitude %.1f m after the updraft, want 30 m or more" % (name, alt))
+
+            self.start_subtest("a descent at the end of the updraft")
+            name = "LOITER, then a descent"
+            self.vortex_loiter_at_altitude(60)
+            self.run_auxfunc(159, 2)
+            self.vortex_start_hold("LOITER")
+            self.delay_sim_time(3, reason="the descent stops")
+            self.set_parameter("SIM_WIND_SPD", wind_ms)
+            self.vortex_assert_in_air_for(40, name)
+            # the updraft stops first: a descent demand in the updraft is a different case
+            self.set_parameter("SIM_WIND_SPD", 0)
+            self.set_rc(3, 1000)
+            self.vortex_assert_in_air_for(5, name)
+            self.set_rc(3, 1500)
+            self.vortex_assert_in_air_for(20, "%s, after the updraft" % name)
+            self.vortex_assert_no_ground_hit(name)
+
+            self.run_auxfunc(159, 0)
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=180)
+
+            (longest, landings) = self.vortex_landing_signs_in_log(windows, 2.0)
+            for (name, _, _) in windows:
+                self.progress("%s: longest period with the landing signs %.1f s" % (name, longest[name]))
+            if landings:
+                raise NotAchievedException("landing detected above 2 m: %s" % landings[:5])
+            # the control: these two holds always had the signs until the end of the hold. The others can stay in
+            # balance at 1 % throttle, and the motors are then not at the lower limit
+            for (name, kind, force_flying, _, _) in self.VORTEX_UPDRAFT_LONG_HOLDS:
+                if kind == "GUIDED" and force_flying and longest[name] < 2:
+                    raise NotAchievedException("%s: the landing signs were true for %.1f s, want 2 s or more" %
+                                               (name, longest[name]))
+        finally:
+            self.set_rc(3, 1000)
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            # the reboot also clears the option "force flying"
+            self.reboot_sitl()
+
+    def VortexLandDetectorSecondUpdraft(self):
+        """Vortex: a vehicle that holds a height does not land in an updraft. An updraft lifts it, and the controller demands a
+        descent back to the height. A second updraft stops this descent, with the motors at the lower limit. The vehicle stays
+        in flight in each of these parts, because the descent is no demand for a landing (Copter::descends_to_land()):
+        - GUIDED directly after the takeoff command, with no target
+        - GUIDED with a position target, and with a position target with a speed of zero: these can go below the ground, so
+          they are a demand until the vehicle is at their height
+        - RTL at RTL_ALT_FINAL_M
+        - FOLLOW behind a vehicle at a constant height
+        Each part is one flight. The log must show all signs of a landing together with the demanded descent for 2 s or more:
+        the land detector needs 1 s for a landing. The test flies all parts, and then it shows each failure"""
+        ALT = 30
+        FINAL_ALT = 20
+        LEAD_DISTANCE = 20
+        MASK = MAV_POS_TARGET_TYPE_MASK
+        self.context_push()
+        try:
+            self.set_parameters({
+                "FOLL_ENABLE": 1,
+                "RNGFND1_TYPE": 0,
+                "RTL_ALT_M": 15,            # RTL returns at the present altitude, which is higher
+                "RTL_ALT_FINAL_M": FINAL_ALT,
+                "RTL_LOIT_TIME": 1000,
+                "SIM_WIND_T": 1,            # the same wind at every altitude
+                "SIM_WIND_SPD": 0,
+                "SIM_WIND_DIR_Z": 90,       # straight up
+                # the default of the tests is 10 Hz, and a change of the LDET flags can then be lost
+                "LOG_FILE_RATEMAX": 0,
+            })
+            self.set_parameters({
+                "FOLL_SYSID": self.mav.source_system,
+                "FOLL_ALT_TYPE": 1,         # the height above home
+                "FOLL_OFS_TYPE": 0,         # north, east, down
+                "FOLL_OFS_X": -LEAD_DISTANCE,
+            })
+            self.context_collect("STATUSTEXT")
+            self.wait_ready_to_arm()
+            loc = self.mav.location()
+            lead = self.offset_location_ne(loc, LEAD_DISTANCE, 0)
+
+            def send_position():
+                self.send_set_position_target_global_int(int(loc.lat * 1e7), int(loc.lng * 1e7), ALT)
+
+            def send_position_and_speed():
+                self.mav.mav.set_position_target_global_int_send(
+                    0,  # timestamp
+                    self.sysid_thismav(),
+                    1,  # target component id
+                    mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+                    MASK.ACC_IGNORE | MASK.YAW_IGNORE | MASK.YAW_RATE_IGNORE,
+                    int(loc.lat * 1e7), int(loc.lng * 1e7), ALT,
+                    0, 0, 0,
+                    0, 0, 0,
+                    0, 0)
+
+            def send_lead():
+                self.mav.mav.global_position_int_send(
+                    int(self.get_sim_time_cached() * 1000),
+                    int(lead.lat * 1e7), int(lead.lng * 1e7),
+                    int((loc.alt + ALT) * 1000), ALT * 1000,
+                    0, 0, 0,    # speed
+                    0)          # heading
+
+            def height():
+                return self.get_altitude(relative=True)
+
+            def climb_rate():
+                return self.assert_receive_message("VFR_HUD", timeout=5).climb
+
+            def fly(name, mode, hold_m, send):
+                """one part. Returns the text of a failure, or None"""
+                self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+                self.context_clear_collection("STATUSTEXT")
+                self.takeoff(ALT, mode="GUIDED")
+                # takeoff() returns 1 m below the height, so the vehicle still takes off then
+                self.vortex_wait_in_air(10, "%s: the end of the takeoff" % name)
+                if send is not None:
+                    send()
+                if mode is not None:
+                    self.change_mode(mode)
+                # RTL goes 10 m down with 1.5 m/s. The rule of a target starts 0.3 m from it
+                self.vortex_assert_in_air_for(30, name, send=send)
+                if abs(height() - hold_m) > 0.5:
+                    return "test error: %s: the vehicle is at %.2f m, want %.1f m" % (name, height(), hold_m)
+                # 18 m/s lifts the vehicle with 2.6 m/s, and 16.07 m/s with 0.7 m/s (vortex_find_motor_limit_updraft)
+                window = self.vortex_second_updraft(name, 25, height, climb_rate, (18, 8, 16.07), (14, 18),
+                                                    send=send)
+                # in a model the vehicle is 16 m to 22 m above its height, and it comes back with 1.5 m/s or more
+                self.vortex_assert_in_air_for(25, "%s, after the updraft" % name, send=send)
+                after_m = height()
+                self.vortex_assert_no_ground_hit(name)
+                self.change_mode("LAND")
+                self.wait_disarmed(timeout=180)
+                (condition_s, landings) = self.vortex_landing_conditions(window)
+                if landings:
+                    return "FALSE LANDING above 2 m: %s: %s" % (name, landings[:5])
+                if condition_s < 2:
+                    return ("test error: %s: all signs and the demanded descent were there for %.1f s, want 2 s" %
+                            (name, condition_s))
+                if abs(after_m - hold_m) > 1:
+                    return "%s: %.1f m after the updraft, want %.1f m" % (name, after_m, hold_m)
+                return None
+
+            problems = []
+            for (name, mode, hold_m, send) in (
+                    ("GUIDED after the takeoff", None, ALT, None),
+                    ("GUIDED position target", None, ALT, send_position),
+                    ("GUIDED position target with a speed of zero", None, ALT, send_position_and_speed),
+                    ("RTL at its final height", "RTL", FINAL_ALT, None),
+                    ("FOLLOW", "FOLLOW", ALT, send_lead)):
+                self.start_subtest(name)
+                try:
+                    problem = fly(name, mode, hold_m, send)
+                except NotAchievedException as e:
+                    problem = "%s: %s" % (name, e)
+                if problem is None:
+                    continue
+                self.progress(problem)
+                problems.append(problem)
+                # the vehicle can be in the air: the next part starts on the ground
+                if self.armed():
+                    self.disarm_vehicle(force=True)
+                self.reboot_sitl()
+            if problems:
+                raise NotAchievedException("; ".join(problems))
+        finally:
+            self.set_rc(3, 1000)
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.reboot_sitl()
+
+    def VortexGuidedTakeoffState(self):
+        """Vortex: only a mode that does the automatic takeoff of GUIDED reports TAKEOFF. A change to FOLLOW in the climb of a
+        GUIDED takeoff gives IN_AIR. A change back to GUIDED also gives IN_AIR, and the vehicle holds its height: the takeoff
+        does not continue. In GUIDED_NOGPS an attitude target lifts the vehicle, and it reports IN_AIR also after a takeoff
+        command"""
+        TAKEOFF_ALT = 50
+        FOLLOW_ALT = 25
+        LEAD_DISTANCE = 20
+        mav = mavutil.mavlink
+        self.context_push()
+        try:
+            self.set_parameter("FOLL_ENABLE", 1)
+            self.set_parameters({
+                "FOLL_SYSID": self.mav.source_system,
+                "FOLL_ALT_TYPE": 1,         # the height above home
+                "FOLL_OFS_TYPE": 0,         # north, east, down
+                "FOLL_OFS_X": -LEAD_DISTANCE,
+                "RNGFND1_TYPE": 0,          # the takeoff height is above home
+            })
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+            self.change_mode("GUIDED")
+            self.wait_ready_to_arm()
+            loc = self.mav.location()
+            lead = self.offset_location_ne(loc, LEAD_DISTANCE, 0)
+
+            def send_lead():
+                self.mav.mav.global_position_int_send(
+                    int(self.get_sim_time_cached() * 1000),
+                    int(lead.lat * 1e7), int(lead.lng * 1e7),
+                    int((loc.alt + FOLLOW_ALT) * 1000), FOLLOW_ALT * 1000,
+                    0, 0, 0,    # speed
+                    0)          # heading
+
+            def send_climb(thrust):
+                self.mav.mav.set_attitude_target_send(
+                    0,          # time_boot_ms
+                    self.sysid_thismav(),
+                    1,          # target compid
+                    0,          # bitmask of things to ignore
+                    mavextra.euler_to_quat([0, 0, 0]),
+                    0, 0, 0,    # body rates
+                    thrust)     # a climb rate: 0.5 is zero, and 1 is WP_SPD_UP
+
+            self.start_subtest("GUIDED to FOLLOW in the climb")
+            self.arm_vehicle()
+            self.run_cmd(mav.MAV_CMD_NAV_TAKEOFF, p7=TAKEOFF_ALT)
+            self.wait_altitude(8, TAKEOFF_ALT, relative=True, timeout=30)
+            m = self.assert_receive_message("EXTENDED_SYS_STATE", timeout=5)
+            if m.landed_state != mav.MAV_LANDED_STATE_TAKEOFF:
+                raise NotAchievedException("landed_state %s in the climb, want TAKEOFF" %
+                                           self.landed_state_name(m.landed_state))
+            self.change_mode("FOLLOW")
+            alt = self.get_altitude(relative=True)
+            if alt > TAKEOFF_ALT - 5:
+                raise NotAchievedException("test error: the takeoff was almost complete, at %.1f m" % alt)
+            self.vortex_wait_in_air(3, "FOLLOW")
+            self.vortex_assert_in_air_for(20, "FOLLOW", send=send_lead)
+            alt = self.get_altitude(relative=True)
+            if abs(alt - FOLLOW_ALT) > 1:
+                raise NotAchievedException("FOLLOW: the vehicle is at %.1f m, want %.1f m" % (alt, FOLLOW_ALT))
+
+            self.start_subtest("FOLLOW to GUIDED")
+            self.change_mode("GUIDED")
+            self.vortex_wait_in_air(3, "GUIDED")
+            self.vortex_assert_in_air_for(15, "GUIDED")
+            alt = self.get_altitude(relative=True)
+            if abs(alt - FOLLOW_ALT) > 1:
+                raise NotAchievedException("GUIDED: the vehicle is at %.1f m, want %.1f m" % (alt, FOLLOW_ALT))
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=120)
+
+            self.start_subtest("GUIDED_NOGPS: a takeoff command, then an attitude target")
+            self.change_mode("GUIDED_NOGPS")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.run_cmd(mav.MAV_CMD_NAV_TAKEOFF, p7=10)
+            tstart = self.get_sim_time()
+            while self.get_altitude(relative=True) < 8:
+                if self.get_sim_time_cached() - tstart > 30:
+                    raise NotAchievedException("GUIDED_NOGPS: no climb to 8 m in 30 s")
+                send_climb(0.9)
+            send_climb(0.5)
+            self.vortex_wait_in_air(3, "GUIDED_NOGPS")
+            self.vortex_assert_in_air_for(5, "GUIDED_NOGPS", send=lambda: send_climb(0.5))
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=120)
+        finally:
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.reboot_sitl()
+
+    def VortexLandDetectorUsualLanding(self):
+        """Vortex: each state that goes down to land has its landing in the usual time after the touchdown. No rangefinder:
+        LAND, RTL, a LAND item and a waypoint below the ground in AUTO, a velocity target and a position target below the
+        ground in GUIDED, and the throttle stick in LOITER and ALT_HOLD. The landing with no demand needs 10 s with a
+        constant height, so a landing in less than 5 s that had the demand is the usual one. VortexPayloadPlaceRelease
+        examines the payload place: after a failed release it climbs if there is no landing in 3 s"""
+        self.vortex_land_detector_test_begin({
+            "PILOT_SPD_DN": 1,
+            "RTL_ALT_M": 5,
+            "RTL_LOIT_TIME": 0,
+            # the default of the tests is 10 Hz, and a record of a change can then be lost
+            "LOG_FILE_RATEMAX": 0,
+        })
+        PERMITTED = 1 << 12
+        # from 5 m with 0.5 m/s, the way back of RTL, and the landing
+        LIMIT_S = 30
+        try:
+            for (name, mode) in (("LAND", "LAND"), ("RTL", "RTL"), ("AUTO, a LAND item", "AUTO"),
+                                 ("AUTO, a waypoint below the ground", "AUTO"),
+                                 ("GUIDED, a velocity target", "GUIDED"),
+                                 ("GUIDED, a position target below the ground", "GUIDED"),
+                                 ("LOITER, the stick down", "LOITER"), ("ALT_HOLD, the stick down", "ALT_HOLD")):
+                self.start_subtest(name)
+                velocity = None
+                if mode == "AUTO":
+                    if "LAND" in name:
+                        item = (mavutil.mavlink.MAV_CMD_NAV_LAND, 0, 0, 0)
+                    else:
+                        item = (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 0, -5)
+                    self.start_flying_simple_relhome_mission([(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 5), item])
+                    self.wait_current_waypoint(2, timeout=60)
+                    start_s = self.get_sim_time()
+                else:
+                    self.takeoff(5, mode=mode if mode in ("GUIDED", "ALT_HOLD") else "LOITER")
+                    start_s = self.get_sim_time()
+                    if "velocity" in name:
+                        velocity = (0, 0, 0.5)
+                    elif "position" in name:
+                        loc = self.mav.location()
+                        self.send_set_position_target_global_int(int(loc.lat * 1e7), int(loc.lng * 1e7), -5)
+                    elif "stick" in name:
+                        self.set_rc(3, 1000)
+                    else:
+                        self.change_mode(mode)
+                self.vortex_wait_landing(LIMIT_S, start_s, velocity=velocity)
+                landed_s = self.vortex_print_touchdown(start_s).get("landed")
+                m = self.vortex_last_record_before_landing(start_s)
+                usual = m.Flags & PERMITTED and not m.Flags & self.VORTEX_LDET_SLOW_LANDING
+                if landed_s is None or landed_s >= 5 or not usual:
+                    raise NotAchievedException("%s: the landing was %s s after the touchdown, LDET flags 0x%04x before it: "
+                                               "want less than 5 s, and the demand" % (name, landed_s, m.Flags))
+        finally:
+            self.vortex_land_detector_test_end()
+
+    def vortex_last_record_before_landing(self, start_s):
+        """the last LDET record before the first landing after start_s (s of vehicle time) in the current onboard log. The
+        event LAND_COMPLETE gives the time of the landing. The record of the landing itself is not sufficient: the vehicle
+        writes LDET one time in 20 ms at most, and the signs of a landing are calculated only until the landing. So the
+        first record with LANDED can have no sign. Before the landing the signs stay for 1 s or more"""
+        self.assert_log_has_no_dropped_blocks(self.current_onboard_log_filepath())
+        dfreader = self.dfreader_for_current_onboard_log()
+        LAND_COMPLETE = 18      # LogEvent::LAND_COMPLETE
+        last = None
+        while True:
+            m = dfreader.recv_match(type=["LDET", "EV"])
+            if m is None:
+                raise NotAchievedException("no landing in the log after %.1f s" % start_s)
+            if m.get_type() == "LDET":
+                last = m
+            elif m.Id == LAND_COMPLETE and m.TimeUS * 1.0e-6 > start_s:
+                if last is None or last.Flags & self.VORTEX_LDET_LANDED:
+                    raise NotAchievedException("no LDET record between the takeoff and the landing")
+                return last
+
+    def vortex_print_touchdown(self, start_s):
+        """print the touchdown after start_s (s of vehicle time) from the current onboard log: a row for each second and
+        for each change of the LDET flags, and a result line. On the ground the vertical controller moves the throttle to
+        zero. The noise of the accelerometers then puts it a little above zero for some loops, and the flag of the lower
+        limit is off for this time (AC_LandingDemand::ABSENT_MS). Returns the times (s) of the flags after the touchdown"""
+        dfreader = self.dfreader_for_current_onboard_log()
+        bits = ((9, "motors at the lower limit"), (10, "minimum mix"), (12, "landing permitted"), (13, "slow landing"),
+                (14, "ground reading"), (0, "landed"))
+        self.progress("LDET bits: %s" % ", ".join(["%u %s" % bit for bit in bits]))
+        self.progress("time (s), height (m) of the simulator, of the estimate and of its target, throttle, LDET flags, HChg")
+        last = {}
+        touchdown_s = None
+        first = {}
+        next_row_s = 0
+        flags = 0
+        while True:
+            m = dfreader.recv_match(type=["CTUN", "LDET", "SIM2"])
+            if m is None:
+                break
+            t = m.TimeUS * 1.0e-6
+            last[m.get_type()] = m
+            if t < start_s or len(last) < 3:
+                continue
+            sim_alt = -last["SIM2"].PD
+            if touchdown_s is None:
+                # the frame of the simulated vehicle is 0.1 m high
+                if sim_alt > 0.15:
+                    continue
+                touchdown_s = t
+            changed = last["LDET"].Flags != flags
+            flags = last["LDET"].Flags
+            for (bit, name) in bits:
+                if flags & (1 << bit):
+                    first.setdefault(name, t - touchdown_s)
+            if changed or t >= next_row_s:
+                next_row_s = t + 1
+                (ctun, ldet) = (last["CTUN"], last["LDET"])
+                self.progress("%6.2f  %6.2f %6.2f %6.2f  %5.2f  0x%04x %6.2f" %
+                              (t - touchdown_s, sim_alt, ctun.Alt, ctun.DAlt, ctun.ThO, flags, ldet.HChg))
+            if "landed" in first:
+                break
+        self.progress("TOUCHDOWN after the ground contact: %s" %
+                      ", ".join(["%s %.1f s" % (name, time_s) for (name, time_s) in first.items()]))
+        return first
+
+    def vortex_assert_landing_cause(self, start_s, rangefinder):
+        """the first landing after start_s (s of vehicle time) has the ground reading if there is a rangefinder, and only
+        then. Return the last LDET record before it"""
+        m = self.vortex_last_record_before_landing(start_s)
+        self.progress("before the landing: LDET flags 0x%04x, height change %.2f m" % (m.Flags, m.HChg))
+        if bool(m.Flags & self.VORTEX_LDET_GROUND_READING) != rangefinder:
+            raise NotAchievedException("LDET flags 0x%04x before the landing: want %s ground reading" %
+                                       (m.Flags, "a" if rangefinder else "no"))
+        return m
+
+    def vortex_assert_rangefinder_on_ground(self):
+        """the rangefinder agrees with RNGFND1_GNDCLR before the takeoff. If not, AC_GroundReading does not use it, and the
+        test does not examine the ground reading"""
+        self.wait_ready_to_arm()
+        reading_m = self.get_rangefinder_distance()
+        # the default of RNGFND1_GNDCLR, and AC_GroundReading::MARGIN_M
+        limit_m = 0.1 + 0.25
+        self.progress("the rangefinder shows %.2f m on the ground" % reading_m)
+        if reading_m > limit_m:
+            raise NotAchievedException("test error: the rangefinder shows %.2f m on the ground, want %.2f m or less" %
+                                       (reading_m, limit_m))
+
+    def vortex_wait_landing(self, limit_s, start_s, velocity=None):
+        """wait for the landing and the disarm. Print the touchdown from the log, also if there is no landing"""
+        try:
+            self.vortex_wait_on_ground(limit_s, velocity=velocity)
+        except NotAchievedException:
+            self.disarm_vehicle(force=True)
+            self.vortex_print_touchdown(start_s)
+            raise
+        self.set_rc(3, 1000)
+        self.wait_disarmed(timeout=self.VORTEX_LAND_DISARM_LIMIT_S)
+        self.vortex_print_touchdown(start_s)
+
+    def vortex_end_of_demand_touchdowns(self, what, rangefinder):
+        """the touchdowns of VortexLandDetectorEndOfDemand, each from 5 m. The time limits are the sum of these times: 3 s
+        after the ground contact until the absences of the lower limit of the motors are less than 5 % of the time, and
+        10 s for the landing with no demand. The logs give 0.2 s to 2.5 s for the first time, and 6 s if the vehicle
+        comes to the ground with no demand. A rangefinder that shows the ground gives the landing in 1 s and not in
+        10 s. The rest is for one new start of the time"""
+        for hold_stick in True, False:
+            self.start_subtest("%s, LOITER: the stick %s" %
+                               (what, "stays down" if hold_stick else "goes to the centre after the touchdown"))
+            self.takeoff(5, mode="LOITER")
+            start_s = self.get_sim_time()
+            self.context_clear_collection("STATUSTEXT")
+            self.set_rc(3, 1000)
+            self.wait_statustext("SIM Hit ground", check_context=True, timeout=30)
+            if hold_stick:
+                # the pilot must do this. The logs give 1.4 s to 1.5 s
+                self.vortex_wait_landing(10, start_s)
+                continue
+            # the vehicle has a height target again. The sum is 13 s, and 4 s with a rangefinder
+            self.delay_sim_time(0.5)
+            self.set_rc(3, 1500)
+            self.vortex_wait_landing(8 if rangefinder else 20, start_s)
+            self.vortex_assert_landing_cause(start_s, rangefinder)
+
+        self.start_subtest("%s, GUIDED: position target 1 m below the ground" % what)
+        self.takeoff(5, mode="GUIDED")
+        start_s = self.get_sim_time()
+        loc = self.mav.location()
+        self.send_set_position_target_global_int(int(loc.lat * 1e7), int(loc.lng * 1e7), -1)
+        # 7 s for the descent, and then the sum of the times
+        self.vortex_wait_landing(15 if rangefinder else 27, start_s)
+        self.vortex_assert_landing_cause(start_s, rangefinder)
+
+        self.start_subtest("%s, GUIDED: a touchdown with no demand" % what)
+        self.takeoff(5, mode="GUIDED")
+        start_s = self.get_sim_time()
+        while self.get_altitude(relative=True) > 0.6:
+            if self.get_sim_time_cached() - start_s > 30:
+                raise NotAchievedException("no descent to 0.6 m in 30 s")
+            self.vortex_send_guided_velocity(0, 0, 0.5)
+        # 0.04 m/s is less than AC_LandingDemand::DESCENT_MIN_MS. The descent of 0.6 m needs 15 s. An error of 0.4 m in
+        # the height estimate is 10 s more. Then the sum is 16 s, and 7 s with a rangefinder
+        self.vortex_wait_landing(36 if rangefinder else 48, start_s, velocity=(0, 0, 0.04))
+        m = self.vortex_assert_landing_cause(start_s, rangefinder)
+        if not m.Flags & self.VORTEX_LDET_SLOW_LANDING:
+            raise NotAchievedException("LDET flags %u: the landing had a demand" % m.Flags)
+        if abs(m.HChg) > self.VORTEX_SLOW_LANDING_HEIGHT_M:
+            raise NotAchievedException("height change %.2f m in the landing time" % m.HChg)
+
+    def VortexLandDetectorEndOfDemand(self):
+        """Vortex: the land detector detects a touchdown in LOITER in 10 s while the stick stays down. It also detects a
+        touchdown at which the descent demand ends: in LOITER with the stick at the centre after the touchdown, in
+        GUIDED with a position target 1 m below the ground, and in GUIDED with a descent speed that is too low for a
+        demand (the landing after 10 s at a constant height). The vehicle flies them without and with a rangefinder. The
+        rangefinder shows the ground, so the landing is then faster"""
+        self.vortex_land_detector_test_begin({
+            "PILOT_SPD_DN": 1,
+            # the default of the tests is 10 Hz, and a record of a change can then be lost
+            "LOG_FILE_RATEMAX": 0,
+            # With the terrain data of a test before, the simulated rangefinder shows 0.56 m on the ground: the data has
+            # steps of 1 m, and the vehicle stands at the height of home
+            "SIM_TERRAIN": 0,
+        })
+        try:
+            self.vortex_end_of_demand_touchdowns("no rangefinder", False)
+            self.set_analog_rangefinder_parameters()
+            self.reboot_sitl()
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+            self.vortex_assert_rangefinder_on_ground()
+            self.vortex_end_of_demand_touchdowns("rangefinder", True)
+        finally:
+            self.vortex_land_detector_test_end()
+
+    def VortexLandDetectorConstantRangefinder(self):
+        """Vortex: a rangefinder that shows a low value all the time gives no landing in the air: in a hold of 60 s in an
+        updraft with the motors at the lower limit, the log has the landing signs but no ground reading. A hold that
+        starts at 1.5 m with a correct rangefinder also gives no ground reading, and the landing after it has one"""
+        self.context_push()
+        try:
+            self.set_analog_rangefinder_parameters()
+            self.set_parameters({
+                # refer to VortexLandDetectorEndOfDemand
+                "LOG_FILE_RATEMAX": 0,
+                "SIM_TERRAIN": 0,
+                "SIM_WIND_T": 1,            # the same wind at every altitude
+                "SIM_WIND_SPD": 0,
+                "SIM_WIND_DIR_Z": 90,       # straight up
+                # metres for each volt: with a very large value the sensor shows 0 m at each height
+                "SIM_SONAR_SCALE": 1000000,
+            })
+            self.reboot_sitl()
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+
+            self.start_subtest("a rangefinder that always shows 0 m")
+            # GUIDED has no surface tracking, so the wrong reading does not move the vehicle
+            self.takeoff(60, mode="GUIDED")
+            self.context_collect("STATUSTEXT")
+            self.context_set_message_rate_hz("RANGEFINDER", self.sitl_streamrate())
+            m = self.assert_receive_message("RANGEFINDER", timeout=5)
+            if m.distance > 0.1:
+                raise NotAchievedException("the rangefinder shows %.2f m, want 0 m" % m.distance)
+            self.run_auxfunc(159, 2)
+            self.vortex_send_guided_velocity(0, 0, 0)
+            wind_ms = self.vortex_find_motor_limit_updraft()
+            self.vortex_start_hold("GUIDED")
+            self.delay_sim_time(3, reason="the descent stops")
+            self.set_parameter("SIM_WIND_SPD", wind_ms)
+            start_s = self.get_sim_time()
+            # refer to VORTEX_UPDRAFT_LONG_HOLDS
+            self.vortex_assert_in_air_for(60, "constant rangefinder")
+            windows = [("constant rangefinder", start_s, self.get_sim_time())]
+            self.set_parameter("SIM_WIND_SPD", 0)
+            self.vortex_assert_in_air_for(20, "constant rangefinder, after the updraft")
+            self.vortex_assert_no_ground_hit("constant rangefinder")
+            self.run_auxfunc(159, 0)
+            # LAND is slow with a low reading
+            self.set_parameter("SIM_SONAR_SCALE", 12.1212)
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=180)
+            (longest, landings) = self.vortex_landing_signs_in_log(windows, 2.0)
+            self.progress("longest period with the landing signs %.1f s" % longest["constant rangefinder"])
+            if landings:
+                raise NotAchievedException("landing detected above 2 m: %s" % landings[:5])
+            if longest["constant rangefinder"] < 2:
+                raise NotAchievedException("the landing signs were true for %.1f s, want 2 s or more" %
+                                           longest["constant rangefinder"])
+            self.vortex_assert_no_ground_reading(windows[0][1], windows[0][2])
+
+            self.start_subtest("a hold that starts at 1.5 m")
+            self.reboot_sitl()
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+            self.vortex_assert_rangefinder_on_ground()
+            self.takeoff(5, mode="GUIDED")
+            self.context_clear_collection("STATUSTEXT")
+            tstart = self.get_sim_time()
+            while self.get_altitude(relative=True) > 1.6:
+                if self.get_sim_time_cached() - tstart > 30:
+                    raise NotAchievedException("no descent to 1.6 m in 30 s")
+                self.vortex_send_guided_velocity(0, 0, 0.5)
+            self.vortex_send_guided_velocity(0, 0, 0)
+            self.set_parameter("SIM_WIND_SPD", wind_ms)
+            start_s = self.get_sim_time()
+            self.vortex_assert_in_air_for(30, "hold from 1.5 m")
+            end_s = self.get_sim_time()
+            self.set_parameter("SIM_WIND_SPD", 0)
+            self.vortex_assert_in_air_for(20, "hold from 1.5 m, after the updraft")
+            self.vortex_assert_no_ground_hit("hold from 1.5 m")
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=180)
+            self.vortex_assert_no_ground_reading(start_s, end_s)
+            # the rangefinder of this part can give a ground reading
+            self.vortex_assert_landing_cause(end_s, True)
+        finally:
+            self.set_rc(3, 1000)
+            self.context_pop()
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            # the reboot also clears the option "force flying"
+            self.reboot_sitl()
+
+    def vortex_assert_no_ground_reading(self, start_s, end_s):
+        """no LDET record from start_s to end_s (s of vehicle time) has the ground reading, and also not the last record
+        before start_s: it stays valid until the next one"""
+        self.assert_log_has_no_dropped_blocks(self.current_onboard_log_filepath())
+        dfreader = self.dfreader_for_current_onboard_log()
+        count = 0
+        before = None
+        while True:
+            m = dfreader.recv_match(type=["LDET"])
+            if m is None or m.TimeUS * 1.0e-6 > end_s:
+                break
+            if m.TimeUS * 1.0e-6 < start_s:
+                before = m
+                continue
+            count += 1
+            if m.Flags & self.VORTEX_LDET_GROUND_READING:
+                raise NotAchievedException("ground reading in the air at %.1f s" % (m.TimeUS * 1.0e-6))
+        if before is None or before.Flags & self.VORTEX_LDET_GROUND_READING:
+            raise NotAchievedException("no LDET record before %.1f s, or it has a ground reading" % start_s)
+        self.progress("no ground reading in %u LDET records" % count)
+
+    def VortexLandDetectorGroundHeight(self):
+        """Vortex: landings in GUIDED on ground that is 20 m higher than home, and on ground that is much lower than home.
+        A position target 2 m below home lands the vehicle on the higher ground. Above the lower ground the vehicle
+        holds such a target. A velocity target then lands it"""
+        self.context_push()
+        try:
+            self.install_terrain_handlers_context()
+            self.set_parameters({
+                "RNGFND1_TYPE": 0,
+                "SIM_TERRAIN": 1,
+                "TERRAIN_ENABLE": 1,
+                "DISARM_DELAY": self.VORTEX_LAND_DISARM_DELAY_S,
+                "WP_SPD_DN": 3,
+            })
+            # the ground is 20 m higher 50 m to the north, and 160 m lower 400 m to the north (refer to
+            # EK3_OptflowTerrainScaleHeight)
+            self.customise_SITL_commandline(["--home", "KalaupapaCliffs"])
+            self.set_message_rate_hz('EXTENDED_SYS_STATE', 10)
+            self.wait_ready_to_arm()
+            tstart = self.get_sim_time()
+            while True:
+                if self.get_sim_time_cached() - tstart > 120:
+                    raise NotAchievedException("terrain tiles were never delivered")
+                report = self.assert_receive_message("TERRAIN_REPORT", timeout=10)
+                if report.pending == 0 and report.loaded > 0:
+                    break
+
+            def fly_north(north_m):
+                """go to 60 m above the first home and north_m to the north of it. Return the height above the ground"""
+                self.takeoff(60, mode="GUIDED")
+                self.fly_guided_move_local(north_m, 0, 60)
+                report = self.assert_receive_message("TERRAIN_REPORT", timeout=10)
+                self.progress("%.1f m above the ground" % report.current_height)
+                return report.current_height
+
+            self.start_subtest("ground higher than home: a position target 2 m below home")
+            height_m = fly_north(50)
+            if height_m > 50:
+                raise NotAchievedException("the vehicle is %.1f m above the ground, want less than 50 m" % height_m)
+            loc = self.mav.location()
+            self.send_set_position_target_global_int(int(loc.lat * 1e7), int(loc.lng * 1e7), -2)
+            self.vortex_wait_on_ground(60)
+            self.wait_disarmed(timeout=self.VORTEX_LAND_DISARM_LIMIT_S)
+
+            self.start_subtest("ground lower than home: the vehicle holds the target in the air")
+            height_m = fly_north(400)
+            if height_m < 150:
+                raise NotAchievedException("the vehicle is only %.1f m above the ground" % height_m)
+            loc = self.mav.location()
+            self.send_set_position_target_global_int(int(loc.lat * 1e7), int(loc.lng * 1e7), -2)
+            self.wait_altitude(-2.5, -1.5, relative=True, timeout=60)
+            self.vortex_assert_in_air_for(20, "position target above the lower ground")
+
+            self.start_subtest("ground lower than home: a velocity target")
+            # the arm on the higher ground moved home to it, so the ground is approximately 180 m lower: 60 s at 3 m/s
+            self.vortex_wait_on_ground(90, velocity=(0, 0, 3))
+            self.wait_disarmed(timeout=self.VORTEX_LAND_DISARM_LIMIT_S)
+        finally:
+            self.set_rc(3, 1000)
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            # no reboot here: the vehicle would start at KalaupapaCliffs again. The customised command line makes the
+            # test suite start SITL with the default command line and parameters after the test
+            self.context_pop()
+
     def tests1e(self):
         '''return list of all tests'''
         ret = ([
@@ -16414,6 +17429,18 @@ class AutoTestCopter(VortexAccessTests, VortexFaultTests, VortexFenceWaitTests, 
              self.FenceRelativeToTerrainMinAlt,
         ])
         return ret
+
+    def tests1f(self):
+        '''the Vortex tests of candidate 5: the state of a paused mission, the Return around obstacles and Remote ID'''
+        ret = []
+        ret.extend(self.vortex_mission_tests_copter_1f())
+        ret.extend(self.vortex_return_tests_copter())
+        ret.extend(self.vortex_remoteid_tests_copter())
+        return ret
+
+    def tests1g(self):
+        '''the Vortex tests of candidate 5: the landing pad'''
+        return self.vortex_precland_tests_copter()
 
     def tests2a(self):
         '''return list of all tests'''
@@ -19558,6 +20585,8 @@ return update, 1000
         ret.extend(self.tests1c())
         ret.extend(self.tests1d())
         ret.extend(self.tests1e())
+        ret.extend(self.tests1f())
+        ret.extend(self.tests1g())
         ret.extend(self.tests2a())
         ret.extend(self.tests2b())
         ret.extend(self.tests3a())
@@ -19579,6 +20608,8 @@ return update, 1000
         }
         ret.update(self.VORTEX_ACCESS_DISABLED)
         ret.update(self.VORTEX_FAULT_DISABLED)
+        ret.update(self.VORTEX_PRECLAND_DISABLED)
+        ret.update(self.VORTEX_OBSTACLE_DISABLED)
         if not os.environ.get("VORTEX_AIRFRAME_PARM"):
             # a skip, not a pass: the test examined nothing
             ret["VortexAirframeParameters"] = "needs VORTEX_AIRFRAME_PARM (the fw-e2e airframe job)"
@@ -19608,6 +20639,16 @@ class AutoTestCopterTests1d(AutoTestCopter):
 class AutoTestCopterTests1e(AutoTestCopter):
     def tests(self):
         return self.tests1e()
+
+
+class AutoTestCopterTests1f(AutoTestCopter):
+    def tests(self):
+        return self.tests1f()
+
+
+class AutoTestCopterTests1g(AutoTestCopter):
+    def tests(self):
+        return self.tests1g()
 
 
 class AutoTestCopterTests2a(AutoTestCopter):

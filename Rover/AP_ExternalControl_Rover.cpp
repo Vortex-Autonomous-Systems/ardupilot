@@ -143,6 +143,14 @@ uint32_t AP_ExternalControl_Rover::companion_segment_id() const
 }
 
 /*
+  Vortex: a segment of Rover has a time limit only if the mission gives it
+ */
+bool AP_ExternalControl_Rover::segment_has_time_limit() const
+{
+    return rover.mode_guided.limit_has_timeout();
+}
+
+/*
   Vortex F-19 (script item fault): a NAV_SCRIPT_TIME item of the mission
   runs in AUTO. A Lua script drives the vehicle
  */

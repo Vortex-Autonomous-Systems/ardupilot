@@ -233,7 +233,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _LOSS_ACT
     // @DisplayName: DDS companion loss action
-    // @Description: Action taken when the companion heartbeat or the DDS link is lost while the companion is in control (armed, in GUIDED or in its mission segment). Hold stops the vehicle and waits for the pilot. RTL falls back to Land and then Hold if it cannot be started.
+    // @Description: Action taken when the companion heartbeat or the DDS link is lost while the companion is in control (armed, in GUIDED or in its mission segment). Hold stops the vehicle and waits for the pilot. In a mission segment with no time limit, RTL and Land also act when no fence that limits the distance is on for longer than DDS_HB_TIMEOUT. RTL falls back to Land and then Hold if it cannot be started.
     // @Values: 0:Hold,1:RTL,2:Land
     // @User: Standard
     AP_GROUPINFO("_LOSS_ACT", 13, AP_DDS_Client, loss_action, 0),
@@ -301,6 +301,15 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
     // @Increment: 1
     // @User: Advanced
     AP_GROUPINFO("_UPD_LOCK", AP_DDS_Update_Lock::PARAM_INDEX, AP_DDS_Client, update_lock_s, 0),
+
+    // @Param: _LOSS_WAIT
+    // @DisplayName: DDS companion loss wait
+    // @Description: With DDS_LOSS_ACT 0 (Hold), the time that the vehicle holds after the companion was lost, before it returns as with DDS_LOSS_ACT 1. It also applies when the fence goes off in a mission segment with no time limit. The return does not come if a person acts: a mode change, a new target, a takeoff or a pause of the station, or a stick that moves the vehicle. The heartbeat of the companion does not stop the time. A setpoint or a command of the companion that the vehicle accepts stops it. With a low battery the vehicle returns at once. A new value also applies to a wait that runs, from the start of that wait. The value 0 sets this function to off: the vehicle holds. Values from 1 to 9 give 10 s. A negative value gives 900 s.
+    // @Units: s
+    // @Range: 0 900
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO("_LOSS_WAIT", 42, AP_DDS_Client, loss_wait_s, 0),
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
 #if AP_DDS_CLOCK_PUB_ENABLED
@@ -2294,6 +2303,7 @@ void AP_DDS_Client::update_control_config()
         .setpoint_timeout_ms = uint16_t(constrain_int16(setpoint_timeout_ms.get(), 0, 10000)),
         .heartbeat_timeout_ms = uint16_t(constrain_int16(heartbeat_timeout_ms.get(), 0, 30000)),
         .loss_action = action,
+        .loss_wait_s = loss_wait_s.get(),
         .rc_cutoff_channel = uint8_t(constrain_int16(rc_cutoff_channel.get(), 0, 16)),
         // Vortex F-19 (S-90): companion control is on when the DDS thread
         // runs, and when DDS_ENABLE is set for the next boot

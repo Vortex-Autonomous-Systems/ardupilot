@@ -28,6 +28,7 @@
 
 #include "SIM_Aircraft.h"
 #include <AP_HAL_SITL/SITL_State.h>
+#include <AP_Logger/AP_Logger.h>
 #include <AP_Terrain/AP_Terrain.h>
 
 using namespace SITL;
@@ -65,6 +66,22 @@ const AP_Param::GroupInfo ShipSim::var_info[] = {
     // @Units: m
     // @Vector3Parameter: 1
     AP_GROUPINFO("OFS",       7, ShipSim,  offset, 0),
+    // the indexes start at 20, so that a new parameter of ArduPilot has no conflict
+    // @Param: DHGT
+    // @DisplayName: Deck height
+    // @Description: Mean height of the ship's deck above the ground at home. The deck has the size SIM_SHIP_DSIZE, and the ground is beside it. A new value comes in 10 s
+    // @Units: m
+    AP_GROUPINFO("DHGT",     20, ShipSim,  deck_height, 0),
+    // @Param: HEAVE
+    // @DisplayName: Deck heave amplitude
+    // @Description: The deck goes up and down as a sine with this amplitude: half of the way from the lowest to the highest point. With 0 the deck does not go up and down. A new value comes in 10 s
+    // @Units: m
+    AP_GROUPINFO("HEAVE",    21, ShipSim,  heave, 0),
+    // @Param: HVPER
+    // @DisplayName: Deck heave period
+    // @Description: The period of the movement of SIM_SHIP_HEAVE. The lowest period is 1 second. A new value comes in 10 s
+    // @Units: s
+    AP_GROUPINFO("HVPER",    22, ShipSim,  heave_period, 10),
     AP_GROUPEND
 };
 
@@ -110,7 +127,105 @@ bool ShipSim::get_location(Location &loc) const
     }
     loc = home;
     loc.offset(ship.position.x, ship.position.y);
+    loc.alt += int32_t(deck.height_m * 100.0f);
     return true;
+}
+
+/*
+  one step of a change from one value to a different one. The rate is 0 at the
+  start and at the end
+ */
+void ShipSim::Ramp::update(float target, float dt)
+{
+    if (!active) {
+        if (is_equal(target, value)) {
+            return;
+        }
+        active = true;
+        from = value;
+        to = target;
+        time_s = 0.0f;
+    }
+    time_s += dt;
+    if (time_s >= TIME_S) {
+        active = false;
+        value = to;
+        rate = 0.0f;
+        accel = 0.0f;
+        return;
+    }
+    const float w = M_PI / TIME_S;
+    const float half = 0.5f * (to - from);
+    value = from + half * (1.0f - cosf(w * time_s));
+    rate = half * w * sinf(w * time_s);
+    accel = half * w * w * cosf(w * time_s);
+}
+
+/*
+  the height of the deck, and its first and second derivative
+ */
+void ShipSim::update_deck(float dt)
+{
+    if (!enable) {
+        height_ramp = {};
+        heave_ramp = {};
+        heave_freq_ramp = {};
+        heave_phase = 0.0f;
+        deck = {};
+        return;
+    }
+    height_ramp.update(deck_height, dt);
+    heave_ramp.update(MAX(heave.get(), 0.0f), dt);
+    heave_freq_ramp.update(M_2PI / MAX(heave_period.get(), 1.0f), dt);
+
+    const float w = heave_freq_ramp.value;
+    heave_phase = wrap_2PI(heave_phase + w * dt);
+    const float s = sinf(heave_phase);
+    const float c = cosf(heave_phase);
+    deck.height_m = height_ramp.value + heave_ramp.value * s;
+    deck.vel_up_ms = height_ramp.rate + heave_ramp.rate * s + heave_ramp.value * w * c;
+    deck.accel_up_mss = height_ramp.accel + heave_ramp.accel * s + 2.0f * heave_ramp.rate * w * c +
+                        heave_ramp.value * (heave_freq_ramp.rate * c - w * w * s);
+}
+
+bool ShipSim::get_deck(const Location &loc, Deck &d) const
+{
+    if (is_zero(height_ramp.value) && is_zero(heave_ramp.value)) {
+        return false;
+    }
+    Location shiploc;
+    if (!get_location(shiploc) || loc.get_distance(shiploc) > deck_size) {
+        return false;
+    }
+    d = deck;
+    return true;
+}
+
+/*
+  50 Hz, and at each start and end of a contact
+ */
+void ShipSim::log_deck(float height_m, bool contact)
+{
+#if HAL_LOGGING_ENABLED
+    const uint32_t now_ms = AP_HAL::millis();
+    if (contact == last_deck_contact && now_ms - last_deck_log_ms < 20) {
+        return;
+    }
+    last_deck_contact = contact;
+    last_deck_log_ms = now_ms;
+// @LoggerMessage: SDCK
+// @Description: Simulated deck of a ship that has a height or goes up and down
+// @Field: TimeUS: Time since system startup
+// @Field: H: height of the deck above the ground at home
+// @Field: V: speed of the deck, up is positive
+// @Field: A: acceleration of the deck, up is positive
+// @Field: Alt: height of the vehicle above the deck
+// @Field: C: 1 if the vehicle is on the deck
+    AP::logger().WriteStreaming("SDCK", "TimeUS,H,V,A,Alt,C", "smnom-", "F0000-", "QffffB",
+                                AP_HAL::micros64(),
+                                deck.height_m, deck.vel_up_ms, deck.accel_up_mss,
+                                height_m, uint8_t(contact));
+#endif
 }
 
 /*
@@ -248,6 +363,7 @@ void ShipSim::send_report(void)
         alt_mm = height * 1000;
     }
 #endif
+    alt_mm += int32_t(deck.height_m * 1000.0f);
 
     {  // send position
         Vector2f vel(ship.speed, 0);
@@ -258,10 +374,10 @@ void ShipSim::send_report(void)
         lat: loc.lat,
         lon: loc.lng,
         alt: alt_mm,
-        relative_alt: 0,
+        relative_alt: int32_t(deck.height_m * 1000.0f),
         vx: int16_t(vel.x*100),
         vy: int16_t(vel.y*100),
-        vz: 0,
+        vz: int16_t(-deck.vel_up_ms * 100.0f),
         hdg: uint16_t(ship.heading_deg*100)
         };
         mavlink_message_t msg;

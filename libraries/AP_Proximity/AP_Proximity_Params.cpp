@@ -95,7 +95,7 @@ const AP_Param::GroupInfo AP_Proximity_Params::var_info[] = {
 
     // @Param: _MIN
     // @DisplayName: Proximity minimum range
-    // @Description: Minimum expected range for Proximity Sensor. Setting this to 0 will set value to manufacturer reported range.
+    // @Description: Minimum expected range for Proximity Sensor. Setting this to 0 will set value to manufacturer reported range. The vehicle ignores a shorter distance. On Copter with AVOID_OBS_STOP 1, a shorter distance in an OBSTACLE_DISTANCE message (type 2) is an obstacle at this range.
     // @Units: m
     // @Range: 0 500
     // @User: Advanced

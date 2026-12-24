@@ -51,7 +51,7 @@ void Copter::fence_check()
 
     // Vortex: the action of a new breach can wait a short time for the position. The checks of the fence continue
     const uint8_t active = fence.get_breaches() & fence.get_enabled_fences();
-    const bool brake = fence.get_action() == AC_Fence::Action::BRAKE && !landing_continues_in_failsafe() &&
+    const bool brake = fence.get_action() == AC_Fence::Action::BRAKE && !landing_continues_in_breach() &&
                        fence.get_breach_distance(active) <= AC_FENCE_GIVE_UP_DISTANCE;
     const uint8_t breaches = fence_wait.due_breaches(AP_HAL::millis(), fence_wait_vehicle(), wait_step, brake,
                                                      position_ok(), fence_breaches.new_breaches, active);
@@ -79,7 +79,7 @@ void Copter::fence_check()
                 arming.disarm(AP_Arming::Method::FENCEBREACH);
 
             } else {
-                if (landing_continues_in_failsafe()) {
+                if (landing_continues_in_breach()) {
                     // Vortex: a landing at a wrong place is a smaller danger than a climb with an empty
                     // battery. If the mode is LAND, only its reason changes: the companion cannot stop
                     // the landing then
@@ -143,6 +143,18 @@ void Copter::fence_check()
     fence_breaches.have_updates = false; // fence checking can now be processed again
 }
 
+// Vortex: as landing_continues_in_failsafe(). A landing on a target that moves obeys the fence until its last part: a false
+// target must not lead the vehicle out of the fence
+bool Copter::landing_continues_in_breach() const
+{
+#if AC_PRECLAND_ENABLED
+    if (precland_lost.obeys_fence()) {
+        return false;
+    }
+#endif
+    return landing_continues_in_failsafe();
+}
+
 /*
   Vortex (owner ruling of 2026-12-24): the wait in BRAKE after a fence breach.
   AC_Fence_BrakeWait has the rules. The functions below give it the state of
@@ -180,6 +192,9 @@ AC_Fence_BrakeWait::Vehicle Copter::fence_wait_vehicle() const
     v.selected = mode_reason_is_selected(get_control_mode_reason());
     v.flies = motors->armed() && !ap.land_complete;
     v.landing = flightmode->is_landing();
+#if AC_PRECLAND_ENABLED
+    v.landing = v.landing && !precland_lost.obeys_fence();
+#endif
     return v;
 }
 

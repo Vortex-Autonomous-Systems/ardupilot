@@ -67,10 +67,22 @@ protected:
     bool in_companion_segment() const override WARN_IF_UNUSED;
     // Vortex F-19: the identity of the companion segment that runs now
     uint32_t companion_segment_id() const override WARN_IF_UNUSED;
+    // Vortex: the stick mixing moves the aircraft in a guided mode
+    bool pilot_moves_vehicle() const override WARN_IF_UNUSED;
+    // Vortex: each segment of Plane has a time limit (S-106)
+    bool segment_has_time_limit() const override WARN_IF_UNUSED
+    {
+        return true;
+    }
     // Vortex F-19: a Lua script flies a NAV_SCRIPT_TIME item of a mission
     bool in_script_control() const override WARN_IF_UNUSED;
     // Vortex F-18: AUTO, and each return that uses the mission
     bool flies_mission(bool &landing_sequence) const override WARN_IF_UNUSED;
+    // Vortex: the FENCE_ACTION values of fence_check()
+    bool fence_action_acts(int16_t action) const override WARN_IF_UNUSED
+    {
+        return AP_ExternalControl_FenceRule::action_acts(AP_ExternalControl_FenceRule::Vehicle::PLANE, action);
+    }
 };
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

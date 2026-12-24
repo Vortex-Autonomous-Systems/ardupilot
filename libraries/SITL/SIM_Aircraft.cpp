@@ -109,6 +109,7 @@ void Aircraft::set_start_location(const Location &start_loc, const float start_y
 */
 float Aircraft::ground_height_difference() const
 {
+    const float deck_height = ship_deck_height();
 #if AP_TERRAIN_AVAILABLE
     AP_Terrain *terrain = AP::terrain();
     float h1, h2;
@@ -118,10 +119,24 @@ float Aircraft::ground_height_difference() const
         terrain->height_amsl(home, h1, false) &&
         terrain->height_amsl(location, h2, false)) {
         h2 += local_ground_level;
-        return h2 - h1;
+        return h2 - h1 + deck_height;
     }
 #endif
-    return local_ground_level;
+    return local_ground_level + deck_height;
+}
+
+/*
+   Vortex: the height of the deck of a ship below the vehicle, 0 for no deck
+*/
+float Aircraft::ship_deck_height() const
+{
+#if AP_SIM_SHIP_ENABLED
+    ShipSim::Deck deck;
+    if (sitl != nullptr && sitl->models.shipsim.get_deck(location, deck)) {
+        return deck.height_m;
+    }
+#endif
+    return 0.0f;
 }
 
 float Aircraft::ambient_temperature_degC() const
@@ -551,7 +566,7 @@ float Aircraft::perpendicular_distance_to_rangefinder_surface() const
 #endif
 
     // default is ground sensing rangefinders
-    return sitl->state.height_agl;
+    return sitl->state.height_agl - ship_deck_height();
 }
 
 float Aircraft::rangefinder_range() const
@@ -747,10 +762,22 @@ void Aircraft::update_dynamics(const Vector3f &rot_accel)
     Vector3f accel_earth = dcm * accel_body;
     accel_earth += Vector3f(0.0f, 0.0f, GRAVITY_MSS);
 
+    // Vortex: the vertical movement of the deck of a ship, down is positive.
+    // It is 0 for the ground and for a deck that does not go up and down
+    float ground_accel_z = 0.0f;
+    float ground_vel_z = 0.0f;
+    bool over_deck = false;
+#if AP_SIM_SHIP_ENABLED
+    ShipSim::Deck deck;
+    if (sitl != nullptr && sitl->models.shipsim.get_deck(location, deck)) {
+        ground_accel_z = -deck.accel_up_mss;
+    }
+#endif
+
     // if we're on the ground, then our vertical acceleration is limited
     // to zero. This effectively adds the force of the ground on the aircraft
-    if (on_ground() && accel_earth.z > 0) {
-        accel_earth.z = 0;
+    if (on_ground() && accel_earth.z > ground_accel_z) {
+        accel_earth.z = ground_accel_z;
     }
 
     // work out acceleration as seen by the accelerometers. It sees the kinematic
@@ -773,10 +800,26 @@ void Aircraft::update_dynamics(const Vector3f &rot_accel)
     // airspeed
     update_eas_airspeed();
 
+#if AP_SIM_SHIP_ENABLED
+    // Vortex: the deck at the time of the new position
+    if (sitl != nullptr) {
+        sitl->models.shipsim.update_deck(delta_time);
+        over_deck = sitl->models.shipsim.get_deck(location, deck);
+        if (over_deck) {
+            ground_vel_z = -deck.vel_up_ms;
+        }
+    }
+#endif
+
+    // Vortex: on_ground() has a tolerance of 1 mm. A vehicle that goes up from
+    // a deck, or that a deck leaves, must not stay in it
+    const bool leaves_deck = over_deck && hagl() > 0.0f && velocity_ef.z < ground_vel_z - 0.001f;
+    const bool contact = on_ground() && !leaves_deck;
+
     // constrain height to the ground
-    if (on_ground()) {
+    if (contact) {
         if (!was_on_ground && AP_HAL::millis() - last_ground_contact_ms > 1000) {
-            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "SIM Hit ground at %f m/s", velocity_ef.z);
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "SIM Hit ground at %f m/s", velocity_ef.z - ground_vel_z);
             last_ground_contact_ms = AP_HAL::millis();
         }
         position.z = -(ground_level + frame_height - home.alt * 0.01f + ground_height_difference());
@@ -801,8 +844,8 @@ void Aircraft::update_dynamics(const Vector3f &rot_accel)
             // X, Y movement tracks ground movement
             velocity_ef.x = gnd_movement.x;
             velocity_ef.y = gnd_movement.y;
-            if (velocity_ef.z > 0.0f) {
-                velocity_ef.z = 0.0f;
+            if (velocity_ef.z > ground_vel_z) {
+                velocity_ef.z = ground_vel_z;
             }
             gyro.zero();
             use_smoothing = true;
@@ -841,8 +884,8 @@ void Aircraft::update_dynamics(const Vector3f &rot_accel)
             }
 
             velocity_ef = dcm * v_bf;
-            if (velocity_ef.z > 0.0f) {
-                velocity_ef.z = 0.0f;
+            if (velocity_ef.z > ground_vel_z) {
+                velocity_ef.z = ground_vel_z;
             }
             gyro.zero();
             gyro.z = yaw_rate;
@@ -862,8 +905,8 @@ void Aircraft::update_dynamics(const Vector3f &rot_accel)
             // X, Y movement tracks ground movement
             velocity_ef.x = gnd_movement.x;
             velocity_ef.y = gnd_movement.y;
-            if (velocity_ef.z > 0.0f) {
-                velocity_ef.z = 0.0f;
+            if (velocity_ef.z > ground_vel_z) {
+                velocity_ef.z = ground_vel_z;
             }
             gyro.zero();
             gyro.x = yaw_rate;
@@ -872,6 +915,12 @@ void Aircraft::update_dynamics(const Vector3f &rot_accel)
         }
         }
     }
+
+#if AP_SIM_SHIP_ENABLED
+    if (over_deck) {
+        sitl->models.shipsim.log_deck(hagl(), contact);
+    }
+#endif
 
     // update slung payload
 #if AP_SIM_SLUNGPAYLOAD_ENABLED

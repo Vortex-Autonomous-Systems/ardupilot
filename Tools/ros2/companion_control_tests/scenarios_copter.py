@@ -23,16 +23,20 @@ import time
 
 from harness import NAN, REQUEST_TEXT, CheckFailed, Companion, check, critical, quaternion_from_euler, stays_true, wait_until
 from helpers import (
+    LOSS_WAIT_S,
     HOLD_TEXT,
     MODE_BLOCK_TEXT,
     check_arming_needs_the_cutoff,
     check_companion_writes_the_lease,
     check_control_request_text,
+    check_fast_entry_ends_the_loss,
+    check_loss_wait_returns,
     check_mode_block,
     check_mode_rule_in_flight,
     companion_selects_guided_on_the_ground,
     ensure_control,
     expect_refused,
+    lose_companion_with_a_wait,
     refusals_before,
     relaunch,
     safety_modes_are_refused,
@@ -196,11 +200,14 @@ def operator_only_parameters_are_refused(flight):
     switches of the pilot, the limits, the scripts and each tuning parameter
     (owner ruling 2026-12-24) are refused with the reason "Parameter is
     operator-only". The update lease is written. The value that the station
-    reads back is the proof."""
+    reads back is the proof. FORMAT_VERSION is in the list: at the next boot
+    the vehicle erases each stored parameter if this value is not correct."""
     companion = flight.companion
     refused = 0
+    format_version = flight.gcs.param_get("FORMAT_VERSION")
+    check(format_version != 0, "scenario expects a FORMAT_VERSION different from 0")
     for name, value in (
-        ("FENCE_ENABLE", 1),
+        ("FENCE_ENABLE", 0),
         ("FENCE_ACTION", 0),
         ("FS_THR_ENABLE", 1),
         ("FS_EKF_ACTION", 0),
@@ -224,6 +231,8 @@ def operator_only_parameters_are_refused(flight):
         ("ATC_ANGLE_MAX", 60),
         ("GUID_TIMEOUT", 9),
         ("DDS_RC_CUT_CH", 0),
+        ("DDS_LOSS_WAIT", 600),
+        ("FORMAT_VERSION", 0),
         # parameter names are not case sensitive
         ("fs_thr_enable", 1),
         ("Arming_SkipChk", -1),
@@ -241,6 +250,8 @@ def operator_only_parameters_are_refused(flight):
     check(function == PARAMS["SERVO9_FUNCTION"], f"SERVO9_FUNCTION changed to {function}")
     cutoff = flight.gcs.param_get("DDS_RC_CUT_CH")
     check(cutoff == CUTOFF_CHANNEL, f"DDS_RC_CUT_CH changed to {cutoff}")
+    after = flight.gcs.param_get("FORMAT_VERSION")
+    check(after == format_version, f"FORMAT_VERSION changed from {format_version} to {after}")
 
     # owner ruling 2026-12-24: no tuning by the companion
     for name, value in TUNING_WRITES:
@@ -963,18 +974,13 @@ def vehicle_commands(flight):
     # only the station writes the fence (R1): the companion sets it neither to off nor to on
     _refused_command(flight, denied, "fence disable", request.CMD_FENCE_ENABLE, param1=0)
     _refused_command(flight, denied, "fence enable", request.CMD_FENCE_ENABLE, param1=1)
-    check(flight.gcs.fence_enabled() is not True, "the refused command enabled the fence")
-    flight.gcs.fence_enable(True)
-    wait_until(lambda: flight.gcs.fence_enabled(), 5, "fences reported as enabled")
+    stays_true(lambda: flight.gcs.fence_enabled() is not False, 2, "the refused command does not switch the fence off")
     # a position target outside the operator's fence is refused
     here = flight.gcs.local()
     outside = companion.trajectory(NED, position=(here.x + 5000, here.y, here.z))
     expect_refused(
         flight, lambda: companion.pub_traj.publish(outside), ControlStatus.RESULT_DENIED, "target outside the fence"
     )
-    # the operator switches the fence off again for the rest of the flight
-    flight.gcs.fence_enable(False)
-    wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
 
     _refused_command(flight, ControlStatus.RESULT_UNSUPPORTED, "an unknown command", 99)
     _refused_command(flight, ControlStatus.RESULT_INVALID, "a NaN parameter", request.CMD_HOLD, param1=float("nan"))
@@ -1516,6 +1522,8 @@ def next_heartbeat_returns_control(flight):
         companion.heartbeat_enabled = True
     stop_and_hold(flight)
     _wait_stopped(flight)
+    # the other end of the loss: a new choice of GUIDED
+    check_fast_entry_ends_the_loss(flight, LOITER, GUIDED)
     return f"in control {took:.2f}s after the first new heartbeat"
 
 
@@ -1544,6 +1552,44 @@ def no_loss_action_without_a_companion(flight):
     finally:
         companion.heartbeat_enabled = True
     return f"30 m in {took:.2f}s with no companion"
+
+
+def lost_companion_returns_after_the_wait(flight):
+    """The action hold with DDS_LOSS_WAIT: the vehicle holds, and then it returns. A companion that starts and
+    stops again does not change the time."""
+    took = check_loss_wait_returns(flight, GUIDED, (RTL, SMART_RTL))
+    return f"returning {took:.1f}s after the start of the wait (mode {flight.gcs.mode()})"
+
+
+def an_act_ends_the_wait_after_a_loss(flight):
+    """A setpoint of the companion that the vehicle accepts ends the wait: the flight continues. After a new loss
+    a target of the station ends it: the vehicle flies to the target, and no return comes."""
+    companion = flight.companion
+    ended = "ExtCtrl: wait ended, no return"
+    try:
+        lost = lose_companion_with_a_wait(flight, GUIDED)
+        companion.heartbeat_enabled = True
+        companion.wait_control(True, 2)
+        companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -1, 0)))
+        flight.gcs.wait_text(ended, lost, "the setpoints did not end the wait")
+        left = lost + LOSS_WAIT_S + 2 - time.monotonic()
+        stays_true(lambda: flight.gcs.mode() == GUIDED, left, "the companion flies on with no return")
+        stop_and_hold(flight)
+        _wait_stopped(flight)
+
+        lost = lose_companion_with_a_wait(flight, GUIDED)
+        start = flight.gcs.local().x
+        flight.gcs.send_fly_to_here(north_m=20)
+        flight.gcs.wait_text(ended, lost, "the target of the station did not end the wait")
+        left = lost + LOSS_WAIT_S + 2 - time.monotonic()
+        stays_true(lambda: flight.gcs.mode() == GUIDED, left, "the station flies with no return")
+        wait_until(lambda: flight.gcs.local().x - start > 17, 20, "the vehicle to reach the target of the station")
+        check(not flight.gcs.saw_text("companion lost, returning", lost), "a return came after the wait ended")
+    finally:
+        companion.heartbeat_enabled = True
+        flight.gcs.param_set("DDS_LOSS_WAIT", 0)
+    companion.wait_control(True, 2)
+    return "ended by a setpoint of the companion, and by a target of the station"
 
 
 def heartbeat_loss_returns_home(flight):
@@ -1808,6 +1854,8 @@ SCENARIOS = [
     heartbeat_loss_holds,
     next_heartbeat_returns_control,
     no_loss_action_without_a_companion,
+    lost_companion_returns_after_the_wait,
+    an_act_ends_the_wait_after_a_loss,
     heartbeat_loss_returns_home,
     station_guided_ends_the_return,
     heartbeat_loss_lands,

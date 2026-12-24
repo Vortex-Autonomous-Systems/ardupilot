@@ -3,6 +3,7 @@
 #if AC_PRECLAND_MAVLINK_ENABLED
 
 #include "AC_PrecLand_MAVLink.h"
+#include "AC_PrecLand_Message.h"
 #include <AP_HAL/AP_HAL.h>
 #include <GCS_MAVLink/GCS.h>
 
@@ -27,6 +28,11 @@ void AC_PrecLand_MAVLink::handle_msg(const mavlink_landing_target_t &packet, uin
             _wrong_frame_msg_sent = true;
             GCS_SEND_TEXT(MAV_SEVERITY_INFO,"Plnd: Frame not supported");
         }
+        return;
+    }
+
+    // Vortex: a value that is not finite or too large must not come into the estimator, from no source
+    if (!AC_PrecLand_Message::values_valid(packet)) {
         return;
     }
 

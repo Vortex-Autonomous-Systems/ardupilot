@@ -661,6 +661,10 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_command_int_DO_CHANGE_ALTITUDE(const mavlin
         alt_frame,
     };
     handle_change_alt_request(loc);
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: a person is there (AP_ExternalControl_LossWait)
+    plane.external_control.note_person();
+#endif
     return MAV_RESULT_ACCEPTED;
 }
 
@@ -781,8 +785,16 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_command_int_packet(const mavlink_command_in
     // special 'slew-enabled' guided commands here... for speed,alt, and direction commands
     case MAV_CMD_GUIDED_CHANGE_SPEED:
     case MAV_CMD_GUIDED_CHANGE_ALTITUDE:
-    case MAV_CMD_GUIDED_CHANGE_HEADING:
-        return handle_command_int_guided_slew_commands(packet);
+    case MAV_CMD_GUIDED_CHANGE_HEADING: {
+        const MAV_RESULT slew_result = handle_command_int_guided_slew_commands(packet);
+#if AP_EXTERNAL_CONTROL_ENABLED
+        if (slew_result == MAV_RESULT_ACCEPTED) {
+            // Vortex: a person is there (AP_ExternalControl_LossWait)
+            plane.external_control.note_person();
+        }
+#endif
+        return slew_result;
+    }
 #endif
 
 #if AP_SCRIPTING_ENABLED && AP_FOLLOW_ENABLED
@@ -943,6 +955,10 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_command_MAV_CMD_NAV_TAKEOFF(const mavlink_c
     if (!plane.quadplane.do_user_takeoff(takeoff_alt)) {
         return MAV_RESULT_FAILED;
     }
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: a person is there (AP_ExternalControl_LossWait)
+    plane.external_control.note_person();
+#endif
     return MAV_RESULT_ACCEPTED;
 }
 #endif

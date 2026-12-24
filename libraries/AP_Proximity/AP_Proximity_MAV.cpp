@@ -18,6 +18,7 @@
 #if AP_PROXIMITY_MAV_ENABLED
 
 #include "AP_Proximity_MAV.h"
+#include "AP_Proximity_MAV_Distance.h"
 #include <AP_HAL/AP_HAL.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -165,12 +166,12 @@ void AP_Proximity_MAV::handle_obstacle_distance_msg(const mavlink_message_t &msg
     // iterate over message's sectors
     for (uint8_t j = 0; j < total_distances; j++) {
         const uint16_t distance_cm = packet.distances[j];
-        const float packet_distance_m = distance_cm * 0.01f;
+        float packet_distance_m = 0.0f;
         const float mid_angle = wrap_360((float)j * increment + yaw_correction);
 
-        const bool range_check = distance_cm == 0 || distance_cm == 65535 || distance_cm < packet.min_distance ||
-                                 distance_cm > packet.max_distance;
-        if (range_check || ignore_reading(mid_angle, packet_distance_m, false)) {
+        // Vortex: a distance below the smallest one can be an obstacle at the smallest one
+        if (!AP_Proximity_MAV_Distance::obstacle(distance_cm, packet.min_distance, packet.max_distance, params.min_m, frontend.get_near_is_obstacle(), packet_distance_m) ||
+            ignore_reading(mid_angle, packet_distance_m, false)) {
             // sanity check failed, ignore this distance value
             continue;
         }

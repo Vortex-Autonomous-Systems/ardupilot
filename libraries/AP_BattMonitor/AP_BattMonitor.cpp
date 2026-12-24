@@ -898,6 +898,23 @@ int32_t AP_BattMonitor::pack_capacity_mah(uint8_t instance) const
     }
 }
 
+bool AP_BattMonitor::critical_failsafe_ready(uint8_t instance) const
+{
+    if (instance >= _num_instances || drivers[instance] == nullptr || !healthy(instance) || _params[instance]._failsafe_critical_action <= 0) {
+        return false;
+    }
+    const AP_BattMonitor_Params &p = _params[instance];
+    const bool voltage_level = is_positive(p._critical_voltage.get()) && p._low_voltage_timeout > 0;
+    const bool capacity_level = is_positive(p._critical_capacity.get()) && drivers[instance]->has_current();
+    return voltage_level || capacity_level;
+}
+
+bool AP_BattMonitor::critical_failsafe_active(uint8_t instance) const
+{
+    return instance < _num_instances && state[instance].failsafe == Failsafe::Critical &&
+           _params[instance]._failsafe_critical_action > 0;
+}
+
 void AP_BattMonitor::check_failsafes(void)
 {
     if (hal.util->get_soft_armed()) {

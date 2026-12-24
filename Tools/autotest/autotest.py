@@ -270,6 +270,8 @@ __bin_names = {
     "CopterTests1c": "arducopter",
     "CopterTests1d": "arducopter",
     "CopterTests1e": "arducopter",
+    "CopterTests1f": "arducopter",
+    "CopterTests1g": "arducopter",
 
     "CopterTests2a": "arducopter",
     "CopterTests2b": "arducopter",
@@ -351,6 +353,8 @@ tester_class_map = {
     "test.CopterTests1c": arducopter.AutoTestCopterTests1c, # 5m17s
     "test.CopterTests1d": arducopter.AutoTestCopterTests1d, # 8m20s
     "test.CopterTests1e": arducopter.AutoTestCopterTests1e, # 8m32s
+    "test.CopterTests1f": arducopter.AutoTestCopterTests1f, # Vortex tests of candidate 5, about 14 minutes
+    "test.CopterTests1g": arducopter.AutoTestCopterTests1g, # Vortex tests of the landing pad, about 20 minutes
     "test.CopterTests2a": arducopter.AutoTestCopterTests2a, # 8m23s
     "test.CopterTests2b": arducopter.AutoTestCopterTests2b, # 8m18s
     "test.CopterTests3a": arducopter.AutoTestCopterTests3a, # Vortex fault tests (F-24), not timed yet
@@ -1133,6 +1137,8 @@ if __name__ == "__main__":
         'test.CopterTests1c',
         'test.CopterTests1d',
         'test.CopterTests1e',
+        'test.CopterTests1f',
+        'test.CopterTests1g',
 
         'test.CopterTests2a',
         'test.CopterTests2b',
@@ -1169,6 +1175,8 @@ if __name__ == "__main__":
         "fly.ArduCopterTests1c": "test.CopterTests1c",
         "fly.ArduCopterTests1d": "test.CopterTests1d",
         "fly.ArduCopterTests1e": "test.CopterTests1e",
+        "fly.ArduCopterTests1f": "test.CopterTests1f",
+        "fly.ArduCopterTests1g": "test.CopterTests1g",
 
         "fly.ArduCopterTests2a": "test.CopterTests2a",
         "fly.ArduCopterTests2b": "test.CopterTests2b",

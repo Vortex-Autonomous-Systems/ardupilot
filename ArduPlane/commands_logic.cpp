@@ -1447,6 +1447,14 @@ void Plane::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
         return;
     }
 
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: no fence limits the distance, so the companion gets no
+    // control. verify_nav_guided_enable() then completes the item
+    if (external_control.companion_segment_skipped()) {
+        return;
+    }
+#endif
+
     if (restart) {
         // the segment keeps its flight type, its target, its start time,
         // its start position and a request to end it. start_command()

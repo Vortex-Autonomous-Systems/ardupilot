@@ -348,9 +348,14 @@ AP_Proximity_Backend *AP_Proximity::get_backend(uint8_t id) const
 }
 
 // prearm checks
-bool AP_Proximity::prearm_healthy(char *failure_msg, const uint8_t failure_msg_len) const
+bool AP_Proximity::prearm_healthy(char *failure_msg, const uint8_t failure_msg_len, bool mavlink_optional) const
 {
     for (uint8_t i=0; i<num_instances; i++) {
+#if AP_PROXIMITY_MAV_ENABLED
+        if (mavlink_optional && get_type(i) == Type::MAV) {
+            continue;
+        }
+#endif
         switch (get_instance_status(i)) {
         case Status::NoData:
             hal.util->snprintf(failure_msg, failure_msg_len, "PRX%d: No Data", i + 1);
@@ -400,6 +405,50 @@ float AP_Proximity::distance_min_m() const
     return 0;
 }
 
+// Vortex: the shortest range of the good sensors
+bool AP_Proximity::get_range_m(float &range_m) const
+{
+    bool found = false;
+    for (uint8_t i=0; i<num_instances; i++) {
+        if (get_instance_status(i) != Status::Good) {
+            continue;
+        }
+        float dist = drivers[i]->distance_max_m();
+        if (is_positive(params[i].max_m.get())) {
+            // the sensor ignores an obstacle that is farther away
+            dist = MIN(dist, params[i].max_m.get());
+        }
+        if (is_positive(dist) && (!found || dist < range_m)) {
+            range_m = dist;
+            found = true;
+        }
+    }
+    return found;
+}
+
+
+#if AP_PROXIMITY_MAV_ENABLED
+// Vortex: each instance of the type MAV takes the message, and the last one writes the boundary last. Thus its setup
+// applies, as for the avoidance
+bool AP_Proximity::get_mavlink_setup(AP_Proximity_MAV_Setup &setup) const
+{
+    static_assert(AP_Proximity_MAV_Setup::ZONES == PROXIMITY_MAX_IGNORE, "each ignore zone");
+    for (uint8_t i=num_instances; i>0; i--) {
+        if (valid_instance(i-1) && get_type(i-1) == Type::MAV) {
+            const AP_Proximity_Params &param = params[i-1];
+            setup.yaw_correction_deg = constrain_float(param.yaw_correction, -360.0f, 360.0f);
+            setup.upside_down = param.orientation != 0;
+            setup.max_m = param.max_m;
+            for (uint8_t j=0; j<PROXIMITY_MAX_IGNORE; j++) {
+                setup.ignore_angle_deg[j] = param.ignore_angle_deg[j];
+                setup.ignore_width_deg[j] = param.ignore_width_deg[j];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 // get distances in 8 directions. used for sending distances to ground station
 bool AP_Proximity::get_horizontal_distances(Proximity_Distance_Array &prx_dist_array) const

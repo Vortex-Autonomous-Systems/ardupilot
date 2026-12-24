@@ -252,6 +252,34 @@ uint32_t AP_ExternalControl_Copter::companion_segment_id() const
 #endif
 }
 
+// Vortex: the other sticks have no effect in a guided mode. The function gives
+// 0 in the dead zone and with no valid RC input
+bool AP_ExternalControl_Copter::pilot_moves_vehicle() const
+{
+    return copter.flightmode->use_pilot_yaw() && !is_zero(copter.flightmode->get_pilot_desired_yaw_rate_rads());
+}
+
+AP_ExternalControl_LossWait::Battery AP_ExternalControl_Copter::loss_wait_battery() const
+{
+    if (copter.battery.has_failsafed() &&
+        copter.battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY) {
+        return AP_ExternalControl_LossWait::Battery::LAND;
+    }
+    return AP_ExternalControl::loss_wait_battery();
+}
+
+/*
+  Vortex: a segment of Copter has a time limit only if the mission gives it
+ */
+bool AP_ExternalControl_Copter::segment_has_time_limit() const
+{
+#if MODE_AUTO_ENABLED
+    return copter.mode_guided.limit_has_timeout();
+#else
+    return false;
+#endif
+}
+
 /*
   Vortex F-19 (script item fault): a NAV_SCRIPT_TIME item of the mission
   runs in AUTO. A Lua script flies the vehicle

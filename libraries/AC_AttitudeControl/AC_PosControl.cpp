@@ -566,7 +566,7 @@ void AC_PosControl::NE_apply_ground_contact()
         return;
     }
     const Vector2f accel_ne_mss = _accel_target_ned_mss.xy();
-    const Vector2f vel_ne_ms = _vel_estimate_ned_ms.xy();
+    const Vector2f vel_ne_ms = AC_GroundContactRelax::relative_velocity(_vel_estimate_ned_ms.xy(), _ne_ground_vel_ms);
     _accel_target_ned_mss.xy() = _ne_ground_relax.demand(accel_ne_mss, vel_ne_ms, _pid_vel_ne_m.kP());
 }
 

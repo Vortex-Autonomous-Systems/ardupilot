@@ -322,6 +322,13 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
     // return immediately if we are already in the desired mode
     if (mode == flightmode->mode_number()) {
         control_mode_reason = reason;
+#if AC_PRECLAND_ENABLED
+        precland_mode_selected(mode, mode, reason);
+#endif
+#if AP_EXTERNAL_CONTROL_ENABLED
+        // Vortex: a person is there (AP_ExternalControl_LossWait)
+        external_control.note_same_mode(reason);
+#endif
         // set yaw rate time constant during autopilot startup
         if (reason == ModeReason::INITIALISED && mode == Mode::Number::STABILIZE) {
             attitude_control->set_yaw_rate_tc(g2.command_model_pilot_y.get_rate_tc());
@@ -442,12 +449,24 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
         return false;
     }
 
+#if AC_PRECLAND_ENABLED
+    // Vortex: before exit_mode(). It ends AUTO_RTL, and the number is then the one of AUTO
+    const Mode::Number mode_before = flightmode->mode_number();
+#endif
+
     // perform any cleanup required by previous flight mode
     exit_mode(flightmode, new_flightmode);
 
     // update flight mode
     flightmode = new_flightmode;
     control_mode_reason = reason;
+    landing_demand.mode_changed();
+#if AP_EXTERNAL_CONTROL_ENABLED
+    external_control.note_mode_entry();
+#endif
+#if AC_PRECLAND_ENABLED
+    precland_mode_selected(mode, mode_before, reason);
+#endif
 #if HAL_LOGGING_ENABLED
     logger.Write_Mode((uint8_t)flightmode->mode_number(), reason);
 #endif
@@ -729,15 +748,331 @@ float Mode::get_alt_above_ground_m(void) const
     return copter.current_loc.alt * 0.01;
 }
 
+#if AC_PRECLAND_ENABLED
+// Vortex O3: true if the straight way to a position is in the fence. The landing target must also have the margin of the
+// fence. All positions are from the EKF origin
+static bool landing_target_way_in_fence(const Vector2p &vehicle_ne_m, const Vector2p &target_ne_m)
+{
+#if AP_FENCE_ENABLED
+    AC_Fence *fence = AP::fence();
+    Location origin;
+    if (fence == nullptr || !AP::ahrs().get_origin(origin)) {
+        return false;
+    }
+    const Vector2p way_ne_m = target_ne_m - vehicle_ne_m;
+    // One point for each m, so that no zone is between two points. The way has 20 m at most: PLND_LIM_DIST (10 m) to each
+    // side of the start point. Only the way ahead of a target that moves can be longer. This function takes too much time
+    // for a longer way than 60 m, and it then refuses it
+    const float way_m = way_ne_m.tofloat().length();
+    if (!isfinite(way_m) || way_m > 60.0f) {
+        return false;
+    }
+    const uint8_t points = 1 + uint8_t(way_m);
+    for (uint8_t i = 1; i <= points; i++) {
+        const Vector2p point_ne_m = vehicle_ne_m + way_ne_m * (postype_t(i) / points);
+        Location loc = origin;
+        loc.offset(point_ne_m.x, point_ne_m.y);
+        // the last point is the target
+        if (i == points ? !fence->check_horizontal_margin(loc) : !fence->check_horizontal_within_fence(loc)) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
+// Vortex: as above, and the present place of the vehicle must also be in the fence
+static bool moving_target_way_in_fence(const Vector2p &vehicle_ne_m, const Vector2p &target_ne_m)
+{
+#if AP_FENCE_ENABLED
+    AC_Fence *fence = AP::fence();
+    Location loc;
+    if (fence == nullptr || !AP::ahrs().get_origin(loc)) {
+        return false;
+    }
+    loc.offset(vehicle_ne_m.x, vehicle_ne_m.y);
+    if (!fence->check_horizontal_within_fence(loc)) {
+        return false;
+    }
+#endif
+    return landing_target_way_in_fence(vehicle_ne_m, target_ne_m);
+}
+
+bool Mode::landing_target_cut_off() const
+{
+#if AP_EXTERNAL_CONTROL_ENABLED
+    const AP_ExternalControl *external_control = AP::externalcontrol();
+    return external_control != nullptr && external_control->companion_locked_out();
+#else
+    return false;
+#endif
+}
+
+bool Mode::landing_target_battery_critical() const
+{
+    return copter.precland_battery_lands();
+}
+
+// Vortex O3: the downward rangefinder proves the height. The height in the data of the pad can be false
+AC_PrecLand_Limit::Rangefinder Mode::landing_target_rangefinder() const
+{
+#if AP_RANGEFINDER_ENABLED
+    // the pilot can switch the rangefinder off (RC option 10)
+    if (copter.rangefinder_state.enabled) {
+        switch (copter.rangefinder.status_orient(ROTATION_PITCH_270)) {
+        case RangeFinder::Status::NotConnected:
+        case RangeFinder::Status::NoData:
+            break;
+        case RangeFinder::Status::OutOfRangeLow:
+            return AC_PrecLand_Limit::Rangefinder::LOW;
+        case RangeFinder::Status::OutOfRangeHigh:
+            return AC_PrecLand_Limit::Rangefinder::HIGH;
+        case RangeFinder::Status::Good:
+            // the first two samples are not a height yet
+            return copter.rangefinder_alt_ok() ? AC_PrecLand_Limit::Rangefinder::GOOD : AC_PrecLand_Limit::Rangefinder::HIGH;
+        }
+    }
+#endif
+    return AC_PrecLand_Limit::Rangefinder::NONE;
+}
+
+AC_PrecLand_Limit::Target Mode::landing_target_state(const Vector2p &target_ne_m) const
+{
+    AC_PrecLand_Limit::Target target {};
+    target.pos_ne_m = target_ne_m;
+    target.rangefinder = landing_target_rangefinder();
+    target.rangefinder_m = copter.rangefinder_state.alt_glitch_protected_m;
+#if AP_RANGEFINDER_ENABLED
+    target.ground_reading_m = copter.rangefinder.ground_clearance_orient(ROTATION_PITCH_270);
+#endif
+    target.cut_off = landing_target_cut_off();
+    target.way_in_fence = landing_target_way_in_fence;
+    return target;
+}
+
+// Vortex O3, O4: AC_PrecLand_Limit has the rules. This function gives it the state of the vehicle
+bool Mode::landing_target_permitted(LandingTarget landing_target, Vector2p &target_ne_m)
+{
+    if (landing_target == LandingTarget::NOT_USED || !copter.precland.enabled()) {
+        return false;
+    }
+    AC_PrecLand_Limit &limit = copter.precland_limit;
+    const Vector2p vehicle_ne_m = pos_control->get_pos_estimate_NED_m().xy();
+    const AC_PrecLand_Limit::Limits limits = copter.precland.get_limits();
+    limit.update(vehicle_ne_m, pos_control->get_vel_estimate_NED_ms().xy().length(), copter.ap.land_repo_active, limits);
+    // also with no target: a gap of the rangefinder has a time limit
+    limit.update_rangefinder(AP_HAL::millis(), landing_target_rangefinder());
+    if (copter.ap.land_repo_active) {
+        return false;
+    }
+
+    // the vertical controller waits for a target that is far, and it slows near the ground
+    const bool descent_waits = landing_target == LandingTarget::DESCENT_WAITS &&
+                               !landing_target_battery_critical() &&
+                               is_positive(copter.precland.get_max_xy_error_before_descending_m()) &&
+                               !copter.precland.do_fast_descend();
+
+    if (!copter.precland.get_target_position_m(target_ne_m)) {
+        limit.no_target(!descent_waits ||
+                        copter.precland.get_retry_strictness() == AC_PrecLand_StateMachine::RetryStrictness::NOT_STRICT);
+        return false;
+    }
+
+    Vector3f measured_ned_m;
+    copter.precland.get_target_position_measurement_NED_m(measured_ned_m);
+    AC_PrecLand_Limit::Target target = landing_target_state(target_ne_m);
+    target.height_m = measured_ned_m.z;
+    target.descent_speed_ms = descent_waits ? 0.0f : MAX(-pos_control->get_vel_desired_U_ms(), 0.0f);
+    target.straight_s = AC_PrecLand_Limit::straight_time_s(limits.speed_ms, wp_nav->get_wp_acceleration_mss(),
+                                                           pos_control->get_max_jerk_NE_msss());
+    return limit.use(AP_HAL::millis(), vehicle_ne_m, target, limits);
+}
+
+// Vortex: a payload place ignores PLND_OPTIONS bit 0. A change of a parameter does not stop the last part of the descent
+bool Mode::landing_target_moves(LandingTarget landing_target) const
+{
+    return landing_target == LandingTarget::DESCENT_WAITS &&
+           (copter.precland_limit.last_part_started() || (copter.precland.enabled() && copter.precland.moving_target()));
+}
+
+// Vortex: true if the vehicle is at the height where the present landing started, or at the ceiling of the fence. way_m: the way
+// up to that height
+bool Mode::moving_target_climb(float &way_m) const
+{
+    float height_m = copter.precland_start.alt_m;
+#if AP_FENCE_ENABLED
+    const AC_Fence *fence = AP::fence();
+    if (fence != nullptr && (fence->get_enabled_fences() & AC_FENCE_TYPE_ALT_MAX) != 0) {
+        float ceiling_m;
+        uint8_t frame;
+        fence->get_safe_alt_max_m_and_frame(ceiling_m, frame);
+        Location ceiling = copter.current_loc;
+        ceiling.set_alt_m(ceiling_m, Location::AltFrame(frame));
+        if (!ceiling.get_alt_m(Location::AltFrame::ABOVE_ORIGIN, ceiling_m)) {
+            // the ceiling is not known: no climb
+            way_m = 0;
+            return true;
+        }
+        height_m = MIN(height_m, ceiling_m);
+    }
+#endif
+    way_m = MAX(height_m - pos_control->get_pos_estimate_U_m(), 0.0f);
+    return way_m < 0.3f;
+}
+
+bool Mode::moving_target_return_possible()
+{
+    return copter.precland_return_possible();
+}
+
+// Vortex: AC_PrecLand_Limit::use_moving() decides if the landing can use the target, and AC_PrecLand_Lost what it does with no
+// target. prec_land_active is true while the vehicle flies to the target. In the last part only the velocity of the target
+// stays. land_run_vertical_control() uses the vertical step of AC_PrecLand_Lost
+void Mode::moving_target_run(Vector2f &vel_ne_ms)
+{
+    AC_PrecLand_Limit &limit = copter.precland_limit;
+    AC_PrecLand_Lost &lost = copter.precland_lost;
+    const AC_PrecLand_Limit::Limits limits = copter.precland.get_limits();
+    const AC_PrecLand_Limit::MovingLimits moving_limits = copter.precland.get_moving_limits();
+    const AC_PrecLand_Lost::Settings lost_settings = copter.precland.get_lost_settings();
+    const uint32_t now_ms = AP_HAL::millis();
+    const Vector2p vehicle_ne_m = pos_control->get_pos_estimate_NED_m().xy();
+    const Vector2f stick_ne_ms = vel_ne_ms;
+
+    AC_PrecLand_Limit::MovingTarget moving {};
+    moving.vehicle_vel_ne_ms = pos_control->get_vel_estimate_NED_ms().xy();
+    moving.accel_mss = wp_nav->get_wp_acceleration_mss();
+    moving.jerk_msss = pos_control->get_max_jerk_NE_msss();
+    moving.descent_waits = !landing_target_battery_critical();
+
+    AC_PrecLand_Lost::Input in {};
+    in.now_ms = now_ms;
+    in.pad = AC_PrecLand_Lost::Pad::NONE;
+    Vector2p target_ne_m;
+    if (limit.last_part_started()) {
+        in.pad = AC_PrecLand_Lost::Pad::LAST_PART;
+    } else if (lost.lands_straight()) {
+        limit.no_target(false);
+    } else {
+        limit.update(vehicle_ne_m, moving.vehicle_vel_ne_ms.length(), copter.ap.land_repo_active, limits);
+        // also with no target: a gap of the rangefinder has a time limit
+        limit.update_rangefinder(now_ms, landing_target_rangefinder());
+        in.pilot_moves = copter.ap.land_repo_active;
+        const bool have_target = !in.pilot_moves && copter.precland.get_target_position_m(target_ne_m);
+        if (have_target && !lost.wants_target(lost_settings)) {
+            in.pad = AC_PrecLand_Lost::Pad::SEEN;
+        } else if (have_target) {
+            Vector3f measured_ned_m;
+            copter.precland.get_target_position_measurement_NED_m(measured_ned_m);
+            AC_PrecLand_Limit::Target target = landing_target_state(target_ne_m);
+            target.height_m = measured_ned_m.z;
+            target.way_in_fence = moving_target_way_in_fence;
+            copter.precland.get_target_velocity_ms(moving.vehicle_vel_ne_ms, moving.vel_ne_ms);
+            moving.measured_ms = copter.precland.last_update_ms();
+#if AP_EXTERNAL_CONTROL_ENABLED
+            // the rule for the control of the companion, as for the Return around obstacles. With no companion control in the
+            // build the landing refuses a target that moves
+            moving.fence_limits = copter.external_control.fence_limits_distance();
+#endif
+            switch (limit.use_moving(now_ms, vehicle_ne_m, target, moving, limits, moving_limits)) {
+            case AC_PrecLand_Limit::Moving::NO_USE:
+                in.pad = AC_PrecLand_Lost::Pad::SEEN;
+                break;
+            case AC_PrecLand_Limit::Moving::FOLLOW:
+            case AC_PrecLand_Limit::Moving::WAIT:
+                in.pad = AC_PrecLand_Lost::Pad::USED;
+                break;
+            case AC_PrecLand_Limit::Moving::LAST_PART:
+                in.pad = AC_PrecLand_Lost::Pad::LAST_PART;
+                break;
+            }
+        } else if (!in.pilot_moves) {
+            limit.no_target(true);
+        }
+        in.refusal = limit.reason();
+        // AC_PrecLand_Lost gives the text
+        limit.take_new_refusal();
+        if (lost.looks_for_target() && landing_target_cut_off()) {
+            in.refusal = AC_PrecLand_Limit::Refusal::CUT_OFF;
+        }
+    }
+
+    const float search_height_m = copter.precland.get_sensor_max_alt_m();
+    in.at_search_height = !is_positive(search_height_m) || get_alt_above_ground_m() <= search_height_m;
+    in.battery = copter.precland_battery();
+    for (uint8_t i = 0; i < copter.battery.num_instances(); i++) {
+        in.battery_ends |= copter.battery.critical_failsafe_ready(i);
+    }
+    float climb_m;
+    in.at_climb_height = moving_target_climb(climb_m);
+    in.climb_ms = AC_PrecLand_Drop::way_time_ms(climb_m, pos_control->get_max_speed_up_ms(), AC_PrecLand_Drop::CLIMB_MAX_MS);
+    in.return_possible = moving_target_return_possible;
+    in.rangefinder = landing_target_rangefinder();
+    in.rangefinder_m = copter.rangefinder_state.alt_glitch_protected_m;
+    in.last_part_m = limits.height_m;
+    in.last_part_ms = AC_PrecLand_Drop::way_time_ms(limits.height_m, fabsf(copter.mode_land.get_land_speed_ms()), AC_PrecLand_Drop::CLIMB_MAX_MS);
+
+    const AC_PrecLand_Lost::Step step = lost.update(in, lost_settings);
+    if (lost.looks_for_target() && limit.ended()) {
+        // a refusal only means that the target is not good yet
+        limit.start_try();
+    }
+
+    const float position_p = pos_control->NE_get_pos_p().kP().get();
+    const float speed_ms = wp_nav->get_default_speed_NE_ms();
+    copter.ap.prec_land_active = in.pad == AC_PrecLand_Lost::Pad::USED && step.horizontal == AC_PrecLand_Lost::Horizontal::PAD;
+    if (copter.ap.prec_land_active) {
+        vel_ne_ms = limit.follow_velocity(vehicle_ne_m, target_ne_m, moving, limits, position_p, speed_ms);
+    } else if (step.horizontal == AC_PrecLand_Lost::Horizontal::PAD) {
+        // the last part: the stick of the pilot is relative to the target here
+        vel_ne_ms += limit.target_velocity();
+    } else if (step.horizontal == AC_PrecLand_Lost::Horizontal::PREDICTED && stick_ne_ms.is_zero() &&
+               !limit.lost_velocity(now_ms, vehicle_ne_m, moving_target_way_in_fence, moving, limits, moving_limits, position_p, speed_ms, vel_ne_ms)) {
+        // no predicted place in the limits: the vehicle stops here
+        vel_ne_ms = stick_ne_ms;
+    }
+}
+
+bool Mode::landing_target_retry_permitted(const Vector3p &retry_pos_ned_m)
+{
+    return copter.precland_limit.retry(AP_HAL::millis(), pos_control->get_pos_estimate_NED_m().xy(),
+                                       landing_target_state(retry_pos_ned_m.xy()), copter.precland.get_limits());
+}
+#endif  // AC_PRECLAND_ENABLED
+
 void Mode::land_run_vertical_control(bool pause_descent)
 {
     float climb_rate_ms = 0;
     bool ignore_descent_limit = false;
+#if AC_PRECLAND_ENABLED
+    // Vortex: a landing on a target that moves does not go down without the target (AC_PrecLand_Lost)
+    const AC_PrecLand_Lost::Vertical lost_step = copter.precland_lost.vertical();
+    if (lost_step != AC_PrecLand_Lost::Vertical::DESCEND) {
+        pause_descent = true;
+        if (lost_step == AC_PrecLand_Lost::Vertical::CLIMB) {
+            float climb_m;
+            moving_target_climb(climb_m);
+            climb_rate_ms = MIN(sqrt_controller(climb_m, pos_control->D_get_pos_p().kP(), pos_control->D_get_max_accel_mss(), G_Dt),
+                                pos_control->get_max_speed_up_ms());
+        }
+    }
+#endif
     if (!pause_descent) {
+
+        float height_m = get_alt_above_ground_m();
+#if AC_PRECLAND_ENABLED
+        const bool navigating = pos_control->NE_is_active();
+        if (navigating) {
+            // Vortex: near a deck the rangefinder can read the sea. This changes only a landing on a target that moves
+            height_m = copter.precland_limit.landing_height_m(height_m);
+        }
+#endif
 
         // do not ignore limits until we have slowed down for landing
         const float land_alt_low_m = copter.mode_land.get_land_alt_low_m();
-        ignore_descent_limit = (MAX(land_alt_low_m, 1) > get_alt_above_ground_m()) || copter.ap.land_complete_maybe;
+        ignore_descent_limit = (MAX(land_alt_low_m, 1) > height_m) || copter.ap.land_complete_maybe;
 
         float max_land_descent_speed_ms;
         const float land_speed_high_ms = copter.mode_land.get_land_speed_high_ms();
@@ -752,16 +1087,18 @@ void Mode::land_run_vertical_control(bool pause_descent)
         max_land_descent_speed_ms = MAX(max_land_descent_speed_ms, fabsf(land_speed_ms));
 
         // Compute a vertical velocity demand such that the vehicle approaches land_alt_low. Without the below constraint, this would cause the vehicle to hover at land_alt_low.
-        climb_rate_ms = sqrt_controller(MAX(land_alt_low_m, 1) - get_alt_above_ground_m(), pos_control->D_get_pos_p().kP(), pos_control->D_get_max_accel_mss(), G_Dt);
+        climb_rate_ms = sqrt_controller(MAX(land_alt_low_m, 1) - height_m, pos_control->D_get_pos_p().kP(), pos_control->D_get_max_accel_mss(), G_Dt);
 
         // Constrain the demanded vertical velocity so that it is between the configured maximum descent speed and the configured minimum descent speed.
         climb_rate_ms = constrain_float(climb_rate_ms, -max_land_descent_speed_ms, -fabsf(land_speed_ms));
 
 #if AC_PRECLAND_ENABLED
-        const bool navigating = pos_control->NE_is_active();
-        bool doing_precision_landing = !copter.ap.land_repo_active && copter.precland.target_acquired() && navigating;
+        // Vortex: land_run_horizontal_control() decided in this loop if the landing uses the target. With a critical
+        // battery the descent never waits for it (D5)
+        const bool doing_precision_landing = copter.ap.prec_land_active && navigating && !landing_target_battery_critical();
 
         if (doing_precision_landing) {
+            const float planned_climb_rate_ms = climb_rate_ms;
             // prec landing is active
             Vector2p target_pos_ne_m;
             float target_error_m = 0.0f;
@@ -787,8 +1124,20 @@ void Mode::land_run_vertical_control(bool pause_descent)
                 const float land_slowdown_ms = MAX(0.0f, target_error_m * (max_descent_speed_ms / precland_acceptable_error_m));
                 climb_rate_ms = MIN(-precland_min_descent_speed_ms, -max_descent_speed_ms + land_slowdown_ms);
             }
+            if (copter.precland_limit.waits_at_height()) {
+                // Vortex: the last part needs a target that moves below the vehicle
+                climb_rate_ms = 0.0f;
+            }
+            if (climb_rate_ms > planned_climb_rate_ms) {
+                // Vortex O3, D3: only this time counts for the time limit
+                copter.precland_limit.descent_waits(AP_HAL::millis(), copter.precland.get_limits());
+            }
         }
 #endif
+    }
+
+    if (is_negative(climb_rate_ms)) {
+        copter.descends_to_land();
     }
 
     // update altitude target and call position controller
@@ -796,7 +1145,7 @@ void Mode::land_run_vertical_control(bool pause_descent)
     pos_control->D_update_controller();
 }
 
-void Mode::land_run_horizontal_control()
+void Mode::land_run_horizontal_control(LandingTarget landing_target, const Vector2p *planned_point_ne_m)
 {
     Vector2f vel_correction_ms;
 
@@ -840,26 +1189,44 @@ void Mode::land_run_horizontal_control()
     }
 
     // this variable will be updated if prec land target is in sight and pilot isn't trying to reposition the vehicle
-    copter.ap.prec_land_active = false;
 #if AC_PRECLAND_ENABLED
-    copter.ap.prec_land_active = !copter.ap.land_repo_active && copter.precland.target_acquired();
-    // run precision landing
-    if (copter.ap.prec_land_active) {
-        Vector2p target_pos_ne_m;
-        Vector2f target_vel_ne_ms;
-        if (!copter.precland.get_target_position_m(target_pos_ne_m)) {
-            target_pos_ne_m = pos_control->get_pos_estimate_NED_m().xy();
+    const bool was_active = copter.ap.prec_land_active;
+    const bool moving_target = landing_target_moves(landing_target);
+    if (!moving_target) {
+        copter.precland_lost.stop();
+    }
+    Vector2p target_pos_ne_m;
+    if (moving_target) {
+        // Vortex: this sets vel_correction_ms. The vehicle gets a velocity and no position
+        moving_target_run(vel_correction_ms);
+    } else if (landing_target == LandingTarget::PLANNED_POINT) {
+        // the stick of the pilot has priority, as in each descent
+        copter.ap.prec_land_active = planned_point_ne_m != nullptr && !copter.ap.land_repo_active;
+        if (copter.ap.prec_land_active) {
+            target_pos_ne_m = *planned_point_ne_m;
         }
-         // get the velocity of the target
-        copter.precland.get_target_velocity_ms(pos_control->get_vel_estimate_NED_ms().xy(), target_vel_ne_ms);
-
+    } else {
+        copter.ap.prec_land_active = landing_target_permitted(landing_target, target_pos_ne_m);
+    }
+    if (copter.ap.prec_land_active || was_active) {
+        // Vortex: the speed to the target has its own limit. After its use the speed limit of the landing applies again
+        const float speed_ms = wp_nav->get_default_speed_NE_ms();
+        pos_control->NE_set_max_speed_accel_m(copter.ap.prec_land_active && !moving_target ? MIN(speed_ms, copter.precland.get_limits().speed_ms) : speed_ms,
+                                              wp_nav->get_wp_acceleration_mss());
+    }
+    // run precision landing
+    if (copter.ap.prec_land_active && !moving_target) {
+        // Vortex: the target is fixed here, so its velocity stays 0. moving_target_run() has a target that moves
+        Vector2f target_vel_ne_ms;
         Vector2f accel_ne_zero;
-        // target vel will remain zero if landing target is stationary
         pos_control->input_pos_vel_accel_NE_m(target_pos_ne_m, target_vel_ne_ms, accel_ne_zero);
     }
+#else
+    const bool moving_target = false;
+    copter.ap.prec_land_active = false;
 #endif
 
-    if (!copter.ap.prec_land_active) {
+    if (!copter.ap.prec_land_active || moving_target) {
         Vector2f accel_ne_zero;
         pos_control->input_vel_accel_NE_m(vel_correction_ms, accel_ne_zero);
     }
@@ -886,6 +1253,10 @@ void Mode::land_run_normal_or_precland(bool pause_descent)
         // prec land is enabled and we have not paused descent
         // the state machine takes care of the entire prec landing procedure
         precland_run();
+    }
+    if (copter.precland_lost.wants_return() && copter.flightmode->is_landing()) {
+        // Vortex: the landing on a target that moves lost its target
+        copter.precland_return();
     }
 #else
     land_run_horiz_and_vert_control(pause_descent);
@@ -925,6 +1296,12 @@ void Mode::precland_retry_position(const Vector3p &retry_pos_ned_m)
         }
     }
 
+    // Vortex O3: the data of the pad also gives this position, so the same speed limit applies. With prec_land_active
+    // land_run_horizontal_control() sets the speed of the landing again
+    copter.ap.prec_land_active = true;
+    pos_control->NE_set_max_speed_accel_m(MIN(wp_nav->get_default_speed_NE_ms(), copter.precland.get_limits().speed_ms),
+                                          wp_nav->get_wp_acceleration_mss());
+
     pos_control->input_pos_NED_m(retry_pos_ned_m, 0.0f, 10.0);
 
     // run position controllers
@@ -939,14 +1316,28 @@ void Mode::precland_retry_position(const Vector3p &retry_pos_ned_m)
 // This handles everything from prec landing, to prec landing failures, to retries and failsafe measures
 void Mode::precland_run()
 {
+    if (landing_target_moves(LandingTarget::DESCENT_WAITS)) {
+        // Vortex: a retry or a hold of the state machine is at a fixed place. PLND_STRICT and PLND_RET_MAX thus have no effect
+        // on a landing on a target that moves
+        land_run_horiz_and_vert_control();
+        return;
+    }
+
     // if user is taking control, we will not run the statemachine, and simply land (may or may not be on target)
-    if (!copter.ap.land_repo_active) {
+    // Vortex O3, D5: also after a refusal of the target and with a critical battery. The state machine can climb or hold
+    if (!copter.ap.land_repo_active && !copter.precland_limit.ended() && !landing_target_battery_critical()) {
         // This will get updated later to a retry pos if needed
         Vector3p retry_pos_ned_m;
 
         switch (copter.precland_statemachine.update(retry_pos_ned_m)) {
         case AC_PrecLand_StateMachine::Status::RETRYING:
             // we want to retry landing by going to another position
+            // Vortex O3: this is also a movement by the data of the pad
+            if (!landing_target_retry_permitted(retry_pos_ned_m)) {
+                land_run_horiz_and_vert_control();
+                break;
+            }
+            copter.precland_limit.descent_waits(AP_HAL::millis(), copter.precland.get_limits());
             precland_retry_position(retry_pos_ned_m);
             break;
 
@@ -959,6 +1350,8 @@ void Mode::precland_run()
                 break;
             case AC_PrecLand_StateMachine::FailSafeAction::HOLD_POS:
                 // sending "true" in this argument will stop the descend
+                // Vortex O3: the pad stops the descent, so the time limit applies
+                copter.precland_limit.descent_waits(AP_HAL::millis(), copter.precland.get_limits());
                 land_run_horiz_and_vert_control(true);
                 break;
             }

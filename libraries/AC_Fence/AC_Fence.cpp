@@ -1100,6 +1100,13 @@ bool AC_Fence::check_destination_within_fence(const Location& loc)
         }
     }
 
+    return check_horizontal_within_fence(loc);
+}
+
+/// Vortex: the horizontal part of check_destination_within_fence(). A landing goes below the floor, so its landing
+/// target needs only this part
+bool AC_Fence::check_horizontal_within_fence(const Location& loc)
+{
     // Circular fence check
     if ((get_enabled_fences() & AC_FENCE_TYPE_CIRCLE)) {
         if (AP::ahrs().get_home().get_distance(loc) > _circle_radius_m) {
@@ -1115,6 +1122,40 @@ bool AC_Fence::check_destination_within_fence(const Location& loc)
     }
 
     return true;
+}
+
+/// Vortex: the horizontal check with the margin
+bool AC_Fence::check_horizontal_margin(const Location& loc)
+{
+    if (!check_horizontal_within_fence(loc)) {
+        return false;
+    }
+    const float margin_m = get_margin_ne_m();
+    if ((get_enabled_fences() & AC_FENCE_TYPE_CIRCLE) &&
+        AP::ahrs().get_home().get_distance(loc) > _circle_radius_m - margin_m) {
+        return false;
+    }
+    if (!(get_enabled_fences() & AC_FENCE_TYPE_POLYGON)) {
+        return true;
+    }
+    if (option_enabled(OPTIONS::INCLUSION_UNION)) {
+        // the edge of one area can be inside a different area, so the distance to it says nothing
+        for (uint8_t i = 0; i < 8; i++) {
+            Location edge = loc;
+            edge.offset_bearing(i * 45, margin_m);
+            if (_poly_loader.breached(edge)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // negative: the distance to the nearest edge. 0: there is no zone
+    float distance_outside_m = 0;
+    Vector2f direction;
+    if (_poly_loader.breached(loc, distance_outside_m, direction)) {
+        return false;
+    }
+    return !is_negative(distance_outside_m) || -distance_outside_m >= margin_m;
 }
 
 /// record_breach - update breach bitmask, time and count
@@ -1332,6 +1373,8 @@ bool AC_Fence::pre_arm_check(char *failure_msg, const uint8_t failure_msg_len) c
 bool AC_Fence::terrain_database_required() const { return false; }
 uint8_t AC_Fence::check(bool disable_auto_fences) { return 0; }
 bool AC_Fence::check_destination_within_fence(const Location& loc) { return true; }
+bool AC_Fence::check_horizontal_within_fence(const Location& loc) { return true; }
+bool AC_Fence::check_horizontal_margin(const Location& loc) { return true; }
 float AC_Fence::get_breach_distance(uint8_t fence_type) const { return 0.0; }
 bool AC_Fence::get_breach_direction_NED(uint8_t fence_type, Vector3f& direction, Location& fence_check_pos) const { return false; }
 void AC_Fence::get_fence_names(uint8_t fences, ExpandingString& msg) { }

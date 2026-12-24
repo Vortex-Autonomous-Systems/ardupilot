@@ -1,7 +1,7 @@
 /*
   Vortex CR-0022: why the vehicle is in its mode, and which failsafes are
   active. The values go to the station and to the companion as VX_MODE,
-  VX_FSAFE and VX_FWAIT (NAMED_VALUE_INT, GCS_Companion.cpp).
+  VX_FSAFE, VX_FWAIT and VX_RETURN (NAMED_VALUE_INT, GCS_Companion.cpp).
 
   The numbers of the classes and of the bits are a contract: the interface
   autopilot-mavlink-profile. Do not change a number, and do not use a number
@@ -51,6 +51,9 @@ public:
         uint8_t failsafes;          // the active failsafes, as bits
         bool link_failsafe;         // ModeReason::FAILSAFE is a lost link (Rover), and not the lost companion
         uint16_t fence_wait_s;      // the time to the return after a fence stop, 0 for no wait
+        bool landing_target_lost;   // ModeReason::FAILSAFE is the return after a lost landing target (Copter)
+        int32_t return_value;       // the state of the return around obstacles, 0 for none
+        uint32_t return_start_ms;   // the start of that state
 
         void set_failsafe(Class c, bool active)
         {
@@ -86,6 +89,8 @@ public:
     {
         failsafes = v.failsafes;
         fence_wait_s = v.fence_wait_s;
+        obstacle_return = v.return_value;
+        obstacle_return_ms = v.return_start_ms;
         if (!started) {
             started = true;
             mode = v.mode;
@@ -150,6 +155,10 @@ public:
     // VX_FWAIT
     int32_t fence_wait_value() const { return fence_wait_s; }
 
+    // VX_RETURN and its time_boot_ms. AC_Avoid_Return makes the value
+    int32_t return_value() const { return obstacle_return; }
+    uint32_t return_start_ms() const { return obstacle_return_ms; }
+
     /*
       The rate of one value on one link: at once at a change, with 100 ms or
       more between two sends, and 1 Hz always
@@ -208,6 +217,10 @@ private:
             return Class::STATION_LINK_LOST;
 
         case ModeReason::FAILSAFE:
+            if (v.landing_target_lost) {
+                // the autopilot itself: the companion did not select this return
+                return Class::OTHER;
+            }
             if (!v.link_failsafe) {
                 // the loss action of the companion control (AP_ExternalControl)
                 return Class::COMPANION;
@@ -350,4 +363,6 @@ private:
     uint32_t start_ms = 0;
     uint8_t failsafes = 0;
     uint16_t fence_wait_s = 0;
+    int32_t obstacle_return = 0;
+    uint32_t obstacle_return_ms = 0;
 };

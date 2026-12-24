@@ -18,6 +18,7 @@ module ardupilot_msgs {
       const uint8 REASON_COMPANION_MODE_CHANGE = 8;
       const uint8 REASON_SEGMENT_END = 9;
       const uint8 REASON_OTHER_MODE_CHANGE = 10;
+      const uint8 REASON_FENCE_OFF = 11;
       const uint8 SETPOINT_NONE = 0;
       const uint8 SETPOINT_VELOCITY = 1;
       const uint8 SETPOINT_GLOBAL_POSITION = 2;

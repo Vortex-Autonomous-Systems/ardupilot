@@ -16,8 +16,8 @@
 /*
   Vortex F-9 (owner decision D-135): the link of a payload board.
 
-  A payload board (the lights controller of SENTINEL, the drop release of
-  Ranger) is a small microcontroller on a serial port. It cannot sign
+  A payload board (for example a lights controller or a drop release)
+  is a small microcontroller on a serial port. It cannot sign
   MAVLink, so its port is exempt from signing (MAV_PAY_PORTS). An
   unsigned link can carry any system id, so the vehicle trusts the port,
   not the ids in the frames, and restricts the port more than the

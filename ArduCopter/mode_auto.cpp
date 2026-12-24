@@ -546,6 +546,11 @@ bool ModeAuto::wp_start(const Location& dest_loc)
 // auto_land_start - initialises controller to implement a landing
 void ModeAuto::land_start()
 {
+#if AC_PRECLAND_ENABLED
+    // Vortex O3: the limits of the landing target start here. A landing that only changes its mode keeps them
+    copter.precland_landing_start();
+#endif
+
     // set horizontal speed and acceleration limits
     pos_control->NE_set_max_speed_accel_m(wp_nav->get_default_speed_NE_ms(), wp_nav->get_wp_acceleration_mss());
     pos_control->NE_set_correction_speed_accel_m(wp_nav->get_default_speed_NE_ms(), wp_nav->get_wp_acceleration_mss());
@@ -700,8 +705,22 @@ bool ModeAuto::is_taking_off() const
 
 #if AC_PAYLOAD_PLACE_ENABLED
 // auto_payload_place_start - initialises controller to implement a placing
-void PayloadPlace::start_descent()
+void PayloadPlace::start_descent(bool at_mission_point)
 {
+#if AC_PRECLAND_ENABLED
+    // Vortex O3, O4: the limits of the landing target start here
+    copter.precland_limit.start_drop();
+    drop.start();
+    have_mission_point = at_mission_point;
+    if (at_mission_point) {
+        mission_point_ne_m = copter.wp_nav->get_wp_destination_NED_m().xy();
+    }
+    if (copter.precland.enabled()) {
+        // the pilot moved a landing or a place before this one
+        copter.ap.land_repo_active = false;
+    }
+#endif
+
     auto *pos_control = copter.pos_control;
     auto *wp_nav = copter.wp_nav;
 
@@ -1170,6 +1189,8 @@ void ModeAuto::wp_run()
 
     // run waypoint controller
     copter.failsafe_terrain_set_status(wp_nav->update_wpnav());
+    // Vortex: a waypoint can be below the ground
+    copter.descends_to_land(wp_nav->get_wp_destination_NED_m().z);
 
     // WP_Nav has set the vertical position control targets
     // run the vertical position controller and set output throttle
@@ -1293,7 +1314,8 @@ void ModeAuto::loiter_to_alt_run()
 
     // loiter...
 
-    land_run_horizontal_control();
+    // Vortex O4: this is not a landing, so the landing target has no effect
+    land_run_horizontal_control(LandingTarget::NOT_USED);
 
     // Compute a vertical velocity demand such that the vehicle
     // approaches the desired altitude.
@@ -1371,6 +1393,61 @@ void PayloadPlace::stay_on_ground(const char *prefix_str)
     gcs().send_text(MAV_SEVERITY_NOTICE, "%s mission stopped, on the ground", prefix_str);
 }
 
+#if AC_PRECLAND_ENABLED
+// Vortex O4 (owner rulings of 2026-12-24): after a refusal of the landing pad the load goes to the planned drop point.
+// That is the position of the mission item. An item with no position has the point where the descent started, and the
+// stick of the pilot selects a new one
+void PayloadPlace::update_drop_point(const char *prefix_str, uint32_t now_ms)
+{
+    if (state != State::Descent && state != State::Return) {
+        return;
+    }
+    if (copter.ap.land_repo_active) {
+        have_mission_point = false;
+    }
+    const Vector2p vehicle_ne_m = copter.pos_control->get_pos_estimate_NED_m().xy();
+    if (have_mission_point) {
+        planned_point_ne_m = mission_point_ne_m;
+    } else if (!copter.precland_limit.get_start(planned_point_ne_m)) {
+        // no pad can move the aircraft before the start point is known
+        planned_point_ne_m = vehicle_ne_m;
+    }
+
+    AC_PrecLand_Drop::Way way {};
+    way.distance_m = (planned_point_ne_m - vehicle_ne_m).tofloat().length();
+    // the speed of land_run_horizontal_control(PLANNED_POINT)
+    const AC_PrecLand_Limit::Limits limits = copter.precland.get_limits();
+    way.speed_ms = MIN(copter.wp_nav->get_default_speed_NE_ms(), limits.speed_ms);
+    way.reached_m = limits.reached_m;
+    way.climb_m = descent_start_altitude_m - copter.pos_control->get_pos_estimate_U_m();
+    way.climb_speed_ms = copter.wp_nav->get_default_speed_up_ms();
+    const AC_PrecLand_Drop::Step step = drop.update(copter.precland_limit.reason(), copter.flightmode->landing_target_cut_off(),
+                                                    copter.ap.land_repo_active, way, now_ms);
+    return_climbs = step == AC_PrecLand_Drop::Step::CLIMB;
+    switch (step) {
+    case AC_PrecLand_Drop::Step::DESCEND:
+        if (state == State::Return) {
+            // wait again until the thrust is stable, but keep a complete measurement: a load that hangs below the aircraft
+            // can come to the ground in this time, and a new measurement would then not show it
+            descent_established_time_ms = now_ms;
+            place_start_time_ms = now_ms;
+            if (!descent_thrust_measured) {
+                descent_thrust_level = 1.0;
+            }
+            state = State::Descent;
+        }
+        break;
+    case AC_PrecLand_Drop::Step::CLIMB:
+    case AC_PrecLand_Drop::Step::RETURN:
+        state = State::Return;
+        break;
+    case AC_PrecLand_Drop::Step::NO_RELEASE:
+        fail_release(prefix_str, "point not reached");
+        break;
+    }
+}
+#endif
+
 // Vortex: the aircraft landed. The motors go to ground idle in each state, also while the place
 // waits for the payload board. Only the wait and the decision after a failure continue.
 void PayloadPlace::run_landed(const char *prefix_str)
@@ -1392,6 +1469,10 @@ void PayloadPlace::run_landed(const char *prefix_str)
         }
     }
 #endif
+    if (state == State::Return) {
+        // this place is not the planned point, so there is no release
+        fail_release(prefix_str, "point not reached");
+    }
     if (state == State::GroundCheck) {
         stay_on_ground(prefix_str);
     }
@@ -1416,6 +1497,7 @@ bool PayloadPlace::holds_for_release() const
     case State::Failed:
     case State::GroundCheck:
     case State::FailedLanded:
+    case State::Return:
         break;
     }
     return false;
@@ -1459,6 +1541,11 @@ void PayloadPlace::run()
     const float thrust_level = attitude_control->get_throttle_in();
     const uint32_t now_ms = AP_HAL::millis();
 
+#if AC_PRECLAND_ENABLED
+    // Vortex O4: first the place of the drop, then each decision to release
+    update_drop_point(prefix_str, now_ms);
+#endif
+
     // relax position target if we might be landed
     // if we discover we've landed then immediately release the load:
     if (copter.ap.land_complete || copter.ap.land_complete_maybe) {
@@ -1484,6 +1571,7 @@ void PayloadPlace::run()
         case State::Failed:
         case State::GroundCheck:
         case State::FailedLanded:
+        case State::Return:     // no release at a place that is not planned
             break;
         }
     }
@@ -1500,6 +1588,7 @@ void PayloadPlace::run()
             state = State::Done;
             break;
         case State::Descent:
+        case State::Return:
             gcs().send_text(MAV_SEVERITY_INFO, "%s Manual release", prefix_str);
             // Vortex: the aircraft can be on the ground already. If the release then fails, it must
             // look for the ground before it climbs
@@ -1523,7 +1612,7 @@ void PayloadPlace::run()
     switch (state) {
     case State::FlyToLocation:
         if (copter.wp_nav->reached_wp_destination()) {
-            start_descent();
+            start_descent(true);
         }
         break;
 
@@ -1533,6 +1622,9 @@ void PayloadPlace::run()
         // limiting the decent rate to the limit set in wp_nav is not necessary but done for safety
         descent_speed_ms = MIN((is_positive(g2.pldp_descent_speed_ms)) ? g2.pldp_descent_speed_ms : copter.mode_land.get_land_speed_ms(), wp_nav->get_default_speed_down_ms());
         descent_thrust_level = 1.0;
+#if AC_PRECLAND_ENABLED
+        descent_thrust_measured = false;
+#endif
         touchdown = false;
         state = State::Descent;
         FALLTHROUGH;
@@ -1545,6 +1637,12 @@ void PayloadPlace::run()
             gcs().send_text(MAV_SEVERITY_WARNING, "%s Reached maximum descent", prefix_str);
             break;
         }
+#if AC_PRECLAND_ENABLED
+        // Vortex O4: the time starts again in each loop with a lower speed, so the measurement is complete here
+        if (now_ms - descent_established_time_ms >= descent_thrust_cal_duration_ms) {
+            descent_thrust_measured = true;
+        }
+#endif
         // calibrate the decent thrust after aircraft has reached constant decent rate and release if threshold is reached
         if (pos_control->get_vel_desired_U_ms() > -0.95 * descent_speed_ms) {
             // decent rate has not reached descent_speed_ms
@@ -1552,7 +1650,12 @@ void PayloadPlace::run()
             break;
         } else if (now_ms - descent_established_time_ms < descent_thrust_cal_duration_ms) {
             // record minimum thrust for descent_thrust_cal_duration_ms
-            descent_thrust_level = MIN(descent_thrust_level, thrust_level);
+#if AC_PRECLAND_ENABLED
+            if (!descent_thrust_measured)
+#endif
+            {
+                descent_thrust_level = MIN(descent_thrust_level, thrust_level);
+            }
             place_start_time_ms = now_ms;
             break;
         } else if (thrust_level > g2.pldp_thrust_placed_fraction * descent_thrust_level) {
@@ -1676,6 +1779,7 @@ void PayloadPlace::run()
     case State::Done:
     case State::Failed:
     case State::FailedLanded:
+    case State::Return:
         break;
     default:
         // this should never happen
@@ -1689,21 +1793,36 @@ void PayloadPlace::run()
         return copter.mode_auto.wp_run();
     case State::Descent_Start:
     case State::Descent:
-        copter.flightmode->land_run_horizontal_control();
+        // Vortex O4: the landing target moves only this part of the place
+        copter.flightmode->land_run_horizontal_control(Mode::LandingTarget::DESCENT_CONTINUES);
         // update altitude target and call position controller
+        copter.descends_to_land();
         pos_control->D_set_pos_target_from_climb_rate_ms(-descent_speed_ms, true);
         break;
+    case State::Return: {
+#if AC_PRECLAND_ENABLED
+        // Vortex O4: a load can hang on a line, so first climb straight up to the start height. No descent while the
+        // aircraft is away from the planned point
+        copter.flightmode->land_run_horizontal_control(return_climbs ? Mode::LandingTarget::NOT_USED : Mode::LandingTarget::PLANNED_POINT,
+                                                       &planned_point_ne_m);
+        float return_pos_d_m = -descent_start_altitude_m;
+        float return_vel_d_ms = 0.0;
+        pos_control->input_pos_vel_accel_D_m(return_pos_d_m, return_vel_d_ms, 0.0);
+#endif
+        break;
+    }
     case State::Release:
     case State::Releasing:
     case State::Delay:
     case State::Ascent_Start:
-        copter.flightmode->land_run_horizontal_control();
+        copter.flightmode->land_run_horizontal_control(Mode::LandingTarget::NOT_USED);
         // update altitude target and call position controller
         pos_control->D_set_pos_target_from_climb_rate_ms(0.0);
         break;
     case State::GroundCheck:
         // Vortex: descend slowly, so that the land detector can decide
-        copter.flightmode->land_run_horizontal_control();
+        copter.descends_to_land();
+        copter.flightmode->land_run_horizontal_control(Mode::LandingTarget::NOT_USED);
         pos_control->D_set_pos_target_from_climb_rate_ms(-MIN(descent_speed_ms, float(AP_Gripper_Place::GROUND_CHECK_SPEED_MAX_MS)), true);
         break;
     case State::FailedLanded:
@@ -1713,7 +1832,7 @@ void PayloadPlace::run()
     case State::Done:
     case State::Failed:
         float vel_d_zero = 0.0;
-        copter.flightmode->land_run_horizontal_control();
+        copter.flightmode->land_run_horizontal_control(Mode::LandingTarget::NOT_USED);
         float pos_d_m = -descent_start_altitude_m;
         pos_control->input_pos_vel_accel_D_m(pos_d_m, vel_d_zero, 0.0);
         break;
@@ -2117,6 +2236,15 @@ void ModeAuto::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
         return;
     }
 
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: no fence limits the distance, so the companion gets no control.
+    // The verify function then completes the item
+    if (copter.external_control.companion_segment_skipped()) {
+        nav_guided_segment.end();
+        return;
+    }
+#endif
+
     // start guided within auto. Vortex: the start of the same item continues its segment
     const AP_ExternalControl_SegmentRun::Item item { cmd.index, cmd.p1, hal.util->get_last_armed_change() };
     const bool continues = nav_guided_segment.continues(item, motors->armed());
@@ -2323,7 +2451,7 @@ void ModeAuto::do_payload_place(const AP_Mission::Mission_Command& cmd)
         }
     } else {
         // initialise placing controller
-        payload_place.start_descent();
+        payload_place.start_descent(false);
     }
     payload_place.descent_max_m = cmd.p1 * 0.01;
 
@@ -2416,6 +2544,7 @@ bool PayloadPlace::verify()
     case State::Failed:
     case State::GroundCheck:
     case State::FailedLanded:
+    case State::Return:
         return false;
     case State::Done:
         return true;
@@ -2597,7 +2726,8 @@ bool ModeAuto::verify_spline_wp(const AP_Mission::Mission_Command& cmd)
 bool ModeAuto::verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
 {
     // if disabling guided mode then immediately return true so we move to next command
-    if (cmd.p1 == 0) {
+    // Vortex: also for a segment that do_nav_guided_enable() skipped
+    if (cmd.p1 == 0 || !nav_guided_segment.active()) {
         return true;
     }
 
@@ -2668,9 +2798,10 @@ bool ModeAuto::resume()
     return true;
 }
 
+// Vortex: wp_nav keeps its flag when AUTO ends, so the flight mode is also necessary
 bool ModeAuto::paused() const
 {
-    return (wp_nav != nullptr) && wp_nav->paused();
+    return copter.flightmode == this && (wp_nav != nullptr) && wp_nav->paused();
 }
 
 /*

@@ -41,6 +41,62 @@ const AP_Param::GroupInfo ModeRTL::var_info[] = {
     // @User: Standard
     AP_GROUPINFO("SPEED_MS", 4, ModeRTL, speed_ms, 0),
 
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    // the Vortex parameters start at index 60 and go down, so that they do not use the next index of upstream
+
+    // @Param: OBS_ENABLE
+    // @DisplayName: RTL around obstacles
+    // @Description: With 1, RTL stops before an obstacle on its way home. It waits (RTL_OBS_WAIT), flies back on its own track (RTL_OBS_BACK), climbs (RTL_OBS_STEP, up to RTL_OBS_CLIMB), and tries again. The companion computer sends the distances (PRX1_TYPE 2) and can propose a way around the obstacle. Only a critical battery ends the tries: the vehicle lands at that place, also over water. While an obstacle holds the vehicle, this goes before BATT_FS_CRT_ACT, and a low battery changes nothing (BATT_FS_LOW_ACT). If BATT_FS_CRT_ACT is 0, the tries end after 5 minutes with a climb and the flight straight home. With no good data the vehicle flies straight home. If an obstacle stopped it before, it climbs first, and with less height for this climb than RTL_OBS_STEP it stays there until the data is back, the battery is critical, or a person selects straight home or a different mode. The vehicle has no data about obstacles above it. With 0, RTL flies straight home and does not stop
+    // @Values: 0:Disabled,1:Enabled
+    // @User: Standard
+    AP_GROUPINFO("OBS_ENABLE", 60, ModeRTL, obs_enable, 0),
+
+    // @Param: OBS_WAIT
+    // @DisplayName: RTL wait at an obstacle
+    // @Description: The time that RTL waits at an obstacle before it climbs for the next try. The companion computer has this time to propose a way around the obstacle
+    // @Units: s
+    // @Range: 2 60
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO("OBS_WAIT", 59, ModeRTL, obs_wait_s, 5),
+
+    // @Param: OBS_CLIMB
+    // @DisplayName: RTL largest climb at obstacles
+    // @Description: The largest height that RTL climbs because of obstacles, above the height at the start of the return leg. One climb is RTL_OBS_STEP. A height of less than AVOID_MARGIN gives no climb. The altitude fence and the height limit of the EKF also limit the climb. With 0 there is no climb. A vehicle that loses the obstacle data in a stop, and that has less than RTL_OBS_STEP of this height left, stays there
+    // @Units: m
+    // @Range: 0 100
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO("OBS_CLIMB", 58, ModeRTL, obs_climb_m, 30),
+
+    // @Param: OBS_BACK
+    // @DisplayName: RTL flight back at an obstacle
+    // @Description: The distance that RTL flies back on its own track before it climbs at an obstacle, so that it does not touch a part of the obstacle above it. The speed is AVOID_BACKUP_SPD. A large vehicle needs more. With 0, or with AVOID_BACKUP_SPD 0, there is no flight back: the climb starts at the place of the stop. The vehicle has no data about obstacles above it
+    // @Units: m
+    // @Range: 0 15
+    // @Increment: 0.5
+    // @User: Standard
+    AP_GROUPINFO("OBS_BACK", 57, ModeRTL, obs_back_m, 5),
+
+    // @Param: OBS_STEP
+    // @DisplayName: RTL climb of one try
+    // @Description: The height of one climb at an obstacle. After it RTL looks again. The speed is WP_SPD_UP. RTL_OBS_CLIMB limits all climbs: a larger step ends there. The last climb also uses a rest of less than AVOID_MARGIN. A step of less than 1 m is 1 m. This is also the smallest climb before a flight straight home with no obstacle data: with a step that is larger than RTL_OBS_CLIMB, a vehicle that loses the data in a stop always stays there
+    // @Units: m
+    // @Range: 1 100
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO("OBS_STEP", 56, ModeRTL, obs_step_m, 10),
+
+    // @Param: OBS_WAY
+    // @DisplayName: RTL longest way around an obstacle
+    // @Description: The largest length of a way around an obstacle that the companion computer proposes. RTL refuses a longer way. If no fence limits the distance, this is also the largest sum of all ways from the arm to the disarm. Such a fence is a circle fence or an inclusion zone that is on, with a FENCE_ACTION that is not 0. The full length of a way counts when the vehicle starts to fly it. At the limit RTL refuses all other ways, and the wait, the climbs and the flight straight home do not change. With 0 it refuses each way
+    // @Units: m
+    // @Range: 0 1000
+    // @Increment: 10
+    // @User: Standard
+    AP_GROUPINFO("OBS_WAY", 55, ModeRTL, obs_way_m, 200),
+#endif
+
     AP_GROUPEND
 };
 
@@ -99,6 +155,12 @@ bool ModeRTL::init(bool ignore_checks)
 #if AC_PRECLAND_ENABLED
     // initialise precland state machine
     copter.precland_statemachine.init();
+#endif
+
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    obs.rule.stop();
+    obs.straight = false;
+    obs.speed_ms = is_positive(speed_ms.get()) ? speed_ms.get() : wp_nav->get_default_speed_NE_ms();
 #endif
 
     return true;
@@ -174,7 +236,19 @@ void ModeRTL::run(bool disarm_on_land)
 
     case SubMode::INITIAL_CLIMB:
     case SubMode::RETURN_HOME:
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+        if (obstacles_run()) {
+            break;
+        }
+#endif
         climb_return_run();
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+        if (obstacles_active() && !obs.rule.flies_home()) {
+            // the end of a movement at an obstacle is not the end of the return leg
+            obs.arrived = _state_complete;
+            _state_complete = false;
+        }
+#endif
         break;
 
     case SubMode::LOITER_AT_HOME:
@@ -223,6 +297,10 @@ void ModeRTL::return_start()
 
     // initialise yaw to point home (maybe)
     auto_yaw.set_mode_to_default(true);
+
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    obstacles_start();
+#endif
 }
 
 // rtl_climb_return_run - implements the initial climb, return home and descent portions of RTL which all rely on the wp controller
@@ -381,6 +459,11 @@ void ModeRTL::descent_run()
 // land_start - initialise controllers to loiter over home
 void ModeRTL::land_start()
 {
+#if AC_PRECLAND_ENABLED
+    // Vortex O3: the limits of the landing target start here. A landing that only changes its mode keeps them
+    copter.precland_landing_start();
+#endif
+
     _state = SubMode::LAND;
     _state_complete = false;
 
@@ -459,12 +542,10 @@ void ModeRTL::build_path()
     rtl_path.land = alt_final_m.get() <= 0;
 }
 
-// compute the return target - home or rally point
-//   return target's altitude is updated to a higher altitude that the vehicle can safely return at (frame may also be set)
-void ModeRTL::compute_return_target()
+// Vortex: the point to which an RTL returns if it starts now: the nearest rally point or home
+Location ModeRTL::return_point() const
 {
-    // set return target to nearest rally point or home position
-    rtl_path.return_target = ahrs.get_home();
+    Location point = ahrs.get_home();
 #if HAL_RALLY_ENABLED
 #if AP_FENCE_ENABLED
     // Vortex CR-0026: after a stop at the fence, an RTL of the autopilot uses no rally point
@@ -473,10 +554,19 @@ void ModeRTL::compute_return_target()
     const bool rally_permitted = true;
 #endif
     if (rally_permitted) {
-        rtl_path.return_target = copter.rally.calc_best_rally_or_home_location(copter.current_loc, ahrs.get_home().alt);
-        rtl_path.return_target.change_alt_frame(Location::AltFrame::ABSOLUTE);
+        point = copter.rally.calc_best_rally_or_home_location(copter.current_loc, ahrs.get_home().alt);
+        point.change_alt_frame(Location::AltFrame::ABSOLUTE);
     }
 #endif
+    return point;
+}
+
+// compute the return target - home or rally point
+//   return target's altitude is updated to a higher altitude that the vehicle can safely return at (frame may also be set)
+void ModeRTL::compute_return_target()
+{
+    // set return target to nearest rally point or home position
+    rtl_path.return_target = return_point();
 
     // get position controller Z-axis offset in cm above EKF origin
     float pos_offset_u_m = pos_control->get_pos_offset_U_m();
@@ -588,6 +678,14 @@ void ModeRTL::compute_return_target()
 
 bool ModeRTL::get_wp(Location& destination) const
 {
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    if (!obs.rule.flies_home()) {
+        // the companion plans to the return point, and not to the place of a wait or a climb
+        destination = rtl_path.return_target;
+        return true;
+    }
+#endif
+
     // provide target in states which use wp_nav
     switch (_state) {
     case SubMode::STARTING:
@@ -626,6 +724,11 @@ bool ModeRTL::use_pilot_yaw(void) const
 
 bool ModeRTL::set_speed_NE_ms(float speed_ne_ms)
 {
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    // the range of the obstacle data can limit it again
+    obs.speed_ms = speed_ne_ms;
+    obs.speed_set_ms = speed_ne_ms;
+#endif
     copter.wp_nav->set_speed_NE_ms(speed_ne_ms);
     return true;
 }

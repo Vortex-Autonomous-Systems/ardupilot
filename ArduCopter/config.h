@@ -360,15 +360,8 @@
 #ifndef LAND_DETECTOR_VEL_Z_MAX
 # define LAND_DETECTOR_VEL_Z_MAX              1.0f    // vehicle vertical velocity must be under 1m/s
 #endif
-// Vortex F-20: the ground-contact signs of the land detector
-#ifndef GROUND_CONTACT_DESCENT_MIN_MS
-# define GROUND_CONTACT_DESCENT_MIN_MS      0.05f   // a desired descent speed above this is a real descent demand. The lowest real demand is 0.1 m/s (precision landing)
-#endif
 #ifndef GUIDED_LAND_HOLD_MAX_S
 # define GUIDED_LAND_HOLD_MAX_S             120.0f  // maximum of GUID_LAND_HOLD (s)
-#endif
-#ifndef GROUND_CONTACT_HOLD_MS
-# define GROUND_CONTACT_HOLD_MS             3000    // a ground contact continues at most this time after the last real descent demand
 #endif
 
 //////////////////////////////////////////////////////////////////////////////
@@ -594,6 +587,11 @@
 
 #if FRAME_CONFIG == HELI_FRAME && !MODE_ACRO_ENABLED
   #error Helicopter frame requires acro mode support which is disabled
+#endif
+
+// Vortex: the Return around obstacles (RTL_OBS_ENABLE)
+#ifndef AP_COPTER_RETURN_OBSTACLES_ENABLED
+# define AP_COPTER_RETURN_OBSTACLES_ENABLED (MODE_RTL_ENABLED && AP_AVOIDANCE_ENABLED && HAL_PROXIMITY_ENABLED && HAL_GCS_ENABLED)
 #endif
 
 #if MODE_SMARTRTL_ENABLED && !MODE_RTL_ENABLED

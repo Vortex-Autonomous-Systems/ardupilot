@@ -32,6 +32,15 @@ bool ModeSmartRTL::init(bool ignore_checks)
 
         // wait for cleanup of return path
         smart_rtl_state = SubMode::WAIT_FOR_PATH_CLEANUP;
+
+#if AC_PRECLAND_ENABLED
+        if (copter.precland.enabled()) {
+            // Vortex O4: as in RTL, no state of a landing before this one stays
+            copter.ap.land_repo_active = false;
+            copter.ap.prec_land_active = false;
+            copter.precland_statemachine.init();
+        }
+#endif
         return true;
     }
 

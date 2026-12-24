@@ -414,7 +414,16 @@ bool AP_Arming_Copter::pre_arm_ekf_attitude_check()
 bool AP_Arming_Copter::proximity_checks(bool display_failure) const
 {
 
-    if (!AP_Arming::proximity_checks(display_failure)) {
+    // Vortex: with AVOID_OBS_STOP 1 the vehicle must fly with no companion, and with the cut-off of the pilot on. With no
+    // data of the companion it arms, and Copter::obstacle_data_check() sends a text. With 0 this is the check of AP_Arming
+#if AP_AVOIDANCE_ENABLED
+    const bool obstacle_stop = copter.avoid.obstacle_stop_enabled();
+#else
+    const bool obstacle_stop = false;
+#endif
+    char failure_msg[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN+1];
+    if (!copter.g2.proximity.prearm_healthy(failure_msg, ARRAY_SIZE(failure_msg), obstacle_stop)) {
+        check_failed(display_failure, "%s", failure_msg);
         return false;
     }
 
@@ -426,7 +435,10 @@ bool AP_Arming_Copter::proximity_checks(bool display_failure) const
     // get closest object if we might use it for avoidance
 #if AP_AVOIDANCE_ENABLED
     float angle_deg, distance;
-    if (copter.avoid.proximity_avoidance_enabled() && copter.g2.proximity.get_closest_object(angle_deg, distance)) {
+    // Vortex: only with good data. The last distances stay for some time after the data stopped
+    if (copter.avoid.proximity_avoidance_enabled() &&
+        (!obstacle_stop || copter.g2.proximity.get_status() == AP_Proximity::Status::Good) &&
+        copter.g2.proximity.get_closest_object(angle_deg, distance)) {
         // display error if something is within 60cm
         const float tolerance = 0.6f;
         if (distance <= tolerance) {
@@ -775,6 +787,21 @@ bool AP_Arming_Copter::arm(const AP_Arming::Method method, const bool do_arming_
 
     // Log time stamp of arming event
     copter.arm_time_ms = millis();
+
+#if AC_PRECLAND_ENABLED
+    // Vortex: a landing uses the pad only with a downward rangefinder. This is not a refusal: the vehicle lands straight down
+    if (copter.precland.enabled() && !copter.rangefinder_state.enabled) {
+        gcs().send_text(MAV_SEVERITY_WARNING, "PrecLand: no downward rangefinder, pad not used");
+    }
+    // Vortex: a landing on a target that moves. These texts are information, and they do not refuse the arm
+    if (copter.precland.enabled() && copter.precland.moving_target()) {
+        if (!is_positive(copter.precland.get_moving_limits().speed_ms)) {
+            gcs().send_text(MAV_SEVERITY_WARNING, "PrecLand: moving pad not set up, pad not used");
+        } else if (AC_PrecLand_Lost::can_return(copter.precland.get_lost_settings())) {
+            gcs().send_text(MAV_SEVERITY_NOTICE, "PrecLand: home must be a fixed place on land");
+        }
+    }
+#endif
 
     // Start the arming delay
     copter.ap.in_arming_delay = true;

@@ -31,6 +31,7 @@ PILOT_SWITCH = 8
 STATION_COMMAND = 9
 COMPANION = 10
 MISSION = 11
+OTHER = 14
 
 # the reasons of the autopilot (ModeReason.h): bits 24 to 30 of VX_MODE
 RAW_RC_COMMAND = 1

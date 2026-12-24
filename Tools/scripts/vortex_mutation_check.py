@@ -70,6 +70,9 @@ TOOL_FILES = (DATA, "Tools/scripts/vortex_mutation_check.py", "Tools/scripts/vor
 MARKER = re.compile(r"^[ \t]*//[ \t]*VORTEX-TABLE-(BEGIN|END)[ \t]+(\S+)[ \t]*$")
 TABLE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 CODE_FILE = re.compile(r"\.(?:cpp|h)$")
+NAME = re.compile(r"\b[A-Za-z_]\w*")
+NOT_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
+LOCAL = re.compile(r"^( {4,})(?:const |static )*(?:bool|int|char|float|double|size_t|auto|u?int\d+_t) ?[&*]?(\w+)(?: = |;)")
 
 # old and new are the complete texts of the file with LF line ends. If in_test
 # is true, new is the text of the copy of the header that the tests include
@@ -204,6 +207,73 @@ def join_lines(value):
     return "\n".join(value) if isinstance(value, list) else value
 
 
+def code_only(text):
+    """The text with no comments and no strings. The lines stay."""
+    return NOT_CODE.sub(lambda match: "\n" * match.group().count("\n"), text)
+
+
+def unused_locals(text, wanted):
+    """The local variables of a simple type that have no use after their line.
+    Only the names in wanted are examined."""
+    lines = code_only(text).split("\n")
+    names = set()
+    for index, line in enumerate(lines):
+        match = LOCAL.match(line)
+        if not match:
+            continue
+        indent, name = match.groups()
+        if name not in wanted:
+            continue
+        use = re.compile(rf"\b{name}\b")
+        for later in lines[index + 1:]:
+            if later.strip() and len(later) - len(later.lstrip()) < len(indent):
+                names.add((index, name))
+                break
+            if use.search(later):
+                break
+    return set(name for (_, name) in names)
+
+
+def name_problem(text, old, new):
+    """Return why the compiler does not accept the names of a mutant, or
+    None. It is not a compiler: it finds two usual errors with no build."""
+    start = text.index(old)
+    end = start + len(old)
+    for first, second in ((start - 1, start), (end - 1, end)):
+        if 0 <= first and second < len(text) and re.fullmatch(r"\w\w", text[first] + text[second]):
+            return "the old text starts or ends in a name"
+    removed = set(NAME.findall(code_only(old))) - set(NAME.findall(code_only(new)))
+    if not removed:
+        return None
+    unused = unused_locals(text.replace(old, new), removed) - unused_locals(text, removed)
+    if unused:
+        return f"no line uses the variable {', '.join(sorted(unused))} of the mutant"
+    return None
+
+
+def names_not_in_code(root, entries):
+    """Return a problem for each entry with a name in its new text that no
+    source file of the repository has."""
+    names = {}
+    own_names = {}
+    for entry in entries:
+        path = entry["file"]
+        if path not in own_names:
+            own_names[path] = set(NAME.findall(read_code(root, path)[0]))
+        for name in set(NAME.findall(code_only(join_lines(entry["new"])))) - own_names[path]:
+            names.setdefault(name, []).append(entry["id"])
+    problems = []
+    for name in sorted(names):
+        # git grep stops at the first match
+        call = ["git", "-C", root, "grep", "-qwF", "-e", name, "--", "*.h", "*.cpp"]
+        code = subprocess.run(call, stdin=subprocess.DEVNULL).returncode
+        if code == 1:
+            problems.append(f"{', '.join(names[name])}: no source file has the name {name} of the new text")
+        elif code != 0:
+            raise CheckError(f"git grep for {name} failed with {code}")
+    return problems
+
+
 def load_mutants(root, data, files):
     """Return the mutants of the entries and of the tables. Each problem of
     an entry is an error."""
@@ -247,6 +317,10 @@ def load_mutants(root, data, files):
             continue
         if old == new:
             problems.append(f"{name}: the new text is the old text")
+            continue
+        problem = name_problem(text, old, new)
+        if problem:
+            problems.append(f"{name}: {problem}")
             continue
         tests = tests_of(name, entry["file"], entry.get("tests"))
         in_test = entry.get("in_test", False)
@@ -556,6 +630,14 @@ def self_test():
         expect_error("an old text that is not unique", bad(old="return"), "2 times")
         expect_error("a new text that is the old text", bad(new="LIMIT = 10"), "the new text is the old text")
         expect_error("an entry with no reason", bad(reason=""), "reason is absent")
+        expect_error("an old text that starts in a name", bad(old="IMIT = 10", new="IMIT = 99"), "in a name")
+        expect_error("an old text that ends in a name", bad(old="LIMIT = 1", new="LIMIT = 9"), "in a name")
+        local = "int f(int a)\n{\n    const int b = a;\n    return a + b;\n}\nint b(int a);\n"
+        for old, new, problem in (("return a + b;", "return a;", "no line uses the variable b of the mutant"),
+                                  ("return a + b;", "return b;", None),
+                                  ("return a + b;", "return a;  // b", "no line uses the variable b of the mutant"),
+                                  ("const int b = a;", "const int b = 1;", None)):
+            expect(f"the local variables of: {new}", name_problem(local, old, new), problem)
         expect_error("a test that does not exist", bad(tests=["libraries/C/tests/*.cpp"]), "no GTest has the name")
         expect_error("a file that does not exist", bad(file="libraries/A/b.cpp"), "cannot read")
         expect_error("an id that is used two times", lambda: load({"mutants": [entry, entry]}), "used two times")
@@ -666,6 +748,9 @@ def main():
         mutants = load_mutants(ROOT, data, files)
         if args.check:
             tables = find_tables(ROOT, files)
+            problems = names_not_in_code(ROOT, data.get("mutants", []))
+            if problems:
+                raise CheckError("\n".join(problems))
             print(f"{len(mutants)} mutants, {len(tables)} tables: {', '.join(sorted(tables)) or 'none'}")
             return 0
 

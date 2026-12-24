@@ -151,6 +151,9 @@ void AC_Loiter::init_target()
     _predicted_euler_rate.zero();
     _predicted_euler_accel.zero();
     _brake_accel_mss = 0.0f;
+#if AP_AVOIDANCE_ENABLED
+    _range_limit.reset();
+#endif
 }
 
 // Reduces loiter responsiveness for smoother descent during landing.
@@ -340,6 +343,18 @@ void AC_Loiter::calc_desired_velocity(bool avoidance_on)
     // Integrate predicted acceleration
     Vector2f desired_vel_ne_ms = _pos_control.get_vel_desired_NED_ms().xy();
 
+#if AP_AVOIDANCE_ENABLED && !APM_BUILD_TYPE(APM_BUILD_ArduPlane)
+    // Vortex: fly only as fast as the range of the obstacle data permits a stop. When the data stops, the limit
+    // stays until the pilot demands less speed
+    const float speed_configured_ms = gnd_speed_limit_ms;
+    if (avoidance_on && AP::ac_avoid() != nullptr) {
+        // the speed that the stick gives with no limit: there the drag is equal to the acceleration of the stick
+        const float demand_ms = is_positive(pilot_acceleration_max_mss) ? speed_configured_ms * _desired_accel_ne_mss.length() / pilot_acceleration_max_mss : 0.0f;
+        const float speed_max_ms = _range_limit.update(AP::ac_avoid()->speed_max_for_range_ms(_accel_max_ne_mss), demand_ms);
+        gnd_speed_limit_ms = MIN(gnd_speed_limit_ms, AC_Avoid_ObstacleStop::limit_for_step(speed_max_ms, desired_vel_ne_ms.length(), dt_s));
+    }
+#endif
+
     // update the desired velocity using our predicted acceleration
     desired_vel_ne_ms += _predicted_accel_ne_mss * dt_s;
 
@@ -361,6 +376,10 @@ void AC_Loiter::calc_desired_velocity(bool avoidance_on)
         // Integrate jerk-limited brake acceleration
         _brake_accel_mss += constrain_float(loiter_brake_accel_mss - _brake_accel_mss, -_brake_jerk_max_msss * dt_s, _brake_jerk_max_msss * dt_s);
         loiter_accel_brake_mss = desired_vel_norm * _brake_accel_mss;
+#if AP_AVOIDANCE_ENABLED && !APM_BUILD_TYPE(APM_BUILD_ArduPlane)
+        // Vortex: without this, a lower limit makes the vehicle move back when the pilot releases the stick
+        loiter_accel_brake_mss += desired_vel_norm * AC_Avoid_ObstacleStop::drag_of_limit(drag_decel_mss, gnd_speed_limit_ms, speed_configured_ms);
+#endif
 
         // Update desired speed based on braking and drag
         desired_speed_ms = MAX(desired_speed_ms - (drag_decel_mss + _brake_accel_mss) * dt_s, 0.0f);
@@ -384,6 +403,10 @@ void AC_Loiter::calc_desired_velocity(bool avoidance_on)
         if (_avoid != nullptr) {
             Vector3f avoidance_vel_ned_cms{desired_vel_ne_ms.x * 100.0, desired_vel_ne_ms.y * 100.0, 0.0f};
             _avoid->adjust_velocity(avoidance_vel_ned_cms, _pos_control.NE_get_pos_p().kP(), _accel_max_ne_mss * 100.0, _pos_control.D_get_pos_p().kP(), _pos_control.D_get_max_accel_mss() * 100.0, dt_s);
+            if (_avoid->obstacle_slows()) {
+                // Vortex: the lean of the stick must not push the vehicle past the stop at an obstacle
+                _desired_accel_ne_mss = AC_Avoid_ObstacleStop::accel_with_no_push(_desired_accel_ne_mss, desired_vel_ne_ms);
+            }
             desired_vel_ne_ms = avoidance_vel_ned_cms.xy() * 0.01;
         }
     }

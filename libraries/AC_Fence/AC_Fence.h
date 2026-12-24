@@ -130,6 +130,12 @@ public:
     // returns true if the destination is within fence (used to reject waypoints outside the fence)
     bool check_destination_within_fence(const class Location& loc);
 
+    /// Vortex: the same check with no altitude
+    bool check_horizontal_within_fence(const class Location& loc);
+
+    /// Vortex: the same check with the horizontal margin of the fence (FENCE_MARGIN or FENCE_MARGIN_XY)
+    bool check_horizontal_margin(const class Location& loc);
+
     /// get_breaches - returns bit mask of the fence types that have been breached
     uint8_t get_breaches() const { return _breached_fences; }
 

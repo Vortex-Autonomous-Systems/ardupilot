@@ -63,7 +63,42 @@ public:
 
     bool get_location(Location &loc) const;
 
+    /*
+      Vortex: the deck can have a height, and it can go up and down. Without
+      SIM_SHIP_DHGT and SIM_SHIP_HEAVE all values are 0
+     */
+    struct Deck {
+        float height_m;         // above the ground at home
+        float vel_up_ms;
+        float accel_up_mss;
+    };
+
+    // move the deck to the end of a physics step
+    void update_deck(float dt);
+
+    // returns false if there is no deck with a height or a movement below loc
+    bool get_deck(const Location &loc, Deck &d) const;
+
+    // height_m: the vehicle above the deck
+    void log_deck(float height_m, bool contact);
+
 private:
+
+    // A new value of a parameter comes in 10 s, so that a vehicle on the deck
+    // gets no step of its position or velocity
+    class Ramp {
+    public:
+        void update(float target, float dt);
+        float value = 0.0f;
+        float rate = 0.0f;
+        float accel = 0.0f;
+    private:
+        static constexpr float TIME_S = 10.0f;
+        bool active = false;
+        float from = 0.0f;
+        float to = 0.0f;
+        float time_s = 0.0f;
+    };
 
     AP_Int8 enable;
     AP_Float speed;
@@ -71,6 +106,17 @@ private:
     AP_Float deck_size;
     AP_Int8 sys_id;
     AP_Vector3f offset;
+    AP_Float deck_height;
+    AP_Float heave;
+    AP_Float heave_period;
+
+    Ramp height_ramp;
+    Ramp heave_ramp;
+    Ramp heave_freq_ramp;
+    float heave_phase = 0.0f;
+    Deck deck {};
+    uint32_t last_deck_log_ms = 0;
+    bool last_deck_contact = false;
 
     Location home;
     const char *target_address = "127.0.0.1";

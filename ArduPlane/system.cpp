@@ -279,6 +279,10 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
         if (new_owner) {
             control_mode_reason = reason;
         }
+#if AP_EXTERNAL_CONTROL_ENABLED
+        // Vortex: a person is there (AP_ExternalControl_LossWait)
+        external_control.note_same_mode(reason);
+#endif
         // Vortex CR-0022: a more serious failsafe can select the same mode
         mode_status_note(reason);
         return true;
@@ -358,6 +362,10 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
         }
         return false;
     }
+
+#if AP_EXTERNAL_CONTROL_ENABLED
+    external_control.note_mode_entry();
+#endif
 
     // exit previous mode
     old_mode.exit();

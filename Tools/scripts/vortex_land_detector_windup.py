@@ -66,6 +66,9 @@ LDET_FLAGS = [
     (1 << 9, "MOTOR_AT_LOWER_LIMIT"),
     (1 << 10, "THROTTLE_MIX_AT_MIN"),
     (1 << 11, "GROUND_CONTACT_MAYBE"),   # Vortex fix only; absent in the old firmware
+    (1 << 12, "LANDING_PERMITTED"),      # Vortex: the descent demand permits a landing
+    (1 << 13, "SLOW_LANDING"),           # Vortex: the time of the landing with no demand runs
+    (1 << 14, "GROUND_READING"),         # Vortex: the downward rangefinders show the ground
 ]
 
 TYPES = ["LDET", "ATT", "PSCN", "PSCE", "PIDN", "PIDE", "CTUN", "MODE", "EV", "ERR", "ARM", "MSG"]

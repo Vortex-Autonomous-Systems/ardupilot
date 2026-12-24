@@ -45,8 +45,19 @@ public:
     // 1 is no relax, 0 is a full relax
     float get_scale() const { return scale; }
 
+    // The velocity for the damping: relative to the ground below the vehicle,
+    // for example a deck that moves. A velocity of the ground of 0, or one that
+    // is not finite, gives the velocity of the vehicle with no change
+    static Vector2f relative_velocity(const Vector2f &vel_ms, const Vector2f &ground_vel_ms)
+    {
+        if (ground_vel_ms.is_nan() || ground_vel_ms.is_inf()) {
+            return vel_ms;
+        }
+        return vel_ms - ground_vel_ms;
+    }
+
     // the relaxed acceleration demand (m/s/s) from the demand of the
-    // controller, the velocity (m/s) and the P gain of the velocity
+    // controller, relative_velocity() (m/s) and the P gain of the velocity
     // controller. The damping replaces the part that the scale removes
     Vector2f demand(const Vector2f &accel_mss, const Vector2f &vel_ms, float vel_p) const
     {

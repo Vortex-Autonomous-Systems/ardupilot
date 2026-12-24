@@ -19,8 +19,9 @@ selection of the present mode is refused.
 
 import time
 
-from ardupilot_msgs.msg import ControlStatus
-from harness import REQUEST_TEXT, CheckFailed, check, stays_true, wait_until
+from ardupilot_msgs.msg import ControlStatus, TrajectorySetpoint
+from ardupilot_msgs.srv import VehicleCommand
+from harness import FENCE_TEXT, REQUEST_TEXT, CheckFailed, check, stays_true, wait_until
 
 # the text of the vehicle when a stale stream makes it hold
 HOLD_TEXT = "setpoint timeout, holding"
@@ -159,6 +160,82 @@ def ensure_control(flight, guided_mode):
         except CheckFailed:
             pass
     station_gives_control(flight, guided_mode)
+
+
+# the wait of the flights in s. The companion stops a second time in it: 2 s and 4 s of flight, two times the
+# heartbeat limit of 2 s, and 5 s for slow texts
+LOSS_WAIT_S = 15
+
+
+def lose_companion_with_a_wait(flight, guided_mode):
+    """The loss action is hold with a wait (DDS_LOSS_WAIT). The companion in control stops. Returns the time of the
+    start text. The caller sets DDS_LOSS_WAIT to 0 and starts the heartbeats again."""
+    companion = flight.companion
+    flight.gcs.param_set("DDS_LOSS_ACT", 0)
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
+    flight.gcs.param_set("DDS_LOSS_WAIT", LOSS_WAIT_S)
+    ensure_control(flight, guided_mode)
+    wait_until(
+        lambda: status(flight).loss_action == 0 and status(flight).heartbeat_timeout_ms == 2000,
+        3,
+        "new watchdog settings",
+    )
+    died = time.monotonic()
+    companion.stop_stream()
+    companion.heartbeat_enabled = False
+    text = f"ExtCtrl: companion lost, holding, home in {LOSS_WAIT_S} s"
+    flight.gcs.wait_text(text, died, "no text for the start of the wait", timeout=5)
+    return time.monotonic()
+
+
+def check_loss_wait_returns(flight, guided_mode, return_modes, holds=lambda: True):
+    """Owner ruling 2026-12-24: after a loss with the action hold the vehicle holds for DDS_LOSS_WAIT, and then it
+    returns. A companion that comes back with its heartbeat only, and stops again, does not change the time.
+
+    holds: a check of the vehicle in the wait. Returns the time from the start text to the return."""
+    companion = flight.companion
+    try:
+        lost = lose_companion_with_a_wait(flight, guided_mode)
+        time.sleep(2)
+        companion.heartbeat_enabled = True
+        companion.wait_control(True, 2)
+        stays_true(lambda: flight.gcs.mode() == guided_mode and holds(), 4, "the vehicle holds in the wait")
+        again = time.monotonic()
+        companion.heartbeat_enabled = False
+        flight.gcs.wait_text("companion lost, holding, home in", again, "no text for the second loss", timeout=5)
+        wait_until(lambda: flight.gcs.mode() in return_modes, LOSS_WAIT_S, "the return at the end of the wait")
+        took = time.monotonic() - lost
+        # the start text and the new mode come 1 s late at most
+        check(LOSS_WAIT_S - 1.5 < took < LOSS_WAIT_S + 2, f"the return came after {took:.1f}s, not {LOSS_WAIT_S}s")
+        flight.gcs.wait_text("companion lost, returning", again, "the station got no text for the return")
+    finally:
+        companion.heartbeat_enabled = True
+        flight.gcs.param_set("DDS_LOSS_WAIT", 0)
+    return took
+
+
+def check_fast_entry_ends_the_loss(flight, other_mode, guided_mode):
+    """The companion in control stops. The station then selects a different mode and guided_mode, with no time
+    between the two commands. This is a new choice of GUIDED: it ends the state "companion lost" (S-122), also when
+    the control never saw the other mode. The heartbeats stay off until the end of the check.
+
+    The precondition is DDS_LOSS_ACT 0 and DDS_HB_TIMEOUT 2000."""
+    companion = flight.companion
+    ensure_control(flight, guided_mode)
+    companion.stop_stream()
+    companion.heartbeat_enabled = False
+    try:
+        companion.wait_control(False, 4, ControlStatus.REASON_HEARTBEAT_LOST)
+        # the last heartbeat gets older than the time limit: the new control has no companion that can be lost
+        time.sleep(0.5)
+        flight.gcs.set_mode(other_mode)
+        flight.gcs.set_mode(guided_mode)
+        companion.wait_control(True, 3)
+        stays_true(
+            lambda: status(flight).in_control and flight.gcs.mode() == guided_mode, 3, "the control after the new choice"
+        )
+    finally:
+        companion.heartbeat_enabled = True
 
 
 def companion_selects_guided_on_the_ground(flight, guided_mode):
@@ -390,20 +467,105 @@ def check_fence_refuses_a_far_target(flight, far_target, radius_m=1000):
     """Vortex F-19 (EC-07): a position target outside the fence of the operator is refused, for each vehicle.
 
     far_target: a function that publishes a position target more than radius_m from home."""
-    old = {name: flight.gcs.param_get(name) for name in ("FENCE_TYPE", "FENCE_RADIUS")}
-    # a circle fence with home at its centre. The vehicle is inside it
-    flight.gcs.param_set("FENCE_TYPE", 2)
+    old = flight.gcs.param_get("FENCE_RADIUS")
+    # the circle fence of the flight, with home at its centre. The vehicle is inside it. The fence stays on:
+    # the companion has no control without it
+    wait_until(lambda: flight.gcs.fence_enabled(), 5, "the fence of the flight reported as enabled")
     flight.gcs.param_set("FENCE_RADIUS", radius_m)
-    flight.gcs.fence_enable(True)
     try:
-        wait_until(lambda: flight.gcs.fence_enabled(), 5, "fences reported as enabled")
         expect_refused(flight, far_target, ControlStatus.RESULT_DENIED, "target outside the fence")
     finally:
-        # the operator switches the fence off again for the rest of the flight
+        flight.gcs.param_set("FENCE_RADIUS", old)
+
+
+def wait_at_rest(flight, limit, duration=2.0, timeout=40):
+    """Wait until the horizontal speed stays below limit m/s for the duration, with no break.
+
+    The hold of a QuadPlane is a position: the place where the hold came. The
+    vehicle flies past it, turns and comes back. At the turn the speed is
+    near zero for a moment, so one low speed is no proof of the rest."""
+    start = time.monotonic()
+    slow_since = None
+    while time.monotonic() - start < timeout:
+        now = time.monotonic()
+        if flight.gcs.ground_speed() >= limit:
+            slow_since = None
+        elif slow_since is None:
+            slow_since = now
+        elif now - slow_since >= duration:
+            return
+        time.sleep(0.05)
+    check(False, f"the vehicle did not stay below {limit} m/s for {duration:.0f}s in {timeout}s")
+
+
+def check_fence_off_ends_control(flight, guided_mode, distance_m, moving, stopped):
+    """Owner ruling 2026-12-24: the companion has control only while a fence limits the distance.
+
+    The companion sends one position target distance_m north (no stream, so
+    the setpoint watchdog has no part in this). The station switches the
+    fence off while the vehicle moves faster than `moving` m/s. The control
+    ends with the reason FENCE_OFF and one text, and the vehicle comes to rest
+    (slower than `stopped` m/s for 2 s) before the target. A new target gets
+    NOT_READY, and a hold of the companion is accepted. The station switches
+    the fence on: the companion has control, and the old target does not
+    start again. The proof: from rest, the target gave the speed `moving` in a
+    time that the scenario measures. With the fence on, the vehicle stays
+    slower for that time and 1 s more, 4 s at least.
+
+    The vehicle counts the fence as off after 0.5 s, and the status comes
+    each 0.2 s: 3 s is sufficient for the end of the control. Returns the
+    time to the end of the control and to the new start."""
+    companion = flight.companion
+    ensure_control(flight, guided_mode)
+    wait_until(lambda: flight.gcs.fence_enabled(), 5, "the fence of the flight reported as enabled")
+    wait_at_rest(flight, stopped)
+    start = flight.gcs.local()
+    target = companion.trajectory(TrajectorySetpoint.FRAME_LOCAL_NED, position=(start.x + distance_m, start.y, start.z))
+    sent = time.monotonic()
+    for _ in range(3):
+        companion.pub_traj.publish(target)
+        time.sleep(0.05)
+    wait_until(lambda: flight.gcs.ground_speed() > moving, 30, "the vehicle on its way to the target")
+    speed_up = time.monotonic() - sent
+    check(status(flight).in_control, f"the control ended with the fence on; {companion.describe()}")
+
+    since = time.monotonic()
+    try:
         flight.gcs.fence_enable(False)
-        for name, value in old.items():
-            flight.gcs.param_set(name, value)
-    wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
+        ended = companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
+        flight.gcs.wait_text(FENCE_TEXT, since, "no text for the fence")
+        wait_at_rest(flight, stopped)
+        gone = flight.gcs.local().x - start.x
+        check(gone < 0.8 * distance_m, f"the vehicle went {gone:.0f} m of {distance_m} m to the target")
+        check(flight.gcs.mode() == guided_mode and flight.gcs.armed(), "the fence off changed the mode or the arm")
+        expect_refused(
+            flight,
+            lambda: companion.pub_traj.publish(target),
+            ControlStatus.RESULT_NOT_READY,
+            "a position target with the fence off",
+        )
+        response = companion.command(VehicleCommand.Request.CMD_HOLD)
+        check(response.accepted, f"a hold with the fence off gave the result {response.result}")
+        check(not status(flight).in_control, f"the hold gave control; {companion.describe()}")
+    finally:
+        flight.gcs.fence_enable(True)
+    again = companion.wait_control(True, 3)
+    # the message gives the direction: the old target is north
+    place = flight.gcs.local().x
+    fence_on = time.monotonic()
+    while time.monotonic() - fence_on < max(4.0, speed_up + 1.0):
+        check(status(flight).in_control, f"the control ended with the fence on; {companion.describe()}")
+        speed, moved = flight.gcs.ground_speed(), flight.gcs.local().x - place
+        check(
+            speed < stopped + 0.5 and moved < 3,
+            f"the vehicle moved with the fence on and no new target: {speed:.1f} m/s, "
+            f"{north(flight):.1f} m/s north, {moved:.1f} m north, the old target is {distance_m} m north of the start",
+        )
+        time.sleep(0.05)
+    check(status(flight).setpoint_type == ControlStatus.SETPOINT_NONE, "the status still gives a setpoint")
+    texts = flight.gcs.count_text(FENCE_TEXT, since)
+    check(texts == 1, f"the stations got the text of the fence {texts} times")
+    return ended, again
 
 
 def wait_stopped(flight, timeout=12, limit=0.5, horizontal=False):
