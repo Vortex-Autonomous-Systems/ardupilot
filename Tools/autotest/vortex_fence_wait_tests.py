@@ -766,6 +766,72 @@ class VortexFenceWaitTests:
         finally:
             self.vortex_fence_wait_close()
 
+    def VortexFenceWaitLateBreach(self):
+        '''a breach at the moment when the position comes back. In one flight:
+        1. The vehicle has no breach, and it loses its position above the zone: ALT_HOLD. The station switches the fence on:
+           with no position there is no breach. The position comes back: the breach, then BRAKE and the wait. No LAND comes,
+           and the breach has one text.
+        2. FENCE_OPTIONS bit 0 stops a mode change in a breach, but only while the position is good. The control: LOITER of
+           the station is refused. Then the position is lost: the EKF failsafe selects ALT_HOLD, and the station selects
+           LAND.
+
+        How stage 1 fails: the location is there with the first GPS fix, and the EKF failsafe ends about 1 s later. BRAKE is
+        refused in this time. If the fence action does not wait for the position, it selects LAND at once, and the guard of
+        the modes sees LAND. How stage 2 fails: the breach is active, and the mode has the reason of the fence. If the
+        option acts with a lost position, ALT_HOLD and LAND are refused, and BRAKE stays.
+
+        The numbers: the fence action waits 2 s or less for the position. The text of the wait must come in 2.5 s after the
+        text of the breach: 0.5 s are for the checks at 25 Hz and for the two texts. The vehicle is 15 m from each edge when
+        it loses its position. The wait is 40 s, so its end is not the cause of a mode change.
+
+        LIMIT: the GPS of SITL is good with its first fix. With a bad first fix the EKF can need more than 10 s
+        (NavEKF3_core::calcGpsGoodToAlign()), and then LAND comes after 2 s.
+
+        Expected vehicle time: 100 s'''
+        wait_s = 40
+        (home, texts) = self.vortex_fence_wait_open({"FENCE_BRK_WAIT": wait_s})
+        try:
+            self.start_subtest("the position comes back in the zone")
+            self.vortex_fence_wait_hover(home)
+            with self.vortex_fence_wait_mode_guard("LOITER", "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+                self.set_parameter("FENCE_ENABLE", 1)
+                self.vortex_fault_hold(2, "ALT_HOLD")
+                self.assert_fence_enabled()
+            depth = self.vortex_fault_zone_depth(home)
+            self.progress("the vehicle is %.1f m in the zone" % depth)
+            # 2 m are for the position error, and 3 m for the movement until the position is back
+            if depth < 5:
+                raise NotAchievedException("test error: the vehicle moved to the edge of the zone (%.1f m)" % depth)
+            self.vortex_fault_assert_no_text("breached")
+            with self.vortex_fence_wait_mode_guard("ALT_HOLD", "BRAKE"):
+                self.set_parameter("SIM_GPS1_ENABLE", 1)
+                self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 60)
+                self.vortex_fault_wait_text("%s %u s" % (self.VX_WAIT_START, wait_s), 5)
+                self.wait_mode("BRAKE", timeout=5)
+                self.vortex_fault_hold(3, "BRAKE")
+            took = self.vortex_fence_wait_time(texts, self.VX_WAIT_START) - \
+                self.vortex_fence_wait_time(texts, self.VX_ZONE_BREACH)
+            self.progress("BRAKE came %.1f s after the breach" % took)
+            if took > 2.5:
+                raise NotAchievedException("BRAKE came %.1f s after the breach, want 2 s or less" % took)
+            breaches = [x for x in self.vortex_fault_texts() if "breached" in x]
+            if len(breaches) != 1:
+                raise NotAchievedException("the texts of the breach are %s, want one" % breaches)
+
+            self.start_subtest("FENCE_OPTIONS bit 0 with a good and with a lost position")
+            self.set_parameter("FENCE_OPTIONS", 1)
+            self.run_cmd(mavutil.mavlink.MAV_CMD_DO_SET_MODE, p1=CUSTOM_MODE, p2=self.get_mode_from_mode_mapping("LOITER"),
+                         want_result=mavutil.mavlink.MAV_RESULT_FAILED)
+            self.vortex_fault_wait_text("in fence recovery", 2)
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("BRAKE", "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+            self.change_mode("LAND")
+            self.vortex_fault_assert_no_text("in fence recovery", "Fence breach cleared")
+        finally:
+            self.vortex_fence_wait_close()
+
     def VortexFenceWaitStation(self):
         '''the station in the wait. In one flight:
         1. The station changes FENCE_ACTION from 4 to 1: the text tells that no return comes, and BRAKE stays. The station
@@ -936,6 +1002,7 @@ class VortexFenceWaitTests:
             Test(self.VortexFenceWaitBatteryMissing, speedup=10),
             Test(self.VortexFenceWaitNoReturn, speedup=10),
             Test(self.VortexFenceWaitPositionLoss, speedup=10),
+            Test(self.VortexFenceWaitLateBreach, speedup=10),
             Test(self.VortexFenceWaitStation, speedup=10),
             Test(self.VortexFenceWaitSecondZone, speedup=10),
             Test(self.VortexFenceWaitCompanion, speedup=10),

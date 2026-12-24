@@ -425,6 +425,7 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
         motors->armed() &&
         get_control_mode_reason() == ModeReason::FENCE_BREACHED &&
         !fence_wait_sets_mode &&    // Vortex: the return after the wait in BRAKE is not a choice of a person
+        position_ok() &&            // Vortex: with a lost position the EKF failsafe and the pilot get their mode
         !ap.land_complete) {
         mode_change_failed(new_flightmode, "in fence recovery");
         return false;
@@ -464,6 +465,9 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
         // this flight mode change could be automatic (i.e. fence, battery, GPS or GCS failsafe)
         // but it should be harmless to disable the fence temporarily in these situations as well
         fence.manual_recovery_start();
+        if (mode_reason_is_selected(reason)) {
+            fence_wait.forget_late();
+        }
     }
 #endif
 

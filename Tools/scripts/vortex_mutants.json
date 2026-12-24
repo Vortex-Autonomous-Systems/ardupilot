@@ -6298,6 +6298,126 @@
       "in_test": true
     },
     {
+      "id": "fence-late-time-short",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "POSITION_WAIT_MS = 2000;",
+      "new": "POSITION_WAIT_MS = 1000;",
+      "reason": "the EKF failsafe needs 1 s to end: the time is 2 s",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-time-long",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "POSITION_WAIT_MS = 2000;",
+      "new": "POSITION_WAIT_MS = 20000;",
+      "reason": "with a position that stays lost, the landing comes after 2 s",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-restart",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (late == 0) {",
+      "new": "if (late == 0 || fresh != 0) {",
+      "reason": "a second breach does not start the time again",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-breach-ends",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "late = (late & active) | fresh;",
+      "new": "late = late | fresh;",
+      "reason": "the end of the breach ends the late action",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-second-breach",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "late = (late & active) | fresh;",
+      "new": "late = fresh != 0 ? fresh : (late & active);",
+      "reason": "a second breach does not take the first one away",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-low-battery",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "const bool needed = step == Step::STRAIGHT || (step",
+      "new": "const bool needed = (step",
+      "reason": "RTL with a low battery gets the short time",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-other-step",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "(step == Step::NOTHING && brake &&",
+      "new": "(brake &&",
+      "reason": "a landing or a return that continues has no delay",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-other-action",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "(step == Step::NOTHING && brake &&",
+      "new": "(step == Step::NOTHING &&",
+      "reason": "only the fence action BRAKE has a delay",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-in-brake",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": " && v.flight != Flight::BRAKE);\n        if",
+      "new": ");\n        if",
+      "reason": "BRAKE in BRAKE needs no position",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-position",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "needed && !position_ok && (fresh",
+      "new": "needed && (fresh",
+      "reason": "with a good position the action comes at once",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-altitude",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": " && (fresh & ~active) == 0 && now_ms",
+      "new": " && now_ms",
+      "reason": "a breach with an unknown altitude has no delay",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-ground-fresh",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "if (v.flies && needed",
+      "new": "if (needed",
+      "reason": "a new breach on the ground has no delay",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-ground-late",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "due = v.flies ? late : fresh;",
+      "new": "due = late;",
+      "reason": "the landing and the disarm end the late action",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-one-time",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "        late = 0;\n        return due;",
+      "new": "        return due;",
+      "reason": "the late action comes one time",
+      "in_test": true
+    },
+    {
+      "id": "fence-late-person",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "void forget_late() { late = 0; }",
+      "new": "void forget_late() { }",
+      "reason": "the choice of a person ends the late action",
+      "in_test": true
+    },
+    {
       "id": "mode-selected-switch",
       "file": "libraries/AP_Vehicle/ModeReason.h",
       "old": "return reason == ModeReason::RC_COMMAND ||",

@@ -46,6 +46,16 @@ void Copter::fence_check()
         return;
     }
 
+    // Vortex: a return after the wait in BRAKE, or with a low battery, does not stop here
+    const auto wait_step = fence_wait.breach(fence_wait_vehicle(), fence_wait_battery(), fence_wait_s());
+
+    // Vortex: the action of a new breach can wait a short time for the position. The checks of the fence continue
+    const uint8_t active = fence.get_breaches() & fence.get_enabled_fences();
+    const bool brake = fence.get_action() == AC_Fence::Action::BRAKE && !landing_continues_in_failsafe() &&
+                       fence.get_breach_distance(active) <= AC_FENCE_GIVE_UP_DISTANCE;
+    const uint8_t breaches = fence_wait.due_breaches(AP_HAL::millis(), fence_wait_vehicle(), wait_step, brake,
+                                                     position_ok(), fence_breaches.new_breaches, active);
+
     // we still don't do anything when disarmed, but we do check for fence breaches.
     // fence pre-arm check actually checks if any fence has been breached 
     // that's not ever going to be true if we don't call check on AP_Fence while disarmed.
@@ -54,25 +64,21 @@ void Copter::fence_check()
         return;
     }
 
-    if (fence_breaches.new_breaches) {
+    if (!copter.ap.land_complete) {
+        fence.print_fence_message("breached", fence_breaches.new_breaches);
+    }
 
-        if (!copter.ap.land_complete) {
-            fence.print_fence_message("breached", fence_breaches.new_breaches);
-        }
-
+    if (breaches) {
         // if the user wants some kind of response and motors are armed
         const auto fence_act = fence.get_action();
         if (fence_act != AC_Fence::Action::REPORT_ONLY ) {
 
             // disarm immediately if we think we are on the ground or in a manual flight mode with zero throttle
             // don't disarm if the high-altitude fence has been broken because it's likely the user has pulled their throttle to zero to bring it down
-            if (ap.land_complete || (flightmode->has_manual_throttle() && ap.throttle_zero && !failsafe.radio && ((fence.get_breaches() & AC_FENCE_TYPE_ALT_MAX)== 0))){
+            if (ap.land_complete || (fence_breaches.new_breaches && flightmode->has_manual_throttle() && ap.throttle_zero && !failsafe.radio && ((fence.get_breaches() & AC_FENCE_TYPE_ALT_MAX)== 0))){
                 arming.disarm(AP_Arming::Method::FENCEBREACH);
 
             } else {
-                // Vortex: a return after the wait in BRAKE, or with a low battery, does not stop here
-                const auto wait_step = fence_wait.breach(fence_wait_vehicle(), fence_wait_battery(), fence_wait_s());
-
                 if (landing_continues_in_failsafe()) {
                     // Vortex: a landing at a wrong place is a smaller danger than a climb with an empty
                     // battery. If the mode is LAND, only its reason changes: the companion cannot stop
@@ -84,7 +90,7 @@ void Copter::fence_check()
                     fence_wait_step(wait_step);
 
                 // if more than 100m outside the fence just force a land
-                } else if (fence.get_breach_distance(fence_breaches.new_breaches) > AC_FENCE_GIVE_UP_DISTANCE) {
+                } else if (fence.get_breach_distance(breaches) > AC_FENCE_GIVE_UP_DISTANCE) {
                     set_mode(Mode::Number::LAND, ModeReason::FENCE_BREACHED);
                 } else {
                     switch (fence_act) {
@@ -129,7 +135,9 @@ void Copter::fence_check()
                 }
             }
         }
+    }
 
+    if (fence_breaches.new_breaches) {
         LOGGER_WRITE_ERROR(LogErrorSubsystem::FAILSAFE_FENCE, LogErrorCode(fence_breaches.new_breaches));
     }
     fence_breaches.have_updates = false; // fence checking can now be processed again

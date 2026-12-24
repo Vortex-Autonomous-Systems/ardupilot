@@ -22,6 +22,9 @@
   wait and the return end by themselves. The stop stays longer: a failsafe that
   changes the mode does not end it.
 
+  It also keeps a late breach: the fence action needs a position, and the
+  position is not good yet. due_breaches() has this rule.
+
   The class uses only its arguments, so that a unit test can prove it. Use it
   in the main loop only: it has no semaphore.
  */
@@ -33,6 +36,11 @@ public:
     static constexpr int16_t WAIT_S_DEFAULT = 300;
     static constexpr int16_t WAIT_S_MIN = 10;
     static constexpr int16_t WAIT_S_MAX = 900;
+
+    // The longest delay of a fence action that needs a position. When the GPS
+    // comes back, the location is there at once. The EKF failsafe ends after 10
+    // good checks at 10 Hz, about 1 s later
+    static constexpr uint16_t POSITION_WAIT_MS = 2000;
 
     // the present mode
     enum class Flight : uint8_t {
@@ -189,6 +197,31 @@ public:
         return stopped && v.flies && !v.selected;
     }
 
+    // The breaches whose fence action comes now. The action waits while it
+    // needs a position (BRAKE, or RTL with a low battery) and the position is
+    // not good. Call it one time in each check of the fence.
+    // step: from breach(). brake: the action is BRAKE. fresh: the new
+    // breaches. active: the breaches that the fence has now. A new breach that
+    // is not active has an unknown altitude: its action comes at once
+    uint8_t due_breaches(uint32_t now_ms, const Vehicle &v, Step step, bool brake, bool position_ok,
+                         uint8_t fresh, uint8_t active)
+    {
+        if (late == 0) {
+            late_start_ms = now_ms;
+        }
+        late = (late & active) | fresh;
+        const bool needed = step == Step::STRAIGHT || (step == Step::NOTHING && brake && v.flight != Flight::BRAKE);
+        if (v.flies && needed && !position_ok && (fresh & ~active) == 0 && now_ms - late_start_ms < POSITION_WAIT_MS) {
+            return 0;
+        }
+        const uint8_t due = v.flies ? late : fresh;
+        late = 0;
+        return due;
+    }
+
+    // A person selected a mode: the late action does not come
+    void forget_late() { late = 0; }
+
     // the time in seconds to the return, 0 if the vehicle does not wait
     uint16_t seconds_left(uint32_t now_ms, uint16_t wait_s) const
     {
@@ -248,4 +281,6 @@ private:
     bool stopped = false;       // the fence stopped the vehicle, and no choice came after it
     uint8_t reminders = 0;      // how many reminders came
     uint32_t start_ms = 0;
+    uint8_t late = 0;           // the breaches whose action waits for the position
+    uint32_t late_start_ms = 0;
 };

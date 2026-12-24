@@ -535,4 +535,138 @@ TEST(FenceStopHome, TheNextFlight)
     EXPECT_FALSE(w.returns_home(battery_rtl));
 }
 
+/*
+  A late breach: the fence action needs a position, and the position is not
+  good. The bits of the breaches are the values of AC_FENCE_TYPE.
+ */
+static const uint8_t ALTITUDE = 1;
+static const uint8_t POLYGON = 4;
+static const Step steps[] = { Step::NOTHING, Step::WAIT_ENDED, Step::KEEP_MODE, Step::SAME_WAY, Step::STRAIGHT, Step::LAND };
+
+// in ALT_HOLD, with a mode reason that is not the fence
+static const Wait::Vehicle hovers = vehicle(Flight::OTHER, false);
+
+TEST(FenceLateBreach, EachState)
+{
+    unsigned waits = 0;
+    for (const Flight flight : flights) {
+        for (const bool flies : booleans) {
+            for (const Step step : steps) {
+                for (const bool brake : booleans) {
+                    for (const bool position_ok : booleans) {
+                        const Wait::Vehicle v = vehicle(flight, false, flies);
+                        // BRAKE or RTL, and the position is not good. BRAKE in BRAKE needs no position
+                        const bool late = flies && !position_ok &&
+                                          (letter(step) == 'R' || (letter(step) == '-' && brake && flight != Flight::BRAKE));
+                        Wait w;
+                        EXPECT_EQ(late ? 0 : POLYGON, w.due_breaches(5000, v, step, brake, position_ok, POLYGON, POLYGON))
+                            << "mode " << unsigned(flight) << " flies " << flies << " step " << letter(step)
+                            << " brake " << brake << " position " << position_ok;
+                        // the action comes one time: at once, or after 2 s
+                        EXPECT_EQ(0, w.due_breaches(6999, v, step, brake, position_ok, 0, POLYGON));
+                        EXPECT_EQ(late ? POLYGON : 0, w.due_breaches(7000, v, step, brake, position_ok, 0, POLYGON));
+                        EXPECT_EQ(0, w.due_breaches(7040, v, step, brake, position_ok, 0, POLYGON));
+                        waits += late;
+                    }
+                }
+            }
+        }
+    }
+    // STRAIGHT: 5 modes with and without BRAKE. NOTHING: 4 modes with BRAKE
+    EXPECT_EQ(14U, waits);
+}
+
+TEST(FenceLateBreach, ThePositionComesBack)
+{
+    Wait w;
+    EXPECT_EQ(0, w.due_breaches(5000, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(6200, hovers, Step::NOTHING, true, false, 0, POLYGON));
+    EXPECT_EQ(POLYGON, w.due_breaches(6240, hovers, Step::NOTHING, true, true, 0, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(6280, hovers, Step::NOTHING, true, true, 0, POLYGON));
+}
+
+TEST(FenceLateBreach, TheTimeCanWrap)
+{
+    Wait w;
+    EXPECT_EQ(0, w.due_breaches(UINT32_MAX - 999, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(999, hovers, Step::NOTHING, true, false, 0, POLYGON));
+    EXPECT_EQ(POLYGON, w.due_breaches(1000, hovers, Step::NOTHING, true, false, 0, POLYGON));
+}
+
+TEST(FenceLateBreach, TheBreachEnds)
+{
+    Wait w;
+    EXPECT_EQ(0, w.due_breaches(5000, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(5040, hovers, Step::NOTHING, true, false, 0, 0));
+    // the same breach bit again, but not as a new breach
+    EXPECT_EQ(0, w.due_breaches(5080, hovers, Step::NOTHING, true, true, 0, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(9000, hovers, Step::NOTHING, true, false, 0, POLYGON));
+    // the next breach has its own time
+    EXPECT_EQ(0, w.due_breaches(9040, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(11039, hovers, Step::NOTHING, true, false, 0, POLYGON));
+    EXPECT_EQ(POLYGON, w.due_breaches(11040, hovers, Step::NOTHING, true, false, 0, POLYGON));
+}
+
+TEST(FenceLateBreach, ASecondBreach)
+{
+    // it does not start the time again, and it does not take the first one away
+    Wait w;
+    EXPECT_EQ(0, w.due_breaches(5000, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(6500, hovers, Step::NOTHING, true, false, ALTITUDE, POLYGON | ALTITUDE));
+    EXPECT_EQ(POLYGON | ALTITUDE, w.due_breaches(7000, hovers, Step::NOTHING, true, false, 0, POLYGON | ALTITUDE));
+
+    // the first one ends: the second one stays
+    Wait w2;
+    EXPECT_EQ(0, w2.due_breaches(5000, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(0, w2.due_breaches(6500, hovers, Step::NOTHING, true, false, ALTITUDE, ALTITUDE));
+    EXPECT_EQ(ALTITUDE, w2.due_breaches(7000, hovers, Step::NOTHING, true, false, 0, ALTITUDE));
+}
+
+TEST(FenceLateBreach, AnAltitudeThatIsNotKnown)
+{
+    // AC_Fence gives a new breach each time, and the breach is not active
+    Wait w;
+    for (uint32_t now_ms = 5000; now_ms < 5400; now_ms += 40) {
+        EXPECT_EQ(ALTITUDE, w.due_breaches(now_ms, hovers, Step::NOTHING, true, false, ALTITUDE, 0));
+    }
+    EXPECT_EQ(0, w.due_breaches(6000, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(POLYGON | ALTITUDE, w.due_breaches(6040, hovers, Step::NOTHING, true, false, ALTITUDE, POLYGON));
+}
+
+TEST(FenceLateBreach, APersonSelectsAMode)
+{
+    Wait w;
+    EXPECT_EQ(0, w.due_breaches(5000, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    w.forget_late();
+    EXPECT_EQ(0, w.due_breaches(5040, hovers, Step::NOTHING, true, true, 0, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(7040, hovers, Step::NOTHING, true, false, 0, POLYGON));
+}
+
+TEST(FenceLateBreach, TheLandingOrTheDisarm)
+{
+    const Wait::Vehicle on_ground = vehicle(Flight::OTHER, false, false);
+    Wait w;
+    EXPECT_EQ(0, w.due_breaches(5000, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(5040, on_ground, Step::NOTHING, true, false, 0, POLYGON));
+    EXPECT_EQ(0, w.due_breaches(5080, hovers, Step::NOTHING, true, true, 0, POLYGON));
+    // a new breach on the ground has its action at once, and the late one has none
+    Wait w2;
+    EXPECT_EQ(0, w2.due_breaches(5000, hovers, Step::NOTHING, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(ALTITUDE, w2.due_breaches(5040, on_ground, Step::NOTHING, true, false, ALTITUDE, POLYGON | ALTITUDE));
+}
+
+TEST(FenceLateBreach, ALowBattery)
+{
+    // no wait in BRAKE: the straight return has the same short time
+    Wait w;
+    const Step straight = w.breach(hovers, Battery::RETURN, 300);
+    EXPECT_EQ(0, w.due_breaches(5000, hovers, straight, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(POLYGON, w.due_breaches(6200, hovers, straight, true, true, 0, POLYGON));
+
+    // the battery failsafe demands a landing in this time: the vehicle lands at once
+    Wait w2;
+    EXPECT_EQ(0, w2.due_breaches(5000, hovers, straight, true, false, POLYGON, POLYGON));
+    EXPECT_EQ(POLYGON, w2.due_breaches(5040, hovers, w2.breach(hovers, Battery::LAND, 300), true, false, 0, POLYGON));
+}
+
 AP_GTEST_MAIN()
