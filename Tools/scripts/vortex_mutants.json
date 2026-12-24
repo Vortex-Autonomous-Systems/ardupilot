@@ -6226,6 +6226,139 @@
       "in_test": true
     },
     {
+      "id": "fence-home-stop",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "stopped = true;",
+      "new": "stopped = false;",
+      "reason": "after a stop at the fence, an RTL of the autopilot goes to home (CR-0026)",
+      "in_test": true
+    },
+    {
+      "id": "fence-home-stop-wait-zero",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "stopped = true;",
+      "new": "stopped = wait_s != 0;",
+      "reason": "a stop with no wait is a stop too",
+      "in_test": true
+    },
+    {
+      "id": "fence-home-no-stop",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return stopped && v.flies && !v.selected;",
+      "new": "return v.flies && !v.selected;",
+      "reason": "an RTL with no stop before it keeps the rule of ArduPilot",
+      "in_test": true
+    },
+    {
+      "id": "fence-home-person",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return stopped && v.flies && !v.selected;",
+      "new": "return stopped && v.flies;",
+      "reason": "an RTL that a person or the companion selects keeps the rule of ArduPilot",
+      "in_test": true
+    },
+    {
+      "id": "fence-home-ground",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return stopped && v.flies && !v.selected;",
+      "new": "return stopped && !v.selected;",
+      "reason": "a landing or a disarm ends the state after a stop",
+      "in_test": true
+    },
+    {
+      "id": "fence-home-failsafe",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "return stopped && v.flies && !v.selected;",
+      "new": "return stopped && v.flies && v.fence_reason;",
+      "reason": "an RTL of the battery failsafe after a stop goes to home",
+      "in_test": true
+    },
+    {
+      "id": "fence-home-end",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "stopped = returns_home(v);",
+      "new": "(void)returns_home(v);",
+      "reason": "a choice of a person ends the state for each later RTL",
+      "in_test": true
+    },
+    {
+      "id": "fence-home-autopilot-mode",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "stopped = returns_home(v);",
+      "new": "stopped = returns_home(v) && v.fence_reason;",
+      "reason": "a mode of the EKF failsafe does not end the state after a stop",
+      "in_test": true
+    },
+    {
+      "id": "fence-home-after-wait",
+      "file": "libraries/AC_Fence/AC_Fence_BrakeWait.h",
+      "old": "stopped = returns_home(v);",
+      "new": "stopped = returns_home(v) && waiting;",
+      "reason": "the end of the wait does not end the state: a low battery in the SmartRTL goes to home",
+      "in_test": true
+    },
+    {
+      "id": "mode-selected-switch",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": "return reason == ModeReason::RC_COMMAND ||",
+      "new": "return",
+      "reason": "the mode switch of the pilot is a choice of a person",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
+      "id": "mode-selected-stick",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": "reason == ModeReason::THROTTLE_LAND_ESCAPE ||",
+      "new": "",
+      "reason": "the pilot who stops a landing with the stick makes a choice",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
+      "id": "mode-selected-station",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": [
+        "reason == ModeReason::GCS_COMMAND ||",
+        "           reason == ModeReason::FRSKY_COMMAND ||"
+      ],
+      "new": "reason == ModeReason::FRSKY_COMMAND ||",
+      "reason": "a mode of the station is a choice of a person",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
+      "id": "mode-selected-companion",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": [
+        "reason == ModeReason::FRSKY_COMMAND ||",
+        "           mode_reason_is_companion(reason);"
+      ],
+      "new": "reason == ModeReason::FRSKY_COMMAND;",
+      "reason": "the companion selects a mode, over MAVLink and over DDS",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
+      "id": "mode-selected-failsafe",
+      "file": "libraries/AP_Vehicle/ModeReason.h",
+      "old": "reason == ModeReason::TOY_MODE ||",
+      "new": "reason == ModeReason::TOY_MODE || reason == ModeReason::EKF_FAILSAFE ||",
+      "reason": "a failsafe is not a choice of a person",
+      "in_test": true,
+      "tests": [
+        "libraries/AP_ExternalControl/tests/test_mode_reason.cpp"
+      ]
+    },
+    {
       "id": "fence-names-limit",
       "file": "libraries/AC_Fence/AC_Fence_Names.h",
       "old": "fences &= (1U << ARRAY_SIZE(names)) - 1U;",

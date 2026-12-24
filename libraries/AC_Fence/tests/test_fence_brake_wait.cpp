@@ -8,6 +8,7 @@
 
 #include <AP_HAL/AP_HAL.h>
 #include <AC_Fence/AC_Fence_BrakeWait.h>
+#include <AP_Vehicle/ModeReason.h>
 #include <string>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
@@ -28,8 +29,17 @@ static Wait::Vehicle vehicle(Flight flight, bool fence_reason = true, bool flies
     Wait::Vehicle v;
     v.flight = flight;
     v.fence_reason = fence_reason;
+    v.selected = false;
     v.flies = flies;
     v.landing = landing;
+    return v;
+}
+
+// the vehicle in flight, as Copter::fence_wait_vehicle() makes it from the mode reason
+static Wait::Vehicle in_flight(Flight flight, ModeReason reason)
+{
+    Wait::Vehicle v = vehicle(flight, reason == ModeReason::FENCE_BREACHED);
+    v.selected = mode_reason_is_selected(reason);
     return v;
 }
 
@@ -351,6 +361,178 @@ TEST(FenceBrakeWait, AChangeOfTheParameterInTheWait)
     EXPECT_TRUE(w.start(0, 300));
     EXPECT_EQ('E', letter(w.update(1000, brakes, Battery::GOOD, 0)));
     EXPECT_EQ('-', letter(w.update(400000, brakes, Battery::GOOD, 300)));
+}
+
+/*
+  The target of an RTL (CR-0026). After a stop at the fence, each RTL of the
+  autopilot goes to home. Each other RTL has the rule of ArduPilot, which can
+  select a rally point.
+ */
+static const Wait::Vehicle battery_rtl = in_flight(Flight::RTL, ModeReason::BATTERY_FAILSAFE);
+static const Wait::Vehicle fence_rtl = in_flight(Flight::RTL, ModeReason::FENCE_BREACHED);
+
+TEST(FenceStopHome, EachState)
+{
+    unsigned count = 0;
+    unsigned home_count = 0;
+    for (const bool stop : booleans) {
+        // a stop with no wait (FENCE_BRK_WAIT 0) is a stop too
+        for (const uint16_t wait_s : { uint16_t(0), uint16_t(300) }) {
+            for (const Flight flight : flights) {
+                for (const bool fence_reason : booleans) {
+                    for (const bool selected : booleans) {
+                        for (const bool flies : booleans) {
+                            for (const bool landing : booleans) {
+                                for (const Battery battery : batteries) {
+                                    Wait w;
+                                    if (stop) {
+                                        EXPECT_EQ(wait_s != 0, w.start(1000, wait_s));
+                                    }
+                                    Wait::Vehicle v = vehicle(flight, fence_reason, flies, landing);
+                                    v.selected = selected;
+                                    SCOPED_TRACE(testing::Message() << "stop " << stop << " wait " << wait_s
+                                                 << " mode " << unsigned(flight) << " fence reason " << fence_reason
+                                                 << " selected " << selected << " flies " << flies
+                                                 << " landing " << landing << " battery " << unsigned(battery));
+                                    const bool home = stop && flies && !selected;
+                                    // RTL can start before the next update
+                                    EXPECT_EQ(home, w.returns_home(v));
+                                    // the state goes on, or it is at its end for each later RTL
+                                    w.update(2000, v, battery, wait_s);
+                                    EXPECT_EQ(home, w.returns_home(v));
+                                    EXPECT_EQ(home, w.returns_home(battery_rtl));
+                                    EXPECT_EQ(home, w.returns_home(fence_rtl));
+                                    count++;
+                                    home_count += home;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(960U, count);
+    EXPECT_EQ(120U, home_count);
+}
+
+TEST(FenceStopHome, NoSmartRTLAtTheEndOfTheWait)
+{
+    Wait w;
+    EXPECT_FALSE(w.returns_home(battery_rtl));
+    EXPECT_TRUE(w.start(1000, 20));
+    EXPECT_EQ('S', letter(w.update(21000, brakes, Battery::GOOD, 20)));
+    EXPECT_TRUE(w.returns_home(fence_rtl));
+}
+
+TEST(FenceStopHome, ALowBatteryInTheWait)
+{
+    // BATT_FS_LOW_ACT 0, or a monitor with no data: the rule of the wait starts RTL
+    Wait w;
+    EXPECT_TRUE(w.start(1000, 300));
+    EXPECT_EQ('R', letter(w.update(2000, brakes, Battery::RETURN, 300)));
+    EXPECT_TRUE(w.returns_home(fence_rtl));
+
+    // BATT_FS_LOW_ACT 2: the battery failsafe starts RTL, with its own reason
+    Wait w2;
+    EXPECT_TRUE(w2.start(1000, 300));
+    EXPECT_FALSE(w2.holds(brakes, 300, Source::BATTERY, Action::RETURN));
+    EXPECT_TRUE(w2.returns_home(battery_rtl));
+    EXPECT_EQ('-', letter(w2.update(2000, battery_rtl, Battery::RETURN, 300)));
+    EXPECT_TRUE(w2.returns_home(battery_rtl));
+    // the fence of the way home changes only the reason
+    EXPECT_EQ('K', letter(w2.breach(battery_rtl, Battery::RETURN, 300)));
+    EXPECT_TRUE(w2.returns_home(fence_rtl));
+}
+
+TEST(FenceStopHome, ALowBatteryInTheSmartRTLAfterTheWait)
+{
+    const Wait::Vehicle smart_rtl = in_flight(Flight::SMART_RTL, ModeReason::FENCE_BREACHED);
+    for (const bool battery_action : booleans) {
+        SCOPED_TRACE(battery_action);
+        Wait w;
+        EXPECT_TRUE(w.start(1000, 20));
+        EXPECT_EQ('S', letter(w.update(21000, brakes, Battery::GOOD, 20)));
+        for (uint32_t t = 21040; t < 60000; t += 40) {
+            EXPECT_EQ('-', letter(w.update(t, smart_rtl, Battery::GOOD, 20)));
+        }
+        if (battery_action) {
+            // BATT_FS_LOW_ACT 2: the battery failsafe comes first
+            EXPECT_FALSE(w.holds(smart_rtl, 20, Source::BATTERY, Action::RETURN));
+            EXPECT_TRUE(w.returns_home(battery_rtl));
+            EXPECT_EQ('-', letter(w.update(60000, battery_rtl, Battery::RETURN, 20)));
+            EXPECT_TRUE(w.returns_home(battery_rtl));
+        } else {
+            EXPECT_EQ('R', letter(w.update(60000, smart_rtl, Battery::RETURN, 20)));
+            EXPECT_TRUE(w.returns_home(fence_rtl));
+        }
+    }
+}
+
+TEST(FenceStopHome, AModeOfTheAutopilotDoesNotEndTheState)
+{
+    // each reason between the stop and the RTL of the battery failsafe. An
+    // example is the EKF failsafe: LAND or ALT_HOLD, then the position is back
+    for (uint16_t number = 0; number <= UINT8_MAX; number++) {
+        const ModeReason reason = ModeReason(number);
+        const bool ends = reason == ModeReason::RC_COMMAND || reason == ModeReason::AUX_FUNCTION ||
+                          reason == ModeReason::TOY_MODE || reason == ModeReason::THROTTLE_LAND_ESCAPE ||
+                          reason == ModeReason::GCS_COMMAND || reason == ModeReason::FRSKY_COMMAND ||
+                          reason == ModeReason::DDS_COMMAND || reason == ModeReason::COMPANION_COMMAND;
+        for (const Flight flight : flights) {
+            Wait w;
+            EXPECT_TRUE(w.start(1000, 300));
+            w.update(2000, in_flight(flight, reason), Battery::GOOD, 300);
+            w.update(90000, in_flight(flight, reason), Battery::GOOD, 300);
+            EXPECT_EQ(!ends, w.returns_home(battery_rtl)) << "reason " << number << " mode " << unsigned(flight);
+        }
+    }
+}
+
+TEST(FenceStopHome, AnRTLOfAPersonOrOfTheCompanion)
+{
+    for (const ModeReason reason : { ModeReason::RC_COMMAND, ModeReason::GCS_COMMAND, ModeReason::COMPANION_COMMAND,
+                                     ModeReason::DDS_COMMAND }) {
+        const Wait::Vehicle v = in_flight(Flight::RTL, reason);
+        Wait w;
+        EXPECT_TRUE(w.start(1000, 300));
+        // in the wait: with no update between the selection and the start of RTL
+        EXPECT_FALSE(w.returns_home(v));
+        EXPECT_EQ('-', letter(w.update(2000, v, Battery::GOOD, 300)));
+        EXPECT_FALSE(w.returns_home(battery_rtl));
+        // a new stop starts a new state
+        EXPECT_TRUE(w.start(3000, 300));
+        EXPECT_TRUE(w.returns_home(battery_rtl));
+    }
+}
+
+TEST(FenceStopHome, NoStop)
+{
+    // a low battery RTL that goes through the fence: the target does not change
+    Wait w;
+    EXPECT_FALSE(w.returns_home(battery_rtl));
+    EXPECT_EQ('-', letter(w.update(1000, battery_rtl, Battery::RETURN, 300)));
+    EXPECT_EQ('K', letter(w.breach(battery_rtl, Battery::RETURN, 300)));
+    EXPECT_FALSE(w.returns_home(fence_rtl));
+    EXPECT_EQ('-', letter(w.update(2000, fence_rtl, Battery::RETURN, 300)));
+    EXPECT_FALSE(w.returns_home(fence_rtl));
+
+    // a breach with a battery that is low before: RTL at once, and no stop
+    Wait w2;
+    EXPECT_EQ('R', letter(w2.breach(vehicle(Flight::OTHER, false), Battery::RETURN, 300)));
+    EXPECT_FALSE(w2.returns_home(fence_rtl));
+}
+
+TEST(FenceStopHome, TheNextFlight)
+{
+    // the landing or the disarm ends the state, with the reason of the fence
+    Wait w;
+    EXPECT_TRUE(w.start(1000, 20));
+    EXPECT_EQ('S', letter(w.update(21000, brakes, Battery::GOOD, 20)));
+    EXPECT_TRUE(w.returns_home(fence_rtl));
+    w.update(90000, vehicle(Flight::RTL, true, false, true), Battery::GOOD, 20);
+    EXPECT_FALSE(w.returns_home(fence_rtl));
+    EXPECT_FALSE(w.returns_home(battery_rtl));
 }
 
 AP_GTEST_MAIN()

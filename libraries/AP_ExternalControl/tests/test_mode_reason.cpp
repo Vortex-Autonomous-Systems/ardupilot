@@ -1,6 +1,9 @@
 /*
   FLTMODE_GCSBLOCK stops a mode of the station and of the companion, over
   MAVLink and over DDS (R2). It never stops the pilot or a failsafe.
+
+  A mode that a person or the companion selected ends the state after a stop at
+  the fence. A mode that the autopilot selected does not end it (CR-0026).
  */
 #include <AP_gtest.h>
 
@@ -33,6 +36,26 @@ TEST(ModeBlock, ItNeverStopsASafetyAction)
             ModeReason::DEADRECKON_FAILSAFE, ModeReason::AUX_FUNCTION, ModeReason::FENCE_REENABLE }) {
         EXPECT_FALSE(mode_reason_obeys_gcs_block(reason)) << "reason " << unsigned(reason);
     }
+}
+
+// each number, so that a new reason does not end the state with no notice
+TEST(ModeSelected, OnlyAPersonAndTheCompanionSelectAMode)
+{
+    unsigned count = 0;
+    for (uint16_t number = 0; number <= UINT8_MAX; number++) {
+        const ModeReason reason = ModeReason(number);
+        bool selected = false;
+        for (const ModeReason r : {
+                ModeReason::RC_COMMAND, ModeReason::AUX_FUNCTION, ModeReason::TOY_MODE,
+                ModeReason::THROTTLE_LAND_ESCAPE,       // the pilot stops a landing with the stick
+                ModeReason::GCS_COMMAND, ModeReason::FRSKY_COMMAND,
+                ModeReason::DDS_COMMAND, ModeReason::COMPANION_COMMAND }) {
+            selected |= reason == r;
+        }
+        EXPECT_EQ(mode_reason_is_selected(reason), selected) << "reason " << number;
+        count += selected;
+    }
+    EXPECT_EQ(8U, count);
 }
 
 AP_GTEST_MAIN()

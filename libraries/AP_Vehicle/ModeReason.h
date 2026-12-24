@@ -95,3 +95,19 @@ constexpr bool mode_reason_obeys_gcs_block(const ModeReason reason)
 {
     return reason == ModeReason::GCS_COMMAND || mode_reason_is_companion(reason);
 }
+
+/*
+  Vortex CR-0026: true for a mode that a person or the companion selected.
+  Each other reason is a mode that the autopilot selects: a failsafe, the
+  fence, the avoidance, the next part of a flight or a script.
+ */
+constexpr bool mode_reason_is_selected(const ModeReason reason)
+{
+    return reason == ModeReason::RC_COMMAND ||
+           reason == ModeReason::AUX_FUNCTION ||
+           reason == ModeReason::TOY_MODE ||
+           reason == ModeReason::THROTTLE_LAND_ESCAPE ||
+           reason == ModeReason::GCS_COMMAND ||
+           reason == ModeReason::FRSKY_COMMAND ||
+           mode_reason_is_companion(reason);
+}

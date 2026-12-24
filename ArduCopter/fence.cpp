@@ -169,9 +169,17 @@ AC_Fence_BrakeWait::Vehicle Copter::fence_wait_vehicle() const
         break;
     }
     v.fence_reason = get_control_mode_reason() == ModeReason::FENCE_BREACHED;
+    v.selected = mode_reason_is_selected(get_control_mode_reason());
     v.flies = motors->armed() && !ap.land_complete;
     v.landing = flightmode->is_landing();
     return v;
+}
+
+// Vortex CR-0026: true if an RTL that starts now must go to home and not to a
+// rally point, because the fence stopped the vehicle before
+bool Copter::fence_stop_returns_home() const
+{
+    return fence_wait.returns_home(fence_wait_vehicle());
 }
 
 // has_failsafed() counts with each BATT_FS_LOW_ACT, also with 0. It is also

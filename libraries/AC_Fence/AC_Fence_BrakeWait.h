@@ -11,11 +11,16 @@
   on the straight line (RTL), else LAND. With a low battery there is no wait:
   the vehicle returns on the straight line at once.
 
-  The wait is the one state that this class keeps. The mode and the mode reason
-  tell the rest: a wait is BRAKE with the fence reason, and a return is RTL,
-  SMART_RTL, AUTO_RTL or LAND with the fence reason. Each other source of a mode
-  writes its own reason, also if it selects the same mode again. Thus the wait
-  and the return end by themselves.
+  A second ruling of the same day (CR-0026): after a stop at the fence, each RTL
+  that the autopilot starts goes to home, and not to a rally point. returns_home()
+  has this rule.
+
+  This class keeps two states: the wait and the stop. The mode and the mode
+  reason tell the rest: a wait is BRAKE with the fence reason, and a return is
+  RTL, SMART_RTL, AUTO_RTL or LAND with the fence reason. Each other source of a
+  mode writes its own reason, also if it selects the same mode again. Thus the
+  wait and the return end by themselves. The stop stays longer: a failsafe that
+  changes the mode does not end it.
 
   The class uses only its arguments, so that a unit test can prove it. Use it
   in the main loop only: it has no semaphore.
@@ -41,6 +46,7 @@ public:
     struct Vehicle {
         Flight flight;
         bool fence_reason;      // the fence action selected the present mode
+        bool selected;          // a person or the companion selected the present mode
         bool flies;             // armed, and not landed
         bool landing;           // the mode does its landing part
     };
@@ -96,10 +102,12 @@ public:
 
     // In each function wait_s is the wait time, or 0 if the rule is off
 
-    // The fence action selected BRAKE. Returns true if a wait starts. A new
-    // breach in the wait does not start the time again
+    // The fence action selected BRAKE: this is the stop, also if the rule of
+    // the wait is off. Returns true if a wait starts. A new breach in the wait
+    // does not start the time again
     bool start(uint32_t now_ms, uint16_t wait_s)
     {
+        stopped = true;
         if (wait_s == 0 || waiting) {
             return false;
         }
@@ -109,10 +117,11 @@ public:
         return true;
     }
 
-    // Call it regularly, and before breach(). It ends the wait, and it gives
-    // the start of the return
+    // Call it regularly, and before breach(). It ends the wait and the state
+    // after a stop, and it gives the start of the return
     Step update(uint32_t now_ms, const Vehicle &v, Battery battery, uint16_t wait_s)
     {
+        stopped = returns_home(v);
         if (!waiting) {
             if (battery != Battery::GOOD && returns(v, wait_s) && v.flight == Flight::SMART_RTL && !v.landing) {
                 // the battery is low on the way back
@@ -171,6 +180,15 @@ public:
         return false;
     }
 
+    // The target of an RTL that starts now. True: home. False: the rule of
+    // ArduPilot, which can select a rally point. The state after a stop ends
+    // when a person or the companion selects a mode, at the landing and at the
+    // disarm. A mode that the autopilot selects does not end it
+    bool returns_home(const Vehicle &v) const
+    {
+        return stopped && v.flies && !v.selected;
+    }
+
     // the time in seconds to the return, 0 if the vehicle does not wait
     uint16_t seconds_left(uint32_t now_ms, uint16_t wait_s) const
     {
@@ -227,6 +245,7 @@ private:
     }
 
     bool waiting = false;
+    bool stopped = false;       // the fence stopped the vehicle, and no choice came after it
     uint8_t reminders = 0;      // how many reminders came
     uint32_t start_ms = 0;
 };

@@ -1,6 +1,7 @@
 '''
 Tests of the wait in BRAKE after a fence breach, and of the return after it
-(owner ruling of 2026-12-24, FENCE_ACTION 4, FENCE_BRK_WAIT).
+(owner ruling of 2026-12-24, FENCE_ACTION 4, FENCE_BRK_WAIT). After a stop, each
+RTL of the autopilot goes to home and not to a rally point (CR-0026).
 
 The Copter test suite uses the class VortexFenceWaitTests as a mixin. It uses
 the helpers vortex_fault_* of arducopter.py and vortex_fault_tests.py, and the
@@ -43,6 +44,10 @@ class VortexFenceWaitTests:
     VX_WAIT_LINK_LOST = "Fence: link lost, return in"
     VX_WAIT_LINK_RETURN = "Fence: link lost, the return continues"
 
+    # The rally point, in m north of home. It is 26 m north of the zone and 20 m from the start place. A stop in the zone is
+    # thus nearer to it than to home, and a landing at home is 80 m from it
+    VX_WAIT_RALLY_NORTH = 80
+
     # what each test sets back before the disarm
     VX_WAIT_CLEAR = {
         "FENCE_ENABLE": 0,
@@ -84,6 +89,7 @@ class VortexFenceWaitTests:
         self.set_rc(3, 1000)
         self.disarm_vehicle(force=True)
         self.clear_fence()
+        self.clear_mission(mavutil.mavlink.MAV_MISSION_TYPE_RALLY)
         self.context_pop()
         self.reboot_sitl()
 
@@ -167,14 +173,36 @@ class VortexFenceWaitTests:
         self.install_message_hook_context(hook)
         return track
 
-    def vortex_fence_wait_lands_at_home(self, home, timeout):
-        '''the vehicle lands and disarms at the place of the takeoff. The position error of SITL is less than 2 m, and a
-        landing with no wind holds its place within 1 m. 2 m more are for the end of the way'''
+    def vortex_fence_wait_lands_at(self, place, name, timeout):
+        '''the vehicle lands and disarms at the place. The position error of SITL is less than 2 m, and a landing with no
+        wind holds its place within 1 m. 2 m more are for the end of the way'''
         self.wait_disarmed(timeout=timeout)
-        distance = self.get_distance(self.sim_location(), home)
-        self.progress("the landing is %.1f m from the start" % distance)
+        distance = self.get_distance(self.sim_location(), place)
+        self.progress("the landing is %.1f m from %s" % (distance, name))
         if distance > 5:
-            raise NotAchievedException("the vehicle landed %.1f m from the start, want less than 5 m" % distance)
+            raise NotAchievedException("the vehicle landed %.1f m from %s, want less than 5 m" % (distance, name))
+
+    def vortex_fence_wait_lands_at_home(self, home, timeout):
+        '''the vehicle lands and disarms at the place of the takeoff'''
+        self.vortex_fence_wait_lands_at(home, "the start", timeout)
+
+    def vortex_fence_wait_rally_upload(self, home):
+        '''the station uploads one rally point. Call it on the ground. Returns the place'''
+        rally = self.offset_location_ne(home, self.VX_WAIT_RALLY_NORTH, 0)
+        rally.alt = 20      # m above home
+        self.set_parameters({"RALLY_LIMIT_KM": 0.3, "RALLY_INCL_HOME": 1})      # the defaults of Copter
+        self.upload_rally_points_from_locations([rally])
+        return rally
+
+    def vortex_fence_wait_rally_is_nearer(self, home, rally):
+        '''an RTL that starts here goes to the rally point with the rule of ArduPilot. If not, the test proves nothing. Call it
+        before a fast RTL starts'''
+        here = self.sim_location()
+        (to_home, to_rally) = (self.get_distance(here, home), self.get_distance(here, rally))
+        self.progress("the vehicle is %.1f m from home and %.1f m from the rally point" % (to_home, to_rally))
+        # 5 m are for the way between this check and the start of RTL
+        if to_rally > to_home - 5:
+            raise NotAchievedException("test error: the rally point is not nearer than home")
 
     def vortex_fence_wait_comes_home(self, distance, timeout=30):
         '''the vehicle flies distance m nearer to home'''
@@ -425,17 +453,19 @@ class VortexFenceWaitTests:
     def VortexFenceWaitNoSmartRTL(self):
         '''SmartRTL is not possible (SRTL_POINTS 0): after the wait the vehicle returns with RTL. FENCE_OPTIONS is 1: no
         person can change the mode in the breach. That option does not stop the return, and the refused mode of the
-        station does not end the wait.
+        station does not end the wait. A rally point is nearer than home: the vehicle lands at home (CR-0026).
 
-        Expected vehicle time: 90 s'''
+        Expected vehicle time: 140 s'''
         (home, texts) = self.vortex_fence_wait_open({"SRTL_POINTS": 0, "FENCE_OPTIONS": 1})
         try:
+            rally = self.vortex_fence_wait_rally_upload(home)
             # SRTL_POINTS acts after a reboot
             self.reboot_sitl()
             self.vortex_fault_zone_fly_to_start(home)
             self.vortex_fence_wait_brake(home)
             self.run_cmd(mavutil.mavlink.MAV_CMD_DO_SET_MODE, p1=CUSTOM_MODE, p2=self.get_mode_from_mode_mapping("LOITER"),
                          want_result=mavutil.mavlink.MAV_RESULT_FAILED)
+            self.vortex_fence_wait_rally_is_nearer(home, rally)
             self.vortex_fault_wait_text("Fence: SmartRTL not possible", self.VX_WAIT_S + 10)
             self.vortex_fault_wait_text(self.VX_WAIT_STRAIGHT, 2)
             took = self.vortex_fence_wait_time(texts, self.VX_WAIT_STRAIGHT) - \
@@ -443,8 +473,77 @@ class VortexFenceWaitTests:
             if took < self.VX_WAIT_S - self.VX_WAIT_EARLY_S or took > self.VX_WAIT_S + self.VX_WAIT_LATE_S:
                 raise NotAchievedException("the return started after %.1f s, want %u s" % (took, self.VX_WAIT_S))
             self.wait_mode("RTL", timeout=5)
-            self.vortex_fence_wait_comes_home(10)
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_fence_wait_lands_at_home(home, 180)
+        finally:
+            self.vortex_fence_wait_close()
+
+    def VortexFenceWaitRally(self):
+        '''a rally point of the station is nearer than home (CR-0026). VortexFenceWaitNoSmartRTL has the end of the wait.
+        1. Positive control, in one flight: the RTL of an RC loss with no stop before it flies to the rally point. Then the
+           fence stops the vehicle, and a person selects RTL in the wait: the vehicle lands at the rally point.
+        2. The battery gets low in the wait: the vehicle lands at home. The battery failsafe selects this RTL.
+        3. The battery gets low in the SmartRTL after the wait: RTL, and the vehicle lands at home.
+
+        The numbers: the battery failsafe comes 2 s (BATT_LOW_TIMER) after the change of the voltage. SmartRTL has 1 m/s
+        (WP_SPD), so that RTL starts more than 40 m from home: there the rally point is nearer.
+
+        Expected vehicle time: 300 s, 3 flights'''
+        (home, texts) = self.vortex_fence_wait_open()
+        try:
+            rally = self.vortex_fence_wait_rally_upload(home)
+
+            self.start_subtest("RTL of an RC loss with no stop")
+            self.vortex_fault_zone_fly_to_start(home)
+            self.change_mode("LOITER")
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_wait_text("Radio Failsafe", 20)
+            self.wait_mode("RTL", timeout=5)
+            self.wait_location(rally, accuracy=3, height_accuracy=None, timeout=30)
             self.assert_mode_is("RTL")
+            self.vortex_fault_assert_no_text("breached")
+            # the RC link must come back before the stick moves
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.vortex_fault_wait_text("Radio Failsafe Cleared", 10)
+
+            self.start_subtest("RTL of a person in the wait")
+            self.change_mode("GUIDED")
+            self.fly_guided_move_local(self.VX_ZONE_NORTH + self.VX_ZONE_GAP, 0, self.VX_ZONE_ALT, timeout=60)
+            self.wait_groundspeed(0, 1, timeout=30)
+            self.guided_achieve_heading(0)
+            self.vortex_fence_wait_brake(home)
+            self.vortex_fence_wait_rally_is_nearer(home, rally)
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_fence_wait_lands_at(rally, "the rally point", 180)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("low battery in the wait")
+            self.vortex_fault_zone_fly_to_start(home)
+            self.vortex_fence_wait_brake(home)
+            self.vortex_fence_wait_rally_is_nearer(home, rally)
+            with self.vortex_fence_wait_mode_guard("BRAKE", "RTL"):
+                self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+                self.vortex_fault_wait_text("Battery Failsafe", 10)
+                self.wait_mode("RTL", timeout=5)
+                self.vortex_fence_wait_lands_at_home(home, 180)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("low battery in the SmartRTL after the wait")
+            self.set_parameter("WP_SPD", 10)
+            self.vortex_fault_zone_fly_to_start(home)
+            self.vortex_fence_wait_brake(home)
+            self.set_parameter("WP_SPD", 1)
+            self.vortex_fence_wait_return(texts)
+            with self.vortex_fence_wait_mode_guard("SMART_RTL", "RTL"):
+                self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+                self.vortex_fault_wait_text("Battery Failsafe", 10)
+                self.wait_mode("RTL", timeout=5)
+                # RTL also has 1 m/s until the next line
+                self.vortex_fence_wait_rally_is_nearer(home, rally)
+                self.set_parameter("WP_SPD", 10)
+                self.vortex_fence_wait_lands_at_home(home, 180)
         finally:
             self.vortex_fence_wait_close()
 
@@ -571,6 +670,7 @@ class VortexFenceWaitTests:
             Test(self.VortexFenceWaitLowBattery, speedup=10),
             Test(self.VortexFenceWaitPerson, speedup=10),
             Test(self.VortexFenceWaitNoSmartRTL, speedup=10),
+            Test(self.VortexFenceWaitRally, speedup=10),
             Test(self.VortexFenceWaitSecondZone, speedup=10),
             Test(self.VortexFenceWaitCompanion, speedup=10),
         ]
