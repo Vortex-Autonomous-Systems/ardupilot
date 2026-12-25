@@ -17,13 +17,10 @@ since `0ecdbdd169`
 owner removed the cloud arming lock: one normal arm
 ([section 3.4](03-4-arming.md)).
 
-The book describes the next version after fleet `f22d5ac267`. The new points
-of this version are built, gate pending
-([chapter 8](08-open-work.md#new-in-this-tree)). The fleet branch takes it
-only after its gate record is GREEN and the owner approves. Its gate record is
-not in this book. A book cannot name the commit that contains it.
+The book describes fleet `ede993e815`. Its new points are in
+[chapter 8](08-open-work.md#new-in-this-tree).
 
-The fleet head is `f22d5ac267` (gate GREEN, 2026-12-24).
+The fleet head is `ede993e815` (gate GREEN, 2026-12-25).
 [Chapter 8](08-open-work.md#fleet-heads-and-their-gates) gives each fleet head
 and its gate. Chapters 3.1, 3.2 and 3.6 give the rules of F-19, F-18 and F-22.
 Chapters 3.10 and 3.5 give the rules of F-20 and F-21.

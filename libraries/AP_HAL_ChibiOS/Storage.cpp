@@ -488,6 +488,14 @@ bool Storage::healthy(void)
 }
 
 /*
+  Vortex: true while _timer_tick() has a line to write
+ */
+bool Storage::write_pending(void)
+{
+    return _initialisedType != StorageBackend::None && !_dirty_mask.empty();
+}
+
+/*
   erase all storage
  */
 bool Storage::erase(void)

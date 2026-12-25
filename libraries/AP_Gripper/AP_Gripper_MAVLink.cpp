@@ -40,6 +40,7 @@ uint8_t AP_Gripper_MAVLink::send_command(uint8_t action)
     // fleet (288b907c) has no MAV_RESULT_CANCELLED, so it is FAILED with
     // result_param2 2 ("replaced"): the result is not known
     finish(MAV_RESULT_FAILED, 2);
+    end_mission_item(AP_Gripper_Mission::End::UNKNOWN);
 
     mavlink_command_long_t pkt {};
     pkt.target_system = mavlink_system.sysid;
@@ -102,6 +103,29 @@ void AP_Gripper_MAVLink::grab()
 void AP_Gripper_MAVLink::release()
 {
     request(GRIPPER_ACTION_RELEASE);
+}
+
+/*
+  the mission item DO_GRIPPER. If the same action still waits for its answer, that answer is also the result of the item
+ */
+AP_Gripper_Mission::Start AP_Gripper_MAVLink::mission_command(bool do_release)
+{
+    request(do_release ? GRIPPER_ACTION_RELEASE : GRIPPER_ACTION_GRAB);
+    if (config.state != (do_release ? AP_Gripper::STATE_RELEASING : AP_Gripper::STATE_GRABBING)) {
+        // no link, or a busy link: request() gave the reason
+        return AP_Gripper_Mission::Start::NOT_SENT;
+    }
+    mission_item.sent(do_release);
+    return AP_Gripper_Mission::Start::SENT;
+}
+
+// the last command has its result. This is not a gripper report of payload-mcu-mavlink: it is about the mission
+void AP_Gripper_MAVLink::end_mission_item(AP_Gripper_Mission::End end)
+{
+    const char *text = mission_item.end_text(end);
+    if (text != nullptr) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "%s", text);
+    }
 }
 
 /*
@@ -169,6 +193,7 @@ void AP_Gripper_MAVLink::handle_command_ack(uint16_t command, uint8_t result, ui
         config.state = AP_Gripper::STATE_NEUTRAL;
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Gripper: payload board refused (%u)", unsigned(result));
         finish(result);
+        end_mission_item(AP_Gripper_Mission::End::REFUSED);
         return;
     case AP_Gripper_Confirm::Outcome::RELEASED:
         config.state = AP_Gripper::STATE_RELEASED;
@@ -180,6 +205,7 @@ void AP_Gripper_MAVLink::handle_command_ack(uint16_t command, uint8_t result, ui
         break;
     }
     finish(MAV_RESULT_ACCEPTED);
+    end_mission_item(AP_Gripper_Mission::End::CONFIRMED);
 }
 
 void AP_Gripper_MAVLink::update_gripper()
@@ -189,6 +215,7 @@ void AP_Gripper_MAVLink::update_gripper()
         config.state = AP_Gripper::STATE_NEUTRAL;
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Gripper: no answer from payload board %u", unsigned(config.mav_compid.get()));
         finish(MAV_RESULT_FAILED);
+        end_mission_item(AP_Gripper_Mission::End::UNKNOWN);
     }
 }
 

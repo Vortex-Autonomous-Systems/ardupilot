@@ -8,6 +8,24 @@ data comes from the `@Param` documentation in the code. All other parameters
 are upstream ArduPilot 4.7: refer to the
 [Copter parameter list](https://ardupilot.org/copter/docs/parameters.html).
 
+## Values that the setup of each model must have
+
+State: in this tree, gate pending. The image has no value of a drone model. The
+setup file of the model must have these lines. Load the file after the flash,
+start the autopilot again, and read each value back.
+
+| Parameter | Default of the image | When the model needs a line | If the line is absent |
+|---|---|---|---|
+| `FENCE_BRK_WAIT` | -1, not set | `FENCE_ACTION` 4 | The aircraft does not arm |
+| `GRIP_MAV_COMPID` | 0, not set | `GRIP_TYPE` 3 | The aircraft does not arm |
+| `AVOID_OBS_DELAY` | 0, not measured | `AVOID_OBS_STOP` 1 or `RTL_OBS_ENABLE` 1 | The aircraft does not arm |
+| `DDS_IMU_MS`, `DDS_TIME_MS`, `DDS_CLK_MS` | 5, 10 and 10 ms, as ArduPilot | A serial link to the companion | **No text comes.** DDS uses 64 % of a 921600 baud link |
+| `NTF_BOOT_TUNE` | 0, as ArduPilot | The model has the Vortex tune | The ArduPilot tune at the boot |
+
+CAUTION: The autopilot does not store a value that is equal to its default. After
+an update of the firmware, load the setup file again. If not, a value that was the
+old default is lost.
+
 The Vortex commits do not change the default value of an upstream
 parameter. They add values to `GRIP_TYPE` and a bit to `MAVn_OPTIONS`.
 
@@ -26,18 +44,18 @@ period parameters have an effect immediately, with no boot.
 | Parameter | Default | Range or values | Description |
 |---|---|---|---|
 | `DDS_OPTIONS` | 0 | Bitmask. Bit 0: Reserved. Bit 1: Reserved. Bit 2: No RC by design. Bit 3: External odometry | Bits 0 and 1: reserved, no effect (bit 0 was the implicit authority, bit 1 the parameter write, before S-121). Bit 2: the airframe has no RC receiver by design, so the companion cut-off check does not apply (S-105). Bit 3: the autopilot uses external odometry from the DDS topic `/ap/tf`. Keep 0 on an aircraft that flies with an RC receiver |
-| `DDS_SP_TIMEOUT` | 500 ms | 0 to 10000 ms, step 50 | The setpoint timeout. If a streamed setpoint stops for longer than this, the vehicle holds position. The companion stays in control. 0 disables |
-| `DDS_HB_TIMEOUT` | 5000 ms | 0 to 30000 ms, step 100 | The heartbeat time limit. If the companion flies the aircraft and no new heartbeat comes for longer than this, `DDS_LOSS_ACT` occurs. The companion flies again after its next heartbeat, a disarm, or a new selection of GUIDED. 0 disables |
+| `DDS_SP_TIMEOUT` | 500 ms | 1 to 1000 ms, step 50 | The setpoint timeout. If a streamed setpoint stops for longer than this, the vehicle holds position. The companion stays in control. With a different value the aircraft does not arm. If a wrong value comes in flight, 500 ms operates |
+| `DDS_HB_TIMEOUT` | 5000 ms | 1 to 10000 ms, step 100 | The heartbeat time limit. If the companion flies the aircraft and no new heartbeat comes for longer than this, `DDS_LOSS_ACT` occurs. The companion flies again after its next heartbeat, a disarm, or a new selection of GUIDED. If the companion does not fly the armed aircraft, only a warning comes (in this tree, gate pending). With a different value the aircraft does not arm. If a wrong value comes in flight, 5000 ms operates |
 | `DDS_LOSS_ACT` | 0 | 0 Hold, 1 RTL, 2 Land | The action when the heartbeat or the DDS link stops while the companion flies the armed vehicle. RTL tries SMART_RTL first. If RTL is not possible, Land, then Hold |
-| `DDS_LOSS_WAIT` | 0 s | 0, or 10 to 900 s | With `DDS_LOSS_ACT` 0, the time that the vehicle holds after a companion loss. If no person acts, it then returns as with `DDS_LOSS_ACT` 1. With a low battery it returns at once. 0: no return. Values from 1 to 9 give 10 s, and a negative value gives 900 s. A change also applies to a wait that runs ([chapter 5](05-companion-control.md#the-watchdog)) |
+| `DDS_LOSS_WAIT` | 0 s | 0, or 10 to 900 s | With `DDS_LOSS_ACT` 0, the time that the vehicle holds after a companion loss. It also applies when the fence ends a flight of the companion in GUIDED, and when the companion stops in a hold that it selected itself. If no person acts, it then returns as with `DDS_LOSS_ACT` 1. With a low battery it returns at once. 0: no return. Values from 1 to 9 give 10 s, and a negative value gives 900 s. A change also applies to a wait that runs ([chapter 5](05-companion-control.md#the-watchdog)) |
 | `DDS_RC_CUT_CH` | 0 | 0 to 16 | The RC channel of the pilot's cut-off switch. At 1700 or more, the companion does not fly the aircraft, and the autopilot refuses its commands and mode changes over DDS and MAVLink. The switch goes off after 0.5 s at 1500 or less with valid RC input. With 0 and `DDS_ENABLE` 1 the aircraft does not arm, unless `DDS_OPTIONS` bit 2 is set |
-| `DDS_UPD_LOCK` | 0 s | 0 to 1800 s | The update lock (S-150). The companion sets it before an update install and sets 0 after it. Above 0 the aircraft does not arm, the RC included. The aircraft counts it down each second. It stays after a reboot, but a watchdog reset in flight clears it. The companion writes a value above 0 only while disarmed. You can set 0 to end it. At the end of its time the aircraft sends "Update lock expired" |
+| `DDS_UPD_LOCK` | 0 s | 0 to 1800 s, or 30000 | The update lock (S-150). The companion sets it before an update install and sets 0 after it. Above 0 the aircraft does not arm, the RC included. 30000 has no end by time (in this tree, gate pending). The aircraft counts each other value down each second. Each other value above 1800 is 1800. It stays after a reboot, but a watchdog reset in flight clears it. The companion writes a value above 0 only while disarmed. You can set 0 to end it. At the end of its time the aircraft sends "Update lock expired" |
 | `DDS_ALT_MIN` | 2 m | -1 to 1000 m | The altitude floor of the companion, above home (S-102). The autopilot refuses a position target of the companion below it. It is not a fence, and it does not act on the pilot or on the ground station. It does not apply to Rover. A negative value disables it |
 | `DDS_SERVO_MASK` | 0 | Bitmask, channels 1 to 16 | The servo outputs that the companion can drive. A channel with a flight control function is always refused |
-| `DDS_IF_VER` | 5 | Read only | The companion interface version (S-120). 5: DDS control 0.5.x and MAVLink profile 0.8.x. The companion does not fly the aircraft with a value that it does not know |
-| `DDS_IMU_MS` | 100 ms | 5 to 1000 ms | The period of the IMU topic. Upstream uses 5 ms. A shorter period than 5 ms is never used |
-| `DDS_TIME_MS` | 100 ms | 10 to 1000 ms | The period of the topic `/ap/time`. Upstream uses 10 ms. A shorter period than 10 ms is never used |
-| `DDS_CLK_MS` | 100 ms | 10 to 1000 ms | The period of the topic `/ap/clock`. Upstream uses 10 ms. A shorter period than 10 ms is never used |
+| `DDS_IF_VER` | 6 | Read only | The companion interface version (S-120). 6: DDS control 0.6.x and MAVLink profile 0.8.x. The companion does not fly the aircraft with a value that it does not know |
+| `DDS_IMU_MS` | 5 ms | 5 to 1000 ms | The period of the IMU topic. The default is the value of ArduPilot. A model with a serial link sets 100 ms. A shorter period than 5 ms is never used |
+| `DDS_TIME_MS` | 10 ms | 10 to 1000 ms | The period of the topic `/ap/time`. The default is the value of ArduPilot. A model with a serial link sets 100 ms. A shorter period than 10 ms is never used |
+| `DDS_CLK_MS` | 10 ms | 10 to 1000 ms | The period of the topic `/ap/clock`. The default is the value of ArduPilot. A model with a serial link sets 100 ms. A shorter period than 10 ms is never used |
 
 ## MAVLink signing and ports
 
@@ -59,7 +77,7 @@ value is 16385. Keep any other bits that the channel already has.
 | Parameter | Default | Range or values | Description |
 |---|---|---|---|
 | `GRIP_TYPE` | 0 | 0 None, 1 Servo, 2 EPM, 3 MAVLink | Value 3 (Vortex) is a payload board that releases on `MAV_CMD_DO_GRIPPER` |
-| `GRIP_MAV_COMPID` | 26 | 25 to 99 | With `GRIP_TYPE` 3, the component ID of the payload board. The autopilot sends one command for each grab or release, and nothing at boot. Declare the port of the board in `MAV_PAY_PORTS` |
+| `GRIP_MAV_COMPID` | 0 (not set) | 25 to 99 | With `GRIP_TYPE` 3, the component ID of the payload board. With a value that is not 25 to 99 the aircraft does not arm. The autopilot sends one command for each grab or release, and nothing at boot. Declare the port of the board in `MAV_PAY_PORTS` |
 
 `GRIP_MAV_COMPID` exists only on boards with more than 1 MB of flash. The
 Cube Orange+ has it.
@@ -73,11 +91,19 @@ Cube Orange+ has it.
 This parameter exists on Copter only. It has no effect on a traditional
 helicopter.
 
+## Lost position
+
+| Parameter | Default | Range or values | Description |
+|---|---|---|---|
+| `FS_EKF_HOLD_S` | 60 s | 0, or 10 to 600 s | With `FS_EKF_ACTION` 2, the time that the aircraft holds its height with no position before it lands, if no person acts (owner ruling of 2026-12-25). 0: no landing, and the aircraft moves with the wind. In the last descent of a landing the aircraft continues to land with each value. The autopilot uses 10 for a value from 1 to 9, 600 for a value above 600, and 60 for a negative value. In this tree, gate pending. Refer to [chapter 7](07-safety-and-operating-rules.md#a-lost-position-in-a-flight) |
+
+This parameter exists on Copter only. The companion cannot write it (R1).
+
 ## Fence
 
 | Parameter | Default | Range or values | Description |
 |---|---|---|---|
-| `FENCE_BRK_WAIT` | 300 s | 0, or 10 to 900 s | With `FENCE_ACTION` 4 (Brake), the time that the aircraft waits in BRAKE for a mode of the pilot (owner ruling of 2026-12-24). Then it returns. 0: no return, as in ArduPilot. The autopilot uses 10 for a value from 1 to 9, 900 for a value above 900, and 300 for a negative value. Refer to [chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence) |
+| `FENCE_BRK_WAIT` | -1 (not set) | 0, or 10 to 900 s | With `FENCE_ACTION` 4 (Brake), the time that the aircraft waits in BRAKE for a mode of the pilot (owner ruling of 2026-12-24). Then it returns. 0: no wait and no return with a good battery, as in ArduPilot. With a low battery the aircraft flies straight home (RTL) with each value, and it does not stop at a fence (in this tree, gate pending). The autopilot uses 10 for a value from 1 to 9, 900 for a value above 900, and 300 for a negative value in flight. With `FENCE_ACTION` 4 and a negative value the aircraft does not arm. Refer to [chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence). The wait after a lost position has this time too, with each `FENCE_ACTION`: with 0 the aircraft does not return after a lost position (in this tree, gate pending) |
 
 This parameter exists on Copter only. Only the station writes it. The
 companion cannot write it (R1).
@@ -89,7 +115,7 @@ the station writes them. They have no effect while `PRX1_TYPE` is 0. Refer to
 | Parameter | Default | Values | Description |
 |---|---|---|---|
 | `AVOID_OBS_STOP` | 0 | 0 or 1 | The setup of a model sets 1. 1: an obstacle slows and stops the aircraft, and never pushes it. The range of the data limits the LOITER speed. 0: the aircraft slides along an obstacle and backs away from it, as in ArduPilot |
-| `AVOID_OBS_DELAY` | 1 s | 0.3 to 5 s | The reaction time of the model and of its sensor. The factory setup measures it before `AVOID_OBS_STOP` is 1, and sets at least 25 % more. **A value that is too small is dangerous: the aircraft can hit the obstacle.** No other rule corrects this. A larger value makes the aircraft slower |
+| `AVOID_OBS_DELAY` | 0 (not measured) | 0.3 to 5 s | The reaction time of the model and of its sensor. The factory setup measures it before `AVOID_OBS_STOP` is 1, and sets at least 25 % more. **A value that is too small is dangerous: the aircraft can hit the obstacle.** No other rule corrects this. With 0 or less and one of the obstacle functions on, the aircraft does not arm. Such a value in flight acts as 5 s. A larger value makes the aircraft slower |
 
 The Return around obstacles has six parameters, on Copter only. Only the
 station writes them. Refer to
@@ -99,7 +125,7 @@ station writes them. Refer to
 |---|---|---|---|
 | `RTL_OBS_ENABLE` | 0 | 0 or 1 | 1: RTL stops at an obstacle on its way home, waits, climbs and tries again. 0: RTL flies straight home. Read the warning below |
 | `RTL_OBS_WAIT` | 5 s | 2 to 60 s | The wait at an obstacle before the climb. The companion computer has this time to propose a way |
-| `RTL_OBS_CLIMB` | 30 m | 0 to 100 m | The largest climb because of obstacles, above the height at the start of the return leg. 0, or less than `AVOID_MARGIN`: no climb |
+| `RTL_OBS_CLIMB` | 30 m | 0 to 100 m | The largest climb because of obstacles, above the height at the start of the return leg. 0, or less than `AVOID_MARGIN`: no climb. The aircraft flies over an obstacle only with `AVOID_MARGIN` above it. If this limit is too low for that, it holds |
 | `RTL_OBS_STEP` | 10 m | 1 to 100 m | The height of one climb. `RTL_OBS_CLIMB` stays the limit of all climbs. The speed is `WP_SPD_UP`. If the obstacle data stops in a stop and less than one step of height is left, the aircraft stays there |
 | `RTL_OBS_BACK` | 5 m | 0 to 15 m | The flight back on its own track before the climb. The speed is `AVOID_BACKUP_SPD` |
 | `RTL_OBS_WAY` | 200 m | 0 to 1000 m | The longest way of the companion computer. If no circle fence and no inclusion zone is on, or if `FENCE_ACTION` is 0, this is the limit of all ways together from the arm to the disarm. 0: each way is refused |
@@ -205,7 +231,7 @@ Also set these parameters:
 
 | Parameter | Default | Values | Description |
 |---|---|---|---|
-| `NTF_BOOT_TUNE` | 1 | -1 Silent, 0 ArduPilot, 1 Vortex, 2 File | The tune that the buzzer plays at boot. 1 is the Vortex tune `MFMLT200L32V60O4CEG>CEG>CEG8`. 2 plays the first line of `APM/boot_tune.txt` on the microSD card. If the file is missing or empty, it plays the Vortex tune. Without a microSD card, the no-card warning plays |
+| `NTF_BOOT_TUNE` | 0 | -1 Silent, 0 ArduPilot, 1 Vortex, 2 File | The tune that the buzzer plays at boot. 1 is the Vortex tune `MFMLT200L32V60O4CEG>CEG>CEG8`. 2 plays the first line of `APM/boot_tune.txt` on the microSD card. If the file is missing or empty, it plays the ArduPilot tune. Without a microSD card, the no-card warning plays |
 
 ## Upstream parameters that the Vortex setup pins
 

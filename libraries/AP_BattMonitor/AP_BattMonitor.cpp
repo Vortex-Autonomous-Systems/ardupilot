@@ -3,6 +3,7 @@
 #if AP_BATTERY_ENABLED
 
 #include "AP_BattMonitor.h"
+#include "AP_BattMonitor_Critical.h"
 
 #include "AP_BattMonitor_Analog.h"
 #include "AP_BattMonitor_SMBus.h"
@@ -900,13 +901,17 @@ int32_t AP_BattMonitor::pack_capacity_mah(uint8_t instance) const
 
 bool AP_BattMonitor::critical_failsafe_ready(uint8_t instance) const
 {
-    if (instance >= _num_instances || drivers[instance] == nullptr || !healthy(instance) || _params[instance]._failsafe_critical_action <= 0) {
+    if (instance >= _num_instances || drivers[instance] == nullptr || !healthy(instance)) {
         return false;
     }
     const AP_BattMonitor_Params &p = _params[instance];
-    const bool voltage_level = is_positive(p._critical_voltage.get()) && p._low_voltage_timeout > 0;
-    const bool capacity_level = is_positive(p._critical_capacity.get()) && drivers[instance]->has_current();
-    return voltage_level || capacity_level;
+    return AP_BattMonitor_Critical::ready({
+        p._failsafe_critical_action.get(),
+        p._critical_voltage.get(),
+        p._low_voltage_timeout.get(),
+        p._critical_capacity.get(),
+        drivers[instance]->has_current(),
+    });
 }
 
 bool AP_BattMonitor::critical_failsafe_active(uint8_t instance) const

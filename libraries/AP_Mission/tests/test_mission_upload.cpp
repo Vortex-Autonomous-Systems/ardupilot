@@ -17,9 +17,12 @@
 #include <AP_AHRS/AP_AHRS.h>
 #include <AP_Filesystem/AP_Filesystem.h>
 #include <AP_Filesystem/AP_Filesystem_Mission.h>
+#include <AP_Gripper/AP_Gripper_config.h>
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Math/AP_Math.h>
 #include <AP_Mission/AP_Mission_ChangeDetector.h>
 #include <AP_Mission/AP_Mission_ItemList.h>
+#include <AP_Mission/AP_Mission_Speeds.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
 #include <GCS_MAVLink/MissionItemProtocol.h>
 #include <AP_Scheduler/AP_Scheduler.h>
@@ -122,6 +125,24 @@ static Command speed(uint16_t index, float speed_ms)
     return cmd;
 }
 
+// a companion segment, and its limits
+static Command segment(uint16_t index)
+{
+    Command cmd = command(index, MAV_CMD_NAV_GUIDED_ENABLE);
+    cmd.p1 = 1;
+    return cmd;
+}
+
+static Command limits(uint16_t index, uint16_t time_s)
+{
+    Command cmd = command(index, MAV_CMD_DO_GUIDED_LIMITS);
+    cmd.p1 = time_s;
+    cmd.content.guided_limits.alt_min = 5;
+    cmd.content.guided_limits.alt_max = 40;
+    cmd.content.guided_limits.horiz_max = 60;
+    return cmd;
+}
+
 // a mission of waypoints. The number of items includes home
 static Commands waypoints(uint16_t num_items, int32_t lat = -350000000)
 {
@@ -177,6 +198,8 @@ protected:
     // the SITL HAL makes its storage file in the present directory
     static void SetUpTestCase()
     {
+        // each test suite of this class needs the XXXXXX again
+        strcpy(directory, DIRECTORY);
         ASSERT_TRUE(mkdtemp(directory) != nullptr);
         ASSERT_EQ(chdir(directory), 0);
     }
@@ -240,9 +263,11 @@ protected:
     }
 
 private:
+    static constexpr const char *DIRECTORY = "/tmp/mission_test_XXXXXX";
     static char directory[];
 };
 
+constexpr const char *MissionUpload::DIRECTORY;
 char MissionUpload::directory[] = "/tmp/mission_test_XXXXXX";
 
 TEST_F(MissionUpload, CompleteUploadReplacesTheMission)
@@ -540,6 +565,91 @@ static Commands jump_mission(int16_t num_times, int32_t last_lat)
     return cmds;
 }
 
+static Command tag_command(uint16_t index, uint16_t id, uint16_t tag, int16_t num_times = 1)
+{
+    Command cmd = command(index, id);
+    cmd.content.jump.target = tag;
+    cmd.content.jump.num_times = num_times;
+    return cmd;
+}
+
+// 1, tag, 3, jump to a tag, 5
+static Commands tag_mission(uint16_t tag, uint16_t jump_tag)
+{
+    Commands cmds = waypoints(6, -340000000);
+    cmds[2] = tag_command(2, MAV_CMD_JUMP_TAG, tag);
+    cmds[4] = tag_command(4, MAV_CMD_DO_JUMP_TAG, jump_tag);
+    return cmds;
+}
+
+// a jump to a tag needs this tag in the new mission, before or after it
+TEST_F(MissionUpload, JumpTagIsInTheNewMission)
+{
+    for (const uint16_t tag : { 0, 5, 7, 8, 255, 256, 65535 }) {
+        ASSERT_TRUE(upload(tag_mission(tag, tag))) << tag;
+        expect_stored(tag_mission(tag, tag));
+    }
+    Commands after = waypoints(5);
+    after[2] = tag_command(2, MAV_CMD_DO_JUMP_TAG, 9);
+    after[4] = tag_command(4, MAV_CMD_JUMP_TAG, 9);
+    ASSERT_TRUE(upload(after));
+
+    const auto before = storage_bytes();
+    for (const uint16_t jump_tag : { 0, 4, 6, 13, 261, 65535 }) {
+        EXPECT_FALSE(upload(tag_mission(5, jump_tag))) << jump_tag;
+        EXPECT_EQ(storage_bytes(), before) << jump_tag;
+    }
+    EXPECT_EQ(mission.num_commands(), 5);
+
+    // the jump goes to the tag
+    fly(tag_mission(5, 5));
+    fly_to_end();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 2, 3, 2, 3, 5}));
+}
+
+// a partial list with a jump uses a stored tag, and it cannot remove a tag
+// that a stored jump uses
+TEST_F(MissionUpload, JumpTagOfAPartialList)
+{
+    Commands want = tag_mission(5, 5);
+    ASSERT_TRUE(upload(want));
+    const auto change = [](const Command &cmd) {
+        AP_Mission_ItemList list;
+        fill(list, Commands{cmd}, cmd.index, 6);
+        return mission.replace_items(list);
+    };
+    EXPECT_FALSE(change(waypoint(2, 1)));
+    EXPECT_FALSE(change(tag_command(4, MAV_CMD_DO_JUMP_TAG, 6)));
+    expect_stored(want);
+
+    want[4].content.jump.num_times = 2;
+    EXPECT_TRUE(change(want[4]));
+    expect_stored(want);
+}
+
+// 1, 2, "do" item 3, jump to 1 one time, 5. Somebody selects an item of a
+// mission that is stopped. The mission then does the jump one time
+TEST_F(MissionUpload, SelectionCountsAJumpOneTime)
+{
+    Commands cmds = waypoints(6);
+    cmds[3] = speed(3, 5);
+    cmds[4] = jump(4, 1, 1);
+    // the item 4 is the jump: no "do" item is before it
+    for (const uint16_t selected : { 3, 4 }) {
+        fly(cmds);
+        mission.stop();
+        vehicle.started.clear();
+        ASSERT_TRUE(mission.set_current_cmd(selected));
+        mission.resume();
+        vehicle.do_done = true;
+        run();
+        fly_to_end();
+        const Indexes want = selected == 3 ? Indexes{3, 1, 2, 3, 5} : Indexes{1, 2, 3, 5};
+        EXPECT_EQ(vehicle.started, want) << selected;
+        SetUp();
+    }
+}
+
 // a jump that did not change keeps its counter
 TEST_F(MissionUpload, SameJumpKeepsItsCounter)
 {
@@ -784,6 +894,578 @@ TEST_F(MissionUpload, SequenceOfTheNewMission)
         ASSERT_TRUE(mission.restart_current_nav_cmd());
         EXPECT_TRUE(flag()) << start_id;
     }
+}
+
+// The start of the sequence waits for a delay, and it then comes while the
+// vehicle takes off. A restart of the take-off clears the flag, as each start of
+// a take-off. A waypoint in its place keeps it (control)
+TEST_F(MissionUpload, RestartOfATakeOffHasNoLandingState)
+{
+    for (const uint16_t start_id : { MAV_CMD_DO_LAND_START, MAV_CMD_DO_RETURN_PATH_START }) {
+        for (const uint16_t nav_id : { MAV_CMD_NAV_TAKEOFF, MAV_CMD_NAV_WAYPOINT }) {
+            SCOPED_TRACE(testing::Message() << "start " << start_id << ", item 3 is " << nav_id);
+            const auto flag = [&]() {
+                return start_id == MAV_CMD_DO_LAND_START ? mission.get_in_landing_sequence_flag() : mission.get_in_return_path_flag();
+            };
+            SetUp();
+            Commands cmds = waypoints(6);
+            cmds[1] = delay(1);
+            cmds[2] = command(2, start_id);
+            cmds[3].id = nav_id;
+            cmds[5].id = MAV_CMD_NAV_LAND;
+            fly(cmds);
+            ASSERT_EQ(vehicle.started, (Indexes{1, 3}));
+            ASSERT_FALSE(flag());
+            vehicle.do_done = true;
+            run();
+            ASSERT_EQ(vehicle.started, (Indexes{1, 3, 2}));
+            ASSERT_TRUE(flag());
+            ASSERT_TRUE(mission.restart_current_nav_cmd());
+            EXPECT_EQ(vehicle.started, (Indexes{1, 3, 2, 3}));
+            EXPECT_EQ(mission.get_current_nav_index(), 3);
+            EXPECT_EQ(flag(), nav_id == MAV_CMD_NAV_WAYPOINT);
+        }
+    }
+}
+
+using Limits = AP_Mission::GuidedLimits;
+
+// The index of the limits item of a segment, 0 if it has none. The search
+// must not use the old contents of the command
+static uint16_t limits_index(uint16_t segment_index)
+{
+    Command cmd = segment(segment_index);
+    const Limits result = mission.find_guided_limits(segment_index, cmd);
+    EXPECT_NE(result, Limits::FAILED) << "segment " << segment_index;
+    if (result != Limits::FOUND) {
+        return 0;
+    }
+    EXPECT_EQ(cmd.id, MAV_CMD_DO_GUIDED_LIMITS);
+    return cmd.index;
+}
+
+static Limits limits_result(uint16_t segment_index)
+{
+    Command cmd = segment(segment_index);
+    return mission.find_guided_limits(segment_index, cmd);
+}
+
+// the "do" items directly before a segment have its limits, back to the
+// navigation item before it
+TEST_F(MissionUpload, LimitsBelongToTheirSegment)
+{
+    Commands cmds = waypoints(16);
+    cmds[1] = segment(1);           // the first item
+    cmds[2] = limits(2, 5);
+    cmds[3] = segment(3);
+    cmds[4] = limits(4, 9);
+    cmds[5] = speed(5, 4.5f);       // a different "do" item between
+    cmds[6] = segment(6);
+    cmds[7] = segment(7);           // two segments in a row
+    cmds[8] = limits(8, 11);        // 9 is a waypoint
+    cmds[10] = segment(10);
+    cmds[11] = limits(11, 1);
+    cmds[12] = limits(12, 2);
+    cmds[13] = jump(13, 9, 1);      // back to 9 one time, and then on to 14
+    cmds[14] = segment(14);
+    ASSERT_TRUE(upload(cmds));
+
+    const struct {
+        uint16_t segment;
+        uint16_t limits;
+    } rows[] = { { 1, 0 }, { 3, 2 }, { 6, 4 }, { 7, 0 }, { 10, 0 }, { 14, 12 } };
+    for (const auto &row : rows) {
+        EXPECT_EQ(limits_index(row.segment), row.limits) << "segment " << row.segment;
+    }
+
+    Command cmd = segment(14);
+    ASSERT_EQ(mission.find_guided_limits(14, cmd), Limits::FOUND);
+    EXPECT_EQ(cmd.p1, 2);
+    // a reference to a packed member is not possible
+    const float alt_min_m = cmd.content.guided_limits.alt_min;
+    const float alt_max_m = cmd.content.guided_limits.alt_max;
+    const float horiz_max_m = cmd.content.guided_limits.horiz_max;
+    EXPECT_FLOAT_EQ(alt_min_m, 5);
+    EXPECT_FLOAT_EQ(alt_max_m, 40);
+    EXPECT_FLOAT_EQ(horiz_max_m, 60);
+
+    // the limits can be the first item
+    cmds = waypoints(3);
+    cmds[1] = limits(1, 5);
+    cmds[2] = segment(2);
+    ASSERT_TRUE(upload(cmds));
+    EXPECT_EQ(limits_index(2), 1);
+}
+
+// A jump to a segment does not start its limits item, and a second "do" item
+// starts after the segment. The limits of the segment are the same
+TEST_F(MissionUpload, LimitsDoNotNeedAStartOfTheirItem)
+{
+    Commands cmds = waypoints(6);
+    cmds[2] = speed(2, 4.5f);
+    cmds[3] = limits(3, 5);
+    cmds[4] = segment(4);
+    fly(cmds);
+    ASSERT_TRUE(mission.set_current_cmd(4));
+    EXPECT_EQ(vehicle.started, (Indexes{1, 4}));
+    EXPECT_EQ(limits_index(4), 3);
+
+    ASSERT_TRUE(mission.set_current_cmd(1));
+    finish_nav();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 4, 1, 2, 4}));
+    EXPECT_EQ(limits_index(4), 3);
+    vehicle.do_done = true;
+    run();
+    EXPECT_EQ(vehicle.started, (Indexes{1, 4, 1, 2, 4, 3}));
+}
+
+// an upload while the segment runs
+TEST_F(MissionUpload, LimitsOfTheNewMission)
+{
+    Commands cmds = waypoints(6);
+    cmds[2] = limits(2, 120);
+    cmds[3] = segment(3);
+    fly(cmds);
+    finish_nav();
+    ASSERT_EQ(mission.get_current_nav_index(), 3);
+    const uint32_t change_ms = mission.last_change_time_ms();
+
+    cmds[2] = limits(2, 8);
+    ASSERT_TRUE(upload(cmds));
+    EXPECT_NE(mission.last_change_time_ms(), change_ms);
+    Command cmd {};
+    ASSERT_EQ(mission.find_guided_limits(3, cmd), Limits::FOUND);
+    EXPECT_EQ(cmd.p1, 8);
+
+    // the new mission has no limits there, and then no segment
+    cmds[2] = waypoint(2, 1);
+    ASSERT_TRUE(upload(cmds));
+    EXPECT_EQ(limits_result(3), Limits::NONE);
+    ASSERT_TRUE(upload(waypoints(6)));
+    EXPECT_EQ(limits_result(3), Limits::FAILED);
+    ASSERT_TRUE(upload(waypoints(2)));
+    EXPECT_EQ(limits_result(3), Limits::FAILED);
+}
+
+TEST_F(MissionUpload, LimitsThatCannotBeRead)
+{
+    Commands cmds = waypoints(7);
+    cmds[2] = limits(2, 5);
+    cmds[3] = speed(3, 4.5f);
+    cmds[4] = segment(4);
+    cmds[6] = segment(6);
+    ASSERT_TRUE(upload(cmds));
+    EXPECT_EQ(limits_result(4), Limits::FOUND);
+    // home, a waypoint, the limits, and the first index after the mission
+    for (const uint16_t index : { 0, 1, 2, 7 }) {
+        EXPECT_EQ(limits_result(index), Limits::FAILED) << "index " << index;
+    }
+
+    // an item with no ID between the limits and the segment
+    cmds[3] = command(3, 0);
+    ASSERT_TRUE(upload(cmds));
+    EXPECT_EQ(limits_result(4), Limits::FAILED);
+    // it does not change the next segment, which has a waypoint before it
+    EXPECT_EQ(limits_result(6), Limits::NONE);
+}
+
+// 1, start of the sequence, 3, 4, 5, land. Fly to the item, then a person stops the mission
+class StoppedSequence : public MissionUpload
+{
+protected:
+    void fly_and_stop(uint16_t id_of_start, uint16_t index)
+    {
+        SetUp();
+        start_id = id_of_start;
+        cmds = waypoints(7);
+        cmds[2] = command(2, start_id);
+        cmds[6].id = MAV_CMD_NAV_LAND;
+        fly(cmds);
+        ASSERT_TRUE(mission.set_current_cmd(2));
+        while (mission.get_current_nav_index() < index) {
+            finish_nav();
+            ASSERT_EQ(mission.state(), AP_Mission::MISSION_RUNNING);
+        }
+        vehicle.do_done = true;
+        run();
+        vehicle.do_done = false;
+        ASSERT_TRUE(flag());
+        mission.stop();
+        vehicle.started.clear();
+    }
+    bool flag() const
+    {
+        return start_id == MAV_CMD_DO_LAND_START ? mission.get_in_landing_sequence_flag() : mission.get_in_return_path_flag();
+    }
+
+    static constexpr uint16_t START_IDS[] { MAV_CMD_DO_LAND_START, MAV_CMD_DO_RETURN_PATH_START };
+    uint16_t start_id = 0;
+    Commands cmds;
+};
+constexpr uint16_t StoppedSequence::START_IDS[];
+
+// a failsafe does not stop a landing sequence, also after a stop of a person
+TEST_F(StoppedSequence, ResumeKeepsTheState)
+{
+    for (const uint16_t id : START_IDS) {
+        for (uint16_t index = 3; index <= 6; index++) {
+            fly_and_stop(id, index);
+            mission.start_or_resume();
+            EXPECT_EQ(vehicle.started, Indexes{index});
+            EXPECT_TRUE(flag()) << id << ", item " << index;
+
+            // two entries into AUTO with no stop between them, as for an AUTO_RTL
+            mission.start_or_resume();
+            EXPECT_TRUE(flag()) << id << ", item " << index;
+
+            // the state ends with the mission
+            fly_to_end();
+            EXPECT_FALSE(flag()) << id << ", item " << index;
+        }
+    }
+}
+
+// the "do" command before the present item did not end
+TEST_F(StoppedSequence, ResumeWithADoCommandThatWaits)
+{
+    for (const uint16_t id : START_IDS) {
+        fly_and_stop(id, 3);
+        cmds[3] = delay(3);
+        SetUp();
+        fly(cmds);
+        ASSERT_TRUE(mission.set_current_cmd(2));
+        vehicle.do_done = true;
+        mission.update();
+        vehicle.do_done = false;
+        run();
+        ASSERT_EQ(mission.get_current_nav_index(), 4);
+        ASSERT_EQ(mission.get_current_do_cmd().index, 3);
+        ASSERT_TRUE(flag());
+        mission.stop();
+        vehicle.started.clear();
+        mission.resume();
+        EXPECT_EQ(vehicle.started, (Indexes{3, 4}));
+        EXPECT_TRUE(flag()) << id;
+    }
+}
+
+// the selection of an item is a jump, also if it is the present item
+TEST_F(StoppedSequence, SelectedItemHasNoOldState)
+{
+    for (const uint16_t id : START_IDS) {
+        for (const uint16_t index : { 1, 3, 4, 5 }) {
+            fly_and_stop(id, 4);
+            ASSERT_TRUE(mission.set_current_cmd(index));
+            mission.resume();
+            EXPECT_EQ(vehicle.started, Indexes{index});
+            EXPECT_FALSE(flag()) << id << ", item " << index;
+        }
+    }
+}
+
+// the resume counts a jump again. Its end sends the vehicle out of the sequence
+TEST_F(StoppedSequence, ResumeAtADifferentItem)
+{
+    for (const uint16_t id : START_IDS) {
+        start_id = id;
+        cmds = waypoints(8);
+        cmds[2] = command(2, id);
+        cmds[4] = delay(4);
+        cmds[5] = jump(5, 1, 1);
+        cmds[7].id = MAV_CMD_NAV_LAND;
+        SetUp();
+        fly(cmds);
+        ASSERT_TRUE(mission.set_current_cmd(2));
+        ASSERT_EQ(mission.get_current_nav_index(), 3);
+        finish_nav();
+        ASSERT_EQ(mission.get_current_nav_index(), 1);
+        ASSERT_TRUE(flag());
+        mission.stop();
+        mission.resume();
+        EXPECT_EQ(mission.get_current_nav_index(), 6);
+        EXPECT_FALSE(flag()) << id;
+    }
+}
+
+TEST_F(StoppedSequence, GroundHasNoOldState)
+{
+    for (const uint16_t id : START_IDS) {
+        fly_and_stop(id, 4);
+        hal.util->set_soft_armed(false);
+        mission.resume();
+        EXPECT_EQ(vehicle.started, Indexes{4});
+        EXPECT_FALSE(flag()) << id;
+    }
+}
+
+// a new mission comes while the mission does not run
+TEST_F(StoppedSequence, NewMission)
+{
+    for (const uint16_t id : START_IDS) {
+        // the present item was the landing, and now it is a waypoint with no landing after it
+        fly_and_stop(id, 6);
+        cmds[6].id = MAV_CMD_NAV_WAYPOINT;
+        ASSERT_TRUE(upload(cmds));
+        mission.resume();
+        EXPECT_EQ(vehicle.started, Indexes{6});
+        EXPECT_FALSE(flag()) << id;
+
+        // the landing comes later in the new mission
+        fly_and_stop(id, 6);
+        cmds[6].id = MAV_CMD_NAV_WAYPOINT;
+        cmds.push_back(command(7, MAV_CMD_NAV_LAND));
+        ASSERT_TRUE(upload(cmds));
+        mission.resume();
+        EXPECT_EQ(vehicle.started, Indexes{6});
+        EXPECT_TRUE(flag()) << id;
+
+        // a person selected the item before the new mission came
+        fly_and_stop(id, 4);
+        ASSERT_TRUE(mission.set_current_cmd(4));
+        cmds[4].id = MAV_CMD_NAV_LOITER_UNLIM;
+        ASSERT_TRUE(upload(cmds));
+        mission.resume();
+        EXPECT_EQ(vehicle.started, Indexes{4});
+        EXPECT_FALSE(flag()) << id;
+
+        // the present item is a take-off now
+        fly_and_stop(id, 4);
+        cmds[4].id = MAV_CMD_NAV_TAKEOFF;
+        ASSERT_TRUE(upload(cmds));
+        mission.resume();
+        EXPECT_EQ(vehicle.started, Indexes{4});
+        EXPECT_FALSE(flag()) << id;
+
+        // the item of the stop is not in the new mission
+        fly_and_stop(id, 4);
+        ASSERT_TRUE(upload(waypoints(3)));
+        mission.resume();
+        EXPECT_EQ(vehicle.started, Indexes{1});
+        EXPECT_FALSE(flag()) << id;
+    }
+}
+
+// the speeds of a mission that a person stopped at item 3 of 7
+class PausedSpeeds : public MissionUpload
+{
+protected:
+    using Axis = AP_Mission_Speeds::Axis;
+
+    void TearDown() override
+    {
+        set_restart(0);
+        mission.set_force_resume(false);
+        MissionUpload::TearDown();
+    }
+
+    void set_restart(float value)
+    {
+        ASSERT_TRUE(AP_Param::set_object_value(&mission, AP_Mission::var_info, "RESTART", value));
+    }
+
+    void fly_to_3()
+    {
+        SetUp();
+        set_restart(0);
+        mission.set_force_resume(false);
+        speeds = {};
+        fly(waypoints(8));
+        finish_nav();
+        finish_nav();
+        ASSERT_EQ(mission.get_current_nav_index(), 3);
+        speeds.xy = 3;
+        speeds.up = 1;
+        speeds.down = 0.5;
+    }
+    void fly_and_pause()
+    {
+        fly_to_3();
+        mission.stop();
+        speeds.pause(mission);
+    }
+    void expect_speeds(float xy, float up, float down, const char *what)
+    {
+        EXPECT_FLOAT_EQ(speeds.xy, xy) << what;
+        EXPECT_FLOAT_EQ(speeds.up, up) << what;
+        EXPECT_FLOAT_EQ(speeds.down, down) << what;
+    }
+
+    AP_Mission_Speeds speeds {};
+};
+
+TEST_F(PausedSpeeds, SameItem)
+{
+    fly_and_pause();
+    speeds.start_or_resume(mission);
+    expect_speeds(3, 1, 0.5, "resume");
+    mission.start_or_resume();
+    EXPECT_EQ(mission.get_current_nav_index(), 3);
+
+    // MISSION_START starts the mission, and the first loop of AUTO starts it again
+    speeds.start_or_resume(mission);
+    expect_speeds(3, 1, 0.5, "second start");
+
+    // a second pause at a later item
+    finish_nav();
+    mission.stop();
+    speeds.pause(mission);
+    speeds.start_or_resume(mission);
+    expect_speeds(3, 1, 0.5, "second pause");
+}
+
+TEST_F(PausedSpeeds, FirstStartKeepsTheSpeedOfAuto)
+{
+    // a person can set a speed in AUTO before the mission starts
+    fly_to_3();
+    speeds.start_or_resume(mission);
+    expect_speeds(3, 1, 0.5, "no pause");
+}
+
+TEST_F(PausedSpeeds, OtherStartsHaveNoOldSpeed)
+{
+    enum class Event { SAME_MISSION, NEW_MISSION, OTHER_ITEM, DISARM, RESTART, COMPLETE, JUMP_OF_A_RETURN, CLEARED };
+    const struct {
+        Event event;
+        const char *name;
+    } events[] {
+        { Event::SAME_MISSION, "the same mission again" },
+        { Event::NEW_MISSION, "a new mission" },
+        { Event::OTHER_ITEM, "a different item" },
+        { Event::DISARM, "a disarm, and the selection of the same item" },
+        { Event::RESTART, "MIS_RESTART 1" },
+        { Event::COMPLETE, "a complete mission" },
+        { Event::JUMP_OF_A_RETURN, "a mission that runs already" },
+        { Event::CLEARED, "no mission" },
+    };
+    for (const auto &e : events) {
+        fly_to_3();
+        if (e.event == Event::COMPLETE) {
+            fly_to_end();
+        } else {
+            mission.stop();
+        }
+        speeds.pause(mission);
+        switch (e.event) {
+        case Event::SAME_MISSION:
+            ASSERT_TRUE(upload(waypoints(8)));
+            break;
+        case Event::NEW_MISSION:
+            ASSERT_TRUE(upload(waypoints(8, -340000000)));
+            break;
+        case Event::OTHER_ITEM:
+            ASSERT_TRUE(mission.set_current_cmd(4));
+            break;
+        case Event::DISARM:
+            mission.reset();
+            ASSERT_TRUE(mission.set_current_cmd(3));
+            break;
+        case Event::RESTART:
+            set_restart(1);
+            break;
+        case Event::COMPLETE:
+            break;
+        case Event::JUMP_OF_A_RETURN:
+            mission.resume();
+            break;
+        case Event::CLEARED:
+            ASSERT_TRUE(mission.clear());
+            break;
+        }
+        // a person cannot set a speed for a mission that does not continue
+        EXPECT_FALSE(speeds.set_in_pause(mission, Axis::HORIZONTAL, 5)) << e.name;
+        speeds.start_or_resume(mission);
+        expect_speeds(0, 0, 0, e.name);
+        EXPECT_FALSE(speeds.any()) << e.name;
+    }
+}
+
+// a mission that must continue ignores MIS_RESTART
+TEST_F(PausedSpeeds, ForcedResume)
+{
+    fly_and_pause();
+    set_restart(1);
+    mission.set_force_resume(true);
+    speeds.start_or_resume(mission);
+    expect_speeds(3, 1, 0.5, "forced");
+}
+
+TEST_F(PausedSpeeds, SpeedOfAPersonInThePause)
+{
+    const struct {
+        Axis axis;
+        float xy;
+        float up;
+        float down;
+    } sets[] {
+        { Axis::HORIZONTAL, 5, 1, 0.5 },
+        { Axis::CLIMB, 3, 5, 0.5 },
+        { Axis::DESCENT, 3, 1, 5 },
+    };
+    for (const auto &s : sets) {
+        fly_and_pause();
+        EXPECT_FALSE(speeds.set_in_pause(mission, s.axis, 0));
+        expect_speeds(3, 1, 0.5, "zero is no speed");
+        EXPECT_TRUE(speeds.set_in_pause(mission, s.axis, 5));
+        speeds.start_or_resume(mission);
+        expect_speeds(s.xy, s.up, s.down, "resume");
+
+        // the mission runs: this function does not set a speed
+        EXPECT_FALSE(speeds.set_in_pause(mission, s.axis, 7));
+        expect_speeds(s.xy, s.up, s.down, "in AUTO");
+    }
+
+    // the mission had no own speed
+    fly_and_pause();
+    speeds.xy = 0;
+    speeds.up = 0;
+    speeds.down = 0;
+    EXPECT_FALSE(speeds.any());
+    EXPECT_TRUE(speeds.set_in_pause(mission, Axis::DESCENT, 2));
+    EXPECT_TRUE(speeds.any());
+    speeds.start_or_resume(mission);
+    expect_speeds(0, 0, 2, "no speed before");
+}
+
+// a landing ends the mission. The mission goes on only with MIS_OPTIONS bit 2 and a take-off behind the landing.
+// Copter uses the rule for NAV_LAND and for the landing of an RTL item
+TEST_F(MissionUpload, ContinueAfterLand)
+{
+    const struct {
+        uint16_t next;          // the item behind the landing
+        uint16_t after_next;    // the item behind it
+        bool goes_on;           // with the option
+    } missions[] {
+        { MAV_CMD_NAV_TAKEOFF, MAV_CMD_NAV_WAYPOINT, true },
+        { MAV_CMD_NAV_DELAY, MAV_CMD_NAV_TAKEOFF, true },
+        { MAV_CMD_NAV_WAYPOINT, MAV_CMD_NAV_TAKEOFF, false },
+        { MAV_CMD_NAV_LAND, MAV_CMD_NAV_TAKEOFF, false },
+        { MAV_CMD_NAV_DELAY, MAV_CMD_NAV_WAYPOINT, false },
+    };
+    for (const uint16_t landing : { MAV_CMD_NAV_LAND, MAV_CMD_NAV_RETURN_TO_LAUNCH }) {
+        for (const auto &mi : missions) {
+            for (const uint16_t options : { 0, 4 }) {
+                SetUp();
+                ASSERT_TRUE(AP_Param::set_object_value(&mission, AP_Mission::var_info, "OPTIONS", options));
+                Commands cmds = waypoints(5);
+                cmds[2].id = landing;
+                cmds[3].id = mi.next;
+                cmds[4].id = mi.after_next;
+                fly(cmds);
+                finish_nav();
+                ASSERT_EQ(mission.get_current_nav_index(), 2);
+                EXPECT_EQ(mission.continue_after_land_check_for_takeoff(), mi.goes_on && options == 4)
+                        << landing << ", " << mi.next << ", " << mi.after_next << ", options " << options;
+            }
+        }
+    }
+    // no item behind the landing
+    SetUp();
+    Commands cmds = waypoints(3);
+    cmds[2].id = MAV_CMD_NAV_RETURN_TO_LAUNCH;
+    fly(cmds);
+    finish_nav();
+    EXPECT_FALSE(mission.continue_after_land_check_for_takeoff());
+    ASSERT_TRUE(AP_Param::set_object_value(&mission, AP_Mission::var_info, "OPTIONS", 0));
 }
 
 TEST_F(MissionUpload, ChangeDetector)
@@ -1094,6 +1776,54 @@ TEST_F(MissionUpload, FileWithAPartOfTheMission)
     expect_stored(want);
 }
 #endif  // AP_FILESYSTEM_MISSION_ENABLED
+
+// the result of the conversion of a received item
+static MAV_MISSION_RESULT convert(uint16_t id, float param1, float param2, Command &cmd)
+{
+    mavlink_mission_item_int_t packet {};
+    packet.command = id;
+    packet.frame = MAV_FRAME_GLOBAL_RELATIVE_ALT;
+    packet.param1 = param1;
+    packet.param2 = param2;
+    return AP_Mission::mavlink_int_to_mission_cmd(packet, cmd);
+}
+
+#if AP_GRIPPER_ENABLED
+TEST(MissionItemExactParam, Gripper)
+{
+    for (const uint8_t num : { 0, 1 }) {
+        for (const uint8_t action : { 0, 1 }) {
+            Command cmd {};
+            ASSERT_EQ(convert(MAV_CMD_DO_GRIPPER, num, action, cmd), MAV_MISSION_ACCEPTED);
+            EXPECT_EQ(cmd.content.gripper.num, num);
+            EXPECT_EQ(cmd.content.gripper.action, action);
+        }
+    }
+    for (const float value : { 0.5f, -0.5f, 1.5f, 2.0f, 256.0f, NAN }) {
+        Command cmd {};
+        EXPECT_EQ(convert(MAV_CMD_DO_GRIPPER, 1, value, cmd), MAV_MISSION_INVALID_PARAM2) << value;
+        EXPECT_EQ(convert(MAV_CMD_DO_GRIPPER, value, 1, cmd), MAV_MISSION_INVALID_PARAM1) << value;
+    }
+}
+#endif
+
+TEST(MissionItemExactParam, SwitchFunction)
+{
+    // 19 is the function of the gripper. The low position releases it
+    for (const uint8_t position : { 0, 1, 2 }) {
+        Command cmd {};
+        ASSERT_EQ(convert(MAV_CMD_DO_AUX_FUNCTION, 19, position, cmd), MAV_MISSION_ACCEPTED);
+        EXPECT_EQ(uint16_t(cmd.content.auxfunction.function), 19);
+        EXPECT_EQ(cmd.content.auxfunction.switchpos, position);
+    }
+    Command cmd {};
+    for (const float value : { 0.5f, -0.5f, 1.5f, 3.0f, 256.0f, NAN }) {
+        EXPECT_EQ(convert(MAV_CMD_DO_AUX_FUNCTION, 19, value, cmd), MAV_MISSION_INVALID_PARAM2) << value;
+    }
+    for (const float value : { 19.5f, -19.0f, 65536.0f, NAN }) {
+        EXPECT_EQ(convert(MAV_CMD_DO_AUX_FUNCTION, value, 2, cmd), MAV_MISSION_INVALID_PARAM1) << value;
+    }
+}
 
 TEST(MissionUploadTimeout, AlsoWhenTheTimeGoesThroughZero)
 {

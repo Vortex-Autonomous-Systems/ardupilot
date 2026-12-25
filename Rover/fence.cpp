@@ -19,6 +19,7 @@ void Rover::fence_checks_async()
     const uint8_t orig_breaches = fence.get_breaches();
     // check for new breaches; new_breaches is bitmask of fence types breached
     fence_breaches.new_breaches = fence.check();
+    fence_breaches.kept_breaches = fence.get_kept_breaches();
 
     if (!fence_breaches.new_breaches && orig_breaches && fence.get_breaches() == 0) {
         // record clearing of breach
@@ -42,8 +43,13 @@ void Rover::fence_check()
     }
 
     if (fence_breaches.new_breaches) {
+        // Vortex: a breach that waited for the end of the manual recovery does
+        // not stop a return that the autopilot selected, for example a failsafe
+        const bool return_continues = fence_breaches.only_kept() && !mode_reason_is_selected(control_mode_reason) &&
+                                      (control_mode == &mode_rtl || control_mode == &mode_smartrtl);
+
         // if the user wants some kind of response and motors are armed
-        if ((FailsafeAction)fence.get_action() != FailsafeAction::None) {
+        if ((FailsafeAction)fence.get_action() != FailsafeAction::None && !return_continues) {
             // if within 100m of the fence, it will take the action specified by the FENCE_ACTION parameter
             if (fence.get_breach_distance(fence_breaches.new_breaches) <= AC_FENCE_GIVE_UP_DISTANCE) {
                 switch ((FailsafeAction)fence.get_action()) {

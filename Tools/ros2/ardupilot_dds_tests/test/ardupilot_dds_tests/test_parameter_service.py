@@ -267,6 +267,20 @@ def test_dds_udp_parameter_services(launch_context, launch_sitl_copter_dds_udp):
         assert node.write_lease(0, PARAMETER_DOUBLE), f"The set of '{LEASE}' to 0 was refused: '{node.set_reason}'"
         node.wait_lease(0, 0)
 
+        # Vortex S-150: the value 30000 has no count. The companion does not
+        # replace it by a time, and it writes the same value again and 0
+        for param_type in (PARAMETER_INTEGER, PARAMETER_DOUBLE):
+            assert node.write_lease(30000, param_type), f"The set of '{LEASE}' to 30000 was refused: '{node.set_reason}'"
+            time.sleep(2.0)
+            node.wait_lease(30000, 30000)
+            for value in (600, 1800, 29999, 40000):
+                assert not node.write_lease(value, param_type), f"The companion replaced 30000 of '{LEASE}' by {value}"
+                assert "operator-only" in node.set_reason, f"The refusal has the reason '{node.set_reason}'"
+                node.wait_lease(30000, 30000)
+            assert node.write_lease(30000, param_type), f"The set of '{LEASE}' to 30000 was refused: '{node.set_reason}'"
+            assert node.write_lease(0, param_type), f"The set of '{LEASE}' to 0 was refused: '{node.set_reason}'"
+            node.wait_lease(0, 0)
+
         # Vortex F-19 (R1): a parameter that is not on the list is refused,
         # with a reason, and the value does not change
         protected_name = "FENCE_ENABLE"

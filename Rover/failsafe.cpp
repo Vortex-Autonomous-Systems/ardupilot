@@ -118,6 +118,7 @@ void Rover::failsafe_trigger(uint8_t failsafe_type, const char* type_str, bool o
     }
 }
 
+#if AP_VEHICLE_MODE_STATUS_ENABLED
 // Vortex CR-0022: the active failsafes, for the station and the companion.
 // AP_Vehicle adds the battery and the fence. Rover has no terrain failsafe
 bool Rover::get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const
@@ -129,6 +130,7 @@ bool Rover::get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const
     v.link_failsafe = failsafe.triggered != 0;
     return true;
 }
+#endif  // AP_VEHICLE_MODE_STATUS_ENABLED
 
 void Rover::handle_battery_failsafe(const char* type_str, const int8_t action)
 {

@@ -10,7 +10,8 @@
 // Vortex: the watchdogs, the wait after a loss, the fence rule, the arm request
 // and the update lock. Only AP_DDS uses them: without it no heartbeat, no
 // setpoint, no arm request and no DDS_ parameter comes.
-// A build for a small flash with no AP_DDS leaves them out. The rules for the
+// A build for a small flash with no AP_DDS leaves them out, and the functions of
+// the vehicle that only they call do nothing. The rules for the
 // MAVLink link of the companion stay. Copter also keeps fence_limits_distance()
 #ifndef AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
 #if defined(AP_DDS_ENABLED) && AP_DDS_ENABLED

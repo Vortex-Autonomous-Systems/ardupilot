@@ -11,5 +11,8 @@ public:
     virtual void write_block(uint16_t dst, const void* src, size_t n) = 0;
     virtual void _timer_tick(void) {};
     virtual bool healthy(void) { return true; }
+    // Vortex: true while a write_block() is not in the permanent storage. A
+    // storage that does not know it gives false
+    virtual bool write_pending(void) { return false; }
     virtual bool get_storage_ptr(void *&ptr, size_t &size) { return false; }
 };

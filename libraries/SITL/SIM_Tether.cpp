@@ -92,7 +92,7 @@ TetherSim::TetherSim()
 }
 
 
-void TetherSim::update(const Location& veh_pos)
+void TetherSim::update(const Location& veh_pos, const Vector3d& position_relhome)
 {
     if (!enable) {
         return;
@@ -121,7 +121,7 @@ void TetherSim::update(const Location& veh_pos)
     const float dt = (now_us - last_update_us)*1.0e-6;
     last_update_us = now_us;
 
-    update_tether_force(veh_pos, dt);
+    update_tether_force(position_relhome, dt);
 
     // send tether location to GCS at 5hz
     // TO-Do: add provision to make the tether movable
@@ -255,7 +255,7 @@ bool TetherSim::get_tether_ground_location(Location& tether_ground_loc) const
     return true;
 }
 
-void TetherSim::update_tether_force(const Location& veh_pos, float dt)
+void TetherSim::update_tether_force(const Vector3d& position_relhome, float dt)
 {
 
     Location tether_anchor_loc;
@@ -263,8 +263,8 @@ void TetherSim::update_tether_force(const Location& veh_pos, float dt)
         return;
     }
 
-    // Step 1: Calculate the vector from the tether anchor to the vehicle
-    Vector3f tether_vector = veh_pos.get_distance_NED(tether_anchor_loc);
+    // Step 1: Calculate the vector from the vehicle to the tether anchor. The anchor is at home
+    const Vector3f tether_vector = -position_relhome.tofloat();
     tether_length = tether_vector.length();
 
     // Step 2: Check if tether is taut (length exceeds maximum allowed length) or stuck

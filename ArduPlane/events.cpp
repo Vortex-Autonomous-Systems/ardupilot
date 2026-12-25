@@ -266,6 +266,7 @@ void Plane::failsafe_long_off_event(ModeReason reason)
     failsafe.state = FAILSAFE_NONE;
 }
 
+#if AP_VEHICLE_MODE_STATUS_ENABLED
 // Vortex CR-0022: the active failsafes, for the station and the companion.
 // AP_Vehicle adds the battery and the fence. Plane has no terrain failsafe
 bool Plane::get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const
@@ -275,6 +276,7 @@ bool Plane::get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const
     v.set_failsafe(AP_Vehicle_ModeStatus::Class::NAVIGATION, ekf_failsafe_active());
     return true;
 }
+#endif  // AP_VEHICLE_MODE_STATUS_ENABLED
 
 void Plane::handle_battery_failsafe(const char *type_str, const int8_t action)
 {

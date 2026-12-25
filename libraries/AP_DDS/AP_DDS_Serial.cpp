@@ -40,11 +40,13 @@ size_t AP_DDS_Client::serial_transport_write(uxrCustomTransport *t, const uint8_
     AP_DDS_Client *dds = (AP_DDS_Client *)t->args;
     if (dds->serial.port == nullptr) {
         *error = EINVAL;
+        dds->link_count.send_failed();
         return 0;
     }
     ssize_t bytes_written = dds->serial.port->write(buf, len);
     if (bytes_written <= 0) {
         *error = 1;
+        dds->link_count.send_failed();
         return 0;
     }
     //! @todo populate the error code correctly

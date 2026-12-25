@@ -53,6 +53,10 @@ of the Cube.
 CAUTION: Use a USB cable with data lines. On Ranger, a cable without data
 lines gave USB power to the Cube but no data connection.
 
+CAUTION: Do not install the boot loader of CubeOrangePlus-ODID on a CubeOrangePlus:
+it has the board id 11063 and refuses our image. The boot loader of our board has
+the board id 1063.
+
 The parameters stay in the Cube after a firmware load. After a load from
 ArduPilot 4.6 to 4.7, ArduPilot converts the old parameter names and units.
 The Ranger record shows that staff checked each converted value against
@@ -268,7 +272,9 @@ no script, the value is 0.
 
 - With a value that does not agree, no script of the microSD card runs and
   the aircraft does not arm ([chapter 4](04-arming.md#the-script-checksum-pin)).
-- With `SCR_LD_CHECKSUM` -1 there is no check.
+- With `SCR_LD_CHECKSUM` -1 there is no check. An aircraft with a companion
+  link and with scripting on does not arm then (in this tree, gate pending).
+  With no script on the card, set the value 0.
 - With a pin, a script can load modules only from the firmware (ROMFS). The
   Cube image has no module. Thus a pinned script cannot use `require`.
 - Keep `SCR_RUN_CHECKSUM` at -1. Then a script that stops does not block

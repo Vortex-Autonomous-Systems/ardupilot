@@ -268,6 +268,11 @@ protected:
     bool port_settings_checks(bool display_failure);
     // Vortex (F-19): companion control is not on without an RC cut-off channel
     bool companion_cutoff_checks(bool display_failure);
+    // Vortex: a function that is on needs the values of its model setup (AP_Arming_SetupRules.h). An override calls this one
+    virtual bool setup_checks(bool display_failure);
+
+    // Vortex R5: a vehicle with a companion link runs scripts only with a pin
+    bool script_pin_checks(bool display_failure);
     // Vortex F-19: the pilot does not arm in a GUIDED that the companion selected
     bool companion_mode_checks(Method method) const;
     

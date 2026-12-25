@@ -222,6 +222,7 @@ jobs:
       matrix:
         config: [
             sitltest-rover,
+            sitltest-rover-tests1m,  # Vortex tests on Rover
             sitltest-sailboat,
             sitltest-balancebot
         ]

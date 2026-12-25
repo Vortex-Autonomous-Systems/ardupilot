@@ -1141,6 +1141,13 @@ void AP_Vehicle::one_Hz_update(void)
 #endif
 #endif
 
+#if HAL_LOGGING_ENABLED && AP_DDS_ENABLED
+    // Vortex: the state of the DDS link
+    if (dds_client != nullptr) {
+        dds_client->write_link_log();
+    }
+#endif
+
 #if HAL_GCS_ENABLED
     // Check if available modes have changed
     const uint32_t available_mode_enabled_mask = get_available_mode_enabled_mask();
@@ -1268,6 +1275,7 @@ void AP_Vehicle::fence_init()
 }
 #endif  // AP_FENCE_ENABLED
 
+#if AP_VEHICLE_MODE_STATUS_ENABLED
 // Vortex CR-0022: the state that AP_Vehicle_ModeStatus uses
 bool AP_Vehicle::get_mode_status_input(AP_Vehicle_ModeStatus::Vehicle &v) const
 {
@@ -1295,9 +1303,51 @@ void AP_Vehicle::mode_status_update()
 {
     AP_Vehicle_ModeStatus::Vehicle v;
     if (get_mode_status_input(v)) {
-        mode_status.update(AP_HAL::millis(), v);
+        const uint32_t now_ms = AP_HAL::millis();
+        mode_status.update(now_ms, v);
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+        if (now_ms - position_watch_ms >= 100) {
+            position_watch_ms = now_ms;
+            position_watch_update(now_ms);
+        }
+#endif
     }
 }
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+// Vortex: tell the operator and a program that the estimator moved the position,
+// that the position is only an estimate, or that the backup estimator is active
+void AP_Vehicle::position_watch_update(uint32_t now_ms)
+{
+#if AP_AHRS_ENABLED
+    const AP_AHRS::PositionSource source = ahrs.get_position_source();
+    AP_Vehicle_PositionWatch::Input in {};
+    in.armed = hal.util->get_soft_armed();
+    in.measured = source == AP_AHRS::PositionSource::MEASURED;
+    in.not_measured = source == AP_AHRS::PositionSource::NOT_MEASURED;
+    in.backup = ahrs.backup_estimator_is_active();
+    in.ekf3 = ahrs.ekf3_is_active();
+    ahrs.get_position_step_sum(in.step_sum, in.step_count);
+
+    const AP_Vehicle_PositionWatch::Texts texts = position_watch.update(now_ms, in);
+    if (texts.moved_m != 0) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Position moved %u m", unsigned(texts.moved_m));
+    }
+    if (texts.estimated) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Position only estimated");
+    }
+    if (texts.measured_again) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Position measured again");
+    }
+    if (texts.backup) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Backup estimator active: %s", ahrs.active_estimator_name());
+    }
+    if (texts.backup_end) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s active again", ahrs.active_estimator_name());
+    }
+#endif  // AP_AHRS_ENABLED
+}
+#endif  // AP_VEHICLE_POSITION_WATCH_ENABLED
 
 void AP_Vehicle::mode_status_note(ModeReason reason)
 {
@@ -1306,6 +1356,7 @@ void AP_Vehicle::mode_status_note(ModeReason reason)
         mode_status.note(AP_HAL::millis(), v, reason);
     }
 }
+#endif  // AP_VEHICLE_MODE_STATUS_ENABLED
 
 AP_Vehicle *AP_Vehicle::_singleton = nullptr;
 

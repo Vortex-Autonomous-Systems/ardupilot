@@ -1,5 +1,7 @@
 #include "Copter.h"
 
+#include <AP_Arming/AP_Arming_SetupRules.h>
+
 #pragma GCC diagnostic push
 #if defined(__clang_major__) && __clang_major__ >= 14
 #pragma GCC diagnostic ignored "-Wbitwise-instead-of-logical"
@@ -676,6 +678,29 @@ bool AP_Arming_Copter::mandatory_checks(bool display_failure)
     }
 
     return result & AP_Arming::mandatory_checks(display_failure);
+}
+
+// Vortex: the values of the model setup that a function of Copter needs. Also for a forced arm
+bool AP_Arming_Copter::setup_checks(bool display_failure)
+{
+    bool ret = AP_Arming::setup_checks(display_failure);
+#if AP_FENCE_ENABLED
+    const char *fence_text = AP_Arming_SetupRules::fence_wait(copter.fence.get_action() == AC_Fence::Action::BRAKE,
+                                                              copter.fence.get_brake_wait_parameter());
+    if (fence_text != nullptr) {
+        check_failed(display_failure, "%s", fence_text);
+        ret = false;
+    }
+#endif
+#if AP_AVOIDANCE_ENABLED && HAL_PROXIMITY_ENABLED
+    const char *obstacle_text = AP_Arming_SetupRules::obstacle_delay(copter.obstacle_functions_enabled(),
+                                                                     copter.avoid.get_obstacle_delay_s());
+    if (obstacle_text != nullptr) {
+        check_failed(display_failure, "%s", obstacle_text);
+        ret = false;
+    }
+#endif
+    return ret;
 }
 
 void AP_Arming_Copter::set_pre_arm_check(bool b)

@@ -36,6 +36,9 @@ void MissionItemProtocol::handle_mission_clear_all(const GCS_MAVLINK &_link,
     success = success && cancel_upload(_link, msg);
     success = success && clear_all_items();
     send_mission_ack(_link, msg, success ? MAV_MISSION_ACCEPTED : MAV_MISSION_ERROR);
+    if (success) {
+        _link.mission_items_changed(msg, mission_type());
+    }
 }
 
 bool MissionItemProtocol::mavlink2_requirement_met(const GCS_MAVLINK &_link, const mavlink_message_t &msg) const
@@ -362,6 +365,9 @@ void MissionItemProtocol::transfer_is_complete(const GCS_MAVLINK &_link, const m
     const MAV_MISSION_RESULT result = complete(_link);
     send_mission_ack(_link, msg, result);
     stop_upload();
+    if (result == MAV_MISSION_ACCEPTED) {
+        _link.mission_items_changed(msg, mission_type());
+    }
 }
 
 void MissionItemProtocol::send_mission_ack(const mavlink_message_t &msg,

@@ -71,9 +71,12 @@
 
 #include "fcntl.h"
 
+#include <AP_Logger/AP_Logger_config.h>
 #include <AP_Param/AP_Param.h>
 
 #include "AP_DDS_Entity_Gate.h"
+#include "AP_DDS_Estimate.h"
+#include "AP_DDS_Link_Count.h"
 #include "AP_DDS_Stream_Watch.h"
 #include "AP_DDS_Text_Limit.h"
 
@@ -107,6 +110,9 @@ private:
 
     // Outgoing Sensor and AHRS data
 
+    //! @brief The state of the estimate of the AHRS. The caller holds its semaphore
+    static AP_DDS_Estimate::Input estimate_state() WARN_IF_UNUSED;
+
 #if AP_DDS_TIME_PUB_ENABLED
     builtin_interfaces_msg_Time time_topic;
     // The last ms timestamp AP_DDS wrote a Time message
@@ -122,7 +128,7 @@ private:
     uint64_t last_gps_global_origin_time_ms;
     //! @brief Serialize the current gps global origin and publish to the IO stream(s)
     void write_gps_global_origin_topic();
-    static void update_topic(geographic_msgs_msg_GeoPointStamped& msg);
+    static bool update_topic(geographic_msgs_msg_GeoPointStamped& msg) WARN_IF_UNUSED;
 # endif // AP_DDS_GPS_GLOBAL_ORIGIN_PUB_ENABLED
 
 #if AP_DDS_GOAL_PUB_ENABLED
@@ -141,7 +147,7 @@ private:
     uint64_t last_geo_pose_time_ms;
     //! @brief Serialize the current geo_pose and publish to the IO stream(s)
     void write_geo_pose_topic();
-    static void update_topic(geographic_msgs_msg_GeoPoseStamped& msg);
+    static bool update_topic(geographic_msgs_msg_GeoPoseStamped& msg) WARN_IF_UNUSED;
 #endif // AP_DDS_GEOPOSE_PUB_ENABLED
 
 #if AP_DDS_LOCAL_POSE_PUB_ENABLED
@@ -150,7 +156,7 @@ private:
     uint64_t last_local_pose_time_ms;
     //! @brief Serialize the current local_pose and publish to the IO stream(s)
     void write_local_pose_topic();
-    static void update_topic(geometry_msgs_msg_PoseStamped& msg);
+    static bool update_topic(geometry_msgs_msg_PoseStamped& msg) WARN_IF_UNUSED;
 #endif // AP_DDS_LOCAL_POSE_PUB_ENABLED
 
 #if AP_DDS_LOCAL_VEL_PUB_ENABLED
@@ -159,7 +165,7 @@ private:
     uint64_t last_local_velocity_time_ms;
     //! @brief Serialize the current local velocity and publish to the IO stream(s)
     void write_tx_local_velocity_topic();
-    static void update_topic(geometry_msgs_msg_TwistStamped& msg);
+    static bool update_topic(geometry_msgs_msg_TwistStamped& msg) WARN_IF_UNUSED;
 #endif // AP_DDS_LOCAL_VEL_PUB_ENABLED
 
 #if AP_DDS_AIRSPEED_PUB_ENABLED
@@ -304,12 +310,18 @@ private:
 
     // connection parametrics
     bool status_ok{false};
-    bool connected{false};
+    // Vortex: the main thread reads it for the log
+    std::atomic<bool> connected{false};
 
     // the readers and the repliers of this session. A message for an entity
     // that this session did not make is from before a loss of the link
     AP_DDS_Entity_Gate reader_gate;
     AP_DDS_Entity_Gate replier_gate;
+
+    // the counters of the log record DDSL
+    AP_DDS_Link_Count link_count;
+    //! @brief Reserve the place of a topic message in the output stream, and count a failure
+    void prepare_topic(const uxrObjectId &dw_id, ucdrBuffer &ub, uint32_t topic_size);
 
     // the acknowledges of the reliable output stream
     AP_DDS_Stream_Watch stream_watch;
@@ -413,6 +425,11 @@ public:
     void update_control_config();
 #endif // AP_DDS_COMPANION_CONTROL_ENABLED
 
+#if HAL_LOGGING_ENABLED
+    //! @brief Write the log record of the DDS link. Called from the main thread
+    void write_link_log() const;
+#endif // HAL_LOGGING_ENABLED
+
     //! @brief GCS message prefix
     static constexpr const char* msg_prefix = "DDS:";
 
@@ -459,6 +476,11 @@ public:
 
     // Vortex F-19 (S-90): the DDS thread runs, so companion control is on
     bool thread_started = false;
+
+    // Vortex: the number of this boot (AP_DDS_Boot_Id). start() sets it before
+    // the thread runs, and nothing changes it later
+    uint32_t boot_id = 0;
+    static uint32_t make_boot_id();
 
     //! @brief Time without a streaming setpoint before the vehicle holds
     AP_Int16 setpoint_timeout_ms;

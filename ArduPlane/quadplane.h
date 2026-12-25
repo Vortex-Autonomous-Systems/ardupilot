@@ -138,6 +138,9 @@ public:
     // see if we are flying from vtol point of view
     bool is_flying_vtol(void) const;
 
+    // Vortex: true if the lift motors must carry the vehicle and do not
+    bool lift_motors_idle_in_vtol(void) const;
+
     // user initiated takeoff for guided mode
     bool do_user_takeoff(float takeoff_altitude);
 
@@ -255,7 +258,7 @@ private:
     float get_desired_yaw_rate_cds(bool weathervane=true);
     
     // get desired climb rate in cm/s
-    float get_pilot_desired_climb_rate_cms(void) const;
+    float get_pilot_desired_climb_rate_cms(void);
 
     // get pilot lean angle
     void get_pilot_desired_lean_angles(float &roll_out_cd, float &pitch_out_cd, float angle_max_cd, float angle_limit_cd) const;

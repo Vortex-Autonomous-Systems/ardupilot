@@ -1,0 +1,7 @@
+{
+  "total_count": 2,
+  "jobs": [
+    {"name": "build (sitl)", "status": "completed", "conclusion": "success"},
+    {"name": "build (sitltest-copter)", "status": "completed", "conclusion": "success"}
+  ]
+}

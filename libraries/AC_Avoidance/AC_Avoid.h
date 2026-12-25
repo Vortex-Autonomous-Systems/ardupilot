@@ -131,6 +131,9 @@ public:
         return AC_Avoid_ObstacleStop::range_is_short(range_m, get_margin_m(), _obs_delay_s.get(), AC_Avoid_ObstacleStop::accel_max(_accel_max_mss.get(), accel_mss));
     }
 
+    // Vortex: AVOID_OBS_DELAY in s, 0 or less if it is not measured
+    float get_obstacle_delay_s() const { return _obs_delay_s.get(); }
+
     // Vortex: true if AVOID_OBS_STOP is 1. With 0, obstacles have the effect of ArduPilot
     bool obstacle_stop_enabled() const { return _obs_stop != 0; }
 

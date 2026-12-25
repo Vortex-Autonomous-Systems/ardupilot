@@ -46,6 +46,9 @@ from launch_fixtures import (
 
 TOPIC = "ap/geopose/filtered"
 WAIT_FOR_START_TIMEOUT = 5.0
+# There is no message before the EKF uses the GPS. test_prearm_service.py
+# waits for the same state of the EKF, with the same time.
+POSITION_TIMEOUT = 25.0
 # Copied from locations.txt
 CMAC_LAT = -35.363261
 CMAC_LON = 149.165230
@@ -155,7 +158,7 @@ def test_dds_serial_geopose_msg_recv(launch_context, launch_sitl_copter_dds_seri
 
     with ros_node(GeoPoseListener) as node:
         node.start_subscriber()
-        msgs_received_flag = node.msg_event_object.wait(timeout=10.0)
+        msgs_received_flag = node.msg_event_object.wait(timeout=POSITION_TIMEOUT)
         assert msgs_received_flag, f"Did not receive '{TOPIC}' msgs."
         pose_correct_flag = node.position_correct_event_object.wait(timeout=10.0)
         assert pose_correct_flag, f"Did not receive correct position."
@@ -179,7 +182,7 @@ def test_dds_udp_geopose_msg_recv(launch_context, launch_sitl_copter_dds_udp):
 
     with ros_node(GeoPoseListener) as node:
         node.start_subscriber()
-        msgs_received_flag = node.msg_event_object.wait(timeout=10.0)
+        msgs_received_flag = node.msg_event_object.wait(timeout=POSITION_TIMEOUT)
         assert msgs_received_flag, f"Did not receive '{TOPIC}' msgs."
         pose_correct_flag = node.position_correct_event_object.wait(timeout=10.0)
         assert pose_correct_flag, f"Did not receive correct position."

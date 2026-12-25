@@ -9,7 +9,8 @@
     {
       "name": "test dds",
       "path": ".github/workflows/test_dds.yml",
-      "may_skip": false
+      "may_skip": false,
+      "jobs": ["build (sitl)", "build (sitltest-copter)"]
     },
     {
       "name": "QURT Build",

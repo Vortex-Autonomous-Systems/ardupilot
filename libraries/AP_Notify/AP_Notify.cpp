@@ -210,10 +210,10 @@ const AP_Param::GroupInfo AP_Notify::var_info[] = {
 
     // @Param: BOOT_TUNE
     // @DisplayName: Boot tune
-    // @Description: Tune the buzzer plays at boot. 1 is the Vortex tune (MFMLT200L32V60O4CEG>CEG>CEG8). 2 plays the first line of APM/boot_tune.txt on the SD card (MML, as for PLAY_TUNE; the file can be written over MAVLink FTP) and falls back to the Vortex tune if the file is missing or empty. Without an SD card the no-SD-card warning plays instead, whatever this is set to.
+    // @Description: Tune the buzzer plays at boot. The default 0 is the tune of ArduPilot. 1 is the Vortex tune (MFMLT200L32V60O4CEG>CEG>CEG8). 2 plays the first line of APM/boot_tune.txt on the SD card (MML, as for PLAY_TUNE; the file can be written over MAVLink FTP) and falls back to the ArduPilot tune if the file is missing or empty. Without an SD card the no-SD-card warning plays instead, whatever this is set to.
     // @Values: -1:Silent,0:ArduPilot,1:Vortex,2:File boot_tune.txt
     // @User: Standard
-    AP_GROUPINFO("BOOT_TUNE", 10, AP_Notify, _boot_tune, 1),
+    AP_GROUPINFO("BOOT_TUNE", 10, AP_Notify, _boot_tune, 0),
 
     AP_GROUPEND
 };

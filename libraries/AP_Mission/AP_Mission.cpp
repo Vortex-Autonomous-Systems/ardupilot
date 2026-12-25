@@ -16,6 +16,7 @@
 #include <AP_Terrain/AP_Terrain.h>
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 #include <GCS_MAVLink/GCS.h>
+#include <GCS_MAVLink/GCS_ExactParam.h>
 #include <RC_Channel/RC_Channel_config.h>
 #include <AC_Fence/AC_Fence.h>
 #include <AP_Logger/AP_Logger.h>
@@ -147,6 +148,11 @@ void AP_Mission::resume()
         }
     }
 
+    // Vortex: a resume at the same item is not a jump. The landing state stays
+    const uint16_t nav_index = _nav_cmd.index;
+    const uint16_t nav_id = _nav_cmd.id;
+    Mission_Flags flags = _flags;
+
     // ensure cache coherence
     if (!read_cmd_from_storage(_nav_cmd.index, _nav_cmd)) {
         // if we failed to read the command from storage, then the command may have
@@ -154,6 +160,12 @@ void AP_Mission::resume()
         // flying to a command that has been excluded from the current mission
         start();
         return;
+    }
+
+    if (_nav_cmd.id != nav_id) {
+        // the item changed while the mission did not run: is it in a landing sequence of the new mission?
+        flags.in_landing_sequence = flags.in_landing_sequence && is_in_sequence(MAV_CMD_DO_LAND_START);
+        flags.in_return_path = flags.in_return_path && is_in_sequence(MAV_CMD_DO_RETURN_PATH_START);
     }
 
     // rewind the mission wp if the repeat distance has been set via MAV_CMD_DO_SET_RESUME_REPEAT_DIST
@@ -185,6 +197,10 @@ void AP_Mission::resume()
     } else if (_flags.nav_cmd_loaded) {
         // restart the active nav command
         set_current_cmd(_nav_cmd.index);
+    }
+    // a vehicle on the ground has no landing to continue
+    if (_nav_cmd.index == nav_index && _flags.nav_cmd_loaded && hal.util->get_soft_armed()) {
+        keep_landing_state(flags);
     }
 
     // Note: if there is no active command then the mission must have been stopped just after the previous nav command completed
@@ -257,9 +273,19 @@ void AP_Mission::start_or_resume()
     }
 }
 
+// Vortex: true if start_or_resume() continues a mission that stopped at a navigation item
+bool AP_Mission::continues_at_item() const
+{
+    return _flags.state == MISSION_STOPPED &&
+           (_restart != 1 || _force_resume) &&
+           _nav_cmd.index != AP_MISSION_CMD_INDEX_NONE &&
+           _nav_cmd.index < num_commands();
+}
+
 /// reset - reset mission to the first command
 void AP_Mission::reset()
 {
+    _num_resets++;
     _flags.nav_cmd_loaded  = false;
     _flags.do_cmd_loaded   = false;
     _flags.do_cmd_all_done = false;
@@ -560,6 +586,9 @@ bool AP_Mission::replace_items(const AP_Mission_ItemList &list)
         (list.end() < new_total && new_total > old_total)) {
         return false;
     }
+    if (!jump_tags_exist(list)) {
+        return false;
+    }
 
     drop_state_of_changed_items(list);
 
@@ -593,6 +622,63 @@ bool AP_Mission::replace_items(const AP_Mission_ItemList &list)
     _last_change_time_ms = (now_ms == _last_change_time_ms) ? now_ms + 1 : now_ms;
 
     return true;
+}
+
+// Vortex (R4): a jump must go to an item of the new mission, as for DO_JUMP
+// (AP_Mission_ItemList::append()). Else the mission ends at the jump, and the
+// items after it, for example a landing, do not run
+bool AP_Mission::jump_tags_exist(const AP_Mission_ItemList &list) const
+{
+    // the command and the tag of an item of the new mission. Returns false
+    // for each command that is not JUMP_TAG or DO_JUMP_TAG
+    const auto read_tag = [&](uint16_t index, uint16_t &id, uint16_t &tag) {
+        uint8_t stored[AP_MISSION_EEPROM_COMMAND_SIZE] {};
+        const uint8_t *item = list.item(index);
+        if (item == nullptr) {
+            _storage.read_block(stored, storage_position(index), sizeof(stored));
+            item = stored;
+        }
+        // the format of pack_cmd() for a command above 255
+        if (item[0] != 0) {
+            return false;
+        }
+        memcpy(&id, &item[1], sizeof(id));
+        memcpy(&tag, &item[5], sizeof(tag));
+        return id == MAV_CMD_JUMP_TAG || id == MAV_CMD_DO_JUMP_TAG;
+    };
+
+    uint16_t id = 0;
+    uint16_t tag = 0;
+    bool have_jump = false;
+    for (uint16_t i = AP_MISSION_FIRST_REAL_COMMAND; i < list.total() && !have_jump; i++) {
+        have_jump = read_tag(i, id, tag) && id == MAV_CMD_DO_JUMP_TAG;
+    }
+    if (!have_jump) {
+        return true;
+    }
+
+    // one bit for each tag: a long mission with many jumps must not stop the main loop
+    const uint32_t size = (uint32_t(UINT16_MAX) + 1) / 8;
+    uint8_t *tags = NEW_NOTHROW uint8_t[size];
+    if (tags == nullptr) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "No memory for the jump tags");
+        return false;
+    }
+    memset(tags, 0, size);
+    for (uint16_t i = AP_MISSION_FIRST_REAL_COMMAND; i < list.total(); i++) {
+        if (read_tag(i, id, tag) && id == MAV_CMD_JUMP_TAG) {
+            tags[tag / 8] |= 1U << (tag % 8);
+        }
+    }
+    bool ret = true;
+    for (uint16_t i = AP_MISSION_FIRST_REAL_COMMAND; i < list.total() && ret; i++) {
+        if (read_tag(i, id, tag) && id == MAV_CMD_DO_JUMP_TAG && (tags[tag / 8] & (1U << (tag % 8))) == 0) {
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Mission item %u: no JUMP_TAG %u", unsigned(i), unsigned(tag));
+            ret = false;
+        }
+    }
+    delete[] tags;
+    return ret;
 }
 
 // true if the list changes, adds or removes the item with this index
@@ -842,7 +928,9 @@ bool AP_Mission::set_current_cmd(uint16_t index)
         // search until we find next nav command or reach end of command list
         while (!_flags.nav_cmd_loaded) {
             // get next command
-            if (!get_next_cmd(index, cmd, true)) {
+            // Vortex: resume() starts at the "do" command, if there is one, and searches again. Only one of the two
+            // searches counts a jump after this command
+            if (!get_next_cmd(index, cmd, !_flags.do_cmd_loaded)) {
                 _nav_cmd.index = AP_MISSION_CMD_INDEX_NONE;
                 return false;
             }
@@ -912,12 +1000,18 @@ bool AP_Mission::restart_current_nav_cmd()
         _do_cmd = do_cmd;
         _flags.do_cmd_loaded = flags.do_cmd_loaded;
         _flags.do_cmd_all_done = flags.do_cmd_all_done;
-        if (!is_takeoff_type_cmd(_nav_cmd.id)) {
-            _flags.in_landing_sequence |= flags.in_landing_sequence;
-            _flags.in_return_path |= flags.in_return_path;
-        }
+        keep_landing_state(flags);
     }
     return true;
+}
+
+// Vortex: the present item started again. It keeps the landing state from before. A take-off has none
+void AP_Mission::keep_landing_state(const Mission_Flags &flags)
+{
+    if (!is_takeoff_type_cmd(_nav_cmd.id)) {
+        _flags.in_landing_sequence |= flags.in_landing_sequence;
+        _flags.in_return_path |= flags.in_return_path;
+    }
 }
 
 // returns false on any issue at all.
@@ -1100,6 +1194,29 @@ bool AP_Mission::read_cmd_from_storage(uint16_t index, Mission_Command& cmd) con
 
     // return success
     return true;
+}
+
+// Vortex: the limits of a companion segment. The semaphore keeps the items of one mission together
+AP_Mission::GuidedLimits AP_Mission::find_guided_limits(uint16_t segment_index, Mission_Command& cmd) const
+{
+    WITH_SEMAPHORE(_rsem);
+
+    if (!read_cmd_from_storage(segment_index, cmd) || cmd.id != MAV_CMD_NAV_GUIDED_ENABLE) {
+        return GuidedLimits::FAILED;
+    }
+    for (uint16_t i = segment_index - 1; i > 0; i--) {
+        // no item has the ID 0. Without this check it looks like a navigation item
+        if (!read_cmd_from_storage(i, cmd) || cmd.id == 0) {
+            return GuidedLimits::FAILED;
+        }
+        if (cmd.id == MAV_CMD_DO_GUIDED_LIMITS) {
+            return GuidedLimits::FOUND;
+        }
+        if (is_nav_cmd(cmd)) {
+            break;
+        }
+    }
+    return GuidedLimits::NONE;
 }
 
 bool AP_Mission::stored_in_location(uint16_t id)
@@ -1522,10 +1639,19 @@ MAV_MISSION_RESULT AP_Mission::mavlink_int_to_mission_cmd(const mavlink_mission_
         cmd.p1 = packet.param1;                         // action 0=disable, 1=enable, 2=disable floor
         break;
 
-    case MAV_CMD_DO_AUX_FUNCTION:
-        cmd.content.auxfunction.function = packet.param1;
-        cmd.content.auxfunction.switchpos = packet.param2;
+    case MAV_CMD_DO_AUX_FUNCTION: {
+        // Vortex: only exact numbers. A switch function can move the gripper
+        uint16_t function, position;
+        if (!GCS_ExactParam::whole(packet.param1, GCS_ExactParam::AUX_FUNCTION_HIGHEST, function)) {
+            return MAV_MISSION_INVALID_PARAM1;
+        }
+        if (!GCS_ExactParam::whole(packet.param2, GCS_ExactParam::AUX_POSITION_HIGHEST, position)) {
+            return MAV_MISSION_INVALID_PARAM2;
+        }
+        cmd.content.auxfunction.function = function;
+        cmd.content.auxfunction.switchpos = position;
         break;
+    }
 
     case MAV_CMD_DO_PARACHUTE:                         // MAV ID: 208
         cmd.p1 = packet.param1;                        // action 0=disable, 1=enable, 2=release.  See PARACHUTE_ACTION enum
@@ -1536,10 +1662,19 @@ MAV_MISSION_RESULT AP_Mission::mavlink_int_to_mission_cmd(const mavlink_mission_
         break;
 
 #if AP_GRIPPER_ENABLED
-    case MAV_CMD_DO_GRIPPER:                            // MAV ID: 211
-        cmd.content.gripper.num = packet.param1;        // gripper number
-        cmd.content.gripper.action = packet.param2;     // action 0=release, 1=grab.  See GRIPPER_ACTION enum
+    case MAV_CMD_DO_GRIPPER: {                          // MAV ID: 211
+        // Vortex: only exact numbers. The gripper has the number 0 or 1
+        uint16_t gripper_number, action;
+        if (!GCS_ExactParam::whole(packet.param1, GCS_ExactParam::GRIPPER_HIGHEST, gripper_number)) {
+            return MAV_MISSION_INVALID_PARAM1;
+        }
+        if (!GCS_ExactParam::whole(packet.param2, GCS_ExactParam::GRIPPER_ACTION_HIGHEST, action)) {
+            return MAV_MISSION_INVALID_PARAM2;
+        }
+        cmd.content.gripper.num = gripper_number;       // gripper number
+        cmd.content.gripper.action = action;            // action 0=release, 1=grab.  See GRIPPER_ACTION enum
         break;
+    }
 #endif
 
     case MAV_CMD_DO_GUIDED_LIMITS:                      // MAV ID: 222

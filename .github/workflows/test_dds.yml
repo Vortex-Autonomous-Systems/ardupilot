@@ -8,7 +8,6 @@ on:
       - 'AntennaTracker/**'
       - 'ArduSub/**'
       - 'Blimp/**'
-      - 'Rover/**'
       # remove esp32 HAL
       - 'libraries/AP_HAL_ESP32/**'
       # remove non SITL directories
@@ -71,7 +70,6 @@ on:
       # remove not tests vehicles
       - 'AntennaTracker/**'
       - 'ArduSub/**'
-      - 'Rover/**'
       - 'Blimp/**'
       # remove esp32 HAL
       - 'libraries/AP_HAL_ESP32/**'
@@ -153,7 +151,12 @@ jobs:
             sitl,
             stm32h7,
             cube,  # Vortex: CubeOrangePlus Copter with DDS, as flown
-            sitltest  # Vortex S-150, U-19: the Vortex autotests that need DDS
+            # Vortex S-150, U-19: the Vortex autotests that need DDS
+            sitltest-copter,
+            sitltest-copter-loss,
+            sitltest-copter-rules,
+            sitltest-plane,
+            sitltest-rover
         ]
     steps:
       # git checkout the PR

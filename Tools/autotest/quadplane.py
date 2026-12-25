@@ -17,7 +17,9 @@ import vehicle_test_suite
 from vehicle_test_suite import Test
 from vehicle_test_suite import AutoTestTimeoutException, NotAchievedException, PreconditionFailedException
 from vortex_access_tests import VortexAccessTests
+from vortex_companion_rule_tests import VortexCompanionRuleTests
 from vortex_status_tests import VortexStatusTests
+from vortex_vehicle_safety_tests import VortexVehicleSafetyTests
 
 import operator
 
@@ -28,7 +30,8 @@ WIND = "0,180,0.2"  # speed,direction,variance
 SITL_START_LOCATION = mavutil.location(-27.274439, 151.290064, 343, 8.7)
 
 
-class AutoTestQuadPlane(VortexAccessTests, VortexStatusTests, vehicle_test_suite.TestSuite):
+class AutoTestQuadPlane(VortexAccessTests, VortexCompanionRuleTests, VortexStatusTests, VortexVehicleSafetyTests,
+                        vehicle_test_suite.TestSuite):
 
     @staticmethod
     def get_not_armable_mode_list():
@@ -818,12 +821,16 @@ class AutoTestQuadPlane(VortexAccessTests, VortexStatusTests, vehicle_test_suite
         return "MANUAL"
 
     def disabled_tests(self):
-        return {
+        ret = {
             "FRSkyPassThrough": "Currently failing",
             "CPUFailsafe": "servo channel values not scaled like ArduPlane",
             "GyroFFT": "flapping test",
             "ConfigErrorLoop": "failing because RC values not settable",
+            **self.VORTEX_ACCESS_DISABLED,
+            **self.VORTEX_COMPANION_RULE_DISABLED,
         }
+        ret.update(self.VORTEX_VEHICLE_SAFETY_DISABLED)
+        return ret
 
     def BootInAUTO(self):
         '''Test behaviour when booting in auto'''
@@ -3348,4 +3355,6 @@ class AutoTestQuadPlane(VortexAccessTests, VortexStatusTests, vehicle_test_suite
         ])
         ret.extend(self.vortex_access_tests_quadplane())
         ret.extend(self.vortex_status_tests_quadplane())
+        ret.extend(self.vortex_companion_rule_tests_quadplane())
+        ret.extend(self.vortex_vehicle_safety_tests_quadplane())
         return ret

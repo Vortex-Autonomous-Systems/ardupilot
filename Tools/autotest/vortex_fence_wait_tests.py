@@ -44,6 +44,20 @@ class VortexFenceWaitTests:
     VX_WAIT_LINK_LOST = "Fence: link lost, return in"
     VX_WAIT_LINK_RETURN = "Fence: link lost, the return continues"
     VX_WAIT_LAND = "Fence: no return, landing"
+    # a lost position stops the wait (AP_Vehicle_WaitAgain)
+    VX_WAIT_LOST = "Fence: no position, the return waits for it"
+    VX_WAIT_AGAIN = "Fence: position good, home in"
+    VX_WAIT_AGAIN_ENDED = "Fence: wait ended, no return"
+    # the position must be good for this time (GOOD_MS), in s
+    VX_WAIT_GOOD_S = 5
+    # a flight with no wait before the loss (wait_again.cpp)
+    VX_NO_POSITION = "No position: holds height, drifts. Take the stick"
+    VX_NO_POSITION_LANDS = "No position: lands in"
+    VX_NO_POSITION_LAND = "No position for %u s: lands here"
+    VX_NO_POSITION_ENDED = "Nav: the pilot flies, no landing and no return"
+    VX_POSITION_AGAIN = "Nav: position good, home in"
+    VX_POSITION_SAME_WAY = "Nav: return on the same way (SmartRTL)"
+    VX_POSITION_STRAIGHT = "Nav: straight return (RTL)"
 
     # The rally point, in m north of home. It is 26 m north of the zone and 20 m from the start place. A stop in the zone is
     # thus nearer to it than to home, and a landing at home is 80 m from it
@@ -110,6 +124,14 @@ class VortexFenceWaitTests:
         times = [t for (t, x) in texts if text in x]
         if not times:
             raise NotAchievedException("no text (%s), the texts are %s" % (text, [x for (_, x) in texts]))
+        return times[-1]
+
+    def vortex_fence_wait_return_time(self, texts):
+        '''the vehicle time of the last text of a return. The last one in the list, and not the largest time: the vehicle time
+        starts again at 0 with the reboot between two flights'''
+        times = [t for (t, x) in texts if x in (self.VX_WAIT_SAME_WAY, self.VX_WAIT_STRAIGHT)]
+        if not times:
+            raise NotAchievedException("no text of a return, the texts are %s" % [x for (_, x) in texts])
         return times[-1]
 
     def vortex_fence_wait_brake(self, home, wait_s=None):
@@ -227,6 +249,39 @@ class VortexFenceWaitTests:
         self.set_parameter("SIM_GPS1_ENABLE", 1)
         self.vortex_fault_wait_text("EKF Failsafe Cleared", 60)
 
+    def vortex_fence_wait_again(self, texts, wait_s=None):
+        '''the position is good again: ALT_HOLD for 5 s, then BRAKE and a new wait. The text of the EKF and this text have the
+        same path. 2 s more are for the check at 10 Hz and for a slow computer'''
+        if wait_s is None:
+            wait_s = self.VX_WAIT_S
+        with self.vortex_fence_wait_mode_guard("ALT_HOLD", "BRAKE"):
+            self.vortex_fault_wait_text("%s %u s, select mode" % (self.VX_WAIT_AGAIN, wait_s), self.VX_WAIT_GOOD_S + 5)
+            self.wait_mode("BRAKE", timeout=5)
+        took = self.vortex_fence_wait_time(texts, self.VX_WAIT_AGAIN) - \
+            self.vortex_fence_wait_time(texts, "EKF Failsafe Cleared")
+        self.progress("the new wait came %.1f s after the end of the EKF failsafe" % took)
+        if took < self.VX_WAIT_GOOD_S - 1 or took > self.VX_WAIT_GOOD_S + 2:
+            raise NotAchievedException("the new wait came after %.1f s, want %u s" % (took, self.VX_WAIT_GOOD_S))
+
+    def vortex_fence_wait_again_return(self, texts, wait_s=None):
+        '''the new wait has its full time, and then the return starts. SmartRTL is off after 15 s with no position, so RTL is
+        correct too. No text in the wait: call it after vortex_fence_wait_again()'''
+        if wait_s is None:
+            wait_s = self.VX_WAIT_S
+        with self.vortex_fence_wait_mode_guard("BRAKE", "SMART_RTL", "RTL"):
+            self.vortex_fence_wait_mode_in(["SMART_RTL", "RTL"], wait_s + 10)
+        self.drain_mav()
+        took = self.vortex_fence_wait_return_time(texts) - self.vortex_fence_wait_time(texts, self.VX_WAIT_AGAIN)
+        self.progress("the new wait ended after %.1f s, it is %u s" % (took, wait_s))
+        if took < wait_s - self.VX_WAIT_EARLY_S or took > wait_s + self.VX_WAIT_LATE_S:
+            raise NotAchievedException("the new wait ended after %.1f s, want %u s" % (took, wait_s))
+
+    def vortex_fence_wait_mode_in(self, modes, timeout):
+        tstart = self.get_sim_time()
+        while not any(self.mode_is(mode, cached=True) for mode in modes):
+            if self.get_sim_time() - tstart > timeout:
+                raise NotAchievedException("the mode is %u, want one of %s" % (self.get_mode(cached=True), modes))
+
     def vortex_fence_wait_rally_upload(self, home):
         '''the station uploads one rally point. Call it on the ground. Returns the place'''
         rally = self.offset_location_ne(home, self.VX_WAIT_RALLY_NORTH, 0)
@@ -265,8 +320,8 @@ class VortexFenceWaitTests:
         east. The straight way home would have 30 m in the zone.
 
         Expected vehicle time: 160 s'''
-        # before a test writes it. This is the ruling of the owner
-        self.assert_parameter_value("FENCE_BRK_WAIT", 300)
+        # before a test writes it: only the setup of a model knows the value
+        self.assert_parameter_value("FENCE_BRK_WAIT", -1)
         (home, texts) = self.vortex_fence_wait_open()
         try:
             self.set_parameter("FENCE_ENABLE", 1)
@@ -633,6 +688,53 @@ class VortexFenceWaitTests:
         finally:
             self.vortex_fence_wait_close()
 
+    def VortexFenceWaitBatteryFirst(self):
+        '''the rule for a low battery has the priority over the value of the wait and over the return on the same way.
+        1. FENCE_BRK_WAIT 0, and the battery is low before the zone: RTL does not stop at the zone, and it lands at home. A
+           stop has no end by itself with this value.
+        2. The battery gets low in a wait of 60 s, with BATT_FS_LOW_ACT 3: its action SMART_RTL comes. Then the battery gets
+           critical in the SmartRTL: LAND, at the place of the vehicle.
+
+        The numbers: as in VortexFenceWaitLowBattery and in VortexFenceWaitCriticalBattery. The full way across the zone has
+        30 m, so a depth of 10 m or more shows it. SmartRTL has 1 m/s (WP_SPD) in flight 2: it needs 15 s or more to leave
+        the zone, and the critical battery failsafe comes 2 s after the change of the voltage.
+
+        Expected vehicle time: 180 s, 2 flights'''
+        (home, _) = self.vortex_fence_wait_open({"FENCE_BRK_WAIT": 0})
+        try:
+            self.start_subtest("low before the zone, FENCE_BRK_WAIT 0")
+            self.vortex_fault_zone_fly_to_start(home)
+            track = self.vortex_fence_wait_track(home)
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery Failsafe", 20)
+            self.wait_mode("RTL", timeout=5)
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 20)
+                self.vortex_fault_wait_text(self.VX_WAIT_NO_STOP, 2)
+                self.vortex_fence_wait_lands_at_home(home, 180)
+            deepest = max(depth for (_, _, depth) in track)
+            self.progress("the way went %.1f m deep into the zone" % deepest)
+            if deepest < 10:
+                raise NotAchievedException("the way home is not the straight line across the zone")
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("BATT_FS_LOW_ACT 3 in the wait, then critical")
+            wait_s = 60
+            self.set_parameters({"FENCE_BRK_WAIT": wait_s, "BATT_FS_LOW_ACT": 3, "WP_SPD": 10})
+            self.vortex_fence_wait_stop(home, wait_s)
+            self.set_parameter("WP_SPD", 1)
+            with self.vortex_fence_wait_mode_guard("BRAKE", "SMART_RTL", "LAND"):
+                self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+                self.vortex_fault_wait_text("Battery 1 is low", 10)
+                self.wait_mode("SMART_RTL", timeout=5)
+                self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_CRIT_V)
+                self.vortex_fault_wait_text("Battery 1 is critical", 10)
+                self.wait_mode("LAND", timeout=5)
+                self.vortex_fault_landing_continues(self.sim_location())
+            self.vortex_fault_assert_no_text(self.VX_WAIT_STRAIGHT)
+        finally:
+            self.vortex_fence_wait_close()
+
     def VortexFenceWaitBatteryMissing(self):
         '''a battery monitor that gives no data has the effect of a low battery: the charge is not known, so the vehicle does
         not wait.
@@ -711,8 +813,8 @@ class VortexFenceWaitTests:
 
     def VortexFenceWaitPositionLoss(self):
         '''the position is lost in the wait, with the values of the fleet (FS_EKF_ACTION 2, FS_OPTIONS 24). In one flight:
-        1. The EKF failsafe selects ALT_HOLD, and the wait ends. The position comes back in the zone: ALT_HOLD stays. The
-           breach is the same breach: no text of its end or of a new breach comes, and no fence action.
+        1. The EKF failsafe selects ALT_HOLD, and the wait stops. The position comes back in the zone. The breach is the same
+           breach: no text of its end or of a new breach comes, and no fence action. 5 s later BRAKE and a new wait come.
         2. The control: the station flies the vehicle out. The breach ends there. Then the pilot flies into the zone, and
            the fence selects BRAKE again.
         3. The position is lost and comes back again in this new wait. Then the battery gets low: RTL goes to home, and not
@@ -720,15 +822,16 @@ class VortexFenceWaitTests:
 
         How stage 1 fails: AC_Fence::check_fence_polygon() must keep the breach while there is no valid location. If it
         clears the breach, the text "Fence breach cleared" comes before ALT_HOLD. The location that comes back is then a
-        new breach, with its text and with a fence action, and the guard of the modes sees that mode.
+        new breach, with its text and with a fence action.
 
         The numbers: the EKF failsafe comes about 9 s after the loss (VortexFaultGPSLoss), and the wait is 20 s. The hold of
-        15 s starts 12 s or more after the stop. Thus it has the end of the wait in it, and the end of the 10 s in which the
-        fence ignores a breach after a mode change. The vehicle starts 15 m from each edge with no speed, and no wind blows.
-        It can move slowly while it has no position, so the test measures that it is still in the zone.
+        15 s in ALT_HOLD with no position starts 12 s or more after the stop. Thus it has the end of the old wait in it: no
+        return comes then. The vehicle starts 15 m from each edge with no speed, and no wind blows. It can move slowly while
+        it has no position, so the test measures that it is still in the zone. The battery failsafe of stage 3 comes 2 s
+        after the change, and the new wait 5 s after the position: RTL is correct from ALT_HOLD and from BRAKE.
 
-        Expected vehicle time: 200 s'''
-        (home, _) = self.vortex_fence_wait_open()
+        Expected vehicle time: 210 s'''
+        (home, texts) = self.vortex_fence_wait_open()
         try:
             rally = self.vortex_fence_wait_rally_upload(home)
 
@@ -737,10 +840,11 @@ class VortexFenceWaitTests:
             self.vortex_fault_mark()
             with self.vortex_fence_wait_mode_guard("BRAKE", "ALT_HOLD"):
                 self.vortex_fence_wait_lose_position()
+                self.vortex_fault_wait_text(self.VX_WAIT_LOST, 2)
             with self.vortex_fence_wait_mode_guard("ALT_HOLD"):
-                self.vortex_fault_hold(3, "ALT_HOLD")
-                self.vortex_fence_wait_find_position()
                 self.vortex_fence_wait_hold("ALT_HOLD", 15)
+                self.vortex_fence_wait_find_position()
+            self.vortex_fence_wait_again(texts)
             depth = self.vortex_fault_zone_depth(home)
             self.progress("the vehicle is %.1f m in the zone" % depth)
             # 2 m are for the position error
@@ -764,6 +868,541 @@ class VortexFenceWaitTests:
                 self.wait_mode("RTL", timeout=5)
                 self.vortex_fence_wait_lands_at_home(home, 180)
         finally:
+            self.vortex_fence_wait_close()
+
+    def VortexFenceWaitPositionBack(self):
+        '''owner ruling of 2026-12-25: a lost position stops the wait. When the position is good again for 5 s, and no person
+        acted, the vehicle waits again and then returns.
+        1. A wind of 5 m/s from the south moves the vehicle out of the zone while the GPS is off (10 s). The breach ends, and
+           the return comes also then. The GPS goes off a second time in the new wait: one more new wait, with its full time.
+           The vehicle lands at home.
+        2. The throttle stick is low before the loss, and nobody moves it: BRAKE, the new wait and the return come. It is no
+           act of a person. ALT_HOLD ignores this stick, so the height changes by 1 m at most.
+        3. The position is lost on the return after the wait: the return starts again 5 s after the position is good, with no
+           BRAKE and no new wait. The vehicle lands at home.
+        4. The pilot moves the roll stick in ALT_HOLD: no return. The control of the pulse is in test_wait_again.cpp.
+        5. The station selects ALT_HOLD in ALT_HOLD, with no position: no return.
+        6. The battery gets low in ALT_HOLD with a lost position, and BATT_FS_LOW_ACT is 0: when the position is good, the
+           straight return comes at once, with no wait.
+        7. The same with BATT_FS_LOW_ACT 2: RTL is not possible with no position, so the vehicle lands (as ArduPilot).
+
+        The numbers: ALT_HOLD does not hold the place, so the vehicle takes the speed of the wind. In 20 s it moves up to
+        100 m to the north, away from home. The zone starts 15 m from it. The wind stops before the second loss, so that the
+        vehicle stays near. In flight 2 a stick that has its effect gives 2.5 m/s, so 25 m down in the first 10 s. The error
+        of the height is less than 1 m. In flight 3 the return has 1 m/s, so that it does not come home before the EKF
+        failsafe (9 s).
+        No text of a wait for 25 s shows that no return comes: this is longer than the wait of 20 s.
+
+        Expected vehicle time: 780 s, 7 flights'''
+        (home, texts) = self.vortex_fence_wait_open()
+
+        def lost():
+            '''a stop in the zone, and the position is lost'''
+            self.vortex_fence_wait_stop(home, self.VX_WAIT_S)
+            self.vortex_fault_mark()
+            self.vortex_fence_wait_lose_position()
+            self.vortex_fault_wait_text(self.VX_WAIT_LOST, 2)
+
+        def no_return(mode):
+            self.vortex_fault_wait_text(self.VX_WAIT_AGAIN_ENDED, 5)
+            with self.vortex_fence_wait_mode_guard(mode):
+                self.set_parameter("SIM_GPS1_ENABLE", 1)
+                self.vortex_fault_wait_text("EKF Failsafe Cleared", 60)
+                self.vortex_fence_wait_hold(mode, 25)
+            self.vortex_fault_assert_no_text(self.VX_WAIT_AGAIN)
+        try:
+            self.start_subtest("wind, and a GPS that goes two times")
+            self.vortex_fence_wait_stop(home, self.VX_WAIT_S)
+            self.vortex_fault_mark()
+            place = self.sim_location()
+            self.set_parameters({"SIM_WIND_DIR": 180, "SIM_WIND_SPD": 5})
+            tstart = self.get_sim_time()
+            self.vortex_fence_wait_lose_position()
+            left = tstart + 10 - self.get_sim_time()
+            if left > 0:
+                self.delay_sim_time(left)
+            self.vortex_fence_wait_find_position()
+            self.vortex_fence_wait_again(texts)
+            self.progress("the vehicle moved %.1f m with the wind" % self.get_distance(self.sim_location(), place))
+            self.set_parameter("SIM_WIND_SPD", 0)
+            self.vortex_fault_hold(5, "BRAKE")
+            self.vortex_fault_mark()
+            self.vortex_fence_wait_lose_position()
+            self.vortex_fence_wait_find_position()
+            self.vortex_fence_wait_again(texts)
+            self.vortex_fence_wait_again_return(texts)
+            self.vortex_fence_wait_lands_at_home(home, 180)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("a low throttle stick that nobody moves")
+            self.vortex_fence_wait_stop(home, self.VX_WAIT_S)
+            # the stick has no effect in BRAKE
+            self.set_rc(3, 1000)
+            self.delay_sim_time(1)
+            self.vortex_fault_mark()
+            height = self.vortex_fault_true_alt()
+            self.vortex_fence_wait_lose_position()
+            self.vortex_fault_hold(10, "ALT_HOLD", alt_ref=height, alt_limit=1)
+            self.vortex_fence_wait_find_position()
+            self.vortex_fence_wait_again(texts)
+            self.vortex_fault_hold(3, "BRAKE", alt_ref=height, alt_limit=1)
+            self.vortex_fence_wait_again_return(texts)
+            self.vortex_fault_assert_no_text(self.VX_WAIT_AGAIN_ENDED)
+            self.set_rc(3, 1500)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("the position is lost on the return")
+            wait_s = 10
+            self.set_parameters({"FENCE_BRK_WAIT": wait_s, "WP_SPD": 10})
+            self.vortex_fence_wait_stop(home, wait_s)
+            self.set_parameter("WP_SPD", 1)
+            self.vortex_fence_wait_return(texts, wait_s)
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("SMART_RTL", "ALT_HOLD", "RTL"):
+                self.vortex_fence_wait_lose_position()
+                self.vortex_fault_wait_text(self.VX_WAIT_LOST, 2)
+                self.set_parameter("WP_SPD", 10)
+                self.vortex_fence_wait_find_position()
+                self.vortex_fence_wait_mode_in(["SMART_RTL", "RTL"], self.VX_WAIT_GOOD_S + 5)
+                self.drain_mav()
+                took = self.vortex_fence_wait_return_time(texts) - \
+                    self.vortex_fence_wait_time(texts, "EKF Failsafe Cleared")
+                self.progress("the return came %.1f s after the end of the EKF failsafe" % took)
+                if took < self.VX_WAIT_GOOD_S - 1 or took > self.VX_WAIT_GOOD_S + 2:
+                    raise NotAchievedException("the return came after %.1f s, want %u s" % (took, self.VX_WAIT_GOOD_S))
+                self.vortex_fence_wait_lands_at_home(home, 180)
+            self.vortex_fault_assert_no_text(self.VX_WAIT_AGAIN)
+            self.set_parameter("FENCE_BRK_WAIT", self.VX_WAIT_S)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("the pilot moves a stick")
+            lost()
+            self.set_rc(1, 1600)
+            self.delay_sim_time(1)
+            self.set_rc(1, 1500)
+            no_return("ALT_HOLD")
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("the station selects the same mode")
+            lost()
+            self.run_cmd(mavutil.mavlink.MAV_CMD_DO_SET_MODE, p1=CUSTOM_MODE,
+                         p2=self.get_mode_from_mode_mapping("ALT_HOLD"))
+            no_return("ALT_HOLD")
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("a low battery with no action")
+            self.set_parameter("BATT_FS_LOW_ACT", 0)
+            lost()
+            with self.vortex_fence_wait_mode_guard("ALT_HOLD", "BRAKE", "RTL"):
+                self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+                self.vortex_fault_wait_text("Battery 1 is low", 10)
+                self.vortex_fault_hold(3, "ALT_HOLD")
+                self.vortex_fence_wait_find_position()
+                self.vortex_fault_wait_text(self.VX_WAIT_STRAIGHT, self.VX_WAIT_GOOD_S + 3)
+                self.wait_mode("RTL", timeout=5)
+                self.vortex_fence_wait_comes_home(10)
+            self.vortex_fault_assert_no_text(self.VX_WAIT_AGAIN, self.VX_WAIT_SAME_WAY)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("a low battery with the action RTL and no position")
+            self.set_parameter("BATT_FS_LOW_ACT", 2)
+            lost()
+            with self.vortex_fence_wait_mode_guard("ALT_HOLD", "LAND"):
+                self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+                self.vortex_fault_wait_text("Battery Failsafe", 10)
+                self.wait_mode("LAND", timeout=5)
+                self.vortex_fence_wait_find_position()
+                self.vortex_fault_hold(8, "LAND")
+            self.vortex_fault_assert_no_text(self.VX_WAIT_AGAIN)
+        finally:
+            self.set_parameters({"SIM_GPS1_ENABLE": 1, "SIM_WIND_SPD": 0})
+            self.set_rc(1, 1500)
+            self.vortex_fence_wait_close()
+
+    # ---- a lost position in a flight with no wait before it ----
+
+    def vortex_no_position_auto(self, alt):
+        '''AUTO flies to the north at alt m. The throttle stick is low, and nobody moves it'''
+        self.set_rc(3, 1000)
+        self.set_parameter("AUTO_OPTIONS", 3)
+        self.upload_simple_relhome_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, alt),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 1500, 0, alt),
+            (mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0, 0, 0),
+        ])
+        self.change_mode("AUTO")
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+        self.wait_current_waypoint(2, timeout=60)
+        self.wait_groundspeed(3, 100, timeout=30)
+
+    def vortex_no_position_guided(self, alt, distance):
+        '''GUIDED holds a place north of home. The throttle stick is low, and nobody moves it'''
+        self.vortex_fault_fly_away(alt, distance)
+        self.set_rc(3, 1000)
+        self.delay_sim_time(2)
+
+    def vortex_no_position_took(self, texts, start, end, want_s):
+        '''the time between two texts, as in vortex_fence_wait_took()'''
+        self.drain_mav()
+        took = self.vortex_fence_wait_time(texts, end) - self.vortex_fence_wait_time(texts, start)
+        self.progress("(%s) came %.1f s after (%s), want %u s" % (end, took, start, want_s))
+        if took < want_s - self.VX_WAIT_EARLY_S or took > want_s + self.VX_WAIT_LATE_S:
+            raise NotAchievedException("(%s) came after %.1f s, want %u s" % (end, took, want_s))
+
+    def vortex_no_position_lands(self, texts, hold_s, alt_limit):
+        '''ALT_HOLD has started: it holds the height until the end of the time, then LAND comes. One text each 10 s'''
+        height = self.vortex_fault_true_alt()
+        with self.vortex_fence_wait_mode_guard("ALT_HOLD", "LAND"):
+            self.vortex_fault_hold(hold_s - 5, "ALT_HOLD", alt_ref=height, alt_limit=alt_limit)
+            self.vortex_fault_wait_text(self.VX_NO_POSITION_LAND % hold_s, 10)
+            self.wait_mode("LAND", timeout=5)
+        self.vortex_no_position_took(texts, self.VX_NO_POSITION, self.VX_NO_POSITION_LAND % hold_s, hold_s)
+        got = [x for x in self.vortex_fault_texts() if x.startswith(self.VX_NO_POSITION_LANDS)]
+        want = ["%s %u s. Take the stick" % (self.VX_NO_POSITION_LANDS, s) for s in range(hold_s, 0, -10)]
+        if got != want:
+            raise NotAchievedException("the texts are %s, want %s" % (got, want))
+
+    def vortex_no_position_descends(self, timeout):
+        '''the vehicle comes to the ground in LAND, and it does not climb'''
+        lowest = self.vortex_fault_true_alt()
+        tstart = self.get_sim_time()
+        while self.armed():
+            if self.get_sim_time() - tstart > timeout:
+                raise NotAchievedException("the vehicle does not land")
+            if self.armed() and not self.mode_is("LAND", cached=True):
+                raise NotAchievedException("the mode is %u, want LAND" % self.get_mode(cached=True))
+            alt = self.vortex_fault_true_alt()
+            lowest = min(lowest, alt)
+            # 1 m is for the error of the height with no position
+            if alt > lowest + 1:
+                raise NotAchievedException("the vehicle climbs in the landing: %.1f m, then %.1f m" % (lowest, alt))
+
+    def vortex_no_position_again(self, texts, wait_s):
+        '''the GPS comes back: ALT_HOLD for 5 s, then BRAKE and the wait'''
+        with self.vortex_fence_wait_mode_guard("ALT_HOLD", "BRAKE"):
+            self.vortex_fence_wait_find_position()
+            self.vortex_fault_wait_text("%s %u s, select mode" % (self.VX_POSITION_AGAIN, wait_s), self.VX_WAIT_GOOD_S + 5)
+            self.wait_mode("BRAKE", timeout=5)
+        self.vortex_no_position_took(texts, "EKF Failsafe Cleared", self.VX_POSITION_AGAIN, self.VX_WAIT_GOOD_S)
+
+    def vortex_no_position_return(self, texts):
+        '''the return started. SmartRTL is off after 15 s with no position, so RTL is correct too. Returns its text'''
+        self.vortex_fence_wait_mode_in(["SMART_RTL", "RTL"], 5)
+        self.drain_mav()
+        return [x for (_, x) in texts if x in (self.VX_POSITION_SAME_WAY, self.VX_POSITION_STRAIGHT)][-1]
+
+    def VortexNoPositionLands(self):
+        '''owner ruling of 2026-12-25: with no position and no act of a person, the vehicle holds its height for 60 s
+        (FS_EKF_HOLD_S) and then lands where it is. The GPS goes off in three flights:
+        1. AUTO at 40 m, with a low throttle stick that nobody moves. A wind of 5 m/s blows. The GPS comes back in the
+           landing: LAND continues, the vehicle stops its movement with the wind, and it does not climb.
+        2. GUIDED, with a low throttle stick that nobody moves: the height changes by 1 m at most.
+        3. RTL on its way home.
+
+        The numbers: the time starts with the text of ALT_HOLD, about 9 s after the GPS goes off (VortexFaultGPSLoss). A
+        text comes at the start and each 10 s. A stick that has its effect gives 2.5 m/s, so 100 m down in 40 s. The limit of
+        3 m for AUTO and RTL is the one of VortexFaultGPSLoss: the vehicle has the speed of its flight at the start. The
+        landing from 40 m takes 4 s, 20 s at 1.5 m/s and 20 s at 0.5 m/s. The GPS needs about 15 s to be good, and 5 s more
+        are for the rule. The EKF needs a position to give the place, so the test uses the true place.
+
+        Expected vehicle time: 560 s, 3 flights'''
+        (home, texts) = self.vortex_fence_wait_open({"FENCE_ENABLE": 0, "RTL_ALT_M": 20}, zone=False)
+        try:
+            hold_s = 60
+            if self.get_parameter("FS_EKF_HOLD_S") != hold_s:
+                raise NotAchievedException("FS_EKF_HOLD_S must be 60 by default")
+
+            self.start_subtest("AUTO, and the GPS comes back in the landing")
+            self.vortex_no_position_auto(40)
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("AUTO", "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+                self.vortex_fault_wait_text(self.VX_NO_POSITION, 2)
+            self.set_parameters({"SIM_WIND_DIR": 180, "SIM_WIND_SPD": 5})
+            self.vortex_no_position_lands(texts, hold_s, 3)
+            self.set_parameter("SIM_GPS1_ENABLE", 1)
+            with self.vortex_fence_wait_mode_guard("LAND"):
+                self.vortex_fault_wait_text("Nav: position good, the landing continues", 40)
+                # the vehicle has the 5 m/s of the wind: 2 s to stop with 2.5 m/s/s, 5 s with 1 m/s/s, and 3 s more
+                self.delay_sim_time(8)
+                self.vortex_fault_hold(5, "LAND", dist_limit=2)
+            self.vortex_no_position_descends(120)
+            self.vortex_fault_assert_no_text(self.VX_POSITION_AGAIN, "Nav: return", "Nav: straight return")
+            self.set_parameter("SIM_WIND_SPD", 0)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("GUIDED")
+            self.vortex_no_position_guided(20, 50)
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("GUIDED", "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+                self.vortex_fault_wait_text(self.VX_NO_POSITION, 2)
+            self.vortex_no_position_lands(texts, hold_s, 1)
+            self.vortex_no_position_descends(120)
+            self.set_parameter("SIM_GPS1_ENABLE", 1)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("RTL")
+            self.vortex_no_position_guided(20, 300)
+            self.vortex_fault_mark()
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL", "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+                self.vortex_fault_wait_text(self.VX_NO_POSITION, 2)
+            self.vortex_no_position_lands(texts, hold_s, 3)
+            self.vortex_no_position_descends(120)
+        finally:
+            self.set_parameters({"SIM_GPS1_ENABLE": 1, "SIM_WIND_SPD": 0})
+            self.vortex_fence_wait_close()
+
+    def VortexNoPositionInLanding(self):
+        '''owner ruling of 2026-12-25: the position is lost in the last part of a landing that the vehicle flies by itself. It
+        goes on to the ground in LAND, with no hold and no pause.
+        1. The land part of RTL, with a wind of 5 m/s: LAND at once. The GPS comes back: the landing holds its place, and it
+           does not climb.
+        2. A land item in AUTO with FS_EKF_HOLD_S 0: the same. Then the station selects ALT_HOLD: it stays. A person can
+           always take the vehicle.
+        3. The control: the vehicle is on its way to the place of a land item. ALT_HOLD comes, and not LAND.
+
+        The numbers: the descent has 1.5 m/s down to 10 m. A pause of 4 s (LAND_WITH_DELAY_MS) needs 6.7 s for 4 m, and a
+        landing that continues needs 2.7 s. The limit is 5 s. The EKF failsafe comes about 9 s after the loss, so 14 m lower:
+        at about 50 m in flight 1. The landing then takes 27 s and 20 s, and the GPS needs about 20 s to be good for the
+        rule.
+
+        Expected vehicle time: 380 s, 3 flights'''
+        TEXT = "No position: the landing continues here"
+        self.vortex_fence_wait_open({"FENCE_ENABLE": 0, "RTL_ALT_M": 20, "AUTO_OPTIONS": 3}, zone=False)
+
+        def lost(mode):
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard(mode, "LAND"):
+                self.set_parameter("SIM_GPS1_ENABLE", 0)
+                self.vortex_fault_wait_text(TEXT, 25)
+                self.wait_mode("LAND", timeout=2)
+                self.vortex_fault_wait_lower(self.vortex_fault_true_alt(), 4, 5)
+
+        def land_item(alt, north):
+            self.set_rc(3, 1000)
+            self.upload_simple_relhome_mission([
+                (mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, alt),
+                (mavutil.mavlink.MAV_CMD_NAV_LAND, north, 0, 0),
+            ])
+            self.change_mode("AUTO")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.wait_current_waypoint(2, timeout=120)
+        try:
+            self.start_subtest("the land part of RTL")
+            self.vortex_no_position_guided(70, 20)
+            self.change_mode("RTL")
+            self.vortex_fault_start_landing(distance=3, timeout=60)
+            self.set_parameters({"SIM_WIND_DIR": 180, "SIM_WIND_SPD": 5})
+            lost("RTL")
+            self.set_parameter("SIM_GPS1_ENABLE", 1)
+            with self.vortex_fence_wait_mode_guard("LAND"):
+                self.vortex_fault_wait_text("Nav: position good, the landing continues", 40)
+                # as in VortexNoPositionLands
+                self.delay_sim_time(8)
+                self.vortex_fault_hold(5, "LAND", dist_limit=2)
+            self.vortex_no_position_descends(120)
+            self.vortex_fault_assert_no_text(self.VX_NO_POSITION, self.VX_NO_POSITION_LANDS, self.VX_POSITION_AGAIN)
+            self.set_parameter("SIM_WIND_SPD", 0)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("a land item, and FS_EKF_HOLD_S 0")
+            self.set_parameter("FS_EKF_HOLD_S", 0)
+            land_item(50, 20)
+            self.vortex_fault_start_landing(distance=3, timeout=60)
+            lost("AUTO")
+            self.set_rc(3, 1500)
+            self.change_mode("ALT_HOLD")
+            self.vortex_fault_hold(10, "ALT_HOLD")
+            self.set_parameters({"SIM_GPS1_ENABLE": 1, "FS_EKF_HOLD_S": 60})
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("the way to a land item")
+            land_item(20, 600)
+            self.wait_groundspeed(3, 100, timeout=30)
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("AUTO", "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+                self.vortex_fault_wait_text(self.VX_NO_POSITION, 2)
+                self.vortex_fault_hold(5, "ALT_HOLD")
+            self.vortex_fault_assert_no_text(TEXT)
+        finally:
+            self.set_parameters({"SIM_GPS1_ENABLE": 1, "SIM_WIND_SPD": 0})
+            self.vortex_fence_wait_close()
+
+    def VortexNoPositionReturns(self):
+        '''owner ruling of 2026-12-25: the position is good again 20 s after the loss, and no person acted: BRAKE, a wait, and
+        the return.
+        1. AUTO, with a low throttle stick that nobody moves: BRAKE 5 s after the end of the EKF failsafe, the wait of 20 s
+           (FENCE_BRK_WAIT) with a text at 10 s, and the return. The vehicle lands at home. FENCE_ACTION is 1, so the time
+           does not need the wait at a fence.
+        2. GUIDED: the position is lost again on this return. The return starts again with no new wait.
+        3. RTL: the station selects LOITER in the wait. No return comes.
+        4. GUIDED with FENCE_BRK_WAIT 0: BRAKE stays.
+
+        The numbers: in flight 2 the return has 1 m/s, so that it does not come home before the EKF failsafe (9 s). A hold of
+        25 s shows that no return comes: this is longer than the wait of 20 s.
+
+        Expected vehicle time: 560 s, 4 flights'''
+        wait_s = self.VX_WAIT_S
+        (home, texts) = self.vortex_fence_wait_open({
+            "FENCE_ENABLE": 0,
+            "FENCE_ACTION": 1,
+            "FENCE_BRK_WAIT": wait_s,
+            "RTL_ALT_M": 20,
+        }, zone=False)
+
+        def lost(mode):
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard(mode, "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+                self.vortex_fault_wait_text(self.VX_NO_POSITION, 2)
+                self.vortex_fault_hold(20, "ALT_HOLD")
+
+        def returns():
+            with self.vortex_fence_wait_mode_guard("BRAKE", "SMART_RTL", "RTL"):
+                self.vortex_fault_wait_text("Nav: select a mode, return in 10 s", wait_s)
+                self.vortex_fence_wait_mode_in(["SMART_RTL", "RTL"], 15)
+            self.vortex_no_position_took(texts, self.VX_POSITION_AGAIN, self.vortex_no_position_return(texts), wait_s)
+        try:
+            self.start_subtest("AUTO")
+            self.vortex_no_position_auto(20)
+            lost("AUTO")
+            self.vortex_no_position_again(texts, wait_s)
+            returns()
+            self.vortex_fence_wait_lands_at_home(home, 240)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("GUIDED, and a second loss on the return")
+            self.vortex_no_position_guided(20, 50)
+            lost("GUIDED")
+            self.vortex_no_position_again(texts, wait_s)
+            speed = self.get_parameter("WP_SPD")
+            self.set_parameter("WP_SPD", 1)
+            returns()
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("SMART_RTL", "RTL", "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+                self.set_parameter("WP_SPD", speed)
+                self.vortex_fence_wait_find_position()
+                self.vortex_fence_wait_mode_in(["SMART_RTL", "RTL"], self.VX_WAIT_GOOD_S + 5)
+                self.vortex_no_position_took(texts, "EKF Failsafe Cleared", self.vortex_no_position_return(texts),
+                                             self.VX_WAIT_GOOD_S)
+                self.vortex_fence_wait_lands_at_home(home, 180)
+            self.vortex_fault_assert_no_text(self.VX_POSITION_AGAIN)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("RTL, and a person selects a mode in the wait")
+            self.vortex_no_position_guided(20, 300)
+            self.change_mode("RTL")
+            lost("RTL")
+            self.vortex_no_position_again(texts, wait_s)
+            # LOITER uses the throttle stick
+            self.set_rc(3, 1500)
+            self.change_mode("LOITER")
+            self.vortex_fault_hold(wait_s + 5, "LOITER")
+            self.vortex_fault_assert_no_text("Nav: return", "Nav: straight return")
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("GUIDED with FENCE_BRK_WAIT 0")
+            self.set_parameter("FENCE_BRK_WAIT", 0)
+            self.vortex_no_position_guided(20, 50)
+            lost("GUIDED")
+            with self.vortex_fence_wait_mode_guard("ALT_HOLD", "BRAKE"):
+                self.vortex_fence_wait_find_position()
+                self.vortex_fault_wait_text("Nav: position good, Brake. Select a mode", self.VX_WAIT_GOOD_S + 5)
+                self.wait_mode("BRAKE", timeout=5)
+                self.vortex_fault_hold(wait_s + 5, "BRAKE")
+            self.vortex_fault_assert_no_text(self.VX_POSITION_AGAIN, "Nav: return", "Nav: straight return")
+        finally:
+            self.set_parameter("SIM_GPS1_ENABLE", 1)
+            self.vortex_fence_wait_close()
+
+    def VortexNoPositionPerson(self):
+        '''owner ruling of 2026-12-25: an act of a person ends the landing and the return after a lost position.
+        1. GUIDED, FS_EKF_HOLD_S 60: the pilot moves the roll stick 30 s after ALT_HOLD. No landing comes at 60 s, and no
+           BRAKE when the GPS is back.
+        2. LOITER, and the roll stick is out of its middle at the loss: a pilot flies. No text of a landing, and no landing.
+        3. GUIDED with FS_EKF_HOLD_S 0: ALT_HOLD stays with no landing. The GPS comes back: BRAKE and the wait come.
+        4. GUIDED with no receiver and FS_THR_ENABLE 0: the landing comes after 10 s.
+        5. The RC link is lost in ALT_HOLD (FS_THR_ENABLE 1): LAND at once, as with each value of the time.
+
+        The numbers: the flights 2 and 4 have the time 10 s, the smallest one. A hold of 20 s in flight 2 shows that no
+        landing comes. In flight 3 the hold is 70 s, longer than the default time. The roll stick of flight 2 is at 1600 of
+        2000, so the vehicle moves to the east.
+
+        Expected vehicle time: 620 s, 5 flights'''
+        (_, texts) = self.vortex_fence_wait_open({"FENCE_ENABLE": 0}, zone=False)
+
+        def lost(mode):
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard(mode, "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+        try:
+            self.start_subtest("a stick that moves")
+            self.vortex_no_position_guided(20, 50)
+            lost("GUIDED")
+            self.vortex_fault_hold(29, "ALT_HOLD")
+            self.set_rc(1, 1600)
+            self.vortex_fault_wait_text(self.VX_NO_POSITION_ENDED, 3)
+            self.set_rc(1, 1500)
+            with self.vortex_fence_wait_mode_guard("ALT_HOLD"):
+                self.vortex_fault_hold(45, "ALT_HOLD")
+                self.vortex_fence_wait_find_position()
+                self.vortex_fault_hold(self.VX_WAIT_GOOD_S + 5, "ALT_HOLD")
+            self.vortex_fault_assert_no_text("lands here", self.VX_POSITION_AGAIN)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("a pilot flies in LOITER")
+            self.set_parameter("FS_EKF_HOLD_S", 10)
+            self.vortex_fault_fly_away(30, 50)
+            self.change_mode("LOITER")
+            self.set_rc(1, 1600)
+            lost("LOITER")
+            self.vortex_fault_hold(20, "ALT_HOLD")
+            self.vortex_fault_assert_no_text("No position")
+            self.set_rc(1, 1500)
+            self.set_parameter("SIM_GPS1_ENABLE", 1)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("FS_EKF_HOLD_S 0")
+            self.set_parameter("FS_EKF_HOLD_S", 0)
+            self.vortex_no_position_guided(20, 50)
+            lost("GUIDED")
+            self.vortex_fault_hold(70, "ALT_HOLD")
+            self.vortex_fault_assert_no_text("lands")
+            self.vortex_no_position_again(texts, self.VX_WAIT_S)
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("no receiver")
+            self.set_parameters({"FS_EKF_HOLD_S": 10, "FS_THR_ENABLE": 0})
+            self.vortex_no_position_guided(20, 50)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.vortex_fault_hold(5, "GUIDED")
+            lost("GUIDED")
+            self.vortex_no_position_lands(texts, 10, 1)
+            self.vortex_no_position_descends(120)
+            self.set_parameters({"SIM_GPS1_ENABLE": 1, "FS_THR_ENABLE": 1})
+            self.vortex_fence_wait_next_flight()
+
+            self.start_subtest("the RC link is lost in ALT_HOLD")
+            self.set_parameter("FS_EKF_HOLD_S", 60)
+            self.vortex_no_position_guided(20, 50)
+            lost("GUIDED")
+            self.vortex_fault_hold(5, "ALT_HOLD")
+            with self.vortex_fence_wait_mode_guard("ALT_HOLD", "LAND"):
+                self.set_parameter("SIM_RC_FAIL", 1)
+                self.vortex_fault_wait_text("Radio Failsafe", 10)
+                self.wait_mode("LAND", timeout=5)
+            self.vortex_fault_assert_no_text("lands here")
+            self.vortex_no_position_descends(120)
+        finally:
+            self.set_parameters({"SIM_GPS1_ENABLE": 1, "SIM_RC_FAIL": 0})
+            self.set_rc(1, 1500)
             self.vortex_fence_wait_close()
 
     def VortexFenceWaitLateBreach(self):
@@ -955,6 +1594,7 @@ class VortexFenceWaitTests:
             texts = self.vortex_collect_timed_texts()
             self.vortex_fault_fly_away(20, 300)
             # positive control: before the breach the companion selects a mode
+            self.vortex_access_give_control()
             self.vortex_access_assert_mode_accepted(companion, "LOITER", "before the breach")
             self.set_parameter("WP_SPD", 5)
             self.vortex_fault_mark()
@@ -999,11 +1639,22 @@ class VortexFenceWaitTests:
             Test(self.VortexFenceWaitNoSmartRTL, speedup=10),
             Test(self.VortexFenceWaitRally, speedup=10),
             Test(self.VortexFenceWaitCriticalBattery, speedup=10),
+            Test(self.VortexFenceWaitBatteryFirst, speedup=10),
             Test(self.VortexFenceWaitBatteryMissing, speedup=10),
             Test(self.VortexFenceWaitNoReturn, speedup=10),
-            Test(self.VortexFenceWaitPositionLoss, speedup=10),
-            Test(self.VortexFenceWaitLateBreach, speedup=10),
             Test(self.VortexFenceWaitStation, speedup=10),
             Test(self.VortexFenceWaitSecondZone, speedup=10),
             Test(self.VortexFenceWaitCompanion, speedup=10),
+        ]
+
+    def vortex_position_loss_tests_copter(self):
+        '''the lost position in a wait and in a flight, for tests1o'''
+        return [
+            Test(self.VortexFenceWaitPositionLoss, speedup=10),
+            Test(self.VortexFenceWaitPositionBack, speedup=10),
+            Test(self.VortexNoPositionLands, speedup=10),
+            Test(self.VortexNoPositionInLanding, speedup=10),
+            Test(self.VortexNoPositionReturns, speedup=10),
+            Test(self.VortexNoPositionPerson, speedup=10),
+            Test(self.VortexFenceWaitLateBreach, speedup=10),
         ]

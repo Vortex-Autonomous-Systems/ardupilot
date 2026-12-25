@@ -68,12 +68,23 @@ void Plane::set_next_WP(const Location &loc)
     adjust_altitude_target();
 }
 
-void Plane::set_guided_WP(const Location &loc)
+void Plane::set_guided_WP(const Location &loc, GuidedTarget source)
 {
 #if AP_EXTERNAL_CONTROL_ENABLED
     // Vortex F-19: a new target of any source replaces the one of the
-    // companion. A setpoint of the companion takes the target again
-    external_control.note_guided_target();
+    // companion. Only a request ends the control of the companion
+    if (source == GuidedTarget::VEHICLE) {
+        external_control.note_vehicle_target();
+    } else {
+        external_control.note_guided_target();
+    }
+#endif
+
+#if AP_PLANE_OFFBOARD_GUIDED_SLEW_ENABLED
+    // Vortex: GUIDED uses a heading and a height command before the position
+    // target. A new position target ends them, from each source: the station,
+    // a script, the companion, the hold after a loss, and the fence
+    guided_state.clear_heading_and_altitude();
 #endif
 
     if (aparm.loiter_radius < 0 || loc.loiter_ccw) {

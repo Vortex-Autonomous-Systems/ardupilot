@@ -157,6 +157,7 @@ protected:
     SCurve _scurve_this_leg;        // current scurve trajectory
     SCurve _scurve_next_leg;        // next scurve trajectory used to blend with current scurve trajectory
     bool _fast_waypoint;            // true if vehicle will stop at the next waypoint
+    Location _next_leg_destination; // Vortex: the destination of _scurve_next_leg, valid if _fast_waypoint is true
     bool _pivot_at_next_wp;         // true if vehicle should pivot at next waypoint
     bool _overspeed_enabled;        // if true scurve's position target will speedup to catch vehicles travelling faster than WP_SPEED
     float _track_scalar_dt;         // time scaler to ensure scurve target doesn't get too far ahead of vehicle

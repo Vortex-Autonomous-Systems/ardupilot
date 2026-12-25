@@ -109,6 +109,7 @@ TEST_F(LossWaitRuns, EndsWithNoReturn)
         { "a different mode", [](LossWait::Input &in) { in.same_mode = false; }, Step::NOTHING },
         { "a person", [](LossWait::Input &in) { in.person = true; }, Step::ENDED },
         { "the companion flies", [](LossWait::Input &in) { in.in_control = true; in.accepted = true; }, Step::ENDED },
+        { "the companion is back in its own hold", [](LossWait::Input &in) { in.back = true; }, Step::ENDED },
         // these two do not end it
         { "a heartbeat only", [](LossWait::Input &in) { in.in_control = true; }, Step::RETURN },
         { "no control", [](LossWait::Input &in) { in.accepted = true; }, Step::RETURN },
@@ -279,6 +280,58 @@ TEST(LossWaitText, LongerTime)
     EXPECT_EQ(wait.reminder(2000, 100), 0);
     EXPECT_EQ(wait.reminder(3000, 400), 398);
     EXPECT_EQ(wait.reminder(3050, 400), 0);
+}
+
+// the end of the state "companion lost" with no heartbeat
+TEST(LossWait, EndOfTheLoss)
+{
+    const struct {
+        const char *what;
+        LossWait::LossState state;  // armed, in_mode, was_in_mode, new_entry, segment, new_segment, person
+        bool ends;
+    } rows[] = {
+        { "GUIDED continues",                      { true, true, true, false, false, false, true }, false },
+        { "disarmed",                              { false, true, true, false, false, false, false }, true },
+        { "a selection of GUIDED",                 { true, true, true, true, false, false, false }, true },
+        { "GUIDED was of a failsafe",              { true, true, false, false, false, false, false }, true },
+        { "a selection of a different mode",       { true, false, true, true, false, false, true }, false },
+        { "the segment continues",                 { true, true, true, false, true, false, true }, false },
+        { "the mission reaches a segment",         { true, true, false, false, true, true, false }, false },
+        { "the next segment directly",             { true, true, true, false, true, true, false }, false },
+        { "a segment that a person ordered",       { true, true, false, false, true, true, true }, true },
+        { "a selection of AUTO in the segment",    { true, true, false, true, true, true, false }, true },
+    };
+    for (const auto &row : rows) {
+        EXPECT_EQ(LossWait::loss_ends(row.state), row.ends) << row.what;
+    }
+}
+
+// the hold that the companion selected itself
+TEST(LossWait, OwnHold)
+{
+    EXPECT_TRUE(LossWait::own_hold({ true, true, true, true }));
+    EXPECT_FALSE(LossWait::own_hold({ false, true, true, true }));
+    EXPECT_FALSE(LossWait::own_hold({ true, false, true, true }));
+    EXPECT_FALSE(LossWait::own_hold({ true, true, false, true }));
+    EXPECT_FALSE(LossWait::own_hold({ true, true, true, false }));
+
+    EXPECT_TRUE(LossWait::guards_own_hold({ true, true, true, false, false }));
+    EXPECT_FALSE(LossWait::guards_own_hold({ false, true, true, false, false }));
+    EXPECT_FALSE(LossWait::guards_own_hold({ true, false, true, false, false }));
+    EXPECT_FALSE(LossWait::guards_own_hold({ true, true, false, false, false }));
+    EXPECT_FALSE(LossWait::guards_own_hold({ true, true, true, true, false }));
+    EXPECT_FALSE(LossWait::guards_own_hold({ true, true, true, false, true }));
+}
+
+TEST(LossWait, FenceEndsFlight)
+{
+    EXPECT_TRUE(LossWait::fence_ends_flight({ true, true, false, false, true, false }));
+    EXPECT_FALSE(LossWait::fence_ends_flight({ false, true, false, false, true, false }));
+    EXPECT_FALSE(LossWait::fence_ends_flight({ true, false, false, false, true, false }));
+    EXPECT_FALSE(LossWait::fence_ends_flight({ true, true, true, false, true, false }));
+    EXPECT_FALSE(LossWait::fence_ends_flight({ true, true, false, true, true, false }));
+    EXPECT_FALSE(LossWait::fence_ends_flight({ true, true, false, false, false, false }));
+    EXPECT_FALSE(LossWait::fence_ends_flight({ true, true, false, false, true, true }));
 }
 
 AP_GTEST_MAIN()

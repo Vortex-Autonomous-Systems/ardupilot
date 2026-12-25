@@ -199,9 +199,9 @@ still select the maximum mix.
 
 ### Why the signs are not sufficient
 
-The signs alone are not sufficient. In a strong updraft a vehicle that holds
-its altitude can show all of them, with the minimum throttle mix. The minimum
-mix comes in two ways:
+Before this change, `land_complete` needed only the signs for 1 s, with the
+minimum throttle mix. In a strong updraft a vehicle that holds its altitude
+can show all of them. The minimum mix comes in two ways:
 
 - **Slow way.** The motors are at the lower limit, and the vehicle climbs
   slowly. The ratio of the vertical controller
@@ -211,8 +211,16 @@ mix comes in two ways:
 - **Fast way.** After a descent the desired speed keeps its sign for many
   seconds. `Copter::update_throttle_mix()` then selects the minimum mix.
 
-Thus the land detector also needs the rules below. Without them, a hold in an
-updraft can have all signs of a landing.
+A CI log test showed the result in SITL. In 6 of 6 GUIDED flights with "force
+flying", the land detector completed a landing in the air 20.2 s to 21.5 s
+after the start of the updraft. With no "force flying" it was 5.8 s to 6.4 s in
+3 of 6 flights. The other 3 stayed in balance at 1 % throttle, so the motors
+were not at the lower limit. GUIDED then went to ground idle, and the vehicle fell when
+the updraft stopped. LOITER had no landing in 22 s, but it had one in a hold
+of up to 60 s. There the vehicle fell, and the check
+"motor output while landed" gave the internal error `flow_of_control`.
+
+Thus the land detector also needs the rules below.
 
 ### The rules
 
@@ -267,11 +275,12 @@ detector uses the statement one time, and it clears it at the end of each loop.
 | Part of the code | Statement | Modes |
 |---|---|---|
 | `Copter::get_pilot_desired_climb_rate_ms()`, the stick below its dead zone | Yes | ALT_HOLD, LOITER, POSHOLD, SPORT, FLOWHOLD, CIRCLE, AUTOTUNE, ZIGZAG with the sticks |
-| `Mode::land_run_vertical_control()`, a climb rate below zero | Yes | LAND, the land state of RTL, SMART_RTL and AUTO. Not a wait, a climb or a new try of a precision landing |
+| `Mode::land_run_vertical_control()`, a climb rate below zero | Yes, if the present mode still lands | LAND, the land state of RTL, SMART_RTL and AUTO. Not a wait, a climb or a new try of a precision landing. Not the loop in which a high stick changes the mode |
 | `ModeAuto::wp_run()`, `ModeGuided::wp_control_run()` | With the height of the waypoint | AUTO waypoints, the way to a circle or to LOITER_TO_ALT, GUIDED with the waypoint controller |
 | `ModeGuided::pos_control_run()`, `posvelaccel_control_run()` | With the height of the target. No height if the target has a descent speed | GUIDED, and the guided parts and scripts of AUTO |
-| `ModeGuided::velaccel_control_run()`, `accel_control_run()`, `angle_control_run()` | Yes, if the target points down | The same, and GUIDED_NOGPS |
-| `PayloadPlace::run()` | Yes, in the descent and in the ground check of a failed release | The payload place of AUTO |
+| `ModeGuided::velaccel_control_run()`, `accel_control_run()` | Yes, if the target points down | The same |
+| `ModeGuided::angle_control_run()` | Yes, if the climb rate that the controller uses points down. This is after the timeout of the target and after the avoidance | GUIDED and GUIDED_NOGPS |
+| `PayloadPlace::run()` | Yes, in the descent and in the ground check of a failed release. Not in the short descent of [a payload place on the ground](#a-payload-place-on-the-ground) | The payload place of AUTO |
 | All other parts | No | A completed takeoff, RTL at `RTL_ALT_FINAL_M` and on its way, the hold at an obstacle, SMART_RTL on its path, FOLLOW, AVOID_ADSB, BRAKE, THROW, SYSTEMID, a pause, LOITER, LOITER_TO_ALT, CIRCLE and the attitude item of AUTO, the climb and the holds of a payload place |
 
 A waypoint needs its statement. The waypoint controller moves along its path also when
@@ -281,6 +290,36 @@ complete its 10 s. The other controllers keep the demand on the ground, so the r
 continues until the slow landing.
 
 ModeAvoidADSB uses the code of ModeGuided, so it clears the statement of this code.
+
+A mode change ends the statement. It does not clear the 3 s of rule 1. If it did, a
+mode change directly after a touchdown would delay the landing from 1 s to 10 s.
+
+The class `AC_LandingStatement` keeps the statement, and `AC_LandingSigns` combines the
+signs of the land detector. Both are in `libraries/AC_AttitudeControl/AC_LandingSigns.h`.
+They are pure functions, so a GTest and its mutants examine them. State: in this tree,
+gate pending.
+
+### A payload place on the ground
+
+A payload place can wait on the ground: for the release, for the answer of the board
+and for `PLDP_DELAY`. A vehicle that stands cannot move to its position target, so the
+horizontal controller must not collect a demand there. The class `AP_Gripper_PlaceGround`
+(`libraries/AP_Gripper/AP_Gripper_PlaceGround.h`) has three states:
+
+| State | When | What the vehicle does |
+|---|---|---|
+| LOOKS | From the touchdown that the thrust shows, for 3 s at most | It continues its descent demand, so that the motors go to their lower limit. A vehicle in the air goes down 0.2 m, and then it holds |
+| STANDS | The land detector has its first signs (`land_complete_maybe` or `ground_contact_maybe`) in this time | The land detector removes the lean demand as after a ground contact. The position target stays at the vehicle. The height target is 0.3 m below the vehicle |
+| NOT_KNOWN | All other times | The place holds its position and its height |
+
+STANDS ends with a takeoff thrust (more than half of the hover throttle), with a
+horizontal speed of more than 0.5 m/s, and at the start of the climb. The vertical
+controller then starts again at the height of the vehicle. The descent demand of LOOKS is
+no statement, so it cannot complete a landing.
+
+A load on a line gives no signs of the land detector: the motors hold the weight of the
+vehicle. So the state is NOT_KNOWN there, and the place holds its position. State: in this
+tree, gate pending.
 
 ### Why the numbers are the same for each airframe
 
@@ -390,6 +429,45 @@ decreases slowly to a constant low value, for example because of dirt that
 collects in the flight. A landing in the air also needs an updraft that keeps the motors at the
 lower limit at that time.
 
+### A failsafe finishes a landing
+
+Owner ruling of 2026-12-25: if the vehicle was in a descent to land and it has the first
+signs of the ground, a failsafe continues the landing and does not climb. In the air
+nothing changes. `AC_LandingFailsafe` (`libraries/AC_AttitudeControl/AC_LandingFailsafe.h`)
+has the rules. State: in this tree, gate pending.
+
+- **Which failures.** Radio, station, battery (each stage), dead reckoning, terrain data and
+  a fence breach. Only an action that starts a return waits: RTL, SMART_RTL and the
+  landing sequence of a mission. LAND, BRAKE and the termination do not climb, so they come at once.
+- **A lost position.** The EKF failsafe with `FS_EKF_ACTION` 2 selects LAND at once in this
+  state, with the text "No position: the landing continues here", and not ALT_HOLD. After ALT_HOLD a return can come
+  ([section 3.7](03-7-other-changes.md#a-lost-position-in-a-flight-copter)), and it climbs.
+- **The start.** The first signs (`land_complete_maybe`, `ground_contact_maybe` or a payload
+  place that stands) came while the flight mode stated a landing, or not later than 3 s
+  after it. The signs then continued. So a hold in an updraft does not start the wait.
+- **The wait.** The station gets the text "Failsafe: landing first".
+  `AC_PosControl::D_set_ground_descent_ms()` demands `LAND_SPD_MS` in each mode, and the
+  lean demand is relaxed. This demand is no statement, so it gives no faster landing in
+  the air. In a payload place the slow landing is permitted in the wait.
+- **The landing is complete.** The vehicle selects LAND, and LAND disarms it. It does not
+  select SMART_RTL: this mode takes off from the ground.
+- **The end with the action.** The signs are away for more than 0.5 s, the pilot demands a
+  climb with the stick, the horizontal speed is above 0.5 m/s for more than 0.5 s, or 13 s are over.
+- **The end with no action.** The failure ended, or a person selected a mode. A mode of the
+  companion does not end the wait.
+
+The descent demand is necessary. In a model of the vertical controller with the noise of
+the accelerometers, no landing came in 25 s with no demand (72 of 72 runs). With a demand of
+0.3 m/s or 0.5 m/s it came after 10.0 s in each run (144 runs). The 13 s are the 10 s of the
+slow landing, and 3 s for a mode that still demands a descent at the start.
+
+The largest horizontal way of a vehicle in the air is approximately 7 m (0.5 m/s in 13 s, and 0.5 s to see
+the movement). With dead reckoning the speed is not known, so only the signs end the wait.
+A vehicle that goes down with the demanded speed has its motors above their lower limit, and
+the wait ends after 0.5 s.
+
+A traditional helicopter and a mode with no vertical controller have no wait.
+
 ## The armed ground hold in GUIDED
 
 The parameter `GUID_LAND_HOLD` (0 to 120 s, default 0) sets the time that the
@@ -433,6 +511,8 @@ The demand for a landing adds:
 - bit 12, LANDING_PERMITTED: the demand permits a landing;
 - bit 13, SLOW_LANDING: the 10 s of the slow landing run;
 - bit 14, GROUND_READING: the downward rangefinders show the ground;
+- bit 15, PLACE_STANDS: a payload place stands on the ground (in this tree, gate
+  pending);
 - the field `HChg` (m): the change of height since the start of the landing
   time, up is positive. Its last value stays in the record of the landing.
 
@@ -447,13 +527,39 @@ The demand for a landing adds:
 
 | `VortexLandDetectorAllPositionModes` | F-20: a touchdown while the horizontal target moves away, in GUIDED (a velocity target, a position target below the ground), CIRCLE, RTL (the pilot moves the landing point) and AUTO (a waypoint below the ground). The land detector detects the landing and the vehicle disarms |
 | `VortexLandDetectorUpdraftHold` | F-20: no GROUND_CONTACT_MAYBE above 2 m while the vehicle holds its altitude in an updraft that puts the motors at the lower limit: LOITER and GUIDED directly after a descent, and LAND in its pause. The log must show that the other signs were true in each of these modes |
-| `VortexLandDetectorUpdraftLong` | Holds of 60 s in an updraft (40 s in RTL), each directly after a descent: GUIDED with and without "force flying", a GUIDED position target, LOITER, BRAKE, AUTO and RTL. The vehicle stays in flight, it does not hit the ground after the updraft, and the log has no landing above 2 m. A descent at the end of the updraft gives no landing in the air. The log must show the landing signs for 2 s or more in the two holds with a GUIDED velocity target and "force flying". For the other holds the test prints this time. These holds prove rule 2 and rule 3, not rule 5: one updraft gives no demanded descent |
+| `VortexLandDetectorUpdraftLong` | Holds of 60 s in an updraft (40 s in RTL), each directly after a descent: GUIDED with and without "force flying", a GUIDED position target, LOITER, BRAKE, AUTO and RTL. The vehicle stays in flight, it does not hit the ground after the updraft, and the log has no landing above 2 m. A descent at the end of the updraft gives no landing in the air. The log must show the landing signs for 2 s or more in the two holds with a GUIDED velocity target and "force flying". For the other holds the test prints this time. These holds prove rule 2 and rule 3, not rule 5: one updraft gives no demanded descent. The climb is above the range of the slow landing (refer to "Limits") |
 | `VortexLandDetectorSecondUpdraft` | Rule 5, one flight for each part: GUIDED directly after the takeoff, a GUIDED position target, a position target with a speed of zero, RTL at `RTL_ALT_FINAL_M`, and FOLLOW. An updraft lifts the vehicle 6 m, it goes down in a weaker updraft, and a second updraft stops it for 25 s with the motors at the lower limit. The vehicle stays in flight and comes back to its height. The log must show all signs together with the demanded descent for 2 s or more, or the test gives "test error" |
 | `VortexLandDetectorUsualLanding` | The opposite: LAND, RTL, a LAND item and a waypoint below the ground in AUTO, a velocity target and a position target below the ground in GUIDED, and the stick down in LOITER and ALT_HOLD. Each landing comes less than 5 s after the touchdown, with a demand |
 | `VortexLandDetectorEndOfDemand` | A touchdown in LOITER with the stick down gives a landing in 10 s. Then touchdowns at which the demand ends: LOITER with the stick at the centre after the touchdown, a GUIDED position target 1 m below the ground, and a GUIDED descent of 0.04 m/s, which must give a slow landing. The vehicle flies all without and with a rangefinder. With the rangefinder the last LDET record before the landing must have the ground reading. The test prints the heights, the throttle and the LDET flags of each touchdown |
 | `VortexLandDetectorConstantRangefinder` | A rangefinder that always shows 0 m gives no landing in a hold of 60 s in an updraft. The log must show the landing signs, and no ground reading. A hold in the updraft that starts at 1.5 m with a correct rangefinder gives no ground reading. The test does not examine the landing signs of this hold. The LAND after it has the ground reading |
 | `VortexLandDetectorGroundHeight` | A GUIDED position target 2 m below home lands the vehicle on higher ground. Above lower ground the vehicle holds such a target for 20 s. There is no updraft, so the motors are not at the lower limit, and this part does not prove rule 5. A velocity target then lands it |
 | `VortexGuidedLandHold` | F-20: the vehicle stays armed for `GUID_LAND_HOLD` after a touchdown in GUIDED. A climb target does not lift it, a takeoff command does. It disarms at the end of the time with the stick at the centre. A mode change and a disarm command end the hold. With 0, `DISARM_DELAY` applies |
+
+The next tests are in `Tools/autotest/vortex_landing_tests.py` (group `tests1l`). State: in
+this tree, gate pending.
+
+| Test | What it proves |
+|---|---|
+| `VortexLandDetectorSecondUpdraftModes` | Rule 5 in SMART_RTL at `RTL_ALT_FINAL_M` and in LOITER_TO_ALT: as in `VortexLandDetectorSecondUpdraft`. In CIRCLE and in GUIDED after the timeout of an attitude target the controller demands no descent. There the log must show the other signs for 2 s or more |
+| `VortexLandDetectorRangefinderFault` | LAND with a wrong rangefinder below 1.5 m. A reading above the range and a constant 1.5 m: the landing comes less than 5 s after the touchdown, with a demand and with no ground reading. A constant 3 m: no landing. The motors stay at the lower limit for 15 s, the vehicle stays at its place, and the forced disarm stops it |
+| `VortexPayloadPlaceGroundDrift` | The position estimate moves 0.5 m while a payload place waits on the ground. The lean demand is 5 degrees or less in the 2 s before the lift-off. |
+
+The first flight counts. A test with an updraft flies one more time only if the simulated
+updraft did not give the signs of a landing, and each check of the vehicle was good
+(`UpdraftMissed`). The test prints "SECOND FLIGHT" then.
+
+| Test of a failsafe | What it proves |
+|---|---|
+| `VortexFaultLandingFirst` | A lost radio, a lost station, a fence breach and a lost position after a touchdown in LOITER, a low battery after a touchdown in GUIDED and in the wait of a payload place. The landing is complete in 13 s, the true height does not change by more than 0.2 m, and there is no RTL |
+| `VortexFaultLandingFirstInAir` | The control: in a hold in an updraft, with the signs of the ground, a low battery starts RTL at once |
+
+No flight shows the end of the wait in the air. The simulator can give the signs in a descent
+only with a landing in the air: refer to [Limits](#limits). The GTest has each end.
+
+The simulator cannot show a vehicle that stands on a slope. `libraries/SITL/SIM_Aircraft.cpp`
+sets the roll and the pitch to zero on the ground. The terrain can change the height
+of the ground, but not the angle of the vehicle. So no test proves a touchdown on a slope
+of 5 to 10 degrees. The GTest `test_landing_signs.cpp` has the limits of the angles.
 
 The test `VortexPrecLandPlaceReturnUpdraft` proves the rule of the height target on
 the way back of a payload place. It is in `Tools/autotest/vortex_precland_tests.py`
@@ -471,7 +577,7 @@ speed down. So the controller demands no descent, and the climb of 0.3 m/s start
 time of the landing with no demand again each 1.7 s.
 
 The danger is a second updraft. The first one lifts the vehicle more than 1.6 m (the largest
-position error for `WP_SPD_DN` 1.5 and `WP_ACC_Z` 1), then a weaker updraft lets it go down.
+error for a target below the vehicle with `WP_SPD_DN` 1.5 and `WP_ACC_Z` 1), then a weaker updraft lets it go down.
 The throttle is above zero there, and the desired speed goes to 1.5 m/s down. The second updraft
 stops the vehicle with the motors at the lower limit. The desired speed stays, and it also selects
 the minimum mix. So all conditions of the landing with a demand are there, for the full
@@ -510,7 +616,12 @@ it measures the climb in this wind and accepts 0.6 m/s to 0.8 m/s. Near
 The GTests in `libraries/AC_AttitudeControl/tests/test_landing_demand.cpp`
 prove the numbers and the rules of `AC_LandingDemand`, and `test_ground_reading.cpp`
 those of `AC_GroundReading`. The mutants with `landing-` and `ground-reading-` in
-their id change one rule each.
+their id change one rule each. `test_landing_signs.cpp` proves `AC_LandingSigns` and
+`AC_LandingStatement` (mutants with `signs-` and `statement-`).
+`test_gripper_place_ground.cpp` proves `AP_Gripper_PlaceGround` (mutants with
+`place-ground-`). `test_landing_failsafe.cpp` proves `AC_LandingFailsafe` (mutants with
+`landing-failsafe-`). No GTest compiles `land_detector.cpp`: only the SITL tests prove that
+code.
 
 ## The log analysis script
 
@@ -522,7 +633,7 @@ events, then a summary of the lean demand and its cause. The option
 
 ## Limits
 
-- **A descent demand in the updraft can give a landing.** LAND, the descent
+- **A descent demand in the updraft can still give a landing.** LAND, the descent
   of RTL, a payload descent, a pilot with the stick down, or a companion with a
   descent target: if the updraft holds the vehicle with the motors at the
   lower limit for 1 s, the land detector completes a landing in the air. A
@@ -535,6 +646,13 @@ events, then a summary of the lean demand and its cause. The option
 - FOLLOW, RTL at its final height, LOITER_TO_ALT and the attitude item of AUTO have no
   statement. If they come to the ground, the landing needs the 10 s of the slow
   landing, or a ground reading.
+- **A healthy rangefinder that shows 2 m or more stops each landing.** This is a rule of
+  ArduPilot, and it did not change. If such a sensor is wrong on the ground, the
+  land detector completes no landing. The vehicle stays armed with the motors at the lower
+  limit, and only the forced disarm of the station or the emergency stop stops them. The
+  vehicle also has no first signs of the ground. So a failsafe does not wait there, and a
+  return climbs at once.
+  `VortexLandDetectorRangefinderFault` shows this state.
 - A slow landing in the air is possible if the updraft holds the vehicle at
   zero throttle in 0.5 m for 10 s. In the model this is a range of
   approximately 0.1 m/s. The rule for the absences makes it 0.0025 m/s larger.
@@ -542,9 +660,9 @@ events, then a summary of the lean demand and its cause. The option
   ground idle. LOITER with the stick at the centre keeps the motors at full
   range. When the motor output is then more than half of the hover throttle,
   `Copter::update_land_detector()` clears the landing and reports an internal
-  error. This check is also active on the ground: a person who tilts
+  error. This check is also active on the ground, as before: a person who tilts
   an armed vehicle in LOITER can get motor power. Disarm the vehicle first.
-- `land_complete_maybe` can stay true during a long hold in an updraft. LOITER,
+- `land_complete_maybe` can now stay true during a long hold in an updraft. LOITER,
   BRAKE and POSHOLD then soften their position target, so the vehicle can drift
   with a horizontal wind. A payload place that descends releases its load on
   `land_complete_maybe`, also in the air. This did not change.

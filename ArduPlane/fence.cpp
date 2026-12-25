@@ -32,6 +32,7 @@ void Plane::fence_checks_async()
 
     // check for new breaches; new_breaches is bitmask of fence types breached
     fence_breaches.new_breaches = fence.check(landing_or_landed);
+    fence_breaches.kept_breaches = fence.get_kept_breaches();
     fence_breaches.have_updates = true; // new breach status latched so main loop will now pick it up
 }
 
@@ -112,7 +113,7 @@ void Plane::fence_check()
         fence.print_fence_message("breached", fence_breaches.new_breaches);
 
         // if the user wants some kind of response and motors are armed
-        const auto fence_act = fence.get_action();
+        const auto fence_act = fence_return_continues() ? AC_Fence::Action::REPORT_ONLY : fence.get_action();
         switch (fence_act) {
         case AC_Fence::Action::REPORT_ONLY:
             break;
@@ -183,7 +184,7 @@ void Plane::fence_check()
             }
 
             setup_terrain_target_alt(loc);
-            set_guided_WP(loc);
+            set_guided_WP(loc, GuidedTarget::VEHICLE);
 
             if (fence.get_action() == AC_Fence::Action::GUIDED_THROTTLE_PASS) {
                 guided_throttle_passthru = true;
@@ -200,6 +201,30 @@ void Plane::fence_check()
 
 fence_check_complete:
     fence_breaches.have_updates = false;
+}
+
+// Vortex: a breach that waited for the end of the manual recovery does not stop
+// a return or a landing that the autopilot selected, for example a failsafe
+bool Plane::fence_return_continues() const
+{
+    if (!fence_breaches.only_kept() || mode_reason_is_selected(control_mode_reason)) {
+        return false;
+    }
+    switch (control_mode->mode_number()) {
+    case Mode::Number::RTL:
+#if HAL_QUADPLANE_ENABLED
+    case Mode::Number::QRTL:
+    case Mode::Number::QLAND:
+#endif
+#if MODE_AUTOLAND_ENABLED
+    case Mode::Number::AUTOLAND:
+#endif
+        return true;
+    case Mode::Number::AUTO:
+        return mission.get_in_landing_sequence_flag();
+    default:
+        return false;
+    }
 }
 
 bool Plane::fence_stickmixing(void) const

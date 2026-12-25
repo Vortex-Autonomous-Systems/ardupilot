@@ -15,7 +15,7 @@ selects only a safety mode (RTL, LOITER, QLAND, QRTL, QLOITER).
 import math
 import time
 
-from harness import SKIP_TEXT, check, critical, stays_true, wait_until
+from harness import SILENT_TEXT, SKIP_TEXT, check, critical, stays_true, wait_until
 from helpers import (
     check_arming_needs_the_cutoff,
     check_fast_entry_ends_the_loss,
@@ -24,6 +24,7 @@ from helpers import (
     check_loss_wait_returns,
     check_mode_block,
     check_mode_rule_in_flight,
+    check_station_target_takes_control,
     companion_selects_guided_on_the_ground,
     ensure_control,
     expect_refused,
@@ -254,6 +255,20 @@ def hold_command_stops_the_transit(flight):
     check(flight.gcs.mode() == GUIDED, "mode changed")
 
 
+def station_target_takes_control(flight):
+    """Owner ruling 2026-12-25: a "go to" of the station ends the control of the companion, and the aircraft flies to it
+    as a VTOL against a stream of position targets at 20 Hz. A choice of GUIDED by the station gives the control back.
+    The "go to" of a Plane also selects GUIDED: this is one act, and it does not give the control back."""
+    companion = flight.companion
+    ensure_control(flight, GUIDED)
+    here = flight.gcs.local()
+    # 200 m east: the aircraft does not come to this target
+    target = companion.trajectory(NED, position=(here.x, here.y + 200, here.z))
+    # the aircraft moves in the wind: 8 m is far from the 40 m of the station
+    took = check_station_target_takes_control(flight, GUIDED, SAFETY_MODES, target, 40, 8, 90)
+    return f"40 m to the target of the station in {took:.1f}s"
+
+
 def pilot_mode_switch_takes_control(flight):
     """The pilot's mode switch takes the vehicle away from the companion at once."""
     companion = flight.companion
@@ -348,7 +363,8 @@ def heartbeat_loss_lands(flight):
 
 def _mission_with_two_segments(flight, alt, time_limit_s):
     """A mission with two companion segments one after the other: 1 VTOL take-off, 2 the limits of the
-    segments, 3 the first segment, 4 the second segment, 5 stay a VTOL, 6 loiter. The autotest
+    first segment, 3 the first segment, 4 the second segment (it has no limits item, so its time limit is 60 s),
+    5 stay a VTOL, 6 loiter. The autotest
     VortexQuadPlaneNavGuided has one segment."""
     here = flight.gcs.get("GLOBAL_POSITION_INT", max_age=5)
     check(here is not None, "no position for the mission")
@@ -492,7 +508,7 @@ def segments_with_no_fence_always_end(flight):
     """Owner ruling 2026-12-24: a companion segment has an end when the fence is off. On a Plane each segment has a time
     limit (S-106), and this limit continues with the fence off.
 
-    The mission has two segments with a limit of 20 s. The fence goes off in
+    The mission has two segments, and the first one has a limit of 20 s. The fence goes off in
     the first segment, and the companion stops: the control ends, the
     aircraft hovers until the time limit, and no loss action comes
     (DDS_LOSS_ACT 1 and DDS_HB_TIMEOUT 3 s would return in that time). The
@@ -529,7 +545,9 @@ def segments_with_no_fence_always_end(flight):
         gcs.wait_text(SKIP_TEXT, since, "no text for the second segment", timeout=5)
         wait_until(lambda: gcs.mission_current() == LOITER_ITEM, 3, "the loiter item after the segments")
         check(gcs.mode() == AUTO, f"the mode is {gcs.mode()} after the segments, expected AUTO")
-        check(not gcs.saw_text("ExtCtrl:", since), "a loss action came in a segment with a time limit")
+        # the companion that stopped gives its own warning, which is no action
+        others = gcs.count_text("ExtCtrl:", since) - gcs.count_text(SILENT_TEXT, since)
+        check(others == 0, "a loss action came in a segment with a time limit")
         texts = gcs.count_text(SKIP_TEXT, since)
         check(texts == 1, f"the stations got the text of the skip {texts} times")
     finally:
@@ -553,6 +571,7 @@ SCENARIOS = [
     unsupported_setpoints_are_refused,
     mode_service_in_flight_accepts_only_safety_modes,
     hold_command_stops_the_transit,
+    station_target_takes_control,
     pilot_mode_switch_takes_control,
     lost_companion_returns_after_the_wait,
     heartbeat_loss_returns_as_vtol,

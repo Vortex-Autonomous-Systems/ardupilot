@@ -20,6 +20,8 @@
 #if AP_GRIPPER_ENABLED
 
 #include <AP_Param/AP_Param.h>
+#include "AP_Gripper_Mission.h"
+#include "AP_Gripper_Record.h"
 
 class AP_Gripper_Backend;
 
@@ -39,11 +41,19 @@ public:
     // initialise the gripper
     void init();
 
+    // Vortex: who gives the command, for VX_GRIP
+    using Source = AP_Gripper_Record::Source;
+
     // grab - move the servo to the grab position
-    void grab();
+    void grab(Source source);
 
     // release - move the servo output to the release position
-    void release();
+    void release(Source source);
+
+#if AP_GRIPPER_RECORD_ENABLED
+    // Vortex: the last change of the state, with its source. Use it in the main thread
+    const AP_Gripper_Record &get_record() const { return record; }
+#endif
 
     // released - returns true if currently in released position
     bool released() const;
@@ -63,7 +73,16 @@ public:
     // This is true also while valid() is false (no link to the board)
     bool release_needs_confirmation() const;
 
+    // Vortex: a release or a grab of the mission item DO_GRIPPER. The result gives the text of the item. A
+    // payload board gives its answer later: a failure then has a warning
+    AP_Gripper_Mission::Start mission_command(bool do_release);
+
 #if AP_GRIPPER_MAVLINK_ENABLED
+    // Vortex: true if the gripper is on and it is a payload board on MAVLink
+    // (GRIP_TYPE 3). It reads the parameters, so it is also true before the
+    // reboot that starts the board
+    bool mavlink_type_selected() const { return enabled() && config.type.get() == 3; }
+
     // Vortex F-9: a COMMAND_ACK that this vehicle received on a MAVLink
     // channel
     void handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid, uint8_t channel);
@@ -71,7 +90,7 @@ public:
     // Vortex F-9: a grab or release (GRIPPER_ACTIONS) from a MAVLink
     // requester (MAV_CMD_DO_GRIPPER). Returns the MAV_RESULT of the
     // requester's first COMMAND_ACK, and sets result_param2 for it
-    uint8_t command_from(uint8_t action, uint8_t channel, uint8_t sysid, uint8_t compid, uint8_t &result_param2);
+    uint8_t command_from(uint8_t action, uint8_t channel, uint8_t sysid, uint8_t compid, uint8_t &result_param2, Source source);
 #endif
 
     static const struct AP_Param::GroupInfo        var_info[];
@@ -103,6 +122,16 @@ public:
 private:
 
     AP_Gripper_Backend *backend;
+
+    // Vortex: keep the change of the state since before, if there is one
+#if AP_GRIPPER_RECORD_ENABLED
+    void note_command(gripper_state before, Source source) NOINLINE;
+    void note_progress(gripper_state before);
+    AP_Gripper_Record record;
+#else
+    void note_command(gripper_state before, Source source) {}
+    void note_progress(gripper_state before) {}
+#endif
 };
 
 namespace AP {

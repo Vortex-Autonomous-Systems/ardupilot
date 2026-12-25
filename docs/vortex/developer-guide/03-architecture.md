@@ -64,11 +64,38 @@ Most Vortex features have a compile-time switch, as upstream features do.
 | `AP_DDS_COMPANION_CONTROL_ENABLED` | `libraries/AP_DDS/AP_DDS_config.h` | Same as `AP_EXTERNAL_CONTROL_ENABLED` |
 | `AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED` | `libraries/AP_ExternalControl/AP_ExternalControl_config.h` | 1 with AP_DDS, and on each board with more than 1 MB of flash. 0 removes the watchdogs, the wait after a loss and the fence rule of the control. Only AP_DDS uses them. The rules for the MAVLink link stay. Copter also keeps `fence_limits_distance()`: the Return around obstacles and the landing on a pad that moves use it |
 | `AP_DDS_JOY_SUB_ENABLED` | `libraries/AP_DDS/AP_DDS_config.h` | 0: `/ap/joy` is not built (S-64) |
-| `AP_DDS_DELAY_IMU_TOPIC_MS`, `AP_DDS_DELAY_TIME_TOPIC_MS`, `AP_DDS_DELAY_CLOCK_TOPIC_MS` | `libraries/AP_DDS/AP_DDS_config.h` | 100 (D-50) |
+| `AP_DDS_DELAY_IMU_TOPIC_MS`, `AP_DDS_DELAY_TIME_TOPIC_MS`, `AP_DDS_DELAY_CLOCK_TOPIC_MS` | `libraries/AP_DDS/AP_DDS_config.h` | 5, 10, 10 (ArduPilot). A model with a serial link sets the parameters to 100 (D-50) |
 | `AP_MAVLINK_FAILURE_CREATION_ENABLED` | `libraries/GCS_MAVLink/GCS_config.h` | 0 on ChibiOS boards, 1 on others |
 | `AP_BUILD_IDENTITY_ENABLED` | `libraries/AP_BuildIdentity/AP_BuildIdentity_config.h` | 1 on SITL, and on ChibiOS boards with more than 1 MB of flash and no external flash. 0 on AP_Periph and the bootloader |
 | `AP_GRIPPER_MAVLINK_ENABLED` | `libraries/AP_Gripper/AP_Gripper_config.h` | 1 where the default gripper backends and MAVLink are built and the board has more than 1 MB of flash |
+| `AP_MAVLINK_VORTEX_EVENTS_ENABLED` | `libraries/GCS_MAVLink/GCS_config.h` | 1 on a board with more than 1 MB of flash. 0 removes all VX_ values |
+| `AP_VEHICLE_MODE_STATUS_ENABLED` | `libraries/AP_Vehicle/AP_Vehicle_config.h` | 1 on a board with more than 1 MB of flash. 0 removes VX_MODE, VX_FSAFE, VX_FWAIT and VX_RETURN |
+| `AP_VEHICLE_POSITION_WATCH_ENABLED` | `libraries/AP_Vehicle/AP_Vehicle_config.h` | Same as `AP_VEHICLE_MODE_STATUS_ENABLED`. 0 removes VX_POS and the texts about the position |
+| `AP_FENCE_SUM_ENABLED` | `libraries/AC_Fence/AC_Fence_config.h` | 1 on a board with more than 1 MB of flash. 0 removes VX_FSUM |
+| `AP_GRIPPER_RECORD_ENABLED` | `libraries/AP_Gripper/AP_Gripper_config.h` | 1 on a board with more than 1 MB of flash. 0 removes VX_GRIP |
+| `AP_FILESYSTEM_PARAM_UPLOAD_ENABLED` | `libraries/AP_Filesystem/AP_Filesystem_config.h` | 1 on a board with more than 1 MB of flash. 0 refuses a write of `@PARAM/param.pck` |
+| `AP_FILESYSTEM_MISSION_ENABLED` | `libraries/AP_Filesystem/AP_Filesystem_config.h` | An option of ArduPilot. 1 on a board with more than 1 MB of flash. 0 removes `@MISSION` |
+| `AP_FILESYSTEM_PARAM_STORED_ENABLED` | `libraries/AP_Filesystem/AP_Filesystem_config.h` | 1 on a board with more than 1 MB of flash. 0 refuses `@PARAM/param.pck?stored=1` |
 | `AP_OPENDRONEID_ENABLED` | `libraries/AP_OpenDroneID/AP_OpenDroneID_config.h` | 0. The option `--enable-opendroneid` sets it to 1 for the aircraft image. 1 on SITL |
+
+A board with 1 MB of flash does not have these functions:
+
+- the VX_ values: VX_FENCE, VX_CRASH, VX_MODE, VX_FSAFE, VX_FWAIT, VX_RETURN, VX_POS,
+  VX_FSUM and VX_GRIP;
+- the texts about a position that is only estimated or that moved;
+- the saved values of the parameters (`stored=1`);
+- the upload of a parameter file. The station writes each parameter with PARAM_SET;
+- `@MISSION`, the mission, the fence and the rally points as a file. The station uses the
+  mission protocol;
+- the build identity;
+- the MAVLink gripper;
+- DDS, and the control of the vehicle by a companion with its watchdogs and arming checks.
+  Without DDS a companion cannot send a target or a heartbeat.
+
+These rules for the flight stay on each board: the reader of the signed link, the rules of the
+companion link, the fence, the rally points, the landing and the mission. A mission and a set
+of rally points are all or nothing on each board. SITL and the Cube Orange+ have each
+function, so the tests run there.
 
 DDS and Remote ID are off by default in ArduPilot. The flown build enables them at
 configure time: `./waf configure --board CubeOrangePlus --enable-DDS --enable-opendroneid`.

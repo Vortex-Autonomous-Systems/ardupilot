@@ -42,9 +42,10 @@ from helpers import companion_selects_guided_on_the_ground, refusals_before, saf
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
+from ardupilot_msgs.srv import VehicleCommand
 
 GUIDED, RTL, LAND, SMART_RTL = copter.GUIDED, copter.RTL, copter.LAND, copter.SMART_RTL
-ALT_HOLD = 2
+ALT_HOLD, BRAKE = 2, copter.BRAKE
 NED = copter.NED
 
 # the modes that a failsafe of the vehicle selects, by cause
@@ -90,7 +91,7 @@ _wait_stopped = copter._wait_stopped
 
 
 def _mode_names(modes):
-    names = {ALT_HOLD: "ALT_HOLD", RTL: "RTL", SMART_RTL: "SMART_RTL", LAND: "LAND"}
+    names = {ALT_HOLD: "ALT_HOLD", BRAKE: "BRAKE", RTL: "RTL", SMART_RTL: "SMART_RTL", LAND: "LAND"}
     return "/".join(names.get(mode, str(mode)) for mode in modes)
 
 
@@ -324,13 +325,22 @@ def rc_loss_then_companion_loss_keeps_the_return(flight):
     return f"mode {names} {took:.1f}s after the RC loss, no loss action; control again {given:.1f}s after GUIDED"
 
 
+def _vehicle_holds_its_place(flight, mode):
+    """The position is good again for 5 s, and no person acted: the vehicle changes from ALT_HOLD to BRAKE.
+
+    `AP_Vehicle_WaitAgain` has the rule. The wait in BRAKE is 300 s
+    (`FENCE_BRK_WAIT`), so no return comes in this scenario."""
+    if mode == ALT_HOLD:
+        wait_until(lambda: flight.gcs.mode() == BRAKE, 60, "BRAKE after the position is good again")
+
+
 def gps_loss_takes_the_vehicle_from_the_companion(flight):
     """The GPS stops while the companion flies in GUIDED. The vehicle gives up the position mode (S-122).
 
     The EKF has no position, and the EKF failsafe selects ALT_HOLD
     (`FS_EKF_ACTION` 2), or LAND when ALT_HOLD is not possible. The GPS
-    returns. The mode stays, and the companion has no control until the
-    station selects GUIDED. The station can select GUIDED only when the EKF
+    returns. The vehicle holds in BRAKE, and the companion has no control
+    until the station selects GUIDED. The station can select GUIDED only when the EKF
     has a position again."""
     companion = flight.companion
     _start_flying(flight)
@@ -338,6 +348,7 @@ def gps_loss_takes_the_vehicle_from_the_companion(flight):
         took, mode = _failsafe_wins(flight, EKF_MODES, 90, lambda: flight.gcs.param_set("SIM_GPS1_ENABLE", 0))
     finally:
         flight.gcs.param_set("SIM_GPS1_ENABLE", 1)
+    _vehicle_holds_its_place(flight, mode)
     _control_stays_away(flight)
     companion.stop_stream()
     given = _station_gives_control_back(flight)
@@ -352,7 +363,8 @@ def ekf_failsafe_takes_the_vehicle_from_the_companion(flight):
     1 s (10 checks at 10 Hz), and the failsafe action is the one that a bad
     EKF gives. Only the threshold changes: the sensors are good, and the
     vehicle stays in control of its attitude. With `FS_EKF_ACTION` 2 the mode is
-    ALT_HOLD, and the vehicle has the position, so ALT_HOLD is possible."""
+    ALT_HOLD, and the vehicle has the position, so ALT_HOLD is possible. The
+    threshold gets its old value: 5 s later the vehicle holds in BRAKE."""
     companion = flight.companion
     old = flight.gcs.param_get("FS_EKF_THRESH")
     _start_flying(flight)
@@ -362,10 +374,25 @@ def ekf_failsafe_takes_the_vehicle_from_the_companion(flight):
         flight.gcs.wait_text("EKF Failsafe", since, "no text for the EKF failsafe", timeout=5)
     finally:
         flight.gcs.param_set("FS_EKF_THRESH", old)
+    _vehicle_holds_its_place(flight, mode)
     _control_stays_away(flight)
     companion.stop_stream()
     given = _station_gives_control_back(flight)
     return f"mode {_mode_names((mode,))} {took:.1f}s after the threshold change; control again {given:.1f}s after GUIDED"
+
+
+def _north_of_home(flight):
+    """The companion flies 40 m north of home, stops there, and then streams 1 m/s east."""
+    companion = flight.companion
+    _ensure_control(flight)
+    here = flight.gcs.local()
+    target = companion.trajectory(NED, position=(40.0, 0.0, here.z))
+    for _ in range(3):
+        companion.pub_traj.publish(target)
+        time.sleep(0.05)
+    wait_until(lambda: flight.gcs.local().x > 38.0, 60, "the vehicle 40 m north of home")
+    _wait_stopped(flight)
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 1, 0)))
 
 
 def circle_fence_breach_takes_the_vehicle_from_the_companion(flight):
@@ -377,15 +404,7 @@ def circle_fence_breach_takes_the_vehicle_from_the_companion(flight):
     RTL or land. The vehicle is 10 m outside: more than the
     margin of 2 m (`FENCE_MARGIN`)."""
     companion = flight.companion
-    _ensure_control(flight)
-    here = flight.gcs.local()
-    target = companion.trajectory(NED, position=(40.0, 0.0, here.z))
-    for _ in range(3):
-        companion.pub_traj.publish(target)
-        time.sleep(0.05)
-    wait_until(lambda: flight.gcs.local().x > 38.0, 60, "the vehicle 40 m north of home")
-    _wait_stopped(flight)
-    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 1, 0)))
+    _north_of_home(flight)
     old = {name: flight.gcs.param_get(name) for name in ("FENCE_RADIUS", "FENCE_ACTION")}
     try:
         flight.gcs.param_set("FENCE_ACTION", 1)
@@ -397,6 +416,64 @@ def circle_fence_breach_takes_the_vehicle_from_the_companion(flight):
     companion.stop_stream()
     given = _station_gives_control_back(flight)
     return f"mode {_mode_names((mode,))} {took:.2f}s after the fence was smaller; control again {given:.2f}s after GUIDED"
+
+
+def fence_wait_and_its_return_refuse_the_companion(flight):
+    """`FENCE_ACTION` 4: the vehicle stops at the fence in BRAKE, waits, and returns. The companion changes nothing
+    in the wait and in the return.
+
+    In the two states these requests over DDS are refused: the stream of
+    setpoints, GUIDED, each safety mode, a hold, a landing, a return, and a
+    write of `FENCE_ENABLE`. The write is an operator-only parameter, and
+    the station reads the old value. The return comes although the
+    companion asked for other modes. After it the station gives the
+    control, and the companion flies (positive control).
+
+    The wait is 40 s: the requests need about 15 s. The fence is as in the
+    scenario of the circle fence: 10 m inside the vehicle."""
+    companion = flight.companion
+    wait_s = 40
+    request = VehicleCommand.Request
+    _north_of_home(flight)
+
+    def nothing_changes(modes, owner):
+        before = _rejected(flight)
+        wait_until(lambda: _rejected(flight) > before + 30, 5, f"30 setpoints to be refused in {owner}")
+        companion.stop_stream()
+        before = refusals_before(flight)
+        check(not companion.set_mode(GUIDED), f"the companion selected GUIDED in {owner}")
+        _expect_last_result(flight, before, ControlStatus.RESULT_DENIED, f"GUIDED from the companion in {owner}")
+        safety_modes_are_refused(flight, copter.SAFETY_MODES, owner)
+        for name, command in (("hold", request.CMD_HOLD), ("land", request.CMD_LAND), ("return", request.CMD_RTL)):
+            response = companion.command(command)
+            check(not response.accepted, f"the command {name} of the companion was accepted in {owner}")
+        result = companion.set_param("FENCE_ENABLE", 0)
+        check(not result.successful, f"the companion switched the fence off in {owner}")
+        check(flight.gcs.param_get("FENCE_ENABLE") == 1, f"FENCE_ENABLE changed in {owner}")
+        mode = flight.gcs.mode()
+        check(mode in modes, f"the mode is {mode} in {owner}, expected {_mode_names(modes)}")
+        check(not _status(flight).in_control, f"the companion is in control in {owner}; {companion.describe()}")
+
+    old = {name: flight.gcs.param_get(name) for name in ("FENCE_RADIUS", "FENCE_ACTION", "FENCE_BRK_WAIT")}
+    try:
+        flight.gcs.param_set("FENCE_ACTION", 4)
+        flight.gcs.param_set("FENCE_BRK_WAIT", wait_s)
+        since = time.monotonic()
+        _failsafe_wins(flight, (BRAKE,), 10, lambda: flight.gcs.param_set("FENCE_RADIUS", 30))
+        nothing_changes((BRAKE,), "the wait at the fence")
+        asked = time.monotonic() - since
+        wait_until(lambda: flight.gcs.mode() in (SMART_RTL, RTL), wait_s, "the return after the wait")
+        took = time.monotonic() - since
+        # the text and the mode come up to 1 s late, and the parameter write is before the breach
+        check(wait_s - 2 < took < wait_s + 5, f"the return came after {took:.1f}s, expected {wait_s}s")
+        companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 1, 0)))
+        nothing_changes((SMART_RTL, RTL), "the return")
+    finally:
+        companion.stop_stream()
+        for name, value in old.items():
+            flight.gcs.param_set(name, value)
+    given = _station_gives_control_back(flight)
+    return f"requests refused for {asked:.0f}s of the wait, return after {took:.1f}s; control again {given:.1f}s after GUIDED"
 
 
 def battery_low_takes_the_vehicle_from_the_companion(flight):
@@ -455,6 +532,7 @@ SCENARIOS = [
     gps_loss_takes_the_vehicle_from_the_companion,
     ekf_failsafe_takes_the_vehicle_from_the_companion,
     circle_fence_breach_takes_the_vehicle_from_the_companion,
+    fence_wait_and_its_return_refuse_the_companion,
     battery_low_takes_the_vehicle_from_the_companion,
     battery_critical_lands_the_vehicle_and_ends_the_companion_control,
 ]

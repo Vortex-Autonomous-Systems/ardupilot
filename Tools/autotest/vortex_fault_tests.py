@@ -18,6 +18,10 @@ from pymavlink import mavutil
 from vehicle_test_suite import NotAchievedException
 from vehicle_test_suite import Test
 
+from vortex_dds_agent import DDSAgent
+from vortex_status_tests import COMPANION
+from vortex_status_tests import RAW_COMPANION_COMMAND
+
 RELEASE = mavutil.mavlink.GRIPPER_ACTION_RELEASE
 GRAB = mavutil.mavlink.GRIPPER_ACTION_GRAB
 ACCEPTED = mavutil.mavlink.MAV_RESULT_ACCEPTED
@@ -529,8 +533,8 @@ class VortexFaultTests:
         and then AUTO. The time limit counts from the first start of the segment, and the distance limit is from the
         first start position. The pilot uses the mode switch
 
-        ModeAuto::init() cleared the limits, and the mission starts only the NAV item again, not the DO item with the
-        limits. So after a LOITER the segment had no end'''
+        Source: ModeAuto::do_nav_guided_enable() reads the limits at each start of the segment. It keeps the start time and
+        the start position if the limits did not change'''
         mav = mavutil.mavlink
         TIME_S = 30
         DISTANCE_M = 40
@@ -549,9 +553,7 @@ class VortexFaultTests:
                 (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 20),
                 limits(TIME_S, 0),
                 enable,
-                # a DO item runs together with the NAV item before it: with
-                # no NAV item here the second limits replace the first ones
-                # (not LOITER_TIME: the helper gives it an absolute altitude)
+                # not LOITER_TIME: the helper gives it an absolute altitude
                 (mav.MAV_CMD_NAV_WAYPOINT, 0, 0, 20),
                 limits(300, DISTANCE_M),
                 enable,
@@ -648,10 +650,9 @@ class VortexFaultTests:
                 "FENCE_TYPE": 2,
                 "FENCE_ACTION": 1,
                 "FENCE_RADIUS": 2000,
-                # no companion sends a heartbeat here: a loss action
-                # (hold in AUTO) must not come in the control
+                # no companion sends a heartbeat here. The control below
+                # ends before the loss action, which is a hold in AUTO
                 "DDS_LOSS_ACT": 0,
-                "DDS_HB_TIMEOUT": 30000,
             })
             self.set_parameters(parameters)
             self.vortex_set_dds_cutoff_channel()
@@ -670,7 +671,8 @@ class VortexFaultTests:
             self.wait_current_waypoint(FAR, timeout=60)
             self.vortex_fault_mark()
             self.set_current_waypoint(SEGMENT)
-            self.delay_sim_time(10)
+            # half of the heartbeat time limit of 10 s
+            self.delay_sim_time(5)
             self.assert_current_waypoint(SEGMENT)
             self.vortex_fault_assert_no_text(ENDED)
             self.set_current_waypoint(FAR)
@@ -702,8 +704,8 @@ class VortexFaultTests:
         First the battery: RTL. The loss of the GPS then gives ALT_HOLD, because RTL needs a position. The critical
         battery ends that with LAND (BATT_FS_CRT_ACT 1).
 
-        LIMIT: after a low battery and a GPS loss the vehicle holds in ALT_HOLD until the critical stage, or until the
-        pilot acts. This is the result of FS_EKF_ACTION 2, and the test shows it'''
+        LIMIT: after a low battery and a GPS loss the vehicle holds in ALT_HOLD until the critical stage, until the pilot
+        acts, or for 60 s (FS_EKF_HOLD_S). The critical stage comes about 15 s after ALT_HOLD here'''
         self.context_push()
         self.context_collect("STATUSTEXT")
         clear = {"SIM_GPS1_ENABLE": 1, "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V}
@@ -883,11 +885,15 @@ class VortexFaultTests:
             self.start_subtest("a breach, and GUIDED of the station outside the fence")
             self.vortex_fault_mark()
             self.wait_statustext("Circle fence breached", timeout=60, the_function=fly_out, check_context=True)
+            # The RTL must not end the breach: a second breach in the 10 s of
+            # the recovery has its action at their end. The smaller circle
+            # keeps the breach, and it does not move the next limit
+            self.set_parameter("FENCE_RADIUS", RADIUS_M - 40)
             self.wait_mode("RTL", timeout=10)
             self.change_mode("GUIDED")
-            # the RTL can be back inside the fence: fly out again. The
-            # recovery of the station stops the fence action for 10 s. The
-            # next fence action comes only 20 m outside the breach
+            # fly out again. The recovery of the station stops the fence
+            # action for 10 s. The next fence action comes only 20 m outside
+            # the breach
             tstart = self.get_sim_time()
             while self.distance_to_home(use_cached_home=True) < RADIUS_M + 6:
                 if self.get_sim_time() - tstart > 60:
@@ -903,6 +909,7 @@ class VortexFaultTests:
                 raise NotAchievedException("test error: the vehicle is not outside the fence (%.1f m)" % distance)
 
             self.start_subtest("the companion changes the mode: no recovery")
+            self.vortex_access_give_control()
             self.vortex_fault_mark()
             for mode in ("LOITER", "BRAKE", "LOITER"):
                 self.vortex_access_assert_mode_accepted(companion, mode, "outside the fence")
@@ -1304,6 +1311,8 @@ class VortexFaultTests:
                 "LAND_REPOSITION": 1,
                 "FS_OPTIONS": 10,
                 "FENCE_ACTION": 4,
+                # longer than the time in BRAKE of this test
+                "FENCE_BRK_WAIT": 300,
             })
             self.wait_ready_to_arm()
             home = self.vortex_fault_zone_upload()
@@ -1627,6 +1636,7 @@ class VortexFaultTests:
             companion = self.vortex_access_open(parameters)
             self.vortex_fault_fly_away(20, 300)
             # positive control: before the failsafe the companion has the control
+            self.vortex_access_give_control()
             self.vortex_access_assert_mode_accepted(companion, "LOITER", "before the failsafe")
             self.change_mode("GUIDED")
             self.vortex_fault_mark()
@@ -1702,13 +1712,13 @@ class VortexFaultTests:
             self.vortex_fault_end_flight(clear)
 
             self.start_subtest("the RC link, then the companion")
-            # a long time limit: the RC loss comes first
-            start(2, 20)
+            # the largest time limit: the RC loss comes first
+            start(2, 10)
             self.set_parameter("SIM_RC_FAIL", 1)
             self.vortex_fault_wait_text("Radio Failsafe", 15)
             self.wait_mode("RTL", timeout=10)
-            # the 20 s of the watchdog end in this time
-            self.delay_sim_time(25)
+            # the 10 s of the watchdog end in this time
+            self.delay_sim_time(15)
             self.vortex_fault_assert_no_text("companion lost")
             self.assert_mode_is("RTL")
         finally:
@@ -1873,11 +1883,11 @@ class VortexFaultTests:
             self.vortex_fault_end_flight(clear)
 
             self.start_subtest("the fence goes off in the segment")
-            # the time for the station to switch the fence off at speedup 20
-            start(timeout_s=20)
+            # the time for the station to switch the fence off: 1 s of the computer at speedup 10
+            start(timeout_s=10)
             self.do_fence_disable()
             fence_off = "ExtCtrl: fence off, holding, home in %u s" % WAIT_S
-            self.vortex_fault_wait_text(fence_off, 25)
+            self.vortex_fault_wait_text(fence_off, 15)
             self.vortex_fault_wait_text("ExtCtrl: fence off, returning", WAIT_S + 10)
             assert_at_the_end(fence_off, "ExtCtrl: fence off, returning")
             self.vortex_fault_assert_no_text("companion lost")
@@ -1889,6 +1899,950 @@ class VortexFaultTests:
             self.set_rc(4, 1500)
             self.vortex_access_close(mission=True)
 
+    # ---- a companion on DDS that is silent ----
+
+    VX_SILENT = "ExtCtrl: no heartbeat from the companion"
+    VX_BACK = "ExtCtrl: companion heartbeat is back"
+    VX_SILENT_SPACING_S = 30        # AP_ExternalControl_Silence::TEXT_SPACING_MS
+    VX_SILENT_TIMEOUT_S = 5         # DDS_HB_TIMEOUT in these tests
+    VX_NO_HEARTBEAT = 0xFFFFFFFF    # DDSL.HbA with no heartbeat since the boot
+
+    def vortex_dds_companion_open(self, agent, parameters=None):
+        '''the vehicle with the DDS agent of this test (vortex_dds_agent.py) and with the companion on MAVLink (SERIAL2).
+        The companion can get the control: a fence limits the distance. It reboots the vehicle. The agent starts after the
+        reboot, so its session is a session of this boot'''
+        wanted = self.vortex_fault_airframe_params()
+        wanted.update({
+            "FENCE_ENABLE": 1,
+            "FENCE_TYPE": 2,
+            "FENCE_ACTION": 1,
+            "FENCE_RADIUS": 300,
+            "DDS_LOSS_ACT": 0,
+            "DDS_LOSS_WAIT": 0,
+            "LOG_DISARMED": 1,
+            # the rates of a model with a serial link. The agent is a Python program
+            "DDS_IMU_MS": 100,
+            "DDS_TIME_MS": 100,
+            "DDS_CLK_MS": 100,
+        })
+        if parameters is not None:
+            wanted.update(parameters)
+        companion = self.vortex_access_open(wanted)
+        # vortex_access_open() sets the largest limit
+        self.set_parameter("DDS_HB_TIMEOUT", self.VX_SILENT_TIMEOUT_S * 1000)
+        self.vortex_fault_mark()
+        agent.start()
+        self.vortex_dds_wait(agent.connected, "DDS session", 120)
+        return companion
+
+    def vortex_dds_wait(self, condition, what, timeout):
+        tstart = self.get_sim_time()
+        while not condition():
+            if self.get_sim_time() - tstart > timeout:
+                raise NotAchievedException("no %s in %u s" % (what, timeout))
+
+    def vortex_dds_assert_texts(self, silent, back):
+        '''the number of the two texts since the last mark'''
+        texts = self.vortex_fault_texts()
+        got = (texts.count(self.VX_SILENT), texts.count(self.VX_BACK))
+        if got != (silent, back):
+            raise NotAchievedException("%u warnings and %u texts back, want %u and %u: %s" % (got + (silent, back, texts)))
+
+    def vortex_dds_records(self, path):
+        '''the DDSL records of a log as (vehicle time in s, record)'''
+        dfreader = self.dfreader_for_path(path)
+        records = []
+        while True:
+            m = dfreader.recv_match(type="DDSL")
+            if m is None:
+                return records
+            records.append((m.TimeUS * 1e-6, m))
+
+    def vortex_dds_window(self, records, name, start_s, end_s):
+        '''the records of one part of a test. They come at about 1 Hz, and no counter goes back'''
+        window = [m for (t, m) in records if start_s <= t <= end_s]
+        self.progress("%s: %u records in %.1f s, the last one is %s" %
+                      (name, len(window), end_s - start_s, window[-1] if window else None))
+        if abs(len(window) - (end_s - start_s)) > 2:
+            raise NotAchievedException("%s: %u records in %.1f s" % (name, len(window), end_s - start_s))
+        for (a, b) in zip(window, window[1:]):
+            if not 0.5e6 < b.TimeUS - a.TimeUS < 1.5e6:
+                raise NotAchievedException("%s: the time between two records is wrong: %s, %s" % (name, a, b))
+            if b.Loop < a.Loop or b.PrF < a.PrF or b.SnF < a.SnF:
+                raise NotAchievedException("%s: a counter went back: %s, %s" % (name, a, b))
+        return window
+
+    def VortexFaultCompanionSilent(self):
+        '''a companion that does not have the control stops its heartbeat: one warning and no action. The heartbeat comes back:
+        one text. The heartbeat comes over DDS, from vortex_dds_agent.py.
+
+        1. The companion stops on the ground: no text while the vehicle is disarmed. The station arms and takes off in
+           GUIDED: the warning comes with the arm. The companion did not show itself, so no loss action comes.
+        2. The pilot flies in LOITER, and the companion stops: one warning after DDS_HB_TIMEOUT. The mode, the height and
+           the position stay, and no second text comes.
+        3. The heartbeat comes back and stops again at once: the new warning comes 30 s after the last one, and not earlier.
+        4. The station writes a wrong DDS_HB_TIMEOUT in flight, 0 and then 30000: the watchdog is not off. The warning comes
+           after the default of 5 s, and not after the 9 s that were there before.
+        5. The companion has the control and stops: only the loss action and its text.
+
+        Source: AP_ExternalControl_Silence and AP_ExternalControl::update(). This test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        TIMEOUT_S = self.VX_SILENT_TIMEOUT_S
+        SPACING_S = self.VX_SILENT_SPACING_S
+        LOST = "ExtCtrl: companion lost, holding"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        texts = self.vortex_collect_timed_texts()
+        companion = None
+        agent = DDSAgent()
+        try:
+            companion = self.vortex_dds_companion_open(agent)
+            self.vortex_dds_wait(agent.heard, "companion heartbeat", 30)
+
+            def warnings():
+                self.drain_mav()
+                return [t for (t, text) in texts if text == self.VX_SILENT]
+
+            def back():
+                self.vortex_fault_mark()
+                agent.beating = True
+                self.vortex_fault_wait_text(self.VX_BACK, 5)
+
+            self.start_subtest("the companion stops on the ground, and the station arms")
+            self.wait_ready_to_arm()
+            agent.beating = False
+            self.vortex_fault_mark()
+            self.delay_sim_time(3 * TIMEOUT_S)
+            self.vortex_dds_assert_texts(0, 0)
+            self.takeoff(20, mode="GUIDED")
+            self.vortex_dds_assert_texts(1, 0)
+            self.vortex_fault_assert_no_text("companion lost")
+            back()
+
+            self.start_subtest("the companion stops while the pilot flies in LOITER")
+            self.hover()
+            self.change_mode("LOITER")
+            # the rate limit of the texts ends
+            self.delay_sim_time(SPACING_S)
+            self.vortex_fault_mark()
+            alt = self.vortex_fault_true_alt()
+            loiter_start_s = self.get_sim_time()
+            agent.beating = False
+            self.vortex_fault_hold(TIMEOUT_S - 2, "LOITER", alt_ref=alt, alt_limit=2, dist_limit=3)
+            self.vortex_dds_assert_texts(0, 0)
+            self.vortex_fault_wait_text(self.VX_SILENT, 5)
+            self.vortex_fault_hold(2 * TIMEOUT_S, "LOITER", alt_ref=alt, alt_limit=2, dist_limit=3)
+            self.vortex_dds_assert_texts(1, 0)
+            self.vortex_fault_assert_no_text("companion lost")
+            loiter_end_s = self.get_sim_time()
+
+            self.start_subtest("the heartbeat comes back and stops again")
+            first_s = warnings()[-1]
+            back()
+            agent.beating = False
+            self.vortex_fault_mark()
+            self.vortex_fault_wait_text(self.VX_SILENT, SPACING_S)
+            spacing = warnings()[-1] - first_s
+            self.progress("the second warning came %.1f s after the first one" % spacing)
+            if not SPACING_S - 1 < spacing < SPACING_S + 3:
+                raise NotAchievedException("the time between two warnings is %.1f s, want %u s" % (spacing, SPACING_S))
+            self.vortex_dds_assert_texts(1, 0)
+            back()
+
+            for wrong in (0, 30000):
+                self.start_subtest("DDS_HB_TIMEOUT %u in flight: the default operates" % wrong)
+                self.set_parameter("DDS_HB_TIMEOUT", 9000)
+                # the rate limit of the texts ends
+                self.delay_sim_time(SPACING_S)
+                self.set_parameter("DDS_HB_TIMEOUT", wrong)
+                self.vortex_fault_mark()
+                agent.beating = False
+                self.vortex_fault_hold(TIMEOUT_S - 2, "LOITER")
+                self.vortex_dds_assert_texts(0, 0)
+                # 5 s after the last heartbeat. The next possible time is 9 s
+                self.vortex_fault_wait_text(self.VX_SILENT, 4)
+                back()
+            self.set_parameter("DDS_HB_TIMEOUT", TIMEOUT_S * 1000)
+
+            self.start_subtest("the companion has the control and stops")
+            self.change_mode("GUIDED")
+            control_start_s = self.get_sim_time()
+            self.delay_sim_time(5)
+            control_end_s = self.get_sim_time()
+            self.vortex_fault_mark()
+            agent.beating = False
+            self.vortex_fault_wait_text(LOST, TIMEOUT_S + 5)
+            alt = self.vortex_fault_true_alt()
+            self.vortex_fault_hold(2 * TIMEOUT_S, "GUIDED", alt_ref=alt, alt_limit=2, dist_limit=3)
+            # also when the companion can not have the control any more
+            self.change_mode("LOITER")
+            self.vortex_fault_hold(2 * TIMEOUT_S, "LOITER")
+            agent.beating = True
+            self.delay_sim_time(3)
+            self.vortex_dds_assert_texts(0, 0)
+            if self.vortex_fault_texts().count(LOST) != 1:
+                raise NotAchievedException("want one text of the loss action")
+
+            self.start_subtest("the log has the control and the silence")
+            records = self.vortex_dds_records(self.current_onboard_log_filepath())
+            # the control starts less than 1 s after the mode
+            window = self.vortex_dds_window(records, "in control", control_start_s + 1, control_end_s)
+            if any(m.Ctl != 1 for m in window):
+                raise NotAchievedException("DDSL.Ctl must be 1 while the companion has the control")
+            window = self.vortex_dds_window(records, "silent in LOITER", loiter_start_s, loiter_end_s)
+            if any(m.Ctl != 0 for m in window) or window[-1].HbA < 2 * TIMEOUT_S * 1000:
+                raise NotAchievedException("DDSL.Ctl must be 0, and DDSL.HbA must have the age: %s" % window[-1])
+        finally:
+            agent.stop()
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
+    def VortexFaultDDSLinkLog(self):
+        '''the log record DDSL has the state of the DDS link at 1 Hz, on the ground:
+
+        1. a session with no heartbeat since the boot: the age is 0xFFFFFFFF;
+        2. a heartbeat: the age is small. The loops and the sequence numbers go on;
+        3. the companion stops: the age goes up with the time, and the session stays;
+        4. the agent stops: the record goes on, and the session ends;
+        5. DDS_ENABLE 0: no record.
+
+        The heartbeat comes from vortex_dds_agent.py. Source: AP_DDS_Client::write_link_log(). This test needs a build with
+        DDS. It does not stop the DDS thread: no command does this'''
+        self.vortex_access_need_dds()
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        agent = DDSAgent(beating=False)
+        try:
+            companion = self.vortex_dds_companion_open(agent)
+            parts = {}
+
+            def part(name, seconds):
+                self.delay_sim_time(1)
+                start_s = self.get_sim_time()
+                self.delay_sim_time(seconds)
+                parts[name] = (start_s, self.get_sim_time())
+
+            part("no heartbeat", 6)
+            agent.beating = True
+            self.vortex_dds_wait(agent.heard, "companion heartbeat", 30)
+            part("a heartbeat", 10)
+            agent.beating = False
+            part("a silent companion", 10)
+            agent.stop()
+            # the vehicle finds the loss in 3 s
+            self.delay_sim_time(5)
+            part("no agent", 15)
+            self.vortex_fault_assert_no_text("ExtCtrl:")
+            path = self.current_onboard_log_filepath()
+
+            # a reboot ends each link
+            companion.close()
+            companion = None
+            self.set_parameter("DDS_ENABLE", 0)
+            self.vortex_fault_mark()
+            self.reboot_sitl()
+            self.delay_sim_time(10)
+            self.vortex_fault_assert_no_text("ExtCtrl:")
+            no_dds_path = self.current_onboard_log_filepath()
+            if no_dds_path == path:
+                raise NotAchievedException("test error: the vehicle has no new log")
+
+            records = self.vortex_dds_records(path)
+            got = {name: self.vortex_dds_window(records, name, *times) for (name, times) in parts.items()}
+
+            def check(name, what, condition):
+                wrong = [str(m) for m in got[name] if not condition(m)]
+                if wrong:
+                    raise NotAchievedException("%s: %s: %s" % (name, what, wrong[:3]))
+
+            for (name, connected) in (("no heartbeat", 1), ("a heartbeat", 1), ("a silent companion", 1), ("no agent", 0)):
+                check(name, "the state of the session is wrong", lambda m: m.Con == connected)
+                check(name, "a disarmed vehicle gives no control", lambda m: m.Ctl == 0)
+            check("no heartbeat", "the age must be 0xFFFFFFFF", lambda m: m.HbA == self.VX_NO_HEARTBEAT)
+            check("a heartbeat", "the age is too large", lambda m: m.HbA < 2000)
+            for name in ("no heartbeat", "a heartbeat", "a silent companion"):
+                check(name, "too many messages wait for an acknowledge", lambda m: (m.Snt - m.Ack) & 0xFFFF <= 8)
+                for (a, b) in zip(got[name], got[name][1:]):
+                    if b.Loop - a.Loop < 10 or a.Snt == b.Snt:
+                        raise NotAchievedException("%s: the DDS thread did not go on: %s, %s" % (name, a, b))
+            for name in ("a silent companion", "no agent"):
+                for (a, b) in zip(got[name], got[name][1:]):
+                    if abs((b.HbA - a.HbA) - (b.TimeUS - a.TimeUS) * 0.001) > 50:
+                        raise NotAchievedException("%s: the age does not go up with the time: %s, %s" % (name, a, b))
+            if got["no agent"][-1].HbA < 25000:
+                raise NotAchievedException("the age is too small: %s" % got["no agent"][-1])
+
+            if self.dfreader_for_path(no_dds_path).recv_match(type="PARM") is None:
+                raise NotAchievedException("test error: the log with DDS_ENABLE 0 is empty")
+            if self.vortex_dds_records(no_dds_path):
+                raise NotAchievedException("a DDSL record came with DDS_ENABLE 0")
+        finally:
+            agent.stop()
+            self.vortex_access_close(companion)
+
+    def VortexFaultSilentCompanionMode(self):
+        '''a silent companion on DDS keeps its right on MAVLink. It selected LOITER itself, its heartbeat stops, and then it
+        selects RTL: accepted, with the class "companion" in VX_MODE. After a person selected LOITER, the same RTL is refused
+        and the mode stays (F-19, R2: companion_mode_rule()). The heartbeat comes over DDS, from vortex_dds_agent.py. This
+        test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        agent = DDSAgent()
+        try:
+            companion = self.vortex_dds_companion_open(agent)
+            self.vortex_dds_wait(agent.heard, "companion heartbeat", 30)
+            # the return must not end in the first part
+            self.vortex_fault_fly_away(20, 150)
+
+            self.start_subtest("LOITER of the companion, a silence, and its RTL")
+            self.vortex_access_give_control()
+            self.vortex_access_assert_mode_accepted(companion, "LOITER", "with the control")
+            self.vortex_fault_mark()
+            agent.beating = False
+            self.vortex_fault_wait_text(self.VX_SILENT, self.VX_SILENT_TIMEOUT_S + 5)
+            self.vortex_fault_hold(5, "LOITER")
+            self.vortex_access_assert_mode_accepted(companion, "RTL", "after the silence started")
+            value = (COMPANION | self.get_mode_from_mode_mapping("LOITER") << 8 |
+                     self.get_mode_from_mode_mapping("RTL") << 16 | RAW_COMPANION_COMMAND << 24)
+
+            def is_mode(m):
+                return m.name == "VX_MODE" and m.value == value
+            if self.vortex_wait_on(companion, "NAMED_VALUE_INT", 5, is_mode) is None:
+                raise NotAchievedException("no VX_MODE=%#010x on the link of the companion" % value)
+            self.vortex_dds_assert_texts(1, 0)
+
+            self.start_subtest("LOITER of a person, and the RTL of the companion")
+            self.change_mode("LOITER")
+            self.vortex_access_assert_modes_refused(companion, ["RTL"], "after a person selected LOITER")
+            self.vortex_fault_hold(5, "LOITER")
+        finally:
+            agent.stop()
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
+    def VortexFaultControlStatus(self):
+        '''the control status over DDS, with the fields of the companion interface 6. The companion sends its heartbeat:
+
+        1. the station takes off in GUIDED: the companion loses its control with the reason 12 (a target of the station),
+           and the station is the owner of the target. The heartbeat does not give the control back;
+        2. the station selects GUIDED again: the companion has the control. The target of the station stays;
+        3. a "go to" of the station: the control ends again, with one count, and the vehicle arrives;
+        4. a reboot: the number of the boot is different, and it is not 0.
+
+        Source: AP_ExternalControl::note_guided_target() and AP_DDS_Boot_Id. This test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        OTHER_TARGET = 12
+        STATION = 2
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        agent = DDSAgent()
+        try:
+            companion = self.vortex_dds_companion_open(agent)
+            self.vortex_dds_wait(agent.heard, "companion heartbeat", 30)
+            self.vortex_dds_wait(lambda: agent.status is not None, "control status", 5)
+
+            def wait_status(what, count=None, **wanted):
+                '''wait for the values, and for the count of the changes. Return the count'''
+                def agrees():
+                    agent.check()
+                    status = agent.status
+                    return status is not None and all(getattr(status, name) == value for (name, value) in wanted.items())
+                try:
+                    self.vortex_dds_wait(agrees, what, 5)
+                except NotAchievedException:
+                    raise NotAchievedException("%s: the status is %s, want %s" % (what, agent.status, wanted))
+                status = agent.status
+                self.progress("%s: %s" % (what, status))
+                if count is not None and status.change_count != count:
+                    raise NotAchievedException("%s: the change count is %u, want %u" % (what, status.change_count, count))
+                return status.change_count
+
+            self.start_subtest("the take-off of the station")
+            boot_id = agent.status.boot_id
+            wait_status("on the ground", in_control=False, segment=False, segment_limit_ms=0, target_owner=0)
+            self.change_mode("GUIDED")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            count = wait_status("armed in GUIDED", in_control=True, target_owner=0)
+            self.user_takeoff(alt_min=15)
+            wait_status("after the take-off", count + 1, in_control=False, reason=OTHER_TARGET, target_owner=STATION)
+            self.delay_sim_time(5)
+            wait_status("with the heartbeat", count + 1, in_control=False, reason=OTHER_TARGET, target_owner=STATION)
+
+            self.start_subtest("GUIDED of the station gives the control back")
+            self.vortex_access_give_control()
+            wait_status("after GUIDED", count + 2, in_control=True, target_owner=STATION)
+
+            self.start_subtest("a target of the station in the control")
+            self.fly_guided_move_local(40, 0, 15)
+            wait_status("after the target", count + 3, in_control=False, reason=OTHER_TARGET, target_owner=STATION)
+            self.vortex_fault_assert_no_text("companion lost")
+
+            self.start_subtest("a reboot gives a different number")
+            self.disarm_vehicle(force=True)
+            companion.close()
+            companion = None
+            self.reboot_sitl()
+            statuses = []
+
+            def new_boot():
+                agent.check()
+                # the thread of the agent forgets the status at the start of a session
+                status = agent.status
+                if status is not None and status.boot_id != boot_id:
+                    statuses.append(status)
+                return len(statuses) > 0
+            # also the time until the session is complete
+            self.vortex_dds_wait(new_boot, "different number of the boot", 120)
+            self.progress("the number of the boot was %08x, and it is %08x" % (boot_id, statuses[0].boot_id))
+            if 0 in (boot_id, statuses[0].boot_id):
+                raise NotAchievedException("the number of a boot is 0")
+        finally:
+            agent.stop()
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
+    def VortexFaultCompanionOwnHold(self):
+        '''DDS_LOSS_WAIT in a hold that the companion selected itself, on Copter. VortexCompanionWait has the cases that each
+        vehicle type has.
+
+        1. BRAKE of the companion, and its heartbeat stops: the vehicle stays at its place, and it returns at the end of the
+           wait. The same with LOITER and a low throttle stick.
+        2. A companion that operates stays in BRAKE for longer than the wait, and then it selects RTL itself.
+        3. A battery failsafe with no action in the wait: RTL on the straight line at once.
+        4. The pilot moves the roll stick in the wait: no return.
+        5. The pilot moves the roll stick in LOITER, and then the heartbeat stops: no wait. The text about the silence
+           comes.
+
+        Source: AP_ExternalControl_LossWait and AP_ExternalControl_Copter::pilot_moves_vehicle(). This test needs a build
+        with DDS'''
+        self.vortex_access_need_dds()
+        WAIT_S = 20
+        SOON_S = self.VX_SILENT_TIMEOUT_S + 5
+        LOST = "ExtCtrl: companion lost, holding, home in %u s" % WAIT_S
+        RETURN = "ExtCtrl: companion lost, returning"
+        ENDED = "ExtCtrl: wait ended, no return"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        agent = DDSAgent()
+        try:
+            battery = self.vortex_fault_battery_params()
+            battery.update({
+                "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V,
+                # only the wait acts on the battery failsafe
+                "BATT_FS_LOW_ACT": 0,
+                "BATT_LOW_TIMER": 2,
+            })
+            self.set_parameters(battery)
+            companion = self.vortex_dds_companion_open(agent)
+            self.set_parameter("DDS_LOSS_WAIT", WAIT_S)
+            self.vortex_dds_wait(agent.heard, "companion heartbeat", 30)
+            self.vortex_fault_fly_away(20, 100)
+
+            def own_hold(mode):
+                agent.beating = True
+                self.change_mode("GUIDED")
+                # the vehicle stops first, so that the hold has no way
+                self.wait_groundspeed(0, 0.5, timeout=30)
+                self.vortex_access_assert_mode_accepted(companion, mode, "with the control")
+                self.delay_sim_time(2)
+                self.vortex_fault_mark()
+
+            def lost(mode):
+                own_hold(mode)
+                agent.beating = False
+                self.vortex_fault_wait_text(LOST, SOON_S)
+
+            self.start_subtest("BRAKE of the companion, and its heartbeat stops")
+            lost("BRAKE")
+            lost_s = self.get_sim_time()
+            self.vortex_fault_hold(WAIT_S - 5, "BRAKE", alt_ref=self.vortex_fault_true_alt(), alt_limit=2, dist_limit=3)
+            self.vortex_fault_assert_no_text(RETURN)
+            self.vortex_fault_wait_text(RETURN, 15)
+            seconds = self.get_sim_time() - lost_s
+            self.wait_mode("SMART_RTL", timeout=5)
+            # the test reads the two times 1 s late at most, and 2 s more are for a slow computer
+            if seconds < WAIT_S - 2 or seconds > WAIT_S + 3:
+                raise NotAchievedException("the return came after %.1f s, want %u s" % (seconds, WAIT_S))
+            self.vortex_dds_assert_texts(0, 0)
+
+            self.start_subtest("LOITER of the companion with a low throttle stick: the stick is no act of the pilot")
+            self.set_rc(3, 1000)
+            lost("LOITER")
+            self.vortex_fault_hold(WAIT_S - 5, "LOITER", alt_ref=self.vortex_fault_true_alt(), alt_limit=2, dist_limit=3)
+            self.vortex_fault_wait_text(RETURN, 15)
+            self.wait_mode("SMART_RTL", timeout=5)
+            self.set_rc(3, 1500)
+
+            self.start_subtest("a companion that operates selects RTL itself")
+            own_hold("BRAKE")
+            self.vortex_fault_hold(WAIT_S + 10, "BRAKE")
+            self.vortex_fault_assert_no_text("ExtCtrl:")
+            self.vortex_access_assert_mode_accepted(companion, "RTL", "in its own BRAKE")
+
+            self.start_subtest("the pilot moves the roll stick in the wait")
+            lost("LOITER")
+            self.set_rc(1, 1600)
+            self.vortex_fault_wait_text(ENDED, 5)
+            self.set_rc(1, 1500)
+            self.vortex_fault_hold(WAIT_S + 5, "LOITER")
+            self.vortex_fault_assert_no_text(RETURN)
+
+            self.start_subtest("the pilot moves the roll stick before the silence")
+            own_hold("LOITER")
+            # the last warning is older than 30 s: none came in this flight
+            self.set_rc(1, 1600)
+            self.delay_sim_time(2)
+            self.set_rc(1, 1500)
+            agent.beating = False
+            self.vortex_fault_wait_text(self.VX_SILENT, SOON_S)
+            self.vortex_fault_hold(WAIT_S + 5, "LOITER")
+            self.vortex_fault_assert_no_text(LOST, RETURN)
+
+            # the last part: a battery failsafe stays until a reboot
+            self.start_subtest("a battery failsafe with no action in the wait")
+            lost("BRAKE")
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            # half of the wait
+            self.vortex_fault_wait_text("ExtCtrl: battery low, returning", WAIT_S / 2)
+            self.wait_mode("RTL", timeout=5)
+        finally:
+            agent.stop()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_FULL_V)
+            self.set_rc(1, 1500)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
+    def VortexFaultCompanionPositionBack(self):
+        '''owner ruling of 2026-12-25: a lost position stops the wait of DDS_LOSS_WAIT. When the position is good again for
+        5 s, and no person acted, the vehicle holds in BRAKE, waits again and returns.
+
+        1. BRAKE of the companion, and its heartbeat stops. The GPS goes off for 10 s with a wind of 5 m/s from the east:
+           ALT_HOLD, then BRAKE and a new wait. The heartbeat comes back: the companion cannot select a mode, and the wait
+           continues. The GPS goes off a second time: one more new wait, with its full time. Then the return comes. The GPS
+           goes off on this return: 5 s after the position is good, the return starts again with no BRAKE and no new wait.
+        2. The companion is lost in GUIDED. The pilot moves the roll stick in ALT_HOLD: no return.
+        3. The same, and the station selects LOITER when the position is back: no return.
+        4. A battery failsafe with no action in ALT_HOLD: RTL on the straight line, with no new wait.
+
+        The numbers: the vehicle is 100 m north of home, and the fence has 300 m. In 25 s the wind moves it up to 125 m to the
+        west: 160 m from home. The return has 1 m/s until the EKF failsafe, so that it does not come home before it. The wait
+        is 20 s, and a hold of 25 s shows that no return comes. SmartRTL is off after 15 s with no position, so SMART_RTL and
+        RTL are correct.
+
+        Source: AP_Vehicle_WaitAgain, ArduCopter/wait_again.cpp and AP_ExternalControl::start_loss_wait_again(). This test
+        needs a build with DDS. Vehicle time: about 470 s'''
+        self.vortex_access_need_dds()
+        WAIT_S = 20
+        SOON_S = self.VX_SILENT_TIMEOUT_S + 5
+        LOST = "ExtCtrl: companion lost, holding, home in %u s" % WAIT_S
+        NO_POSITION = "ExtCtrl: no position, the return waits for it"
+        AGAIN = "ExtCtrl: position good, home in %u s, select mode" % WAIT_S
+        RETURN = "ExtCtrl: companion lost, returning"
+        ENDED = "ExtCtrl: wait ended, no return"
+        clear = {"SIM_GPS1_ENABLE": 1, "SIM_WIND_SPD": 0, "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V}
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        texts = self.vortex_collect_timed_texts()
+        companion = None
+        agent = DDSAgent()
+        try:
+            wanted = self.vortex_fault_battery_params()
+            wanted.update(clear)
+            wanted.update({
+                # only the wait acts on the battery failsafe
+                "BATT_FS_LOW_ACT": 0,
+                "BATT_LOW_TIMER": 2,
+                "FS_EKF_ACTION": 2,
+            })
+            self.set_parameters(wanted)
+            companion = self.vortex_dds_companion_open(agent)
+            self.set_parameter("DDS_LOSS_WAIT", WAIT_S)
+            self.vortex_dds_wait(agent.heard, "companion heartbeat", 30)
+            self.vortex_fault_fly_away(20, 100)
+
+            def lost(own_hold):
+                '''the companion has the control in GUIDED, or it selected BRAKE itself. Then its heartbeat stops'''
+                agent.beating = True
+                self.change_mode("GUIDED")
+                self.wait_groundspeed(0, 0.5, timeout=30)
+                self.delay_sim_time(2)
+                if own_hold:
+                    self.vortex_access_assert_mode_accepted(companion, "BRAKE", "with the control")
+                    self.delay_sim_time(2)
+                self.vortex_fault_mark()
+                agent.beating = False
+                self.vortex_fault_wait_text(LOST, SOON_S)
+
+            def no_position():
+                self.set_parameter("SIM_GPS1_ENABLE", 0)
+                self.vortex_fault_wait_text("EKF Failsafe", 25)
+                self.wait_mode("ALT_HOLD", timeout=5)
+                self.vortex_fault_wait_text(NO_POSITION, 2)
+
+            def position_back():
+                self.set_parameter("SIM_GPS1_ENABLE", 1)
+                self.vortex_fault_wait_text("EKF Failsafe Cleared", 60)
+
+            def again():
+                position_back()
+                self.vortex_fault_wait_text(AGAIN, 10)
+                self.wait_mode("BRAKE", timeout=5)
+                took = self.vortex_fence_wait_time(texts, AGAIN) - self.vortex_fence_wait_time(texts, "EKF Failsafe Cleared")
+                self.progress("the new wait came %.1f s after the end of the EKF failsafe" % took)
+                # 5 s, and 2 s for the check at 10 Hz and for a slow computer
+                if took < 4 or took > 7:
+                    raise NotAchievedException("the new wait came after %.1f s, want 5 s" % took)
+
+            self.start_subtest("wind, a companion that comes back, and a GPS that goes two times")
+            lost(True)
+            self.set_parameters({"SIM_WIND_DIR": 90, "SIM_WIND_SPD": 5})
+            tstart = self.get_sim_time()
+            no_position()
+            left = tstart + 10 - self.get_sim_time()
+            if left > 0:
+                self.delay_sim_time(left)
+            again()
+            self.set_parameter("SIM_WIND_SPD", 0)
+            agent.beating = True
+            self.vortex_fault_hold(5, "BRAKE")
+            self.vortex_access_assert_modes_refused(companion, ["LOITER"], "in the wait after a lost position")
+            self.vortex_fault_assert_no_text(ENDED, RETURN)
+            self.vortex_fault_mark()
+            no_position()
+            again()
+            self.vortex_fault_hold(WAIT_S - 5, "BRAKE")
+            speed = self.get_parameter("WP_SPD")
+            self.set_parameter("WP_SPD", 1)
+            self.vortex_fault_wait_text(RETURN, 15)
+            took = self.vortex_fence_wait_time(texts, RETURN) - self.vortex_fence_wait_time(texts, AGAIN)
+            self.progress("the return came %.1f s after the start of the new wait" % took)
+            if took < WAIT_S - 1 or took > WAIT_S + 3:
+                raise NotAchievedException("the return came after %.1f s, want %u s" % (took, WAIT_S))
+            self.vortex_fence_wait_mode_in(["SMART_RTL", "RTL"], 5)
+
+            self.start_subtest("the position is lost on the return")
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("SMART_RTL", "ALT_HOLD", "RTL"):
+                no_position()
+                position_back()
+                self.vortex_fault_wait_text(RETURN, 10)
+                self.vortex_fence_wait_mode_in(["SMART_RTL", "RTL"], 5)
+                took = self.vortex_fence_wait_time(texts, RETURN) - self.vortex_fence_wait_time(texts, "EKF Failsafe Cleared")
+                self.progress("the return came %.1f s after the end of the EKF failsafe" % took)
+                if took < 4 or took > 7:
+                    raise NotAchievedException("the return came after %.1f s, want 5 s" % took)
+            self.vortex_fault_assert_no_text(AGAIN)
+            self.set_parameter("WP_SPD", speed)
+
+            self.start_subtest("the pilot moves a stick")
+            lost(False)
+            no_position()
+            self.set_rc(1, 1600)
+            self.vortex_fault_wait_text(ENDED, 5)
+            self.set_rc(1, 1500)
+            position_back()
+            self.vortex_fault_hold(WAIT_S + 5, "ALT_HOLD")
+            self.vortex_fault_assert_no_text(AGAIN, RETURN)
+
+            self.start_subtest("the station selects LOITER")
+            lost(False)
+            no_position()
+            position_back()
+            self.change_mode("LOITER")
+            self.vortex_fault_wait_text(ENDED, 5)
+            self.vortex_fault_hold(WAIT_S + 5, "LOITER")
+            self.vortex_fault_assert_no_text(AGAIN, RETURN)
+
+            # the last part: a battery failsafe stays until a reboot
+            self.start_subtest("a battery failsafe with no action")
+            lost(False)
+            no_position()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("Battery 1 is low", 10)
+            self.vortex_fault_hold(3, "ALT_HOLD")
+            position_back()
+            self.vortex_fault_wait_text("ExtCtrl: battery low, returning", 10)
+            self.wait_mode("RTL", timeout=5)
+            self.vortex_fault_assert_no_text(AGAIN)
+        finally:
+            agent.stop()
+            self.set_parameters(clear)
+            self.set_rc(1, 1500)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
+    # ---- the position topics of DDS ----
+
+    # the topics that need a known estimate
+    VX_ESTIMATE_TOPICS = ("pose", "twist", "geopose")
+
+    def vortex_dds_clock(self):
+        '''the time of the DDS stamps minus the time since the boot, in s. The stamps are UTC, and an armed vehicle does not
+        change its UTC time'''
+        m = self.assert_receive_message("SYSTEM_TIME", timeout=5)
+        if m.time_unix_usec == 0:
+            raise NotAchievedException("test error: the vehicle has no UTC time")
+        return m.time_unix_usec * 1e-6 - m.time_boot_ms * 1e-3
+
+    def vortex_dds_around(self, agent, name, stamp):
+        '''the last message of a topic before a time, and the first one after it. The time in MAVLink has steps of 1 ms, so
+        2 ms are sufficient for the two times of the clock'''
+        MARGIN_S = 0.002
+        self.vortex_dds_wait(lambda: any(s.stamp > stamp + MARGIN_S for s in agent.samples[name][-3:]), name, 5)
+        samples = list(agent.samples[name])
+        before = [s for s in samples if s.stamp < stamp - MARGIN_S]
+        after = [s for s in samples if s.stamp > stamp + MARGIN_S]
+        if not before:
+            raise NotAchievedException("no message of %s before the time" % name)
+        return (before[-1], after[0])
+
+    def vortex_dds_assert_position(self, agent):
+        '''10 times: GLOBAL_POSITION_INT is between the DDS message before it and the DDS message after it.
+
+        The limit of the latitude and the longitude is the resolution of the vehicle, 1e-7 degrees (11 mm). A value of 32
+        bits has steps of 3.8e-6 degrees here. The hover moves the vehicle by less than 5 mm between two messages in an arc,
+        and the two messages have the straight part of the movement. The altitude has steps of 0.01 m. relative_alt and the
+        pose come to the height above home on two ways, so their limit is larger. A velocity changes by less than 0.1 m/s in
+        the 34 ms between two messages: this is an acceleration of 3 m/s/s, and the vehicle hovers'''
+        clock = self.vortex_dds_clock()
+        worst = {}
+        for _ in range(10):
+            m = self.assert_receive_message("GLOBAL_POSITION_INT", timeout=5)
+            stamp = clock + m.time_boot_ms * 1e-3
+            wanted = {
+                "geopose": ((0, m.lat * 1e-7, 1.01e-7), (1, m.lon * 1e-7, 1.01e-7), (2, m.alt * 1e-3, 0.02)),
+                "pose": ((2, m.relative_alt * 1e-3, 0.3),),
+                "twist": ((0, m.vy * 0.01, 0.1), (1, m.vx * 0.01, 0.1), (2, m.vz * -0.01, 0.1)),
+            }
+            for (name, values) in wanted.items():
+                (before, after) = self.vortex_dds_around(agent, name, stamp)
+                for (i, value, limit) in values:
+                    pair = (before.values[i], after.values[i])
+                    error = max(min(pair) - value, value - max(pair), 0)
+                    worst[(name, i)] = max(worst.get((name, i), 0), error)
+                    if error > limit:
+                        raise NotAchievedException("%s, value %u: MAVLink has %.9f, DDS has %.9f before and %.9f after it" %
+                                                   (name, i, value, pair[0], pair[1]))
+        self.progress("the largest differences between DDS and MAVLink: %s" % worst)
+
+    def vortex_dds_distance(self, sample, loc):
+        '''the distance in m from a message with a latitude and a longitude to a location'''
+        return self.get_distance(mavutil.location(sample.values[0], sample.values[1]), loc)
+
+    def VortexFaultPositionTopics(self):
+        '''the topics of the position and the velocity (DDS) send a message only while the vehicle knows the value.
+
+        1. The vehicle starts with no GPS: no message on the four topics, thus no latitude 0. /ap/time continues.
+        2. The GPS starts. The EKF examines the GPS for 10 s (NavEKF3_core::calcGpsGoodToAlign()), and then the origin
+           starts. The other three topics start when the EKF uses the GPS: it also needs the bias of the gyros
+           (readyToUseGPS()), about 36 s after its start. Before this time the AHRS gives the raw position of the GPS, and
+           the three topics must stay silent.
+        3. In GUIDED each value agrees with GLOBAL_POSITION_INT.
+        4. The GPS stops in GUIDED. The EKF gives its position up 7 s after the last GPS data (posRetryTimeNoVel_ms), and
+           the three topics stop. They stay silent, also in the constant position mode of the EKF (after 15 s). The
+           origin and the time continue. The pilot moves the vehicle away from the place of the loss.
+        5. The GPS comes back: the topics start with the place where the vehicle is now, and with no old message.
+
+        The messages come to vortex_dds_agent.py. Source: AP_DDS_Estimate. This test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        ESTIMATE = self.VX_ESTIMATE_TOPICS
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        agent = DDSAgent()
+        try:
+            self.start_subtest("no GPS since the boot: no message")
+            companion = self.vortex_dds_companion_open(agent, {
+                "SIM_GPS1_ENABLE": 0,
+                # the vehicle flies about 60 m with no position
+                "FENCE_RADIUS": 1000,
+            })
+            # the EKF starts in the first seconds. /ap/time comes 10 times in a second
+            time_count = agent.time_count
+            self.delay_sim_time(15)
+            if agent.time_count - time_count < 100:
+                raise NotAchievedException("test error: only %u messages of /ap/time" % (agent.time_count - time_count))
+            flags = self.assert_receive_message("EKF_STATUS_REPORT", timeout=5).flags
+            if not flags & mavutil.mavlink.ESTIMATOR_ATTITUDE:
+                raise NotAchievedException("test error: the EKF did not start")
+            if any(agent.counts().values()):
+                raise NotAchievedException("messages came with no position: %s" % agent.counts())
+
+            self.start_subtest("the GPS starts: the topics wait for the EKF")
+            place = self.sim_location()
+            self.set_parameter("SIM_GPS1_ENABLE", 1)
+            self.assert_receive_message("GPS_RAW_INT", timeout=30, condition="GPS_RAW_INT.fix_type>=3")
+            fix_s = self.get_sim_time()
+            self.vortex_dds_wait(lambda: any(agent.counts().values()), "first message", 90)
+            wait_s = self.get_sim_time() - fix_s
+            self.progress("the first message came %.1f s after the 3D fix: %s" % (wait_s, agent.counts()))
+            # the EKF examines the GPS for 10 s. Half of it is far from this and from 0
+            if wait_s < 5:
+                raise NotAchievedException("a message came %.1f s after the 3D fix: the EKF did not use the GPS" % wait_s)
+            self.vortex_dds_wait(lambda: any(agent.counts()[name] for name in ESTIMATE), "position or velocity", 60)
+            # The text and the message have different links: 2 s are more than the difference
+            self.vortex_fault_wait_text("is using GPS", 2)
+            # the origin comes 1 time in a second
+            self.vortex_dds_wait(lambda: all(agent.counts().values()), "message on each topic", 5)
+
+            self.start_subtest("GUIDED: the values agree with MAVLink")
+            self.takeoff(20, mode="GUIDED")
+            self.hover()
+            self.delay_sim_time(5, reason="the vehicle holds its position")
+            self.vortex_dds_assert_position(agent)
+
+            self.start_subtest("the GPS stops in GUIDED: the topics stop")
+            clock = self.vortex_dds_clock()
+            off = clock + self.get_sim_time()
+            self.vortex_fault_mark()
+            self.set_parameter("SIM_GPS1_ENABLE", 0)
+            self.vortex_fault_wait_text("EKF Failsafe", 30)
+            self.wait_mode("ALT_HOLD", timeout=10)
+            lost_place = self.sim_location()
+            last = {}
+            for name in ESTIMATE:
+                last[name] = agent.samples[name][-1].stamp
+                self.progress("the last message of %s came %.2f s after the GPS stopped" % (name, last[name] - off))
+                # 7 s, and the time of the parameter and of the last GPS data (less than 1 s). Before 5.5 s the flight code
+                # still uses the position. The EKF failsafe comes 1 s after the loss, so 10 s is later than all of them
+                if not 5.5 < last[name] - off < 10:
+                    raise NotAchievedException("%s stopped %.2f s after the GPS, want about 7 s" % (name, last[name] - off))
+            counts = agent.counts()
+            time_count = agent.time_count
+            # 11 degrees for 12 s, then level for 6 s. With the air drag of SITL the vehicle moves about 60 m with 6 m/s or
+            # less, and at the end it has less than 1 m/s (calculated)
+            self.set_rc(2, 1300)
+            self.delay_sim_time(12)
+            self.set_rc(2, 1500)
+            self.delay_sim_time(6)
+            silent = agent.counts()
+            if any(silent[name] != counts[name] for name in ESTIMATE):
+                raise NotAchievedException("messages came with no position: %s, then %s" % (counts, silent))
+            # 18 s: 18 messages of the origin and 180 of the time
+            if silent["origin"] - counts["origin"] < 12 or agent.time_count - time_count < 120:
+                raise NotAchievedException("the origin and the time must continue")
+            moved = self.get_distance(self.sim_location(), lost_place)
+            if moved < 25:
+                raise NotAchievedException("test error: the vehicle moved only %.1f m" % moved)
+
+            self.start_subtest("the GPS comes back: the topics start again")
+            on = clock + self.get_sim_time()
+            self.set_parameter("SIM_GPS1_ENABLE", 1)
+            self.vortex_dds_wait(lambda: agent.counts()["geopose"] > silent["geopose"], "geopose", 90)
+            here = self.sim_location()
+            first = agent.samples["geopose"][silent["geopose"]]
+            distance = self.vortex_dds_distance(first, here)
+            self.progress("the first position came %.1f s after the GPS, %.1f m from the true place. The movement: %.1f m" %
+                          (first.stamp - on, distance, moved))
+            # the vehicle moves with less than 5 m/s, and the test sees the message after less than 1 s. The GPS of SITL has
+            # an error of less than 1 m. The place of the loss is 25 m away or more
+            if distance > 10:
+                raise NotAchievedException("the first position is %.1f m from the true place" % distance)
+            self.vortex_dds_wait(lambda: all(agent.counts()[name] > silent[name] for name in ESTIMATE), "each topic", 5)
+            for name in ESTIMATE:
+                if agent.samples[name][silent[name]].stamp < on:
+                    raise NotAchievedException("%s started with an old message" % name)
+            self.wait_ekf_happy(timeout=30)
+            self.delay_sim_time(5, reason="the EKF settles")
+            self.vortex_dds_assert_position(agent)
+
+            self.start_subtest("each message of this flight")
+            if agent.sessions != 1:
+                raise NotAchievedException("test error: %u DDS sessions, want 1" % agent.sessions)
+            for (name, limit) in (("geopose", 500), ("origin", 5)):
+                # the origin is the first position of the EKF. The flight stays in 500 m
+                worst = max(self.vortex_dds_distance(s, place) for s in agent.samples[name])
+                self.progress("%s: the largest distance from the start is %.1f m" % (name, worst))
+                if worst > limit:
+                    raise NotAchievedException("%s has a place %.1f m from the start" % (name, worst))
+            for (name, samples) in agent.samples.items():
+                if any(b.stamp <= a.stamp for (a, b) in zip(samples, samples[1:])):
+                    raise NotAchievedException("the time of %s went back" % name)
+        finally:
+            agent.stop()
+            self.set_rc(2, 1500)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
+    def VortexFaultHomeAndOrigin(self):
+        '''the pose topic is relative to home, and the position target of the companion is relative to the EKF origin.
+
+        The station moves home 50 m to the north in flight. /ap/pose/filtered changes by 50 m, and LOCAL_POSITION_NED and
+        /ap/gps_global_origin/filtered do not. Then the companion sends one position target on /ap/cmd_traj. The vehicle
+        flies to this place from the origin, not from home. Source: AP_DDS_Client::update_topic() and
+        AP_DDS_External_Control::handle_trajectory(). This test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        mav = mavutil.mavlink
+        HOME_NORTH_M = 50
+        (NORTH_M, EAST_M, UP_M) = (30, 10, 20)
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        agent = DDSAgent()
+        try:
+            companion = self.vortex_dds_companion_open(agent)
+            self.vortex_dds_wait(agent.heard, "companion heartbeat", 30)
+            self.takeoff(UP_M, mode="GUIDED")
+            self.hover()
+            self.delay_sim_time(5, reason="the vehicle holds its position")
+
+            def positions():
+                '''(north, east) from the origin (MAVLink), and (north, east) of the pose topic at the same time'''
+                clock = self.vortex_dds_clock()
+                m = self.assert_receive_message("LOCAL_POSITION_NED", timeout=5)
+                (_, pose) = self.vortex_dds_around(agent, "pose", clock + m.time_boot_ms * 1e-3)
+                self.progress("from the EKF origin: north %.2f m, east %.2f m. /ap/pose/filtered: north %.2f m, east %.2f m" %
+                              (m.x, m.y, pose.values[1], pose.values[0]))
+                return ((m.x, m.y), (pose.values[1], pose.values[0]))
+
+            def assert_offset(where, home_north):
+                (local, pose) = positions()
+                # home is at the origin at the start, with the movement of the EKF before the arm: less than 0.5 m. The
+                # vehicle moves with less than 2 m/s for 34 ms
+                if abs(local[0] - pose[0] - home_north) > 2 or abs(local[1] - pose[1]) > 2:
+                    raise NotAchievedException("%s: the pose is not relative to home: %s and %s" % (where, local, pose))
+
+            assert_offset("home at the origin", 0)
+            origin = agent.samples["origin"][-1].values
+
+            self.start_subtest("the station moves home")
+            old_home = self.home_position_as_mav_location()
+            new_home = self.offset_location_ne(mavutil.location(origin[0], origin[1], old_home.alt), HOME_NORTH_M, 0)
+            self.run_cmd_int(mav.MAV_CMD_DO_SET_HOME, x=int(new_home.lat * 1e7), y=int(new_home.lng * 1e7), z=old_home.alt)
+            self.delay_sim_time(2)
+            assert_offset("home %u m to the north" % HOME_NORTH_M, HOME_NORTH_M)
+            if agent.samples["origin"][-1].values[:2] != origin[:2]:
+                raise NotAchievedException("the origin moved with home")
+
+            self.start_subtest("a position target of the companion")
+            # the take-off of the station ended the control of the companion
+            self.vortex_access_give_control()
+            try:
+                self.vortex_dds_wait(lambda: agent.status is not None and agent.status.in_control, "control", 5)
+            except NotAchievedException:
+                raise NotAchievedException("test error: the companion has no control: %s" % (agent.status,))
+            agent.send_position_target(NORTH_M, EAST_M, -UP_M)
+
+            def distance():
+                m = self.assert_receive_message("LOCAL_POSITION_NED", timeout=5)
+                return math.hypot(m.x - NORTH_M, m.y - EAST_M)
+            # 32 m. With the target from home the vehicle would go to 80 m north, 50 m away
+            self.vortex_dds_wait(lambda: distance() < 1, "arrival at the target from the EKF origin", 60)
+            self.vortex_fault_hold(5, "GUIDED", dist_limit=3)
+            assert_offset("at the target", HOME_NORTH_M)
+            if distance() > 2:
+                raise NotAchievedException("the vehicle did not stay at the target from the EKF origin")
+        finally:
+            agent.stop()
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
     # ---- the list for arducopter.py ----
 
     # the reasons of the skips. A run of a test by its name ignores them
@@ -1897,6 +2851,14 @@ class VortexFaultTests:
         "VortexFaultCutOffInReturn": "runs in test dds (needs --enable-DDS)",
         "VortexFaultCompanionAndRCLoss": "runs in test dds (needs --enable-DDS)",
         "VortexFaultCompanionLossWait": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultCompanionSilent": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultDDSLinkLog": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultSilentCompanionMode": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultCompanionOwnHold": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultControlStatus": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultPositionTopics": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultHomeAndOrigin": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultCompanionPositionBack": "runs in test dds (needs --enable-DDS)",
     }
 
     def vortex_fault_tests_copter(self):
@@ -1921,9 +2883,19 @@ class VortexFaultTests:
             Test(self.VortexFaultLandingTerrain, speedup=8),
             Test(self.VortexFaultLandingFailsafes, speedup=8),
             Test(self.VortexFaultCutOffInReturn, speedup=20),
-            Test(self.VortexFaultCompanionAndRCLoss, speedup=20),
+            Test(self.VortexFaultCompanionAndRCLoss, speedup=10),
             # the wait has a time: a text must not come late in vehicle time
             Test(self.VortexFaultCompanionLossWait, speedup=10),
+            # the DDS session ends after 1.5 s of vehicle time with no answer of the agent of the test
+            # A pause of the computer of 0.4 s was measured in the CI, so the speedup is 2
+            Test(self.VortexFaultCompanionSilent, speedup=2),
+            Test(self.VortexFaultDDSLinkLog, speedup=2),
+            Test(self.VortexFaultSilentCompanionMode, speedup=2),
+            Test(self.VortexFaultCompanionOwnHold, speedup=2),
+            Test(self.VortexFaultControlStatus, speedup=2),
+            Test(self.VortexFaultPositionTopics, speedup=2),
+            Test(self.VortexFaultHomeAndOrigin, speedup=2),
+            Test(self.VortexFaultCompanionPositionBack, speedup=2),
         ]
 
 
@@ -2000,7 +2972,87 @@ class VortexFaultPlaneTests:
             self.context_pop()
             self.reboot_sitl()
 
+    def VortexFaultPlaneHeadingEnds(self):
+        '''a new position target ends a heading of the station (GUIDED_CHANGE_HEADING). No companion flies here.
+
+        1. A course to the north, and then a breach of the circle fence with FENCE_ACTION 6 (GUIDED): the aircraft flies to
+           its return point (home), and not on the course.
+        2. A course to the east, and then a "go to" 600 m to the west: the aircraft goes there.
+
+        The companion flight quadplane_fw has a target of the companion and the loss of the companion after a heading.
+        Source: Plane::set_guided_WP()'''
+        mav = mavutil.mavlink
+        RADIUS_M = 600
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.set_parameters({
+                "FENCE_TYPE": 2,
+                "FENCE_ACTION": 6,
+                "FENCE_RADIUS": RADIUS_M,
+                "FENCE_RET_ALT": 60,
+                "FENCE_RET_RALLY": 0,
+                "FENCE_OPTIONS": 0,
+            })
+            self.wait_ready_to_arm()
+            home = self.home_position_as_mav_location()
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.takeoff(60, mode="TAKEOFF", timeout=60)
+
+            def course(heading_deg):
+                self.run_cmd_int(
+                    mav.MAV_CMD_GUIDED_CHANGE_HEADING,
+                    p1=mav.HEADING_TYPE_COURSE_OVER_GROUND,
+                    p2=heading_deg,
+                    p3=10,      # the largest acceleration in the turn, m/s/s
+                )
+
+            self.start_subtest("a breach of the fence on the course")
+            self.change_mode("GUIDED")
+            course(0)
+            self.wait_statustext("Circle fence breached", timeout=120, check_context=True)
+            distance = self.distance_to_home()
+            self.progress("the breach came %.0f m from home" % distance)
+            # the aircraft flies 22 m/s, and the test sees the breach some seconds late
+            if distance < RADIUS_M - 20 or distance > RADIUS_M + 150:
+                raise NotAchievedException("the breach came %.0f m from home, want %u m" % (distance, RADIUS_M))
+            # On the course the aircraft goes 2 km in this time. The return needs 40 s, and its circle is less than 100 m
+            self.wait_distance_to_home(0, 200, timeout=90)
+            self.assert_mode_is("GUIDED")
+
+            self.start_subtest("a new position target after a course")
+            self.do_fence_disable()
+            # the end of the fence action can change the mode
+            self.delay_sim_time(2)
+            self.change_mode("LOITER")
+            self.change_mode("GUIDED")
+            course(90)
+            # the aircraft flies the course: 300 m east of home
+            tstart = self.get_sim_time()
+            while self.get_distance(self.offset_location_ne(home, 0, -1000), self.mav.location()) < 1300:
+                if self.get_sim_time() - tstart > 90:
+                    raise NotAchievedException("the aircraft does not fly the course to the east")
+            goal = self.offset_location_ne(home, 0, -600)
+            self.run_cmd_int(
+                mav.MAV_CMD_DO_REPOSITION,
+                p1=-1,      # the default speed
+                p2=0,       # no mode change
+                p5=int(goal.lat * 1e7),
+                p6=int(goal.lng * 1e7),
+                p7=60,
+                frame=mav.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            )
+            # 900 m at 22 m/s are 41 s, and the circle has a radius of 60 m
+            self.wait_distance_to_location(goal, 0, 150, timeout=90)
+            self.assert_mode_is("GUIDED")
+        finally:
+            self.set_parameter("FENCE_ENABLE", 0)
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
     def vortex_fault_tests_plane(self):
         return [
+            Test(self.VortexFaultPlaneHeadingEnds, speedup=20),
             Test(self.VortexFaultPlaneFenceType, speedup=20),
         ]

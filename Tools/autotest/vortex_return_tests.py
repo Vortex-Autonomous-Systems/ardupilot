@@ -352,9 +352,9 @@ class VortexReturnTests:
 
     def VortexReturnAlongWall(self):
         '''A long smooth wall is on the way home, and the way of the companion goes along it for 48 m, around its end, and back
-        along its other side. The simulated sensor has coarse steps: its place has steps of 0.2 m to the north, and its angle
-        has steps of 2 degrees. So its data is equal for more than 10 m of correct flight. The data must stay good: the vehicle
-        flies the way and lands at home, with no text about wrong data. 0.2 m is more than the error of the controller.
+        along its other side. The simulated sensor has coarse steps: its place has steps of 0.5 m to the north, and its angle
+        has steps of 4 degrees. So its data is equal for more than 10 m of correct flight. The data must stay good: the vehicle
+        flies the way and lands at home, with no text about wrong data. 0.5 m is more than the error of the controller.
 
         The second flight has the same wall, and in the stop the sensor stands still: it gives the last data again and again.
         The vehicle finds it on the flight back (5 m, AVOID_BACKUP_SPD 0.75 m/s) after 3 m to 3.5 m, before the first climb.
@@ -389,11 +389,12 @@ class VortexReturnTests:
                 held = dict(state["pose"])
 
                 def coarse(pose, angle_deg):
-                    '''the wall from the coarse place of the sensor'''
+                    '''the wall from the coarse place of the sensor. The vehicle does not fly exactly straight. With steps of
+                    0.2 m and 2 deg, its small movements changed the data after 10.9 m to 13.3 m'''
                     place = dict(pose)
-                    place["north"] = step(pose["north"], held["north"], 0.2)
+                    place["north"] = step(pose["north"], held["north"], 0.5)
                     place["yaw"] = held["yaw"] + math.radians(step(
-                        math.degrees(math.remainder(pose["yaw"] - held["yaw"], 2 * math.pi)), 0, 2))
+                        math.degrees(math.remainder(pose["yaw"] - held["yaw"], 2 * math.pi)), 0, 4))
                     return box(place, angle_deg)
                 state["world"] = coarse
                 first = len(state["poses"])
@@ -1316,8 +1317,679 @@ class VortexReturnTests:
         finally:
             self.vortex_obstacle_close(state)
 
+    # ---- the third part: a gap of the data, the heights, and a second failure in a stop ----
+
+    def vortex_return_stop(self, state, north_m, world, alt=None):
+        '''fly north_m to the north and select RTL. The vehicle stops before the obstacle, and the test needs 5 s of the wait
+        for the end of the brake. Returns the number of the first pose of the return'''
+        self.vortex_return_fly(north_m, alt=alt)
+        state["got"].clear()
+        state["world"] = world
+        first = len(state["poses"])
+        self.change_mode("RTL")
+        self.vortex_return_wait_state(state, WAIT, 25)
+        self.vortex_obstacle_settle(state)
+        return first
+
+    def vortex_return_heights(self, state, first, south=-1e6, north=1e6):
+        '''the heights above home from the pose first on, between two places in m north of home'''
+        self.drain_mav()
+        heights = [pose["alt"] for pose in state["poses"][first:] if south <= pose["north"] <= north]
+        if not heights:
+            raise NotAchievedException("test error: no pose between %.0f m and %.0f m" % (south, north))
+        return heights
+
+    def vortex_return_assert_heights(self, what, heights, lowest, highest):
+        self.progress("%s: the height is %.1f m to %.1f m" % (what, min(heights), max(heights)))
+        if min(heights) < lowest or max(heights) > highest:
+            raise NotAchievedException("%s: the height is %.1f m to %.1f m, want %.1f m to %.1f m" %
+                                       (what, min(heights), max(heights), lowest, highest))
+
+    def VortexReturnDataGap(self):
+        '''The data has a gap of 1.5 s in the flight home, and a wall comes into the range soon after it. The vehicle stops as
+        with no gap: it does not wait 3 s for more good data.
+
+        The numbers: 9.6 m/s is the speed for the range of 30 m. The gap starts 88 m north of home, and the data is back at
+        73 m. The wall comes into the range at 60 m, 1.4 s later. With a brake of 18 m the vehicle stops 9 m to 10 m before
+        the wall. A reaction after 3 s starts at 44 m, and the brake then ends in the wall. The limit is AVOID_MARGIN (2 m).
+        Time: about 100 s'''
+        BOX = (28, 30, -100, 100, 1000)
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(RTL_OBS_WAIT=60))
+            self.vortex_return_fly(120)
+            state["world"] = self.vortex_return_box(*BOX)
+            first = len(state["poses"])
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_obstacle_wait_north(state, 88, 25, south=True)
+                speed = self.assert_receive_message("VFR_HUD", timeout=2).groundspeed
+                self.progress("the speed at the start of the gap is %.1f m/s" % speed)
+                if speed < 8:
+                    raise NotAchievedException("test error: the vehicle has only %.1f m/s" % speed)
+                state["listen"] = True
+                state["world"] = None
+                self.delay_sim_time(1.5)
+                north = state["pose"]["north"]
+                self.progress("the data is back %.1f m before the wall" % (north - BOX[1]))
+                if north < BOX[1] + 32:
+                    raise NotAchievedException("test error: the wall is in the range at the end of the gap")
+                state["world"] = self.vortex_return_box(*BOX)
+                self.vortex_return_wait_state(state, WAIT, 3)
+                states = self.vortex_return_states(state)
+                if states[-2:] != [STRAIGHT, WAIT]:
+                    raise NotAchievedException("test error: the stop did not come in the flight with no check: %s" % states)
+                # the end of the brake
+                self.delay_sim_time(10)
+            self.vortex_return_assert_never_in(state, first, *BOX, limit_m=2)
+        finally:
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnOverTop(self):
+        '''The top of an obstacle is 0.7 m below the end of the first climb. The vehicle does not fly over it with 0.7 m: it
+        climbs until it is AVOID_MARGIN (2 m) above the last height at which it saw the obstacle.
+
+        1. RTL_OBS_CLIMB 30: the vehicle climbs to 30 m, then to 31.3 m, and lands at home. The limit is 1 m above the top:
+           the rule accepts 0.3 m less than the margin, and the height has an error of up to 0.3 m. With no rule the vehicle
+           has 0.7 m. The highest place is less than 34 m: the age of the height (0.3 s at 2.5 m/s) can add 0.8 m.
+        2. RTL_OBS_CLIMB 10: the ceiling is 30 m. The way is free, and the vehicle waits with its own text. Then the station
+           permits more height, and the vehicle flies over the obstacle and lands at home.
+        Time: about 300 s'''
+        TOP = 29.3
+        BOX = (28, 30, -100, 100, TOP)
+        TOO_LOW = "Return: ceiling too low, select a mode"
+        state = None
+
+        def crosses(first):
+            '''home, and the height above the obstacle'''
+            self.vortex_obstacle_wait_north(state, 20, 60, south=True)
+            heights = self.vortex_return_heights(state, first, 26, 32)
+            self.vortex_return_assert_heights("above the obstacle", heights, TOP + 1, 34)
+            self.vortex_fence_wait_lands_at_home(state["home"], 90)
+            self.set_rc(3, 1000)
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params())
+            self.context_set_message_rate_hz("GLOBAL_POSITION_INT", 10)
+            box = self.vortex_return_box(*BOX)
+
+            self.start_subtest("sufficient height")
+            self.vortex_return_fly(70)
+            state["world"] = box
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_return_wait_state(state, CLIMB, 40)
+                first = len(state["poses"])
+                self.vortex_fault_wait_text("Return: way is free, climb above the obstacle", 20)
+                crosses(first)
+
+            self.start_subtest("the ceiling is too low")
+            self.set_parameter("RTL_OBS_CLIMB", 10)
+            state["world"] = self.vortex_obstacle_clear
+            self.vortex_return_fly(70)
+            state["got"].clear()
+            state["world"] = box
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_fault_wait_text(TOO_LOW, 60)
+                first = len(state["poses"])
+                self.vortex_obstacle_assert_still(state, 20, "the wait below the necessary height")
+                # the step ends at 30 m. The controller has less than 1 m of error
+                self.vortex_return_assert_heights("the wait", self.vortex_return_heights(state, first), 29, 31)
+                if self.vortex_return_states(state)[-1] != WAIT:
+                    raise NotAchievedException("the vehicle does not wait: %s" % self.vortex_return_states(state))
+                self.set_parameter("RTL_OBS_CLIMB", 30)
+                crosses(first)
+        finally:
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnFenceLock(self):
+        '''FENCE_OPTIONS bit 0 refuses each mode change in a breach, also the ones of a person. The LAND of a critical battery
+        passes this lock.
+        1. A breach of the circle fence gives RTL, and a wall outside the fence stops it. LOITER of the station is refused
+           (control). The battery gets critical: the vehicle lands at the place of the stop.
+        2. The same with no wall: LAND comes in the flight home, outside the fence. RTL_SPEED_MS is 2 m/s: the vehicle is
+           40 m outside the circle of 30 m, and the battery failsafe needs less than 10 s, so 20 m.
+        A stop has less than 1 m of movement. The landing is less than 5 m from it (the limit of the landing tests).
+        Time: about 230 s'''
+        state = None
+
+        def breach(world):
+            '''RTL of the fence, 70 m north of home'''
+            self.set_parameter("FENCE_ENABLE", 0)
+            self.vortex_return_fly(70, alt=15)
+            state["got"].clear()
+            state["world"] = world
+            self.vortex_fault_mark()
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.vortex_fault_wait_text("Circle fence breached", 10)
+            self.wait_mode("RTL", timeout=5)
+
+        def critical():
+            self.vortex_fault_assert_no_text("Fence breach cleared")
+            self.set_parameter("SIM_BATT_VOLTAGE", 9.2)
+            self.vortex_fault_wait_text("Battery 1 is critical", 10)
+            self.wait_mode("LAND", timeout=3)
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(
+                RTL_OBS_WAIT=60, FENCE_TYPE=2, FENCE_RADIUS=30, FENCE_ACTION=1, FENCE_OPTIONS=1))
+
+            self.start_subtest("a stop at an obstacle")
+            # the wall comes into the range at 60 m, and the vehicle stops outside the circle
+            breach(self.vortex_return_box(28, 30, -100, 100, 1000))
+            with self.vortex_fence_wait_mode_guard("RTL", "LAND"):
+                self.vortex_return_wait_state(state, WAIT, 25)
+                self.vortex_obstacle_settle(state)
+                self.run_cmd(mavutil.mavlink.MAV_CMD_DO_SET_MODE, p1=mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                             p2=self.get_mode_from_mode_mapping("LOITER"), want_result=mavutil.mavlink.MAV_RESULT_FAILED)
+                self.vortex_fault_wait_text("in fence recovery", 3)
+                place = self.sim_location()
+                critical()
+                self.vortex_return_lands_near(place, 5, 90)
+            self.set_parameter("FENCE_ENABLE", 0)
+            self.vortex_return_next_flight(state)
+
+            self.start_subtest("in the flight home")
+            self.set_parameter("RTL_SPEED_MS", 2)
+            breach(self.vortex_obstacle_clear)
+            with self.vortex_fence_wait_mode_guard("RTL", "LAND"):
+                critical()
+                north = state["pose"]["north"]
+                self.progress("LAND came %.1f m from home" % north)
+                if north < 32:
+                    raise NotAchievedException("test error: the vehicle is in the fence again")
+                self.vortex_return_lands_near(self.sim_location(), 5, 90)
+        finally:
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnLandingStays(self):
+        '''The battery gets critical at an obstacle, and the Return selects LAND. BATT_FS_CRT_ACT is 2 (RTL), and FS_OPTIONS
+        has no bit 3. Then the RC link is lost, the station is lost, the fence has a breach, and a second battery gets low with
+        the action RTL. The landing continues each time, at its place, and the height never gets larger.
+
+        Then the pilot takes over with LOITER, and an RC loss gives RTL: the rule is only for this landing (positive control).
+
+        The numbers: the vehicle lands from 40 m. The descent has 1.5 m/s down to 10 m and 0.5 m/s below it, so it is in the
+        air for 40 s. The second battery has the same voltage and a timer of 28 s: the vehicle is then about 9 m high. The
+        limit for the climb is 1 m, the error of the height. A return leaves the place with up to 10 m/s.
+        Time: about 140 s'''
+        CONTINUES = "Failsafe - Continuing Landing"
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(
+                RTL_OBS_WAIT=60, FS_OPTIONS=16, BATT_FS_CRT_ACT=2,
+                BATT2_MONITOR=4, BATT2_LOW_VOLT=10, BATT2_CRT_VOLT=0, BATT2_LOW_TIMER=28, BATT2_FS_LOW_ACT=2,
+                FENCE_TYPE=2, FENCE_RADIUS=300, FENCE_ACTION=1, FENCE_OPTIONS=0,
+                FS_GCS_TIMEOUT=3, MAV_GCS_SYSID=self.mav.source_system))
+            self.context_set_message_rate_hz("GLOBAL_POSITION_INT", 10)
+            self.vortex_return_stop(state, 60, self.vortex_return_box(28, 30, -100, 100, 1000), alt=40)
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.vortex_fault_mark()
+            place = self.sim_location()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_CRIT_V)
+            self.wait_mode("LAND", timeout=10)
+            with self.vortex_fence_wait_mode_guard("LAND"):
+                first = len(state["poses"])
+                self.vortex_fault_wait_lower(self.vortex_fault_true_alt(), 2, 20)
+
+                self.start_subtest("the RC link")
+                self.set_parameter("SIM_RC_FAIL", 1)
+                self.vortex_fault_wait_text("Radio + Battery " + CONTINUES, 10)
+                self.start_subtest("the station")
+                self.set_parameter("FS_GCS_ENABLE", 1)
+                self.set_heartbeat_rate(0)
+                self.vortex_fault_wait_text("GCS + Battery " + CONTINUES, 10)
+                self.set_heartbeat_rate(self.speedup)
+                self.start_subtest("the fence")
+                self.set_parameter("FENCE_RADIUS", 30)
+                self.vortex_fault_wait_text("Fence " + CONTINUES, 10)
+                self.start_subtest("the second battery")
+                self.vortex_fault_wait_text("Battery 2 is low", 30)
+                self.delay_sim_time(1)
+                # the complete text: the ones of the two links have the same words at their end
+                if "Battery " + CONTINUES not in self.vortex_fault_texts():
+                    raise NotAchievedException("no text of the second battery: %s" % self.vortex_fault_texts())
+                self.vortex_fault_wait_lower(self.vortex_fault_true_alt(), 2, 20)
+
+            heights = self.vortex_return_heights(state, first)
+            climb = max(height - min(heights[:i + 1]) for (i, height) in enumerate(heights))
+            moved = self.get_distance(self.sim_location(), place)
+            self.progress("the largest climb is %.2f m, and the vehicle is %.1f m from the place" % (climb, moved))
+            if climb > 1 or moved > 5:
+                raise NotAchievedException("the landing did not continue: %.2f m up, %.1f m away" % (climb, moved))
+
+            self.start_subtest("positive control: the pilot takes over")
+            self.vortex_fault_wait_text("GCS Failsafe Cleared", 10)
+            self.set_parameters({"FENCE_ENABLE": 0, "FS_GCS_ENABLE": 0, "SIM_RC_FAIL": 0})
+            self.vortex_fault_wait_text("Radio Failsafe Cleared", 10)
+            self.set_rc(3, 1500)
+            self.change_mode("LOITER")
+            self.vortex_fault_hold(3, "LOITER")
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.wait_mode("RTL", timeout=10)
+        finally:
+            self.set_heartbeat_rate(self.speedup)
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnRoomGone(self):
+        '''The vehicle climbed 10 m at a first obstacle, and a second obstacle stops it. In the flight back the station sets
+        RTL_OBS_CLIMB to 0: the ceiling is now 10 m below the vehicle. The vehicle waits at its height. It does not go down.
+
+        The flight back has 5 m with 0.75 m/s, so 7 s. The hold of 25 s is longer than the time limit of a climb. The error
+        of the height is less than 1 m, and a wrong climb goes 10 m down. Time: about 150 s'''
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params())
+            self.context_set_message_rate_hz("GLOBAL_POSITION_INT", 10)
+            boxes = [self.vortex_return_box(58, 60, -100, 100, 27), self.vortex_return_box(8, 10, -100, 100, 1000)]
+
+            def world(pose, angle_deg):
+                distances = [distance for distance in (box(pose, angle_deg) for box in boxes) if distance is not None]
+                return min(distances) if distances else None
+            self.vortex_return_fly(100)
+            state["world"] = world
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_return_wait_state(state, CLIMB, 40)
+                self.vortex_return_wait_state(state, CLEAR, 40, len(self.vortex_return_values(state)) - 1)
+                second = len(self.vortex_return_values(state))
+                self.vortex_return_wait_state(state, BACK, 40, second)
+                self.set_parameter("RTL_OBS_CLIMB", 0)
+                first = len(state["poses"])
+                height = state["pose"]["alt"]
+                if height < 28:
+                    raise NotAchievedException("test error: the height is only %.1f m" % height)
+                self.vortex_return_wait_state(state, WAIT, 20, len(self.vortex_return_values(state)) - 1)
+                self.delay_sim_time(25)
+                self.vortex_return_assert_heights("after the flight back", self.vortex_return_heights(state, first),
+                                                  height - 1, height + 1)
+                states = self.vortex_return_states(state, second)
+                if CLIMB in states or states[-1] != WAIT:
+                    raise NotAchievedException("the vehicle does not wait: %s" % states)
+        finally:
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnAltitudeFence(self):
+        '''The altitude fence limits the climb at an obstacle: 30 m less the margin of 2 m. The start is at 20 m, the wall has
+        no end, and RTL_OBS_CLIMB is 30 m. The vehicle climbs to 28 m and holds there. The error of the height is less
+        than 1 m, so no breach of the fence comes. With no fence the climbs go to 50 m. Time: about 130 s'''
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(
+                FENCE_TYPE=1, FENCE_ALT_MAX=30, FENCE_MARGIN=2, FENCE_ACTION=1))
+            self.context_set_message_rate_hz("GLOBAL_POSITION_INT", 10)
+            self.vortex_return_fly(60)
+            self.set_parameter("FENCE_ENABLE", 1)
+            state["world"] = self.vortex_return_box(28, 30, -100, 100, 1000)
+            first = len(state["poses"])
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_return_wait_state(state, CLIMB, 40)
+                self.vortex_fault_wait_text("Return: no way, select a mode or straight home", 60)
+                self.vortex_return_assert_heights("the hold at the ceiling",
+                                                  self.vortex_return_heights(state, len(state["poses"]) - 20), 27, 29)
+                self.vortex_return_assert_heights("the full stop", self.vortex_return_heights(state, first), 18.5, 29)
+            self.vortex_fault_assert_no_text("breached")
+        finally:
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnSensorUp(self):
+        '''A sensor that looks up limits the climb at an obstacle to AVOID_MARGIN (2 m) below the obstacle above the vehicle.
+        The start is at 20 m, and the wall has no end.
+        1. The obstacle above is at 26 m, and the sensor sees it from the start: the vehicle climbs to 24 m and holds.
+        2. The obstacle above is at 30 m, and the sensor sees it only when the vehicle is at 22 m: the climb of 10 m stops,
+           and the next one ends at 28 m. With no new check the first climb ends at 30 m, at the obstacle.
+        The error of the height is less than 1 m. The message comes as in VortexObstacleClimb. Time: about 210 s'''
+        ceiling = {"up": None, "from": 0.0}
+        state = None
+
+        def hook(mav, m):
+            if m.get_type() != "SIMSTATE" or state is None or state["pose"] is None:
+                return
+            distance_cm = self.VX_OBST_MAX_CM + 1
+            if state["pose"]["alt"] >= ceiling["from"] and ceiling["up"] is not None:
+                ceiling["from"] = 0.0
+                distance_cm = min(distance_cm, int(max(ceiling["up"] - state["pose"]["alt"], 0.2) * 100))
+            self.mav.mav.distance_sensor_send(
+                0,      # time_boot_ms
+                self.VX_OBST_MIN_CM,
+                self.VX_OBST_MAX_CM,
+                distance_cm,
+                mavutil.mavlink.MAV_DISTANCE_SENSOR_LASER,
+                22,     # id
+                mavutil.mavlink.MAV_SENSOR_ROTATION_PITCH_90,
+                255)    # covariance
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params())
+            self.context_set_message_rate_hz("GLOBAL_POSITION_INT", 10)
+            self.install_message_hook_context(hook)
+            box = self.vortex_return_box(28, 30, -100, 100, 1000)
+            self.vortex_return_fly(60)
+            for (name, up, seen_from) in (("seen from the start", 26, 0.0), ("seen in the climb", 30, 22.0)):
+                self.start_subtest(name)
+                state["world"] = self.vortex_obstacle_clear
+                ceiling["up"] = None
+                self.change_mode("GUIDED")
+                self.fly_guided_move_local(60, 0, self.VX_RET_ALT_M, timeout=60)
+                self.guided_achieve_heading(180)
+                self.vortex_fault_mark()
+                state["got"].clear()
+                state["world"] = box
+                ceiling.update({"up": up, "from": seen_from})
+                first = len(state["poses"])
+                self.change_mode("RTL")
+                with self.vortex_fence_wait_mode_guard("RTL"):
+                    self.vortex_return_wait_state(state, CLIMB, 40)
+                    self.vortex_fault_wait_text("Return: no way, select a mode or straight home", 70)
+                    self.vortex_return_assert_heights("the hold at the ceiling",
+                                                      self.vortex_return_heights(state, len(state["poses"]) - 20),
+                                                      up - 3, up - 1)
+                    self.vortex_return_assert_heights("the full stop", self.vortex_return_heights(state, first),
+                                                      18.5, up - 1)
+        finally:
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnFenceInStop(self):
+        '''A fence breach while an obstacle holds the Return: the station switches on a zone around the vehicle.
+        1. FENCE_ACTION 1 (RTL): RTL and the wait at the obstacle stay, and the vehicle does not move.
+        2. FENCE_ACTION 4 with the same zone: a return that the fence started continues, with a text.
+        3. The station selects RTL, so it is the return of a person: BRAKE, the wait of 10 s, and SMART_RTL to home.
+           SMART_RTL has no check of obstacles, so the test removes the wall.
+        The vehicle stops 35 m to 58 m north of home, and the zone is 32 m to 64 m north. Time: about 170 s'''
+        WAIT_S = 10
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(
+                RTL_OBS_WAIT=60, FENCE_TYPE=4, FENCE_ACTION=1, FENCE_OPTIONS=0, FENCE_BRK_WAIT=WAIT_S))
+            texts = self.vortex_collect_timed_texts()
+            self.wait_ready_to_arm()
+            self.upload_fences_from_locations([
+                (mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION, [
+                    self.offset_location_ne(state["home"], north, east)
+                    for (north, east) in ((32, -40), (64, -40), (64, 40), (32, 40))
+                ]),
+            ])
+            self.vortex_return_stop(state, 70, self.vortex_return_box(28, 30, -100, 100, 1000))
+            north = state["pose"]["north"]
+            if north < 34 or north > 62:
+                raise NotAchievedException("test error: the vehicle is not in the zone (%.1f m)" % north)
+
+            self.start_subtest("FENCE_ACTION 1")
+            values = len(self.vortex_return_values(state))
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.set_parameter("FENCE_ENABLE", 1)
+                self.vortex_fault_wait_text(self.VX_ZONE_BREACH, 10)
+                self.vortex_obstacle_assert_still(state, 5, "the wait with a breach")
+                states = self.vortex_return_states(state, values)
+                if states != [WAIT]:
+                    raise NotAchievedException("the states are %s, want the wait only" % states)
+                self.set_parameters({"FENCE_ENABLE": 0, "FENCE_ACTION": 4})
+
+                self.start_subtest("FENCE_ACTION 4 in the return of the fence")
+                self.vortex_fault_mark()
+                self.set_parameter("FENCE_ENABLE", 1)
+                self.vortex_fault_wait_text("Fence: return continues, no stop", 10)
+                self.vortex_obstacle_assert_still(state, 2, "the wait with a second breach")
+                self.vortex_fault_assert_no_text(self.VX_WAIT_START)
+                self.set_parameter("FENCE_ENABLE", 0)
+                # the same mode again: only its reason changes
+                self.change_mode("RTL")
+
+            self.start_subtest("FENCE_ACTION 4 in the return of the station")
+            self.vortex_fault_mark()
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.vortex_fault_wait_text("%s %u s" % (self.VX_WAIT_START, WAIT_S), 10)
+            self.wait_mode("BRAKE", timeout=5)
+            state["world"] = self.vortex_obstacle_clear
+            self.vortex_fence_wait_return(texts, WAIT_S)
+            self.vortex_fence_wait_lands_at_home(state["home"], 120)
+        finally:
+            self.disarm_vehicle(force=True)
+            self.clear_fence()
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnPositionLoss(self):
+        '''The GPS is lost while an obstacle holds the Return, with the values of the fleet (FS_EKF_ACTION 2).
+        1. The EKF failsafe selects ALT_HOLD. The position comes back, and no person acts: BRAKE and a wait of 300 s come
+           after 5 s (FENCE_BRK_WAIT), and the vehicle does not fly to the wall.
+        2. The station selects RTL, and the obstacle stops it again. The RC link is lost: RTL stays. Then the GPS is lost:
+           the EKF failsafe selects LAND.
+        The vehicle stops more than 5 m before the wall. The EKF failsafe comes about 9 s after the loss, and in this time
+        the vehicle can move slowly. No wind blows. Time: about 200 s'''
+        BOX = (28, 30, -100, 100, 1000)
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(RTL_OBS_CLIMB=0, RTL_OBS_WAIT=60))
+            first = self.vortex_return_stop(state, 60, self.vortex_return_box(*BOX))
+
+            self.start_subtest("ALT_HOLD")
+            with self.vortex_fence_wait_mode_guard("RTL", "ALT_HOLD"):
+                self.vortex_fence_wait_lose_position()
+            with self.vortex_fence_wait_mode_guard("ALT_HOLD", "BRAKE"):
+                self.vortex_fence_wait_find_position()
+                self.vortex_fault_wait_text("Nav: position good, home in 300 s, select mode", 10)
+                self.wait_mode("BRAKE", timeout=5)
+                self.vortex_fault_hold(5, "BRAKE")
+            self.vortex_return_assert_never_in(state, first, *BOX)
+
+            self.start_subtest("LAND with a lost RC link")
+            self.vortex_fault_mark()
+            values = len(self.vortex_return_values(state))
+            self.change_mode("RTL")
+            self.vortex_return_wait_state(state, WAIT, 25, values)
+            self.vortex_obstacle_settle(state)
+            with self.vortex_fence_wait_mode_guard("RTL", "LAND"):
+                self.set_parameter("SIM_RC_FAIL", 1)
+                self.vortex_fault_wait_text("Radio Failsafe", 10)
+                self.vortex_obstacle_assert_still(state, 3, "the wait with a lost RC link")
+                self.set_parameter("SIM_GPS1_ENABLE", 0)
+                self.vortex_fault_wait_text("EKF Failsafe: changed to Land Mode", 25)
+                self.wait_mode("LAND", timeout=5)
+                self.vortex_fault_wait_lower(self.vortex_fault_true_alt(), 3, 20)
+            self.vortex_return_assert_never_in(state, first, *BOX)
+        finally:
+            self.set_parameters({"SIM_RC_FAIL": 0, "SIM_GPS1_ENABLE": 1})
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnLinkLoss(self):
+        '''The RC link and the station are lost in each part of a stop at an obstacle: in the wait both, in the flight back the
+        RC link, and in the climb the station. RTL stays, the steps of the stop continue, and the vehicle flies over the
+        obstacle and lands at home.
+
+        The numbers: a radio failsafe comes after about 1 s, and the station failsafe after 2 s (FS_GCS_TIMEOUT). The wait has
+        25 s: 5 s for the end of the brake, and the two losses with their ends. The flight back has 7 s, and the climb of
+        10 m has 5 s at least. The top of the obstacle is 24 m, so the climb to 30 m has the margin above it, and no other
+        climb comes.
+        Time: about 170 s'''
+        BOX = (28, 30, -100, 100, 24)
+        state = None
+
+        def lose(name, start, text):
+            '''the failsafe comes in this state, and it changes nothing'''
+            self.vortex_fault_mark()
+            start()
+            self.vortex_fault_wait_text(text, 10)
+            got = self.vortex_return_states(state)[-1]
+            if got != name:
+                raise NotAchievedException("test error: the failsafe came in the state %u, want %u" % (got, name))
+
+        def rc_fails():
+            self.set_parameter("SIM_RC_FAIL", 1)
+
+        def station_fails():
+            # only now: a slow test must not lose the station by itself
+            self.set_parameter("FS_GCS_ENABLE", 1)
+            self.set_heartbeat_rate(0)
+
+        def links_are_back():
+            self.vortex_fault_mark()
+            self.set_heartbeat_rate(self.speedup)
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.vortex_fault_wait_text("Radio Failsafe Cleared", 10)
+            self.vortex_fault_wait_text("GCS Failsafe Cleared", 10)
+            self.set_parameter("FS_GCS_ENABLE", 0)
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(
+                RTL_OBS_WAIT=25, FS_GCS_TIMEOUT=2, MAV_GCS_SYSID=self.mav.source_system))
+            first = self.vortex_return_stop(state, 70, self.vortex_return_box(*BOX))
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.start_subtest("in the wait")
+                lose(WAIT, rc_fails, "Radio Failsafe")
+                lose(WAIT, station_fails, "GCS Failsafe")
+                links_are_back()
+                self.start_subtest("in the flight back")
+                self.vortex_return_wait_state(state, BACK, 25)
+                lose(BACK, rc_fails, "Radio Failsafe")
+                self.start_subtest("in the climb")
+                self.vortex_return_wait_state(state, CLIMB, 15)
+                lose(CLIMB, station_fails, "GCS Failsafe")
+                self.vortex_return_wait_state(state, CLEAR, 40, len(self.vortex_return_values(state)) - 1)
+                links_are_back()
+                self.vortex_fence_wait_lands_at_home(state["home"], 90)
+            self.vortex_return_assert_never_in(state, first, *BOX)
+            states = [number for number in self.vortex_return_states(state) if number in (WAIT, BACK, CLIMB, CLEAR)]
+            wanted = [WAIT, BACK, CLIMB, WAIT, CLEAR]
+            if states[-len(wanted):] != wanted:
+                raise NotAchievedException("the states are %s, want %s at the end" % (states, wanted))
+        finally:
+            self.set_heartbeat_rate(self.speedup)
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnAfterFenceStop(self):
+        '''The return in RTL after a stop at a fence uses the obstacle function. SmartRTL is not possible (SRTL_POINTS 0), and
+        the battery is good.
+        1. The fence stops the vehicle above a first zone: BRAKE, the wait of 10 s, then RTL.
+        2. RTL does not stop at a second zone.
+        3. A wall stops it: the wait at the obstacle. The battery gets critical: LAND at this place.
+
+        The numbers: a mode change in a breach makes the fence ignore each breach for 10 s. RTL has 3 m/s (RTL_SPEED_MS). It
+        starts at 90 m and comes to the second zone (54 m) after 12 s. The wall (18 m to 20 m) comes into the range at 50 m,
+        and the brake from 3 m/s has less than 4 m. Time: about 170 s'''
+        WAIT_S = 10
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(
+                RTL_OBS_WAIT=60, RTL_SPEED_MS=3, SRTL_POINTS=0,
+                FENCE_TYPE=4, FENCE_ACTION=4, FENCE_OPTIONS=0, FENCE_BRK_WAIT=WAIT_S))
+            self.wait_ready_to_arm()
+            self.upload_fences_from_locations([
+                (mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION, [
+                    self.offset_location_ne(state["home"], north, east)
+                    for (north, east) in ((south, -40), (south + size, -40), (south + size, 40), (south, 40))
+                ]) for (south, size) in ((75, 30), (44, 10))
+            ])
+            self.vortex_return_fly(90)
+            state["got"].clear()
+            state["world"] = self.vortex_return_box(18, 20, -100, 100, 1000)
+            first = len(state["poses"])
+            self.set_parameter("FENCE_ENABLE", 1)
+            self.vortex_fault_wait_text("%s %u s" % (self.VX_WAIT_START, WAIT_S), 10)
+            self.wait_mode("BRAKE", timeout=5)
+            self.vortex_fault_wait_text(self.VX_WAIT_STRAIGHT, WAIT_S + 5)
+            self.wait_mode("RTL", timeout=5)
+            self.vortex_fault_mark()
+            with self.vortex_fence_wait_mode_guard("RTL", "LAND"):
+                self.vortex_fault_wait_text(self.VX_WAIT_NO_STOP, 30)
+                self.vortex_return_wait_state(state, WAIT, 15)
+                self.vortex_obstacle_settle(state)
+                self.vortex_fault_assert_no_text(self.VX_WAIT_START)
+                place = self.sim_location()
+                self.set_parameter("SIM_BATT_VOLTAGE", 9.2)
+                self.vortex_return_lands_near(place, 5, 90)
+            self.vortex_return_assert_never_in(state, first, 18, 20, -100, 100, 1000)
+        finally:
+            self.disarm_vehicle(force=True)
+            self.clear_fence()
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnRangefinder(self):
+        '''RTL_ALT_TYPE 1 with a rangefinder, and no terrain database: the height of the return is above the ground. After a
+        climb of 10 m at an obstacle (top 27 m) the vehicle keeps 30 m until it is over the obstacle.
+
+        The return height is 20 m. A flight home that goes back to this height loses 1 m each 5 m: it has 26 m at the
+        obstacle. The error of the height is less than 1 m. The range of the rangefinder is 40 m. Time: about 150 s'''
+        BOX = (28, 30, -100, 100, 27)
+        state = None
+        try:
+            parameters = self.vortex_return_params(RTL_ALT_TYPE=1, TERRAIN_ENABLE=0, WP_RFND_USE=1)
+            parameters.update(self.analog_rangefinder_parameters())
+            state = self.vortex_obstacle_open(parameters)
+            self.context_set_message_rate_hz("GLOBAL_POSITION_INT", 10)
+            self.vortex_return_fly(70)
+            state["world"] = self.vortex_return_box(*BOX)
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_return_wait_state(state, CLIMB, 40)
+                self.vortex_return_wait_state(state, CLEAR, 40, len(self.vortex_return_values(state)) - 1)
+                first = len(state["poses"])
+                self.vortex_obstacle_wait_north(state, 20, 30, south=True)
+                self.vortex_return_assert_heights("on the way over the obstacle",
+                                                  self.vortex_return_heights(state, first, 26), 29, 32.5)
+                self.vortex_fence_wait_lands_at_home(state["home"], 90)
+            # the return used the rangefinder
+            self.vortex_fault_assert_no_text("using alt-above-home", "Terrain data missing", "Failsafe: Terrain")
+        finally:
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnLatePosition(self):
+        '''The vehicle has no position at the start of the return leg. The obstacle function starts when the position is back.
+
+        The GPS goes off at the start of RTL. The EKF loses the position about 7 s later. The climb from 15 m to 60 m needs
+        18 s at least (WP_SPD_UP 2.5 m/s). So the return leg starts with no position: a text comes 1 s later. Then the GPS
+        comes back. FS_EKF_ACTION is 0 (report only), so RTL continues, as BRAKE in VortexFenceWaitNoReturn. The vehicle is
+        200 m from home, because it moves with no position for some seconds. No wind blows. Time: about 110 s'''
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(RTL_ALT_M=60, FS_EKF_ACTION=0, FS_DR_ENABLE=0))
+            self.vortex_return_fly(200, alt=15)
+            state["got"].clear()
+            self.set_parameter("SIM_GPS1_ENABLE", 0)
+            self.change_mode("RTL")
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                self.vortex_fault_wait_text("EKF Failsafe", 25)
+                self.vortex_fault_wait_text("Return: no position, no check of obstacles", 40)
+                if any(value != 0 for (value, _) in self.vortex_return_values(state)):
+                    raise NotAchievedException("test error: the function started with no position")
+                self.set_parameter("SIM_GPS1_ENABLE", 1)
+                self.vortex_return_wait(state, "the start of the function", lambda value: value & 15 != 0, 60)
+                self.vortex_return_wait_state(state, CLEAR, 15)
+            count = self.vortex_obstacle_text_count("Return: no position")
+            if count != 1:
+                raise NotAchievedException("the text came %u times, want one" % count)
+        finally:
+            self.set_parameter("SIM_GPS1_ENABLE", 1)
+            self.vortex_obstacle_close(state)
+
+    def VortexReturnHomeMoved(self):
+        '''The station sets home 20 m higher while an obstacle holds the Return. The way gets free: the vehicle flies home at
+        its height, and it lands at the place of the start.
+
+        The true height changes less than 1.5 m (the error of the controller, and the start of the flight). A target above
+        the new home is 20 m higher. Time: about 120 s'''
+        state = None
+        try:
+            state = self.vortex_obstacle_open(self.vortex_return_params(RTL_OBS_WAIT=60))
+            self.vortex_return_stop(state, 60, self.vortex_return_box(28, 30, -100, 100, 1000))
+            height = self.vortex_fault_true_alt()
+            with self.vortex_fence_wait_mode_guard("RTL"):
+                home = state["home"]
+                self.set_home(mavutil.location(home.lat, home.lng, home.alt + 20, 0))
+                self.vortex_obstacle_assert_still(state, 3, "the wait with a new home")
+                state["world"] = self.vortex_obstacle_clear
+                self.vortex_return_wait_state(state, CLEAR, 10, len(self.vortex_return_values(state)) - 1)
+                worst = 0.0
+                while state["pose"]["north"] > 12:
+                    worst = max(worst, abs(self.vortex_fault_true_alt() - height))
+                self.progress("the largest change of the height is %.2f m" % worst)
+                if worst > 1.5:
+                    raise NotAchievedException("the height changed %.2f m" % worst)
+                self.vortex_fence_wait_lands_at_home(home, 90)
+        finally:
+            self.vortex_obstacle_close(state)
+
     def vortex_return_tests_copter(self):
-        '''the first half, for tests1f. The speedup is the one of the simulated sensor: refer to SENSOR_SPEEDUP'''
+        '''the first part, for tests1f. The speedup is the one of the simulated sensor: refer to SENSOR_SPEEDUP'''
         return [
             Test(self.VortexReturnOffSame, speedup=SENSOR_SPEEDUP),
             Test(self.VortexReturnWayAround, speedup=SENSOR_SPEEDUP),
@@ -1330,7 +2002,7 @@ class VortexReturnTests:
         ]
 
     def vortex_return_tests_copter_2(self):
-        '''the second half, for tests1i'''
+        '''the second part, for tests1i'''
         return [
             Test(self.VortexReturnAlongWall, speedup=SENSOR_SPEEDUP),
             Test(self.VortexReturnCriticalStart, speedup=SENSOR_SPEEDUP),
@@ -1341,4 +2013,28 @@ class VortexReturnTests:
             Test(self.VortexReturnNoData, speedup=SENSOR_SPEEDUP),
             Test(self.VortexReturnStraightHome, speedup=SENSOR_SPEEDUP),
             Test(self.VortexReturnTotalLimit, speedup=SENSOR_SPEEDUP),
+        ]
+
+    def vortex_return_tests_copter_3(self):
+        '''the third part, for tests1k'''
+        return [
+            Test(self.VortexReturnDataGap, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnOverTop, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnFenceLock, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnLandingStays, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnRoomGone, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnAltitudeFence, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnSensorUp, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnFenceInStop, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnPositionLoss, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnLinkLoss, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnAfterFenceStop, speedup=SENSOR_SPEEDUP),
+        ]
+
+    def vortex_return_tests_copter_4(self):
+        '''the fourth part, for tests1m'''
+        return [
+            Test(self.VortexReturnRangefinder, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnLatePosition, speedup=SENSOR_SPEEDUP),
+            Test(self.VortexReturnHomeMoved, speedup=SENSOR_SPEEDUP),
         ]

@@ -98,9 +98,18 @@ public:
         return is_positive(limit) && limit < accel ? limit : accel;
     }
 
-    // AVOID_OBS_DELAY in s. A vehicle always needs some time
+    // The time in s for a value of AVOID_OBS_DELAY that is not measured: the
+    // largest value of its range. The vehicle is then slow
+    static constexpr float DELAY_NOT_SET_S = 5.0f;
+
+    // AVOID_OBS_DELAY in s. A vehicle always needs some time. The default 0
+    // says "not measured". The vehicle does not arm with it, and in flight it
+    // must not give a high speed
     static float reaction_time(float delay)
     {
+        if (!is_positive(delay)) {
+            return DELAY_NOT_SET_S;
+        }
         return delay > 0.1f ? delay : 0.1f;
     }
 

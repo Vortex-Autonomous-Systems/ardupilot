@@ -10,15 +10,19 @@
   watchdog does, and the checks of each setpoint and command.
  */
 #include <AP_gtest.h>
+#include <fenv.h>
 
 #include <string.h>
 
 #include <atomic>
 #include <chrono>
+#include <string>
 #include <thread>
 
 #include <AP_ExternalControl/AP_ExternalControl.h>
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Common/Location.h>
+#include <AP_Math/AP_Math.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
@@ -34,6 +38,7 @@ using Setpoint = AP_ExternalControl::SetpointType;
 using LossAction = AP_ExternalControl::LossAction;
 using Command = AP_ExternalControl::Command;
 using Status = AP_ExternalControl::Status;
+using Owner = AP_ExternalControl::TargetOwner;
 
 // the mode numbers of Copter
 static constexpr uint8_t MODE_STABILIZE = 0;
@@ -63,6 +68,7 @@ public:
     float ground_m = 0.0f;              // the ground, m above home
     bool takeoff_target_known = true;
     bool segment_active = false;        // a NAV_GUIDED_ENABLE item of the mission in AUTO
+    bool next_item_lifts = true;        // the mission can lift the vehicle after the segment
     uint32_t segment_id = 1;            // changes at each start of a segment item
     bool script_item = false;           // a NAV_SCRIPT_TIME item of the mission in AUTO
     bool failsafe = false;              // a failsafe of the vehicle is active
@@ -105,7 +111,9 @@ public:
     uint16_t request_texts = 0;         // the texts "Companion requests control" (S-126)
     uint16_t fence_texts = 0;           // the texts "Companion: switch the fence on"
     uint16_t skip_texts = 0;            // the texts "Guided segment: fence off, skipped"
-    bool segment_time_limit = false;    // the segment ends at a time limit
+    uint16_t silent_texts = 0;          // the texts "ExtCtrl: no heartbeat from the companion"
+    uint16_t back_texts = 0;            // the texts "ExtCtrl: companion heartbeat is back"
+    uint32_t segment_limit_ms = 0;      // the time limit of the segment, 0 for none
 
     // Vortex S-150: the lease parameter DDS_UPD_LOCK
     bool lock_present = true;           // false: a build with no DDS
@@ -114,6 +122,7 @@ public:
     uint16_t lock_saves = 0;            // the saves of the vehicle
     uint16_t lock_expired_texts = 0;    // "Update lock expired"
     uint16_t lock_cleared_texts = 0;    // "Update lock cleared"
+    uint16_t lock_refused_texts = 0;    // "Update lock refused: armed"
     bool watchdog_in_flight = false;    // this boot is a watchdog reset of an armed vehicle
     // the boot gives the lease parameter to the vehicle
     void boot()
@@ -244,7 +253,18 @@ public:
         mode_reason = reason;
         if (entry) {
             note_mode_entry();
+        } else {
+            note_same_mode(reason);
         }
+    }
+
+    // MAV_CMD_DO_REPOSITION of Plane: it always selects GUIDED, and then it
+    // sets the target. Copter and Rover select GUIDED only from a different
+    // mode
+    void reposition()
+    {
+        set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+        note_guided_target();
     }
 
     // a disarm and an arm between two runs of the watchdog
@@ -310,6 +330,10 @@ protected:
     {
         return is_landed;
     }
+    bool segment_end_can_lift() const override
+    {
+        return next_item_lifts;
+    }
     bool pilot_moves_vehicle() const override
     {
         return sticks;
@@ -336,6 +360,10 @@ protected:
     {
         return _mode == MODE_LAND || _mode == MODE_RTL || _mode == MODE_LOITER;
     }
+    bool companion_hold_mode(uint8_t _mode) const override
+    {
+        return _mode == MODE_LOITER;
+    }
     bool set_vehicle_mode(uint8_t new_mode) override
     {
         set_mode_calls++;
@@ -347,6 +375,9 @@ protected:
     bool start_takeoff(float alt_m) override
     {
         takeoff_calls++;
+        if (takeoff_works) {
+            note_guided_target();
+        }
         return takeoff_works;
     }
     bool get_yaw_rad(float &_yaw_rad) const override
@@ -393,9 +424,9 @@ protected:
     {
         skip_texts++;
     }
-    bool segment_has_time_limit() const override
+    uint32_t segment_time_limit_ms() const override
     {
-        return segment_time_limit;
+        return segment_limit_ms;
     }
     void send_control_request_text() override
     {
@@ -433,12 +464,26 @@ protected:
     {
         return watchdog_in_flight;
     }
-    void send_update_lock_text(bool expired) override
+    void send_silence_text(bool back) override
     {
-        if (expired) {
-            lock_expired_texts++;
+        if (back) {
+            back_texts++;
         } else {
+            silent_texts++;
+        }
+    }
+    void send_update_lock_text(UpdateLockText text) override
+    {
+        switch (text) {
+        case UpdateLockText::EXPIRED:
+            lock_expired_texts++;
+            break;
+        case UpdateLockText::CLEARED:
             lock_cleared_texts++;
+            break;
+        case UpdateLockText::REFUSED_ARMED:
+            lock_refused_texts++;
+            break;
         }
     }
 };
@@ -1235,15 +1280,17 @@ TEST_F(CompanionControl, ModeRuleFollowsTheCutoffFilter)
 // owner rulings R2, R3 of 2026-12-23: when the companion changes the mission
 // ---------------------------------------------------------------------------
 
-// each combination of the seven inputs
+// each combination of the nine inputs
 TEST(MissionRule, CompleteTable)
 {
     // armed, in the mission, no safety reason. The index bits from the left:
     // landing sequence, failsafe, restored
     const char *const in_mission = "11101000";
-    uint8_t count = 0;
-    for (uint8_t bits = 0; bits < 128; bits++) {
+    uint16_t count = 0;
+    for (uint16_t bits = 0; bits < 512; bits++) {
         AP_ExternalControl::MissionRule rule {};
+        rule.operator_segment = (bits & 256) != 0;
+        rule.on_ground = (bits & 128) != 0;
         rule.cut_off = (bits & 64) != 0;
         rule.armed = (bits & 32) != 0;
         rule.flies_mission = (bits & 16) != 0;
@@ -1253,12 +1300,14 @@ TEST(MissionRule, CompleteTable)
         rule.restored = (bits & 1) != 0;
         bool expected = !rule.cut_off;
         if (rule.armed && rule.flies_mission) {
-            expected = expected && !rule.safety_reason && in_mission[bits & 7] == '1';
+            expected = expected && !rule.safety_reason && !rule.on_ground && !rule.operator_segment && in_mission[bits & 7] == '1';
         }
         EXPECT_EQ(AP_ExternalControl::companion_mission_rule(rule), expected) << "inputs " << unsigned(bits);
         count += expected ? 1 : 0;
     }
-    EXPECT_EQ(count, 52);
+    // 52 in the air. On the ground the 48 with no armed vehicle in the mission.
+    // With a target of the operator in the segment these 48, two times
+    EXPECT_EQ(count, 196);
 }
 
 // each reason of ModeReason, in AUTO and in a return
@@ -1273,6 +1322,7 @@ TEST_F(CompanionControl, MissionOfAFailsafeIsNotChanged)
         ModeReason::RTL_COMPLETE_SWITCHING_TO_FIXEDWING_AUTOLAND, ModeReason::DEADRECKON_FAILSAFE,
         ModeReason::MODE_TAKEOFF_FAILSAFE, ModeReason::FENCE_REENABLE,
     };
+    vehicle.is_landed = false;
     for (uint8_t number = 0; number <= uint8_t(ModeReason::COMPANION_COMMAND); number++) {
         const ModeReason why = ModeReason(number);
         bool allowed = true;
@@ -1306,6 +1356,7 @@ TEST_F(CompanionControl, MissionOfAFailsafeIsNotChanged)
 // sequence that is the action of the failsafe
 TEST_F(CompanionControl, MissionThatAFailsafeContinues)
 {
+    vehicle.is_landed = false;
     vehicle.segment_active = true;
     select_mode(MODE_AUTO, ModeReason::RC_COMMAND);
     EXPECT_TRUE(vehicle.companion_mission_change_allowed());
@@ -1329,6 +1380,33 @@ TEST_F(CompanionControl, MissionThatAFailsafeContinues)
     // the pilot selects AUTO
     select_mode(MODE_AUTO, ModeReason::RC_COMMAND);
     EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+}
+
+// The vehicle waits on the ground in its mission, armed, for example after a
+// payload release that failed. Only a person starts it again
+TEST_F(CompanionControl, NoMissionChangeOnTheGroundInTheMission)
+{
+    for (const ModeReason why : { ModeReason::GCS_COMMAND, ModeReason::RC_COMMAND }) {
+        vehicle.is_landed = true;
+        select_mode(MODE_AUTO, why);
+        EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+        // after the take-off
+        vehicle.is_landed = false;
+        EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+        // after the landing, at once
+        vehicle.is_landed = true;
+        EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+        // a mode that does not fly the mission starts no item
+        select_mode(MODE_LOITER, why);
+        EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+        select_mode(MODE_GUIDED, why);
+        EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+        // the disarmed vehicle: each preparation of a flight
+        select_mode(MODE_AUTO, why);
+        hal.util->set_soft_armed(false);
+        EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+        hal.util->set_soft_armed(true);
+    }
 }
 
 TEST_F(CompanionControl, CutoffRefusesEachMissionChange)
@@ -1773,10 +1851,12 @@ TEST_F(CompanionControl, NewerTargetOfTheStationStays)
     vehicle.note_guided_target();
     advance_with_heartbeat_ms(3000);
     EXPECT_EQ(vehicle.hold_calls, 0);
-    EXPECT_TRUE(vehicle.in_control());
-    EXPECT_NE(reason(), Reason::SETPOINT_TIMEOUT);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NOT_READY);
 
-    // the companion takes the target again, and the watchdog sees its stream
+    // the station gives the control back, and the watchdog sees the stream
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
     ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
     advance_with_heartbeat_ms(500);
     EXPECT_EQ(vehicle.hold_calls, 0);
@@ -1797,32 +1877,81 @@ TEST_F(CompanionControl, CutoffDoesNotStopTheTargetOfTheStation)
         advance_with_heartbeat_ms(100);
         EXPECT_EQ(vehicle.hold_calls, 0);
         EXPECT_FALSE(vehicle.in_control());
+        // the end of the cut-off gives no control: a person flies
         switch_cutoff_off();
+        EXPECT_FALSE(vehicle.in_control());
+        EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+        select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
         ASSERT_TRUE(vehicle.in_control());
     }
 }
 
-// a lost companion: the loss action comes, also with a target of the station
-TEST_F(CompanionControl, LossActionAlsoWithATargetOfTheStation)
+// Vortex (owner ruling of 2026-12-25): a person flies. The companion can stop
+TEST_F(CompanionControl, NoLossActionWithATargetOfTheStation)
 {
-    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
-    beat();
+    config.loss_action = LossAction::RTL;
+    config.loss_wait_s = 10;
+    reconfigure();
+    for (const LossAction action : {LossAction::HOLD, LossAction::RTL, LossAction::LAND}) {
+        config.loss_action = action;
+        reconfigure();
+        ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+        beat();
+        vehicle.note_guided_target();
+        advance_ms(1000);
+        vehicle.note_link_lost();
+        advance_ms(60000);
+        EXPECT_EQ(vehicle.hold_calls, 0);
+        EXPECT_EQ(vehicle.rtl_calls, 0);
+        EXPECT_EQ(vehicle.land_calls, 0);
+        EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+        EXPECT_FALSE(vehicle.in_control());
+        EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+        select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+        ASSERT_TRUE(vehicle.in_control());
+    }
+}
+
+// a companion with control is guarded again after the station gave it back
+TEST_F(CompanionControl, LossActionAfterTheControlCameBack)
+{
     vehicle.note_guided_target();
-    advance_ms(5100);
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    ASSERT_TRUE(vehicle.in_control());
+    lose_heartbeat();
     EXPECT_EQ(vehicle.hold_calls, 1);
     EXPECT_FALSE(vehicle.in_control());
     EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
 }
 
-TEST_F(CompanionControl, SetpointWatchdogDisabled)
+// Vortex: a wrong value of DDS_SP_TIMEOUT in flight does not switch the
+// watchdog off. The default operates
+TEST_F(CompanionControl, SetpointWatchdogIsNeverOff)
 {
-    config.setpoint_timeout_ms = 0;
+    int16_t holds = 0;
+    for (const int16_t wrong : { 0, -1, INT16_MIN, 1001, 10000, INT16_MAX }) {
+        // a good value that is not the default was there before
+        config.setpoint_timeout_ms = 900;
+        reconfigure();
+        vehicle.note_setpoint(Setpoint::VELOCITY, true);
+        advance_with_heartbeat_ms(50);
+        config.setpoint_timeout_ms = wrong;
+        reconfigure();
+        advance_with_heartbeat_ms(450);
+        EXPECT_EQ(vehicle.hold_calls, holds) << wrong;
+        advance_with_heartbeat_ms(50);
+        EXPECT_EQ(vehicle.hold_calls, ++holds) << wrong;
+        EXPECT_EQ(reason(), Reason::SETPOINT_TIMEOUT) << wrong;
+        EXPECT_TRUE(vehicle.in_control()) << wrong;
+    }
+    // the largest good value operates
+    config.setpoint_timeout_ms = 1000;
     reconfigure();
     vehicle.note_setpoint(Setpoint::VELOCITY, true);
-    advance_with_heartbeat_ms(30000);
-    EXPECT_TRUE(vehicle.in_control());
-    EXPECT_EQ(vehicle.hold_calls, 0);
-    EXPECT_EQ(reason(), Reason::NONE);
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(vehicle.hold_calls, holds);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.hold_calls, holds + 1);
 }
 
 TEST_F(CompanionControl, SetpointWatchdogActsOnlyInControl)
@@ -1939,14 +2068,13 @@ TEST_F(CompanionControl, HeartbeatLossHoldsByDefault)
 TEST_F(CompanionControl, CompanionThatNeverSendsAHeartbeatLosesControl)
 {
     // the station flies in GUIDED for 60 s. Then the companion sends a
-    // setpoint with no heartbeat: the watchdog counts from that setpoint
+    // setpoint with no heartbeat: the watchdog counts from that setpoint. A
+    // position target is not a stream, so the setpoint watchdog does not act
     advance_ms(60000);
-    config.setpoint_timeout_ms = 0;
-    reconfigure();
-    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    ASSERT_EQ(vehicle.companion_trajectory(position(0, 0, -10)), Result::ACCEPTED);
     advance_ms(2000);
     // the next setpoint does not move the time
-    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    ASSERT_EQ(vehicle.companion_trajectory(position(0, 0, -11)), Result::ACCEPTED);
     advance_ms(3000);
     EXPECT_TRUE(vehicle.in_control());
     advance_ms(50);
@@ -2234,13 +2362,34 @@ TEST_F(CompanionControl, HeartbeatWithSameCounterDoesNotFeed)
     EXPECT_FALSE(vehicle.in_control());
 }
 
-TEST_F(CompanionControl, HeartbeatWatchdogDisabled)
+// Vortex: a wrong value of DDS_HB_TIMEOUT in flight does not switch the
+// watchdog off. The default operates
+TEST_F(CompanionControl, HeartbeatWatchdogIsNeverOff)
 {
-    config.heartbeat_timeout_ms = 0;
+    int16_t holds = 0;
+    for (const int16_t wrong : { 0, -1, INT16_MIN, 10001, 30000, INT16_MAX }) {
+        // a good value that is not the default was there before
+        config.heartbeat_timeout_ms = 9000;
+        reconfigure();
+        advance_with_heartbeat_ms(100);
+        ASSERT_TRUE(vehicle.in_control()) << wrong;
+        config.heartbeat_timeout_ms = wrong;
+        reconfigure();
+        advance_ms(5000);
+        EXPECT_TRUE(vehicle.in_control()) << wrong;
+        advance_ms(50);
+        EXPECT_FALSE(vehicle.in_control()) << wrong;
+        EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST) << wrong;
+        EXPECT_EQ(vehicle.hold_calls, ++holds) << wrong;
+    }
+    // the largest good value operates
+    config.heartbeat_timeout_ms = 10000;
     reconfigure();
-    advance_ms(120000, 1000);
+    advance_with_heartbeat_ms(100);
+    advance_ms(10000);
     EXPECT_TRUE(vehicle.in_control());
-    EXPECT_EQ(vehicle.hold_calls, 0);
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.in_control());
 }
 
 TEST_F(CompanionControl, HeartbeatKeepsControl)
@@ -2622,6 +2771,20 @@ TEST_F(CompanionControl, CutoffWhileDisarmedDoesNotHold)
     EXPECT_EQ(reason(), Reason::DISARMED);
 }
 
+// a height that is no number is INVALID, with no floating point exception: SITL
+// stops there
+TEST_F(CompanionControl, TakeoffHeightThatIsNoNumber)
+{
+    for (const float height : { NAN, INFINITY, -INFINITY }) {
+        feclearexcept(FE_INVALID);
+        const Result result = vehicle.companion_command(Command::TAKEOFF, height);
+        EXPECT_EQ(fetestexcept(FE_INVALID), 0) << height;
+        EXPECT_EQ(result, Result::INVALID) << height;
+    }
+    feclearexcept(FE_INVALID);
+    EXPECT_EQ(vehicle.takeoff_calls, 0);
+}
+
 TEST_F(CompanionControl, CutoffRefusesEachCompanionCommand)
 {
     use_cutoff_channel();
@@ -2828,12 +2991,12 @@ protected:
         CompanionControl::SetUp();
         config.rc_cutoff_channel = 7;
         config.loss_action = LossAction::RTL;
-        // no setpoint watchdog: each hold in these tests is the hold of the cut-off
-        config.setpoint_timeout_ms = 0;
         reconfigure();
         vehicle.rc_pwm[6] = 1100;
         advance_with_heartbeat_ms(50);
-        ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+        // A position target is not a stream: no setpoint watchdog. So each
+        // hold in these tests is the hold of the cut-off
+        ASSERT_EQ(vehicle.companion_trajectory(position(0, 0, -10)), Result::ACCEPTED);
         advance_with_heartbeat_ms(100);
     }
 
@@ -2929,12 +3092,19 @@ TEST_F(CompanionControl, PrearmNeedsInputOnTheCutoffChannel)
     vehicle.rc_pwm[6] = 1100;
     EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
 
-    // a channel that the receiver does not have
-    config.rc_cutoff_channel = 17;
+    // The vehicle has the channels 1 to 16. Input on a different one does not help
+    vehicle.rc_pwm[15] = 1100;
+    config.rc_cutoff_channel = 16;
     reconfigure();
-    text[0] = 0;
-    EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text)));
-    EXPECT_STREQ(text, "Companion cut-off channel has no input");
+    EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
+    for (const uint8_t channel : { 17, 18, 127 }) {
+        config.rc_cutoff_channel = channel;
+        reconfigure();
+        text[0] = 0;
+        EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text))) << int(channel);
+        EXPECT_STREQ(text, "DDS_RC_CUT_CH is not a channel (1 to 16)");
+        EXPECT_LT(strlen(text), 50U - strlen("PreArm: "));
+    }
 
     // an airframe with no RC receiver by design has no cut-off input to check
     config.no_rc_by_design = true;
@@ -2958,10 +3128,64 @@ TEST_F(CompanionControl, PrearmPassesWhenCompanionIsOff)
     EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
 }
 
-// Vortex F-19 (lock-out fault, owner ruling S-101): DDS is not enabled or
-// the DDS client did not start. Nothing locks out the companion's MAVLink
-// link
-TEST_F(CompanionControl, NoLockOutWhenTheDdsClientDoesNotRun)
+// Vortex: each time limit of the watchdog must have a good value at the arm
+TEST_F(CompanionControl, PrearmNeedsTheTimeLimits)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1100;
+    const int16_t setpoint_ms = config.setpoint_timeout_ms;
+    const int16_t heartbeat_ms = config.heartbeat_timeout_ms;
+    // an airframe with no RC receiver by design has a companion also
+    for (const bool no_rc : {false, true}) {
+        char text[50] {};
+        config.no_rc_by_design = no_rc;
+        for (const int16_t wrong : { 0, -1, INT16_MIN, 1001, INT16_MAX }) {
+            config.setpoint_timeout_ms = wrong;
+            reconfigure();
+            EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text))) << wrong;
+            EXPECT_STREQ(text, "DDS_SP_TIMEOUT is not 1 to 1000 ms");
+            // the text with "PreArm: " goes into one STATUSTEXT
+            EXPECT_LT(strlen(text), 50U - strlen("PreArm: "));
+        }
+
+        config.setpoint_timeout_ms = setpoint_ms;
+        for (const int16_t wrong : { 0, -1, INT16_MIN, 10001, INT16_MAX }) {
+            config.heartbeat_timeout_ms = wrong;
+            reconfigure();
+            EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text))) << wrong;
+            EXPECT_STREQ(text, "DDS_HB_TIMEOUT is not 1 to 10000 ms");
+            EXPECT_LT(strlen(text), 50U - strlen("PreArm: "));
+        }
+
+        // the smallest values and the largest values are good
+        config.setpoint_timeout_ms = 1;
+        config.heartbeat_timeout_ms = 1;
+        reconfigure();
+        EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
+        config.setpoint_timeout_ms = 1000;
+        config.heartbeat_timeout_ms = 10000;
+        reconfigure();
+        EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
+
+        config.setpoint_timeout_ms = setpoint_ms;
+        config.heartbeat_timeout_ms = heartbeat_ms;
+        reconfigure();
+        EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
+    }
+
+    // an aircraft with no companion control has no check
+    char text[50] {};
+    config.companion_enabled = false;
+    config.setpoint_timeout_ms = 0;
+    config.heartbeat_timeout_ms = 0;
+    reconfigure();
+    EXPECT_TRUE(vehicle.prearm_check(text, sizeof(text)));
+}
+
+// Vortex F-19 (owner ruling S-101): DDS is not enabled or the DDS client did
+// not start. The gripper stays open to the companion's MAVLink link. The
+// cut-off stops each other right of this link
+TEST_F(CompanionControl, OnlyTheGripperIsOpenWhenTheDdsClientDoesNotRun)
 {
     config.companion_running = false;
     config.rc_cutoff_channel = 7;
@@ -2973,6 +3197,27 @@ TEST_F(CompanionControl, NoLockOutWhenTheDdsClientDoesNotRun)
     config.companion_enabled = false;
     reconfigure();
     EXPECT_FALSE(vehicle.companion_locked_out());
+
+    // on the ground only the cut-off refuses a safety mode and a mission
+    hal.util->set_soft_armed(false);
+    advance_ms(50);
+    EXPECT_TRUE(vehicle.companion_cut_off());
+    EXPECT_FALSE(vehicle.companion_mode_class_allowed(true));
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+    switch_cutoff_off();
+    EXPECT_FALSE(vehicle.companion_cut_off());
+    EXPECT_TRUE(vehicle.companion_mode_class_allowed(true));
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+
+    // no channel: no cut-off
+    vehicle.rc_pwm[6] = 1900;
+    config.rc_cutoff_channel = 0;
+    reconfigure();
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.companion_cut_off());
+    config.rc_cutoff_channel = 7;
+    reconfigure();
+    advance_ms(50);
 
     // the client runs: the cut-off locks out the companion
     config.companion_enabled = true;
@@ -3121,6 +3366,191 @@ TEST_F(CompanionControl, SurvivesMillisecondCounterWrap)
     EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
 }
 
+// ---------------------------------------------------------------------------
+// Vortex: the texts about a companion that is silent while the loss action does
+// not guard it. test_silence.cpp has the rule. These tests have its inputs
+// ---------------------------------------------------------------------------
+
+class SilentCompanion : public CompanionControl
+{
+protected:
+    // the pilot selects LOITER. The companion sends its last heartbeat then
+    void silent_in_loiter()
+    {
+        select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+        ASSERT_FALSE(vehicle.in_control());
+    }
+
+    void expect_no_action()
+    {
+        EXPECT_EQ(vehicle.hold_calls, 0);
+        EXPECT_EQ(vehicle.land_calls, 0);
+        EXPECT_EQ(vehicle.rtl_calls, 0);
+        EXPECT_EQ(vehicle.set_mode_calls, 0);
+    }
+};
+
+TEST_F(SilentCompanion, OneWarningAndNoAction)
+{
+    silent_in_loiter();
+    advance_ms(5000);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.silent_texts, 1);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.silent_texts, 1);
+    EXPECT_EQ(vehicle.back_texts, 0);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+    expect_no_action();
+
+    // the heartbeat is back
+    beat();
+    advance_ms(50);
+    EXPECT_EQ(vehicle.back_texts, 1);
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(vehicle.back_texts, 1);
+    EXPECT_EQ(vehicle.silent_texts, 1);
+    expect_no_action();
+}
+
+// no heartbeat since the boot. With DDS_ENABLE 0 none can come
+TEST_F(SilentCompanion, NoHeartbeatSinceTheBoot)
+{
+    advance_ms(60000);
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_ms(60000);
+    config.companion_enabled = false;
+    config.companion_running = false;
+    reconfigure();
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    EXPECT_EQ(vehicle.back_texts, 0);
+}
+
+// the warning comes after DDS_HB_TIMEOUT, for a value below and above the default
+TEST_F(SilentCompanion, TimeLimitOfTheParameter)
+{
+    uint8_t texts = 0;
+    for (const int16_t limit_ms : { 2000, 9000 }) {
+        SCOPED_TRACE(limit_ms);
+        config.heartbeat_timeout_ms = limit_ms;
+        reconfigure();
+        beat();
+        silent_in_loiter();
+        advance_ms(limit_ms);
+        EXPECT_EQ(vehicle.silent_texts, texts);
+        advance_ms(50);
+        EXPECT_EQ(vehicle.silent_texts, ++texts);
+        // the next row is not in the time between two texts
+        advance_ms(60000);
+    }
+    expect_no_action();
+}
+
+// a wrong value of DDS_HB_TIMEOUT: the warning comes after the default
+TEST_F(SilentCompanion, WrongTimeLimit)
+{
+    config.heartbeat_timeout_ms = 0;
+    reconfigure();
+    silent_in_loiter();
+    advance_ms(5000);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.silent_texts, 1);
+}
+
+// a planned stop on the ground gives no text. The station then arms in GUIDED:
+// the companion has the control, but it did not show itself. The loss action
+// does not guard such a companion, so the warning comes
+TEST_F(SilentCompanion, WarningAtTheArm)
+{
+    hal.util->set_soft_armed(false);
+    beat();
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    hal.util->set_soft_armed(true);
+    advance_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_EQ(vehicle.silent_texts, 1);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.silent_texts, 1);
+    expect_no_action();
+}
+
+TEST_F(SilentCompanion, LossActionHasItsOwnText)
+{
+    lose_heartbeat();
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    ASSERT_FALSE(vehicle.in_control());
+    advance_ms(60000);
+    vehicle.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(vehicle.back_texts, 0);
+}
+
+TEST_F(SilentCompanion, LinkLossHasItsOwnText)
+{
+    beat();
+    vehicle.note_link_lost();
+    advance_ms(50);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+}
+
+// the time of the loss action starts with the control, after the last
+// heartbeat. The warning does not come before the loss action
+TEST_F(SilentCompanion, NoWarningBeforeTheLossAction)
+{
+    silent_in_loiter();
+    advance_ms(3000);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_ms(4950);
+    ASSERT_TRUE(vehicle.in_control());
+    ASSERT_GT(vehicle.status().heartbeat_age_ms, 5000U);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    advance_ms(200);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+}
+
+// a start of the control is no heartbeat
+TEST_F(SilentCompanion, ControlDoesNotEndTheSilence)
+{
+    silent_in_loiter();
+    advance_ms(5100);
+    ASSERT_EQ(vehicle.silent_texts, 1);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_ms(60000);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_EQ(vehicle.back_texts, 0);
+    EXPECT_EQ(vehicle.silent_texts, 1);
+    expect_no_action();
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.back_texts, 1);
+}
+
+// in a segment the loss action guards also a companion that is silent already
+TEST_F(SilentCompanion, SegmentInTheSilence)
+{
+    silent_in_loiter();
+    advance_ms(5100);
+    ASSERT_EQ(vehicle.silent_texts, 1);
+    vehicle.segment_active = true;
+    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+    advance_ms(5000);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    advance_ms(100);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.silent_texts, 1);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+}
+
 // each time of the companion control goes through the wrap of the 32 bit
 // millisecond counter: the clock starts 300 ms before it
 class CounterWrap : public CompanionControl
@@ -3159,6 +3589,8 @@ TEST_F(CounterWrap, Setpoint)
 
 TEST_F(CounterWrap, Lease)
 {
+    // an armed vehicle has no lock
+    hal.util->set_soft_armed(false);
     vehicle.lock_value = 3;
     vehicle.update();
     advance_ms(2950);
@@ -3200,14 +3632,16 @@ TEST_F(CounterWrap, Cutoff)
 // the thread of the companion and the main thread
 // ---------------------------------------------------------------------------
 
-// The clock of the test vehicle is not for two threads: use a clock of the system
+// The clock of the test vehicle is not for two threads: use a clock of the
+// system. It is 60 times slower: a slow test computer must not trip a
+// watchdog, and the shortest limit of 0.5 s is then 30 s
 class ThreadVehicle : public FakeVehicle
 {
 protected:
     uint32_t now_ms() const override
     {
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
-        return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+        return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(now).count() / 60);
     }
 };
 
@@ -3218,10 +3652,9 @@ TEST(CompanionThreads, CountsAndStatesAgree)
 {
     static constexpr uint32_t REQUESTS = 300;
     ThreadVehicle vehicle;
-    // long times: a slow test computer must not trip a watchdog
     const AP_ExternalControl::Config config {
-        .setpoint_timeout_ms = 60000,
-        .heartbeat_timeout_ms = 60000,
+        .setpoint_timeout_ms = 1000,
+        .heartbeat_timeout_ms = 10000,
         .loss_action = LossAction::HOLD,
         .loss_wait_s = 0,
         .rc_cutoff_channel = 0,
@@ -3437,23 +3870,23 @@ TEST_F(MissionSegment, NoFenceWithNoLossAction)
     const struct {
         const char *what;
         LossAction action;
-        uint32_t timeout_ms;
+        int16_t timeout_ms;
         bool time_limit;
         bool companion;
         uint16_t returns;
     } rows[] = {
         { "the action hold",                 LossAction::HOLD, 5000, false, true,  0 },
-        { "the watchdog is off",             LossAction::RTL,  0,    false, true,  0 },
         { "the time limit of the segment",   LossAction::RTL,  5000, true,  true,  0 },
         { "companion control is off",        LossAction::RTL,  5000, false, false, 0 },
-        { "positive control",                LossAction::RTL,  5000, false, true,  1 },
+        // the limit 0 is wrong, so the default of 5 s operates
+        { "positive control, the limit 0",   LossAction::RTL,  0,    false, true,  1 },
     };
     for (const auto &row : rows) {
         config.loss_action = row.action;
         config.heartbeat_timeout_ms = row.timeout_ms;
         config.companion_enabled = row.companion;
         reconfigure();
-        vehicle.segment_time_limit = row.time_limit;
+        vehicle.segment_limit_ms = row.time_limit ? 60000 : 0;
         vehicle.segment_id++;
         vehicle.fence.circle_on = true;
         advance_with_heartbeat_ms(50);
@@ -3616,10 +4049,148 @@ TEST_F(MissionSegment, NewSegmentRestartsTheWatchdog)
     EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
     EXPECT_EQ(vehicle.hold_calls, 1);
 
-    // a new segment also ends the state "companion lost"
+    // the mission reaches the next segment: the companion stays lost. That
+    // segment has one loss action, after its own time
+    vehicle.segment_id++;
+    advance_ms(5050);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.hold_calls, 2);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.hold_calls, 2);
+
+    // a person orders a segment: this ends the state "companion lost"
+    vehicle.note_person();
     vehicle.segment_id++;
     advance_ms(50);
     EXPECT_TRUE(vehicle.in_control());
+}
+
+// Vortex: the companion is lost. Who gives it the control again?
+TEST_F(MissionSegment, OnlyAPersonEndsTheLoss)
+{
+    const struct {
+        const char *what;
+        void (*act)(FakeVehicle &v);
+        bool ends;
+    } rows[] = {
+        { "the same segment",             [](FakeVehicle &v) { }, false },
+        { "a jump of the companion",      [](FakeVehicle &v) { v.segment_id++; }, false },
+        { "a jump of the station",        [](FakeVehicle &v) { v.segment_id++; v.note_person(); }, true },
+        { "an act with no new segment",   [](FakeVehicle &v) { v.note_person(); }, false },
+        { "a segment with its target",    [](FakeVehicle &v) {
+            // as Plane::do_nav_guided_enable()
+            v.note_vehicle_target();
+            v.segment_id++;
+        }, false },
+    };
+    for (const auto &row : rows) {
+        select_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+        select_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+        lose_heartbeat();
+        ASSERT_EQ(reason(), Reason::HEARTBEAT_LOST) << row.what;
+        advance_ms(1000);
+        row.act(vehicle);
+        advance_ms(50);
+        EXPECT_EQ(vehicle.in_control(), row.ends) << row.what;
+        // a lost companion cannot take the control with a setpoint
+        EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), row.ends ? Result::ACCEPTED : Result::NOT_READY) << row.what;
+        // its heartbeat gives the control back
+        beat();
+        advance_ms(50);
+        EXPECT_TRUE(vehicle.in_control()) << row.what;
+    }
+}
+
+// the station selects AUTO again, and the mission reaches the next segment
+// some time later. This is a choice of a person from after the loss
+TEST_F(MissionSegment, AutoOfThePersonBeforeTheSegment)
+{
+    lose_heartbeat();
+    vehicle.segment_active = false;
+    advance_ms(1000);
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    advance_ms(1000);
+    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+    advance_ms(1000);
+    vehicle.segment_active = true;
+    vehicle.segment_id++;
+    advance_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+// an act from before the loss gives nothing after it
+TEST_F(MissionSegment, ActBeforeTheLoss)
+{
+    vehicle.note_person();
+    lose_heartbeat();
+    vehicle.segment_id++;
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.in_control());
+}
+
+// the loss action of a segment that starts with a lost companion
+TEST_F(MissionSegment, NextSegmentOfALostCompanion)
+{
+    use_cutoff_channel();
+    switch_cutoff_off();
+    vehicle.rtl_works = false;
+    vehicle.land_works = false;
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    lose_heartbeat();
+    ASSERT_EQ(vehicle.rtl_calls, 1);
+
+    // the person cuts the companion off: no action. Then the switch is off
+    vehicle.segment_id++;
+    vehicle.rc_pwm[6] = 1900;
+    advance_ms(20000);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    vehicle.rc_pwm[6] = 1100;
+    advance_ms(600);
+    EXPECT_EQ(vehicle.rtl_calls, 2);
+
+    // the segment ends before the time
+    vehicle.segment_id++;
+    advance_ms(3000);
+    vehicle.segment_active = false;
+    advance_ms(20000);
+    EXPECT_EQ(vehicle.rtl_calls, 2);
+
+    // the heartbeat comes before the time
+    vehicle.segment_active = true;
+    vehicle.segment_id++;
+    advance_ms(3000);
+    advance_with_heartbeat_ms(20000);
+    EXPECT_EQ(vehicle.rtl_calls, 2);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+// a wrong value of DDS_HB_TIMEOUT: a loss of the DDS link acts at once, and the
+// next segment has the default time limit
+TEST_F(MissionSegment, NextSegmentWithAWrongHeartbeatLimit)
+{
+    config.heartbeat_timeout_ms = 0;
+    reconfigure();
+    vehicle.note_link_lost();
+    advance_ms(50);
+    ASSERT_EQ(vehicle.hold_calls, 1);
+    vehicle.segment_id++;
+    advance_ms(5000);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    advance_ms(100);
+    EXPECT_EQ(vehicle.hold_calls, 2);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.hold_calls, 2);
+    EXPECT_FALSE(vehicle.in_control());
+
+    // with companion control off there is no loss action
+    config.companion_enabled = false;
+    reconfigure();
+    vehicle.segment_id++;
+    advance_ms(20000);
+    EXPECT_EQ(vehicle.hold_calls, 2);
 }
 
 TEST_F(MissionSegment, PilotModeChangeInTheSegment)
@@ -3634,6 +4205,7 @@ TEST_F(MissionSegment, CompanionCommandsInTheSegment)
 {
     // the companion can end its segment early (S-106). The command selects
     // no mode, and it is not a setpoint
+    vehicle.is_landed = false;
     const uint32_t accepted = vehicle.status().accepted_count;
     EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::ACCEPTED);
     EXPECT_EQ(vehicle.end_segment_calls, 1);
@@ -3873,7 +4445,8 @@ TEST_F(LossWaitControl, PersonInTheSameMode)
         bool ends;
     } rows[] = {
         { "a target of the station", [](FakeVehicle &v) { v.note_guided_target(); }, true },
-        { "a pause of the station", [](FakeVehicle &v) { v.note_person(); }, true },
+        { "a new speed of the station", [](FakeVehicle &v) { v.note_person(); }, true },
+        { "a target of the vehicle itself", [](FakeVehicle &v) { v.note_vehicle_target(); }, false },
         { "GUIDED of the station", [](FakeVehicle &v) { v.note_same_mode(ModeReason::GCS_COMMAND); }, true },
         { "GUIDED of the pilot", [](FakeVehicle &v) { v.note_same_mode(ModeReason::RC_COMMAND); }, true },
         { "GUIDED of the companion", [](FakeVehicle &v) { v.note_same_mode(ModeReason::DDS_COMMAND); }, false },
@@ -3895,6 +4468,7 @@ TEST_F(LossWaitControl, PersonInTheSameMode)
 TEST_F(LossWaitControl, TargetBeforeTheLoss)
 {
     vehicle.note_guided_target();
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
     start_wait();
     advance_ms(300000);
     EXPECT_EQ(vehicle.rtl_calls, 1);
@@ -4130,13 +4704,60 @@ TEST_F(LossWaitSegment, NextSegmentHasItsOwnWait)
     vehicle.segment_id++;
     advance_ms(5100 + 100000);
     EXPECT_EQ(vehicle.hold_calls, 2);
-    // the next item is a segment also
+    // the next item is a segment also: the same wait continues
     vehicle.segment_id++;
-    advance_ms(5100 + 299950);
-    EXPECT_EQ(vehicle.hold_calls, 3);
+    advance_ms(199950);
+    EXPECT_EQ(vehicle.hold_calls, 2);
     EXPECT_EQ(vehicle.rtl_calls, 0);
     advance_ms(50);
     EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// The lost companion selects its segment again and again, over a link that
+// still operates. The time of the wait does not change
+TEST_F(LossWaitSegment, JumpOfTheLostCompanion)
+{
+    lose_heartbeat();
+    for (uint8_t i = 0; i < 29; i++) {
+        advance_ms(10000);
+        vehicle.segment_id++;
+    }
+    advance_ms(9900);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_FALSE(vehicle.in_control());
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// a jump of the station ends the wait. With no companion the loss action of
+// the new segment starts a new wait
+TEST_F(LossWaitSegment, JumpOfAPerson)
+{
+    lose_heartbeat();
+    advance_ms(100000);
+    vehicle.note_person();
+    vehicle.segment_id++;
+    advance_ms(5050);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.hold_calls, 2);
+    advance_ms(299900);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(100);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// Plane continues the segment that runs: the jump of the station starts no new
+// segment, but it is an act of a person
+TEST_F(LossWaitSegment, JumpOfAPersonToTheSameSegment)
+{
+    lose_heartbeat();
+    advance_ms(100000);
+    vehicle.note_person();
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.hold_calls, 1);
 }
 
 // the fence goes off in a segment with no time limit. The companion operates
@@ -4163,12 +4784,13 @@ TEST_F(LossWaitSegment, NoFenceAndNoWait)
     EXPECT_EQ(vehicle.hold_calls, 0);
 }
 
-// the next segment starts and the DDS link stops between two runs
+// a person starts the next segment and the DDS link stops between two runs
 TEST_F(LossWaitSegment, LossAtTheStartOfTheNextSegment)
 {
     lose_heartbeat();
     advance_ms(100000);
     vehicle.segment_id++;
+    vehicle.note_person();
     vehicle.note_link_lost();
     advance_ms(50);
     ASSERT_EQ(vehicle.hold_calls, 2);
@@ -4188,20 +4810,963 @@ TEST_F(LossWaitSegment, FenceOnAgain)
     EXPECT_EQ(vehicle.rtl_calls, 0);
 }
 
+// In a segment only the companion flies. The fence is on again, and the companion
+// is silent: the loss of the companion starts its own wait
+TEST_F(LossWaitSegment, FenceOnAgainWithNoCompanion)
+{
+    vehicle.fence.circle_on = false;
+    advance_with_heartbeat_ms(100000);
+    advance_ms(100000);
+    vehicle.fence.circle_on = true;
+    advance_ms(50 + 5050);
+    EXPECT_EQ(reason(), Reason::HEARTBEAT_LOST);
+    advance_ms(299950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
 TEST_F(LossWaitSegment, NoFenceWithATimeLimit)
 {
-    vehicle.segment_time_limit = true;
+    vehicle.segment_limit_ms = 60000;
     vehicle.fence.circle_on = false;
     advance_with_heartbeat_ms(600000);
     EXPECT_EQ(vehicle.rtl_calls, 0);
 }
 
-// in GUIDED a person switched the fence off
-TEST_F(LossWaitControl, NoFenceInGuided)
+// ---------------------------------------------------------------------------
+// Vortex: the fence ends a flight of the companion in GUIDED (DDS_LOSS_WAIT)
+// ---------------------------------------------------------------------------
+
+class FenceEndsFlight : public LossWaitControl
+{
+protected:
+    // the companion flies, and the control ends 500 ms after the fence went off.
+    // The heartbeat continues. The wait starts in that run
+    void fly_and_fence_off()
+    {
+        ASSERT_EQ(vehicle.companion_trajectory(position(5, 0, -10)), Result::ACCEPTED);
+        advance_with_heartbeat_ms(1000);
+        fence_off();
+    }
+    void fence_off()
+    {
+        vehicle.fence.circle_on = false;
+        advance_with_heartbeat_ms(550);
+        ASSERT_FALSE(vehicle.in_control());
+        ASSERT_EQ(reason(), Reason::FENCE_OFF);
+    }
+    void expect_return_after_the_wait()
+    {
+        advance_with_heartbeat_ms(299950);
+        EXPECT_EQ(vehicle.rtl_calls, 0);
+        advance_with_heartbeat_ms(50);
+        EXPECT_EQ(vehicle.rtl_calls, 1);
+    }
+    void expect_no_return()
+    {
+        advance_with_heartbeat_ms(600000);
+        EXPECT_EQ(vehicle.rtl_calls, 0);
+        EXPECT_EQ(vehicle.land_calls, 0);
+        EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+    }
+};
+
+TEST_F(FenceEndsFlight, HoldsThenReturns)
+{
+    fly_and_fence_off();
+    // the hold of the fence rule, and no second one
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    expect_return_after_the_wait();
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(vehicle.last_action_reason, ModeReason::FAILSAFE);
+    EXPECT_EQ(vehicle.mode, MODE_RTL);
+}
+
+// the companion sent only its heartbeat: it is present and has the control
+TEST_F(FenceEndsFlight, WithNoSetpoint)
+{
+    fence_off();
+    expect_return_after_the_wait();
+}
+
+// a short gap, for example a change of FENCE_TYPE
+TEST_F(FenceEndsFlight, ShortGap)
 {
     vehicle.fence.circle_on = false;
+    advance_with_heartbeat_ms(450);
+    vehicle.fence.circle_on = true;
+    expect_no_return();
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+TEST_F(FenceEndsFlight, WaitOff)
+{
+    config.loss_wait_s = 0;
+    reconfigure();
+    fly_and_fence_off();
+    // a new value starts no wait for an old end of control
+    config.loss_wait_s = 300;
+    reconfigure();
+    expect_no_return();
+    EXPECT_EQ(vehicle.hold_calls, 1);
+}
+
+// the wait is a part of the action hold. The other actions do not act in GUIDED
+TEST_F(FenceEndsFlight, OtherLossAction)
+{
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    fly_and_fence_off();
+    expect_no_return();
+}
+
+TEST_F(FenceEndsFlight, NoReturnFromTheGround)
+{
+    vehicle.is_landed = true;
+    fly_and_fence_off();
+    expect_no_return();
+}
+
+// the station gave the last target: the vehicle flies for a person
+TEST_F(FenceEndsFlight, TargetOfTheStation)
+{
+    ASSERT_EQ(vehicle.companion_trajectory(position(5, 0, -10)), Result::ACCEPTED);
+    vehicle.note_guided_target();
+    // the control comes back, and the vehicle keeps the target of the station
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(1000);
+    fence_off();
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    expect_no_return();
+}
+
+// the companion takes the flight again with a setpoint
+TEST_F(FenceEndsFlight, SetpointAfterTheTargetOfTheStation)
+{
+    vehicle.note_guided_target();
+    // the control comes back, and the vehicle keeps the target of the station
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    fly_and_fence_off();
+    expect_return_after_the_wait();
+}
+
+// a refused setpoint does not take the flight
+TEST_F(FenceEndsFlight, RefusedSetpointAfterTheTargetOfTheStation)
+{
+    vehicle.note_guided_target();
+    // the control comes back, and the vehicle keeps the target of the station
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    vehicle.setpoint_works = false;
+    ASSERT_NE(vehicle.companion_trajectory(position(5, 0, -10)), Result::ACCEPTED);
+    fence_off();
+    expect_no_return();
+}
+
+// an airspeed is no target: the vehicle keeps the target of the station
+TEST_F(FenceEndsFlight, AirspeedAfterTheTargetOfTheStation)
+{
+    vehicle.note_guided_target();
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    ASSERT_EQ(vehicle.companion_airspeed(20), Result::ACCEPTED);
+    advance_with_heartbeat_ms(1000);
+    fence_off();
+    expect_no_return();
+}
+
+// a new selection of GUIDED gives the flight to the companion again
+TEST_F(FenceEndsFlight, SelectionAfterTheTargetOfTheStation)
+{
+    vehicle.note_guided_target();
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(1000);
+    fence_off();
+    expect_return_after_the_wait();
+}
+
+// GUIDED again gives no target: the companion flies as before
+TEST_F(FenceEndsFlight, GuidedAgainAfterTheLastSetpoint)
+{
+    ASSERT_EQ(vehicle.companion_trajectory(position(5, 0, -10)), Result::ACCEPTED);
+    advance_with_heartbeat_ms(1000);
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
+    fence_off();
+    expect_return_after_the_wait();
+}
+
+// GUIDED again does not take the flight from the station
+TEST_F(FenceEndsFlight, GuidedAgainAfterTheTargetOfTheStation)
+{
+    vehicle.note_guided_target();
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(1000);
+    fence_off();
+    expect_no_return();
+}
+
+// the hold after the end of a stream is no act of a person
+TEST_F(FenceEndsFlight, StreamThatStopped)
+{
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_with_heartbeat_ms(1000);
+    ASSERT_EQ(vehicle.hold_calls, 1);
+    fence_off();
+    expect_return_after_the_wait();
+    EXPECT_EQ(vehicle.hold_calls, 1);
+}
+
+// a stick in GUIDED does not take the flight from the companion
+TEST_F(FenceEndsFlight, StickBeforeTheEnd)
+{
+    vehicle.sticks = true;
+    advance_with_heartbeat_ms(1000);
+    vehicle.sticks = false;
+    fence_off();
+    expect_return_after_the_wait();
+}
+
+// A command of the companion can see the end of the control before the watchdog
+// does. The watchdog then acts only if the end is still there
+class FenceEndSeenByACommand : public FenceEndsFlight
+{
+protected:
+    void SetUp() override
+    {
+        FenceEndsFlight::SetUp();
+        vehicle.fence.circle_on = false;
+        advance_with_heartbeat_ms(500);
+        ASSERT_TRUE(vehicle.in_control());
+        now_us += 50 * 1000ULL;
+        vehicle.time_us = now_us;
+        ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NOT_READY);
+        ASSERT_FALSE(vehicle.in_control());
+    }
+};
+
+TEST_F(FenceEndSeenByACommand, Returns)
+{
+    advance_with_heartbeat_ms(50);
+    expect_return_after_the_wait();
+}
+
+TEST_F(FenceEndSeenByACommand, FenceOnBeforeTheWatchdog)
+{
+    vehicle.fence.circle_on = true;
+    advance_with_heartbeat_ms(1000);
+    EXPECT_TRUE(vehicle.in_control());
+    vehicle.note_guided_target();
+    // the control comes back, and the vehicle keeps the target of the station
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    fence_off();
+    expect_no_return();
+}
+
+TEST_F(FenceEndSeenByACommand, NewModeBeforeTheWatchdog)
+{
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    expect_no_return();
+}
+
+// the station flies in GUIDED, and no companion shows itself
+TEST_F(FenceEndsFlight, NoCompanion)
+{
+    advance_ms(6000);
+    select_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    advance_ms(6000);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_ms(1000);
+    ASSERT_TRUE(vehicle.in_control());
+    vehicle.fence.circle_on = false;
+    advance_ms(550);
+    ASSERT_EQ(reason(), Reason::FENCE_OFF);
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+}
+
+// the station selects GUIDED again after the fence went off. This selection
+// gives no control, and the companion did not fly after it
+TEST_F(FenceEndsFlight, GuidedOfThePersonWithNoFence)
+{
+    fly_and_fence_off();
+    advance_with_heartbeat_ms(1000);
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    expect_no_return();
+}
+
+TEST_F(FenceEndsFlight, PersonEndsTheWait)
+{
+    fly_and_fence_off();
+    advance_with_heartbeat_ms(100000);
+    vehicle.note_guided_target();
+    expect_no_return();
+}
+
+// the fence is on again: the companion has the control as before
+TEST_F(FenceEndsFlight, FenceOnAgain)
+{
+    fly_and_fence_off();
+    advance_with_heartbeat_ms(100000);
+    vehicle.fence.circle_on = true;
+    expect_no_return();
+    EXPECT_TRUE(vehicle.in_control());
+
+    // the next end has its full time
+    fence_off();
+    expect_return_after_the_wait();
+}
+
+// The companion stopped in the wait. The fence is on again, but nobody flies
+TEST_F(FenceEndsFlight, FenceOnAgainWithNoCompanion)
+{
+    fly_and_fence_off();
+    advance_with_heartbeat_ms(100000);
+    advance_ms(100000);
+    vehicle.fence.circle_on = true;
+    advance_ms(99950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Vortex: the companion stops in the hold that it selected itself
+// (DDS_LOSS_WAIT)
+// ---------------------------------------------------------------------------
+
+class OwnHold : public LossWaitControl
+{
+protected:
+    void SetUp() override
+    {
+        LossWaitControl::SetUp();
+        ASSERT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+        advance_with_heartbeat_ms(1000);
+        ASSERT_FALSE(vehicle.in_control());
+    }
+
+    // 50 ms of the wait are over
+    void stop_companion()
+    {
+        lose_heartbeat();
+        ASSERT_EQ(vehicle.rtl_calls, 0);
+    }
+
+    void expect_no_return()
+    {
+        advance_ms(600000);
+        EXPECT_EQ(vehicle.rtl_calls, 0);
+        EXPECT_EQ(vehicle.land_calls, 0);
+    }
+};
+
+TEST_F(OwnHold, HoldsThenReturns)
+{
+    stop_companion();
+    // the mode holds the vehicle, and the text of the wait is the only one
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    advance_ms(299900);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_TRUE(vehicle.last_rtl_smart);
+    EXPECT_EQ(vehicle.last_action_reason, ModeReason::FAILSAFE);
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+}
+
+// a healthy companion keeps its right: it selects the return itself
+TEST_F(OwnHold, HealthyCompanionSelectsTheReturn)
+{
     advance_with_heartbeat_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_RTL), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.mode, MODE_RTL);
+}
+
+// Its heartbeat over DDS stopped, but its link of MAVLink operates
+TEST_F(OwnHold, SilentCompanionSelectsTheReturn)
+{
+    stop_companion();
+    advance_ms(100000);
+    ASSERT_TRUE(vehicle.companion_mode_allowed(MODE_RTL));
+    vehicle.set_mode(MODE_RTL, ModeReason::COMPANION_COMMAND);
+    expect_no_return();
+    EXPECT_EQ(vehicle.mode_reason, ModeReason::COMPANION_COMMAND);
+}
+
+// The heartbeat ends the wait, and it gives no control. The next silence has its
+// own full wait
+TEST_F(OwnHold, HeartbeatEndsTheWait)
+{
+    stop_companion();
+    advance_ms(100000);
+    advance_with_heartbeat_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
     EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(vehicle.back_texts, 0);
+
+    stop_companion();
+    advance_ms(299900);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// The heartbeat has its full time from the start of the hold: the last heartbeat
+// can be old then
+TEST_F(OwnHold, TimeStartsWithTheHold)
+{
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(1000);
+    advance_ms(4000);
+    vehicle.set_mode(MODE_LOITER, ModeReason::COMPANION_COMMAND);
+    // 4 s and 5 s are over: the wait starts here
+    advance_ms(50 + 5050);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    advance_ms(299950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// with no wait the text about the silence comes 5 s after the last heartbeat
+TEST_F(OwnHold, TimeOfTheTextWithNoWait)
+{
+    config.loss_wait_s = 0;
+    reconfigure();
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(1000);
+    advance_ms(4000);
+    vehicle.set_mode(MODE_LOITER, ModeReason::COMPANION_COMMAND);
+    advance_ms(1000);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.silent_texts, 1);
+}
+
+// a new selection of the companion after the start of the silence
+TEST_F(OwnHold, NewHoldHasItsOwnWait)
+{
+    stop_companion();
+    advance_ms(100000);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    vehicle.set_mode(MODE_LOITER, ModeReason::COMPANION_COMMAND);
+    advance_ms(50 + 5050);
+    advance_ms(299950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+TEST_F(OwnHold, LowBattery)
+{
+    using Battery = AP_ExternalControl_LossWait::Battery;
+    stop_companion();
+    advance_ms(100000);
+    vehicle.battery = Battery::RETURN;
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_FALSE(vehicle.last_rtl_smart);
+}
+
+TEST_F(OwnHold, CriticalBattery)
+{
+    stop_companion();
+    vehicle.battery = AP_ExternalControl_LossWait::Battery::LAND;
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 1);
+}
+
+// no return and no landing is possible: the mode holds, with no new command
+TEST_F(OwnHold, NoActionPossible)
+{
+    vehicle.rtl_works = false;
+    vehicle.land_works = false;
+    stop_companion();
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_EQ(vehicle.land_calls, 1);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+}
+
+// an act in the wait. Each row has a new vehicle
+struct OwnHoldAct {
+    const char *name;
+    void (*act)(FakeVehicle &v);
+    uint16_t returns;
+};
+static const OwnHoldAct own_hold_acts[] = {
+    { "PositiveControl", [](FakeVehicle &v) { }, 1 },
+    { "SameModeOfTheStation", [](FakeVehicle &v) {
+        v.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+        v.note_same_mode(ModeReason::GCS_COMMAND);
+    }, 0 },
+    { "SameModeOfThePilot", [](FakeVehicle &v) {
+        v.set_mode(MODE_LOITER, ModeReason::RC_COMMAND);
+        v.note_same_mode(ModeReason::RC_COMMAND);
+    }, 0 },
+    { "SameModeOfAFailsafe", [](FakeVehicle &v) {
+        v.set_mode(MODE_LOITER, ModeReason::GCS_FAILSAFE);
+        v.note_same_mode(ModeReason::GCS_FAILSAFE);
+    }, 0 },
+    { "DifferentModeOfTheStation", [](FakeVehicle &v) { v.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND); }, 0 },
+    { "ModeOfAFailsafe", [](FakeVehicle &v) { v.set_mode(MODE_LAND, ModeReason::BATTERY_FAILSAFE); }, 0 },
+    { "JumpOfTheStation", [](FakeVehicle &v) { v.note_person(); }, 0 },
+    { "StickOfThePilot", [](FakeVehicle &v) { v.sticks = true; }, 0 },
+    { "Disarm", [](FakeVehicle &v) { hal.util->set_soft_armed(false); }, 0 },
+    { "Landing", [](FakeVehicle &v) { v.is_landed = true; }, 0 },
+};
+class OwnHoldActs : public OwnHold, public ::testing::WithParamInterface<OwnHoldAct> {};
+
+TEST_P(OwnHoldActs, InTheWait)
+{
+    stop_companion();
+    advance_ms(100000);
+    GetParam().act(vehicle);
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, GetParam().returns);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    // the silence had its text at the start of the wait
+    EXPECT_EQ(vehicle.silent_texts, 0);
+}
+INSTANTIATE_TEST_CASE_P(AuthorityTests, OwnHoldActs, ::testing::ValuesIn(own_hold_acts),
+                        [](const ::testing::TestParamInfo<OwnHoldAct> &row) { return std::string(row.param.name); });
+
+// The state before the silence. Without a wait the station gets the text about
+// the silence. Each row has a new vehicle
+struct OwnHoldStart {
+    const char *name;
+    void (*change)(FakeVehicle &v, AP_ExternalControl::Config &config);
+    uint16_t returns;
+    uint16_t silent_texts;
+};
+static const OwnHoldStart own_hold_starts[] = {
+    { "PositiveControl", [](FakeVehicle &v, AP_ExternalControl::Config &c) { }, 1, 0 },
+    { "LoiterOfTheStation", [](FakeVehicle &v, AP_ExternalControl::Config &c) {
+        v.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+        v.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    }, 0, 1 },
+    { "SameModeOfTheStation", [](FakeVehicle &v, AP_ExternalControl::Config &c) {
+        v.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+        v.note_same_mode(ModeReason::GCS_COMMAND);
+    }, 0, 1 },
+    { "LandOfTheCompanion", [](FakeVehicle &v, AP_ExternalControl::Config &c) {
+        v.set_mode(MODE_LAND, ModeReason::COMPANION_COMMAND);
+    }, 0, 1 },
+    { "JumpOfTheStation", [](FakeVehicle &v, AP_ExternalControl::Config &c) { v.note_person(); }, 0, 1 },
+    { "OnTheGround", [](FakeVehicle &v, AP_ExternalControl::Config &c) { v.is_landed = true; }, 0, 1 },
+    { "WaitOff", [](FakeVehicle &v, AP_ExternalControl::Config &c) { c.loss_wait_s = 0; }, 0, 1 },
+    { "OtherLossAction", [](FakeVehicle &v, AP_ExternalControl::Config &c) { c.loss_action = LossAction::RTL; }, 0, 1 },
+    { "CompanionControlOff", [](FakeVehicle &v, AP_ExternalControl::Config &c) { c.companion_enabled = false; }, 0, 1 },
+    // the default time limit operates
+    { "WrongHeartbeatLimit", [](FakeVehicle &v, AP_ExternalControl::Config &c) { c.heartbeat_timeout_ms = 0; }, 1, 0 },
+    { "NewArm", [](FakeVehicle &v, AP_ExternalControl::Config &c) { v.disarm_and_arm(); }, 0, 1 },
+};
+class OwnHoldStarts : public OwnHold, public ::testing::WithParamInterface<OwnHoldStart> {};
+
+TEST_P(OwnHoldStarts, BeforeTheSilence)
+{
+    GetParam().change(vehicle, config);
+    reconfigure();
+    stop_companion();
+    EXPECT_EQ(vehicle.silent_texts, GetParam().silent_texts);
+    // the state is the usual one again: no wait starts for the old silence
+    config.loss_wait_s = 300;
+    config.loss_action = LossAction::HOLD;
+    config.companion_enabled = true;
+    reconfigure();
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, GetParam().returns);
+    EXPECT_EQ(vehicle.silent_texts, GetParam().silent_texts);
+    EXPECT_EQ(vehicle.land_calls, 0);
+}
+INSTANTIATE_TEST_CASE_P(AuthorityTests, OwnHoldStarts, ::testing::ValuesIn(own_hold_starts),
+                        [](const ::testing::TestParamInfo<OwnHoldStart> &row) { return std::string(row.param.name); });
+
+// the pilot flies in the LOITER of the companion before the silence
+TEST_F(OwnHold, StickBeforeTheSilence)
+{
+    vehicle.sticks = true;
+    advance_with_heartbeat_ms(550);
+    vehicle.sticks = false;
+    stop_companion();
+    EXPECT_EQ(vehicle.silent_texts, 1);
+    expect_no_return();
+}
+
+TEST_F(OwnHold, StickPulseBeforeTheSilence)
+{
+    for (uint8_t i = 0; i < 3; i++) {
+        vehicle.sticks = true;
+        advance_with_heartbeat_ms(450);
+        vehicle.sticks = false;
+        advance_with_heartbeat_ms(50);
+    }
+    stop_companion();
+    advance_ms(300000);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// The RC cut-off is an act of a person, also if the switch is off again
+TEST_F(OwnHold, CutOffBeforeTheSilence)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1900;
+    advance_with_heartbeat_ms(100);
+    switch_cutoff_off();
+    stop_companion();
+    expect_no_return();
+}
+
+// a companion that never sent a heartbeat cannot stop it
+TEST_F(CompanionControl, OwnHoldWithNoHeartbeat)
+{
+    vehicle.is_landed = false;
+    config.loss_wait_s = 300;
+    reconfigure();
+    vehicle.set_mode(MODE_LOITER, ModeReason::COMPANION_COMMAND);
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.silent_texts, 0);
+}
+
+// the vehicle finds its flight after the start of the silence
+TEST_F(OwnHold, FlightAfterTheSilence)
+{
+    vehicle.is_landed = true;
+    stop_companion();
+    advance_ms(1000);
+    vehicle.is_landed = false;
+    advance_ms(50 + 299950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Vortex: a lost position stops the wait. When it is good again, the vehicle
+// holds in BRAKE or LOITER, and the wait starts again (AP_Vehicle_WaitAgain)
+// ---------------------------------------------------------------------------
+
+static constexpr uint8_t MODE_ALT_HOLD = 2;
+
+static void lose_position(FakeVehicle &vehicle)
+{
+    ASSERT_TRUE(vehicle.loss_wait_active());
+    vehicle.set_mode(MODE_ALT_HOLD, ModeReason::EKF_FAILSAFE);
+    // also before the next run
+    ASSERT_FALSE(vehicle.loss_wait_active());
+}
+
+static void find_position(FakeVehicle &vehicle)
+{
+    ASSERT_TRUE(vehicle.loss_wait_on());
+    vehicle.set_mode(MODE_LOITER, ModeReason::FAILSAFE);
+    ASSERT_EQ(300, vehicle.start_loss_wait_again());
+}
+
+TEST_F(LossWaitControl, AgainAfterALostPosition)
+{
+    EXPECT_FALSE(vehicle.loss_wait_active());
+    EXPECT_TRUE(vehicle.loss_wait_on());
+    start_wait();
+    advance_ms(200000);
+    // two times
+    for (uint8_t i = 0; i < 2; i++) {
+        lose_position(vehicle);
+        expect_no_action_ms(1000000);
+        find_position(vehicle);
+        EXPECT_TRUE(vehicle.loss_wait_on());
+        expect_no_action_ms(250000);
+    }
+    // the full time after the second one
+    expect_no_action_ms(49950);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_TRUE(vehicle.last_rtl_smart);
+    EXPECT_EQ(vehicle.last_action_reason, ModeReason::FAILSAFE);
+    EXPECT_FALSE(vehicle.loss_wait_active());
+    // the mode holds the vehicle: no second hold
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// The mode has a safety reason. The companion cannot fly or select a mode in it, so its heartbeat does not end the wait
+TEST_F(LossWaitControl, AgainWithACompanionThatIsBack)
+{
+    start_wait();
+    lose_position(vehicle);
+    advance_with_heartbeat_ms(10000);
+    EXPECT_NE(vehicle.companion_set_mode(MODE_RTL), Result::ACCEPTED);
+    find_position(vehicle);
+    advance_with_heartbeat_ms(150000);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_NE(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+    EXPECT_NE(vehicle.companion_set_mode(MODE_GUIDED), Result::ACCEPTED);
+    EXPECT_NE(vehicle.companion_trajectory(position(5, 0, -10)), Result::ACCEPTED);
+    advance_with_heartbeat_ms(149950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+TEST_F(OwnHold, AgainAfterALostPosition)
+{
+    stop_companion();
+    lose_position(vehicle);
+    advance_ms(10000);
+    find_position(vehicle);
+    // the heartbeat is back in this wait
+    advance_with_heartbeat_ms(299950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+TEST_F(FenceEndsFlight, AgainAfterALostPosition)
+{
+    fly_and_fence_off();
+    lose_position(vehicle);
+    advance_with_heartbeat_ms(10000);
+    find_position(vehicle);
+    advance_with_heartbeat_ms(100000);
+    // the companion does not get the control back in this mode
+    vehicle.fence.circle_on = true;
+    advance_with_heartbeat_ms(199950);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// a segment has its number, and the hold has none
+TEST_F(LossWaitSegment, AgainAfterALostPosition)
+{
+    lose_heartbeat();
+    lose_position(vehicle);
+    vehicle.segment_active = false;
+    advance_ms(10000);
+    find_position(vehicle);
+    advance_ms(299950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// the vehicle changes its mode two times between two runs of the watchdog
+TEST_F(LossWaitSegment, AgainBeforeTheNextRun)
+{
+    lose_heartbeat();
+    advance_ms(200000);
+    lose_position(vehicle);
+    vehicle.segment_active = false;
+    find_position(vehicle);
+    advance_ms(299950);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+}
+
+// A person acted in the wait before the position was lost
+TEST_F(LossWaitControl, NotAgainAfterAPerson)
+{
+    start_wait();
+    ASSERT_TRUE(vehicle.loss_wait_active());
+    // a target of the station. The control has the reason 12 after it
+    vehicle.note_guided_target();
+    EXPECT_FALSE(vehicle.loss_wait_active());
+    advance_ms(100);
+    EXPECT_FALSE(vehicle.loss_wait_active());
+
+    select_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    lose_heartbeat();
+    ASSERT_TRUE(vehicle.loss_wait_active());
+    vehicle.note_person();
+    EXPECT_FALSE(vehicle.loss_wait_active());
+}
+
+TEST_F(LossWaitControl, AgainWithALowBattery)
+{
+    start_wait();
+    lose_position(vehicle);
+    advance_ms(1000);
+    vehicle.battery = AP_ExternalControl_LossWait::Battery::RETURN;
+    vehicle.set_mode(MODE_LOITER, ModeReason::FAILSAFE);
+    // the return comes in the next run, and the wait has no text
+    EXPECT_EQ(0, vehicle.start_loss_wait_again());
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    advance_ms(50);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_FALSE(vehicle.last_rtl_smart);
+}
+
+TEST_F(LossWaitControl, AgainWithNoWait)
+{
+    start_wait();
+    lose_position(vehicle);
+    config.loss_wait_s = 0;
+    reconfigure();
+    EXPECT_FALSE(vehicle.loss_wait_on());
+    vehicle.set_mode(MODE_LOITER, ModeReason::FAILSAFE);
+    EXPECT_EQ(0, vehicle.start_loss_wait_again());
+    config.loss_wait_s = 300;
+    config.loss_action = LossAction::LAND;
+    reconfigure();
+    EXPECT_FALSE(vehicle.loss_wait_on());
+    config.loss_action = LossAction::HOLD;
+    reconfigure();
+    expect_no_action_ms(600000);
+}
+
+// no return and no landing is possible: the mode holds the vehicle
+TEST_F(LossWaitControl, AgainWithNoReturn)
+{
+    start_wait();
+    lose_position(vehicle);
+    find_position(vehicle);
+    vehicle.rtl_works = false;
+    vehicle.land_works = false;
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_EQ(vehicle.land_calls, 1);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(vehicle.mode, MODE_LOITER);
+}
+
+// The position is lost on the return after the wait: the return starts again with no new wait
+TEST_F(LossWaitControl, ReturnAgainAfterALostPosition)
+{
+    EXPECT_FALSE(vehicle.loss_wait_returns());
+    start_wait();
+    EXPECT_FALSE(vehicle.loss_wait_returns());
+    advance_ms(299950);
+    ASSERT_EQ(vehicle.rtl_calls, 1);
+    // two times
+    for (uint8_t i = 0; i < 2; i++) {
+        EXPECT_TRUE(vehicle.loss_wait_returns());
+        advance_ms(10000);
+        EXPECT_TRUE(vehicle.loss_wait_returns());
+        vehicle.set_mode(MODE_ALT_HOLD, ModeReason::EKF_FAILSAFE);
+        EXPECT_FALSE(vehicle.loss_wait_returns());
+        EXPECT_FALSE(vehicle.loss_wait_active());
+        advance_ms(10000);
+        vehicle.start_loss_return_again();
+        EXPECT_EQ(vehicle.rtl_calls, 2 + i);
+        EXPECT_TRUE(vehicle.last_rtl_smart);
+        EXPECT_EQ(vehicle.last_action_reason, ModeReason::FAILSAFE);
+        EXPECT_EQ(vehicle.mode, MODE_RTL);
+    }
+    // a low battery: the straight line
+    vehicle.battery = AP_ExternalControl_LossWait::Battery::RETURN;
+    vehicle.set_mode(MODE_ALT_HOLD, ModeReason::EKF_FAILSAFE);
+    vehicle.start_loss_return_again();
+    EXPECT_EQ(vehicle.rtl_calls, 4);
+    EXPECT_FALSE(vehicle.last_rtl_smart);
+    EXPECT_TRUE(vehicle.loss_wait_returns());
+    // the battery demanded a landing
+    vehicle.battery = AP_ExternalControl_LossWait::Battery::LAND;
+    vehicle.set_mode(MODE_ALT_HOLD, ModeReason::EKF_FAILSAFE);
+    vehicle.start_loss_return_again();
+    EXPECT_EQ(vehicle.rtl_calls, 4);
+    EXPECT_EQ(vehicle.land_calls, 1);
+    EXPECT_FALSE(vehicle.loss_wait_returns());
+}
+
+TEST_F(LossWaitControl, ReturnOfABatteryInTheWait)
+{
+    start_wait();
+    vehicle.battery = AP_ExternalControl_LossWait::Battery::RETURN;
+    advance_ms(50);
+    ASSERT_EQ(vehicle.rtl_calls, 1);
+    EXPECT_TRUE(vehicle.loss_wait_returns());
+}
+
+// a different source has the return now
+TEST_F(LossWaitControl, ReturnOfADifferentSource)
+{
+    for (const ModeReason reason_now : { ModeReason::GCS_COMMAND, ModeReason::RC_COMMAND, ModeReason::BATTERY_FAILSAFE }) {
+        for (const bool new_mode : { false, true }) {
+            vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+            select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+            lose_heartbeat();
+            advance_ms(300000);
+            ASSERT_TRUE(vehicle.loss_wait_returns());
+            if (new_mode) {
+                vehicle.set_mode(MODE_LOITER, reason_now);
+            }
+            vehicle.set_mode(MODE_RTL, reason_now);
+            EXPECT_FALSE(vehicle.loss_wait_returns());
+        }
+    }
+    // also a new mode with the same reason
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    vehicle.set_mode(MODE_RTL, ModeReason::FAILSAFE);
+    EXPECT_FALSE(vehicle.loss_wait_returns());
+}
+
+// a loss action with no wait, and a new flight
+TEST_F(LossWaitControl, ReturnWithNoWait)
+{
+    start_wait();
+    advance_ms(299950);
+    ASSERT_TRUE(vehicle.loss_wait_returns());
+    vehicle.disarm_and_arm();
+    advance_ms(50);
+    EXPECT_FALSE(vehicle.loss_wait_returns());
+
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    lose_heartbeat();
+    ASSERT_EQ(vehicle.mode, MODE_RTL);
+    ASSERT_EQ(vehicle.mode_reason, ModeReason::FAILSAFE);
+    EXPECT_FALSE(vehicle.loss_wait_returns());
+}
+
+// an act in the wait that started again: the same table as for the own hold
+class AgainActs : public OwnHold, public ::testing::WithParamInterface<OwnHoldAct> {};
+
+TEST_P(AgainActs, InTheWait)
+{
+    stop_companion();
+    lose_position(vehicle);
+    advance_ms(1000);
+    find_position(vehicle);
+    advance_ms(100000);
+    GetParam().act(vehicle);
+    advance_ms(600000);
+    EXPECT_EQ(vehicle.rtl_calls, GetParam().returns);
+    EXPECT_EQ(vehicle.land_calls, 0);
+}
+INSTANTIATE_TEST_CASE_P(AuthorityTests, AgainActs, ::testing::ValuesIn(own_hold_acts),
+                        [](const ::testing::TestParamInfo<OwnHoldAct> &row) { return std::string(row.param.name); });
+
+// a new loss of the companion has the usual rule: its heartbeat ends the wait in its own hold
+TEST_F(OwnHold, TheUsualRuleAfterIt)
+{
+    stop_companion();
+    lose_position(vehicle);
+    find_position(vehicle);
+    advance_ms(1000);
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    ASSERT_EQ(vehicle.companion_set_mode(MODE_LOITER), Result::ACCEPTED);
+    advance_with_heartbeat_ms(1000);
+    stop_companion();
+    ASSERT_TRUE(vehicle.loss_wait_active());
+    advance_with_heartbeat_ms(100);
+    EXPECT_FALSE(vehicle.loss_wait_active());
+    advance_with_heartbeat_ms(600000);
     EXPECT_EQ(vehicle.rtl_calls, 0);
 }
 
@@ -4341,6 +5906,620 @@ TEST_F(CompanionControl, FastArmTakesTheSafetyModeOfTheCompanion)
     EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_RTL));
     advance_with_heartbeat_ms(50);
     EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_RTL));
+}
+
+// ---------------------------------------------------------------------------
+// Vortex (owner ruling of 2026-12-25): the operator wins. A guided target of
+// the station or of a script ends the control of the companion
+// ---------------------------------------------------------------------------
+
+// The control ends at once, with one change. The companion flies nothing and
+// selects no mode: a person flies
+TEST_F(CompanionControl, TargetOfTheOperatorEndsTheControl)
+{
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_with_heartbeat_ms(100);
+    uint16_t before = changes();
+    EXPECT_FALSE(vehicle.note_guided_target());
+    Status s = vehicle.status();
+    EXPECT_FALSE(s.in_control);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(s.reason, Reason::OTHER_TARGET);
+    EXPECT_EQ(s.change_count, uint16_t(before + 1));
+    EXPECT_EQ(s.mode, MODE_GUIDED);
+
+    // more targets, and the time, change nothing
+    for (uint8_t i = 0; i < 10; i++) {
+        vehicle.note_guided_target();
+        advance_with_heartbeat_ms(500);
+    }
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+    EXPECT_EQ(vehicle.hold_calls, 0);
+
+    // nothing of the companion reaches the vehicle
+    vehicle.velocity_calls = 0;
+    expect_each_setpoint(Result::NOT_READY);
+    expect_no_setpoint_reached_the_vehicle();
+    EXPECT_EQ(vehicle.companion_command(Command::HOLD), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 10), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_command(Command::LAND), Result::DENIED);
+    EXPECT_EQ(vehicle.companion_command(Command::RTL), Result::DENIED);
+    EXPECT_FALSE(vehicle.companion_mode_class_allowed(true));
+    for (const uint8_t mode : { MODE_LOITER, MODE_RTL, MODE_LAND }) {
+        EXPECT_FALSE(vehicle.companion_mode_allowed(mode));
+        EXPECT_EQ(vehicle.companion_set_mode(mode), Result::DENIED);
+    }
+    EXPECT_EQ(vehicle.companion_set_mode(MODE_GUIDED), Result::DENIED);
+    EXPECT_EQ(vehicle.mode, MODE_GUIDED);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.takeoff_calls, 0);
+    EXPECT_EQ(vehicle.land_calls, 0);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.set_mode_calls, 0);
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+}
+
+// GUIDED of a person gives the control back, also when GUIDED is the present
+// mode. The stream of before is forgotten. GUIDED of a different source does not
+TEST_F(CompanionControl, OnlyAPersonGivesTheControlBack)
+{
+    for (const ModeReason other : { ModeReason::DDS_COMMAND, ModeReason::COMPANION_COMMAND, ModeReason::SCRIPTING,
+                                    ModeReason::GCS_FAILSAFE, ModeReason::AVOIDANCE_RECOVERY }) {
+        ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+        vehicle.note_guided_target();
+        vehicle.note_same_mode(other);
+        advance_with_heartbeat_ms(100);
+        EXPECT_FALSE(vehicle.in_control()) << "reason " << unsigned(other);
+        select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+        ASSERT_TRUE(vehicle.in_control());
+    }
+    for (const ModeReason person : { ModeReason::GCS_COMMAND, ModeReason::RC_COMMAND, ModeReason::AUX_FUNCTION }) {
+        ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+        vehicle.note_guided_target();
+        const uint16_t before = changes();
+        vehicle.note_same_mode(person);
+        advance_with_heartbeat_ms(50);
+        EXPECT_TRUE(vehicle.in_control()) << "reason " << unsigned(person);
+        EXPECT_EQ(changes(), uint16_t(before + 1));
+        EXPECT_EQ(vehicle.status().setpoint_type, Setpoint::NONE);
+        advance_with_heartbeat_ms(2000);
+        EXPECT_EQ(vehicle.hold_calls, 0);
+    }
+}
+
+// the next setpoint sees the new GUIDED also before the next run
+TEST_F(CompanionControl, ControlIsBackForTheNextSetpoint)
+{
+    vehicle.note_guided_target();
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::NOT_READY);
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_LAND));
+    EXPECT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+}
+
+// each call of this class, also the hold of a watchdog
+TEST_F(CompanionControl, OwnTargetsKeepTheControl)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1100;
+    const uint16_t before = changes();
+    expect_each_setpoint(Result::ACCEPTED);
+    EXPECT_EQ(vehicle.companion_command(Command::HOLD), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.companion_command(Command::TAKEOFF, 10), Result::ACCEPTED);
+    advance_with_heartbeat_ms(100);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_EQ(changes(), before);
+
+    // the vehicle refuses a target and stops
+    vehicle.setpoint_works = false;
+    vehicle.hold_and_refuse = true;
+    EXPECT_EQ(vehicle.companion_trajectory(position(5, 0, -10)), Result::DENIED);
+    advance_with_heartbeat_ms(100);
+    EXPECT_TRUE(vehicle.in_control());
+    vehicle.setpoint_works = true;
+
+    // the hold of the setpoint timeout
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    advance_with_heartbeat_ms(600);
+    ASSERT_EQ(reason(), Reason::SETPOINT_TIMEOUT);
+    EXPECT_TRUE(vehicle.in_control());
+
+    // the hold of the RC cut-off
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    vehicle.rc_pwm[6] = 1900;
+    advance_with_heartbeat_ms(50);
+    ASSERT_EQ(reason(), Reason::CUT_OFF);
+    switch_cutoff_off();
+    EXPECT_TRUE(vehicle.in_control());
+
+    // the hold of the loss action. The next target of the operator counts
+    lose_heartbeat();
+    ASSERT_EQ(reason(), Reason::HEARTBEAT_LOST);
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+    vehicle.note_guided_target();
+    EXPECT_FALSE(vehicle.in_control());
+}
+
+// The target comes in the same loop as the RC cut-off, or in the GUIDED of the
+// fence. The reason stays, and no hold replaces the target
+TEST_F(CompanionControl, TargetOfTheOperatorAndADifferentReason)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1100;
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    vehicle.rc_pwm[6] = 1900;
+    vehicle.note_guided_target();
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(reason(), Reason::CUT_OFF);
+    switch_cutoff_off();
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+
+    select_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    ASSERT_TRUE(vehicle.in_control());
+    select_mode(MODE_GUIDED, ModeReason::FENCE_BREACHED);
+    ASSERT_EQ(reason(), Reason::FAILSAFE);
+    vehicle.note_guided_target();
+    advance_with_heartbeat_ms(1000);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::FAILSAFE);
+}
+
+// The vehicle refuses a target of the companion and stops. The stream of before
+// ended: no watchdog and no cut-off gives a second hold
+TEST_F(CompanionControl, RefusedTargetThatStopsTheVehicleEndsTheStream)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1100;
+    vehicle.hold_and_refuse = true;
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    vehicle.setpoint_works = false;
+    ASSERT_EQ(vehicle.companion_trajectory(position(5, 0, -10)), Result::DENIED);
+    vehicle.rc_pwm[6] = 1900;
+    advance_with_heartbeat_ms(50);
+    ASSERT_EQ(reason(), Reason::CUT_OFF);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    switch_cutoff_off();
+
+    vehicle.setpoint_works = true;
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    vehicle.setpoint_works = false;
+    ASSERT_EQ(vehicle.companion_trajectory(position(5, 0, -10)), Result::DENIED);
+    advance_with_heartbeat_ms(2000);
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+// The vehicle sets a target at the entry into GUIDED, at the start of a
+// segment and for the fence. A person gives a new speed. These are no targets
+// of the operator
+TEST_F(CompanionControl, OtherActsKeepTheControl)
+{
+    const uint16_t before = changes();
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    vehicle.note_person();
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+    // the stream continues: the watchdog holds
+    advance_with_heartbeat_ms(600);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    vehicle.note_vehicle_target();
+    // the end of the stream does not stop the target of the vehicle
+    advance_with_heartbeat_ms(2000);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    // only the setpoint timeout changed the reason
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+
+    // the cut-off does not stop the target of the vehicle
+    use_cutoff_channel();
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    vehicle.note_vehicle_target();
+    vehicle.rc_pwm[6] = 1900;
+    advance_with_heartbeat_ms(50);
+    ASSERT_EQ(reason(), Reason::CUT_OFF);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+}
+
+// a target of a disarmed vehicle, or in a different mode, does not take the
+// next control
+TEST_F(CompanionControl, TargetOutsideOfTheControlHasNoEffect)
+{
+    hal.util->set_soft_armed(false);
+    vehicle.note_guided_target();
+    advance_with_heartbeat_ms(50);
+    vehicle.note_guided_target();
+    EXPECT_EQ(reason(), Reason::DISARMED);
+    hal.util->set_soft_armed(true);
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+
+    for (const uint8_t mode : { MODE_LOITER, MODE_RTL, MODE_AUTO }) {
+        select_mode(mode, ModeReason::GCS_COMMAND);
+        vehicle.note_guided_target();
+        advance_with_heartbeat_ms(50);
+        EXPECT_EQ(reason(), Reason::PILOT_MODE_CHANGE);
+        select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+        EXPECT_TRUE(vehicle.in_control()) << "mode " << unsigned(mode);
+    }
+}
+
+// a mode change and a new arm end the state, also between two runs
+TEST_F(CompanionControl, ModeChangeAndArmEndTheTargetOfTheOperator)
+{
+    vehicle.note_guided_target();
+    select_mode(MODE_LOITER, ModeReason::SCRIPTING);
+    EXPECT_FALSE(vehicle.in_control());
+    select_mode(MODE_GUIDED, ModeReason::SCRIPTING);
+    EXPECT_TRUE(vehicle.in_control());
+
+    vehicle.note_guided_target();
+    ASSERT_FALSE(vehicle.in_control());
+    fast_entry(vehicle);
+    EXPECT_TRUE(vehicle.companion_mode_allowed(MODE_LAND));
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+
+    vehicle.note_guided_target();
+    ASSERT_FALSE(vehicle.in_control());
+    vehicle.disarm_and_arm();
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+
+    vehicle.note_guided_target();
+    ASSERT_FALSE(vehicle.in_control());
+    hal.util->set_soft_armed(false);
+    advance_with_heartbeat_ms(50);
+    hal.util->set_soft_armed(true);
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+// The end and the start count also with no run between them. The last act wins
+TEST_F(CompanionControl, TargetAndGuidedBetweenTwoRuns)
+{
+    vehicle.note_guided_target();
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    ASSERT_TRUE(vehicle.in_control());
+
+    // the reason is the same as before: only the count shows it
+    uint16_t before = changes();
+    vehicle.note_guided_target();
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_EQ(changes(), uint16_t(before + 2));
+
+    before = changes();
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
+    vehicle.note_guided_target();
+    EXPECT_FALSE(vehicle.in_control());
+    advance_with_heartbeat_ms(500);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
+    vehicle.note_guided_target();
+    advance_with_heartbeat_ms(500);
+    EXPECT_FALSE(vehicle.in_control());
+}
+
+// MAV_CMD_DO_REPOSITION selects GUIDED and gives a target. It is one act: the
+// companion has no control between the two
+TEST_F(CompanionControl, RepositionIsOneAct)
+{
+    // in GUIDED with control
+    uint16_t before = changes();
+    vehicle.reposition();
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+
+    // in GUIDED, after a target
+    vehicle.reposition();
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+
+    // from a different mode
+    select_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    vehicle.reposition();
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+    before = changes();
+    advance_with_heartbeat_ms(1000);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(changes(), before);
+
+    // a takeoff of the station in the same loop as the arm
+    hal.util->set_soft_armed(false);
+    advance_with_heartbeat_ms(50);
+    hal.util->set_soft_armed(true);
+    vehicle.disarm_and_arm();
+    vehicle.note_guided_target();
+    EXPECT_FALSE(vehicle.in_control());
+    advance_with_heartbeat_ms(1000);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+}
+
+// The reason replaces "fence off". The fence then does not give the control
+TEST_F(FenceControl, TargetOfTheOperatorReplacesTheReasonOfTheFence)
+{
+    fence_off();
+    advance_with_heartbeat_ms(1000);
+    ASSERT_EQ(reason(), Reason::FENCE_OFF);
+    const uint16_t before = changes();
+    vehicle.note_guided_target();
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+    // no hold with the exception for the fence
+    EXPECT_EQ(vehicle.companion_command(Command::HOLD), Result::NOT_READY);
+    fence_on();
+    advance_with_heartbeat_ms(1000);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+
+    // a person gives the control back, but the fence is off
+    fence_off();
+    advance_with_heartbeat_ms(1000);
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+    vehicle.note_same_mode(ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::FENCE_OFF);
+    fence_on();
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+// The same for a lost companion: its heartbeat does not give the control
+TEST_F(CompanionControl, TargetOfTheOperatorReplacesTheLoss)
+{
+    lose_heartbeat();
+    ASSERT_EQ(reason(), Reason::HEARTBEAT_LOST);
+    uint16_t before = changes();
+    vehicle.note_guided_target();
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+    advance_with_heartbeat_ms(1000);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+    vehicle.note_same_mode(ModeReason::RC_COMMAND);
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+    EXPECT_EQ(changes(), uint16_t(before + 2));
+}
+
+// The station gives a target in a segment. The companion stays out until the
+// segment ends, also when the station selects AUTO again
+TEST_F(MissionSegment, TargetOfTheOperatorKeepsTheCompanionOutOfTheSegment)
+{
+    config.loss_action = LossAction::RTL;
+    reconfigure();
+    vehicle.is_landed = false;
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+    const uint16_t before = changes();
+    vehicle.note_guided_target();
+    // at once: a new item would be a new segment
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(reason(), Reason::OTHER_TARGET);
+    EXPECT_EQ(changes(), uint16_t(before + 1));
+    EXPECT_TRUE(vehicle.status().segment);
+    EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::NOT_READY);
+    EXPECT_EQ(vehicle.companion_command(Command::RTL), Result::DENIED);
+    EXPECT_FALSE(vehicle.companion_segment_refused());
+
+    vehicle.set_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+    // no heartbeat, and the fence goes off: no loss action
+    vehicle.fence.circle_on = false;
+    advance_ms(60000);
+    vehicle.fence.circle_on = true;
+    advance_with_heartbeat_ms(1000);
+    EXPECT_FALSE(vehicle.in_control());
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    EXPECT_EQ(vehicle.rtl_calls, 0);
+    EXPECT_EQ(vehicle.mode, MODE_AUTO);
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+
+    // the next segment gives the control
+    vehicle.segment_id++;
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+// the segment ends with no companion in control, and a later one starts
+TEST_F(MissionSegment, EndOfTheSegmentEndsTheTargetOfTheOperator)
+{
+    vehicle.is_landed = false;
+    vehicle.note_guided_target();
+    EXPECT_FALSE(vehicle.companion_mission_change_allowed());
+    vehicle.segment_active = false;
+    EXPECT_TRUE(vehicle.companion_mission_change_allowed());
+    advance_with_heartbeat_ms(1000);
+    EXPECT_FALSE(vehicle.in_control());
+    vehicle.segment_active = true;
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.in_control());
+
+    // a pause with a different mode, then AUTO: the item starts again
+    vehicle.note_guided_target();
+    ASSERT_FALSE(vehicle.in_control());
+    select_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    select_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+    EXPECT_TRUE(vehicle.in_control());
+
+    // GUIDED of a person also gives the control
+    vehicle.note_guided_target();
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+// a target in GUIDED does not refuse the control in the next segment
+TEST_F(MissionSegment, TargetInGuidedDoesNotCountInTheSegment)
+{
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    vehicle.note_guided_target();
+    ASSERT_FALSE(vehicle.in_control());
+    select_mode(MODE_AUTO, ModeReason::GCS_COMMAND);
+    EXPECT_TRUE(vehicle.in_control());
+}
+
+// An airspeed is no target. The RC cut-off then does not stop the flight that
+// the station commanded, and a stream keeps its watchdog
+TEST_F(CompanionControl, AirspeedIsNoTarget)
+{
+    use_cutoff_channel();
+    vehicle.rc_pwm[6] = 1100;
+    ASSERT_EQ(vehicle.companion_airspeed(20), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.status().setpoint_type, Setpoint::AIRSPEED);
+    vehicle.rc_pwm[6] = 1900;
+    advance_with_heartbeat_ms(100);
+    ASSERT_FALSE(vehicle.in_control());
+    EXPECT_EQ(vehicle.hold_calls, 0);
+    switch_cutoff_off();
+
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    ASSERT_EQ(vehicle.companion_airspeed(20), Result::ACCEPTED);
+    advance_with_heartbeat_ms(600);
+    EXPECT_EQ(vehicle.hold_calls, 1);
+    EXPECT_EQ(reason(), Reason::SETPOINT_TIMEOUT);
+}
+
+// Vortex: the status says who gave the target that the vehicle has now
+TEST_F(CompanionControl, OwnerOfTheTarget)
+{
+    const auto owner = [this]() {
+        return vehicle.status().target_owner;
+    };
+    EXPECT_EQ(owner(), Owner::NONE);
+    // an airspeed is no target
+    ASSERT_EQ(vehicle.companion_airspeed(20), Result::ACCEPTED);
+    EXPECT_EQ(owner(), Owner::NONE);
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    EXPECT_EQ(owner(), Owner::COMPANION);
+
+    // the target of the station stays when the control comes back, until the
+    // next setpoint of the companion
+    vehicle.note_guided_target();
+    EXPECT_EQ(owner(), Owner::OTHER);
+    advance_with_heartbeat_ms(2000);
+    EXPECT_EQ(owner(), Owner::OTHER);
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    advance_with_heartbeat_ms(2000);
+    ASSERT_TRUE(vehicle.in_control());
+    EXPECT_EQ(owner(), Owner::OTHER);
+    // a hold that the vehicle refuses changes nothing
+    vehicle.hold_works = false;
+    EXPECT_EQ(vehicle.companion_command(Command::HOLD), Result::DENIED);
+    EXPECT_EQ(owner(), Owner::OTHER);
+    vehicle.hold_works = true;
+    ASSERT_EQ(vehicle.companion_velocity(Vector3f(1, 0, 0), NAN), Result::ACCEPTED);
+    EXPECT_EQ(owner(), Owner::COMPANION);
+
+    // the stream stops, and the vehicle holds by itself
+    advance_with_heartbeat_ms(1000);
+    ASSERT_EQ(reason(), Reason::SETPOINT_TIMEOUT);
+    EXPECT_EQ(owner(), Owner::NONE);
+    // a hold of the companion is its target
+    ASSERT_EQ(vehicle.companion_command(Command::HOLD), Result::ACCEPTED);
+    EXPECT_EQ(owner(), Owner::COMPANION);
+}
+
+// each end of a target of the station. The control came back before it, so
+// only the owner shows it
+TEST_F(CompanionControl, EndOfTheTargetOfTheStation)
+{
+    const struct {
+        const char *what;
+        void (*act)(FakeVehicle &v);
+        Owner owner;
+    } rows[] = {
+        { "nothing",                     [](FakeVehicle &v) { }, Owner::OTHER },
+        { "a new speed of the station",  [](FakeVehicle &v) { v.note_person(); }, Owner::OTHER },
+        { "a target of the vehicle",     [](FakeVehicle &v) { v.note_vehicle_target(); }, Owner::NONE },
+        { "a different mode",            [](FakeVehicle &v) { v.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND); }, Owner::NONE },
+        { "GUIDED through a different mode", [](FakeVehicle &v) {
+            v.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+            v.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+        }, Owner::NONE },
+        { "a disarm",                    [](FakeVehicle &v) { hal.util->set_soft_armed(false); }, Owner::NONE },
+        { "a disarm and an arm",         [](FakeVehicle &v) { v.disarm_and_arm(); }, Owner::NONE },
+    };
+    for (const auto &row : rows) {
+        hal.util->set_soft_armed(true);
+        select_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+        select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+        vehicle.note_guided_target();
+        vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+        advance_with_heartbeat_ms(50);
+        ASSERT_TRUE(vehicle.in_control()) << row.what;
+        ASSERT_EQ(vehicle.status().target_owner, Owner::OTHER) << row.what;
+        row.act(vehicle);
+        advance_with_heartbeat_ms(50);
+        EXPECT_EQ(vehicle.status().target_owner, row.owner) << row.what;
+    }
+    hal.util->set_soft_armed(true);
+
+    // the hold of the loss action
+    select_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    vehicle.note_guided_target();
+    vehicle.set_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    const uint16_t holds = vehicle.hold_calls;
+    lose_heartbeat();
+    ASSERT_EQ(vehicle.hold_calls, holds + 1);
+    EXPECT_EQ(vehicle.status().target_owner, Owner::NONE);
+}
+
+// a target that the vehicle does not fly has no owner
+TEST_F(CompanionControl, NoOwnerOutsideOfTheControl)
+{
+    hal.util->set_soft_armed(false);
+    vehicle.note_guided_target();
+    EXPECT_EQ(vehicle.status().target_owner, Owner::NONE);
+    hal.util->set_soft_armed(true);
+    vehicle.set_mode(MODE_LOITER, ModeReason::GCS_COMMAND);
+    vehicle.note_guided_target();
+    EXPECT_EQ(vehicle.status().target_owner, Owner::NONE);
+}
+
+TEST_F(MissionSegment, OwnerOfTheTargetInTheSegment)
+{
+    vehicle.note_guided_target();
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.status().target_owner, Owner::OTHER);
+    vehicle.segment_id++;
+    advance_with_heartbeat_ms(50);
+    EXPECT_EQ(vehicle.status().target_owner, Owner::NONE);
+}
+
+// Vortex: the status has the time limit that is active now
+TEST_F(MissionSegment, TimeLimitInTheStatus)
+{
+    EXPECT_EQ(vehicle.status().segment_limit_ms, 0U);
+    // the limits can change while the segment runs
+    vehicle.segment_limit_ms = 60000;
+    advance_with_heartbeat_ms(50);
+    EXPECT_TRUE(vehicle.status().segment);
+    EXPECT_EQ(vehicle.status().segment_limit_ms, 60000U);
+    // the vehicle keeps the number after the segment. The status does not
+    vehicle.segment_active = false;
+    advance_with_heartbeat_ms(50);
+    EXPECT_FALSE(vehicle.status().segment);
+    EXPECT_EQ(vehicle.status().segment_limit_ms, 0U);
+    select_mode(MODE_GUIDED, ModeReason::GCS_COMMAND);
+    EXPECT_EQ(vehicle.status().segment_limit_ms, 0U);
 }
 
 // ---------------------------------------------------------------------------
@@ -4895,10 +7074,24 @@ TEST_F(FrontDoor, EndSegmentNeedsAnActiveSegment)
     EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::NOT_READY);
     EXPECT_EQ(vehicle.end_segment_calls, 1);
 
-    // in the segment
+    // in the segment, on the ground, before a take-off item. The companion
+    // keeps its control
     vehicle.segment_active = true;
+    vehicle.is_landed = true;
+    EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::DENIED);
+    EXPECT_EQ(vehicle.end_segment_calls, 1);
+    EXPECT_TRUE(vehicle.in_control());
+
+    // on the ground, and no item lifts the vehicle
+    vehicle.next_item_lifts = false;
     EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::ACCEPTED);
     EXPECT_EQ(vehicle.end_segment_calls, 2);
+
+    // in the air each item can follow
+    vehicle.next_item_lifts = true;
+    vehicle.is_landed = false;
+    EXPECT_EQ(vehicle.companion_command(Command::END_SEGMENT), Result::ACCEPTED);
+    EXPECT_EQ(vehicle.end_segment_calls, 3);
     EXPECT_EQ(vehicle.mode, MODE_AUTO);
 }
 
@@ -4925,10 +7118,12 @@ TEST_F(FrontDoor, GlobalPositionThatIsAllZeroIsInvalid)
 class UpdateLock : public CompanionControl
 {
 protected:
-    // the pre-arm check passes but for the lease: the cut-off channel gives input
+    // the pre-arm check passes but for the lock: the cut-off channel gives
+    // input. The vehicle is on the ground: an armed vehicle has no lock
     void SetUp() override
     {
         CompanionControl::SetUp();
+        hal.util->set_soft_armed(false);
         use_cutoff_channel();
         vehicle.rc_pwm[6] = 1100;
     }
@@ -5143,6 +7338,140 @@ TEST_F(UpdateLock, LeaseHasALimit)
     EXPECT_EQ(vehicle.lock_saved, 0);
     EXPECT_EQ(vehicle.lock_cleared_texts, 1);
     EXPECT_TRUE(prearm_ok());
+}
+
+// only the one value 30000 has no count
+TEST_F(UpdateLock, ValuesNearHoldAreALease)
+{
+    for (const int16_t value : {1801, 29999, 30001, 32767}) {
+        write_lock(value);
+        EXPECT_EQ(vehicle.lock_value, 1800) << value;
+        EXPECT_EQ(vehicle.lock_saved, 1800) << value;
+        advance_ms(1000);
+        EXPECT_EQ(vehicle.lock_value, 1799) << value;
+        char text[50] {};
+        EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text)));
+        EXPECT_STREQ(text, "Update in progress (1799 s)");
+        write_lock(0);
+        EXPECT_TRUE(prearm_ok());
+    }
+}
+
+TEST_F(UpdateLock, HoldHasNoEndByTime)
+{
+    write_lock(30000);
+    EXPECT_EQ(vehicle.lock_value, 30000);
+    EXPECT_EQ(vehicle.lock_saved, 30000);
+    const uint16_t saves = vehicle.lock_saves;
+
+    // longer than the longest lease
+    for (uint8_t i = 0; i < 100; i++) {
+        advance_ms(20000);
+        ASSERT_EQ(vehicle.lock_value, 30000);
+    }
+    EXPECT_EQ(vehicle.lock_saved, 30000);
+    EXPECT_EQ(vehicle.lock_saves, saves);
+    EXPECT_EQ(vehicle.lock_expired_texts, 0);
+    EXPECT_EQ(vehicle.lock_cleared_texts, 0);
+
+    char text[50] {};
+    EXPECT_FALSE(vehicle.prearm_check(text, sizeof(text)));
+    EXPECT_STREQ(text, "Update not complete (DDS_UPD_LOCK)");
+    // a STATUSTEXT has 50 characters
+    EXPECT_LE(strlen("PreArm: ") + strlen(text), 50U);
+    EXPECT_TRUE(vehicle.update_lock_active());
+
+    write_lock(0);
+    EXPECT_EQ(vehicle.lock_value, 0);
+    EXPECT_EQ(vehicle.lock_saved, 0);
+    EXPECT_EQ(vehicle.lock_cleared_texts, 1);
+    EXPECT_TRUE(prearm_ok());
+    advance_ms(5000);
+    EXPECT_EQ(vehicle.lock_value, 0);
+}
+
+// a lease becomes HOLD, and a person makes a lease from HOLD. The count
+// starts at the write
+TEST_F(UpdateLock, HoldAfterALeaseAndALeaseAfterHold)
+{
+    write_lock(30);
+    advance_ms(10000);
+    write_lock(30000);
+    advance_ms(60000);
+    EXPECT_EQ(vehicle.lock_value, 30000);
+
+    write_lock(30);
+    advance_ms(999);
+    EXPECT_EQ(vehicle.lock_value, 30);
+    advance_ms(1);
+    EXPECT_EQ(vehicle.lock_value, 29);
+    EXPECT_EQ(vehicle.lock_cleared_texts, 0);
+}
+
+TEST_F(UpdateLock, HoldStaysAfterARestart)
+{
+    for (const bool in_flight : {false, true}) {
+        FakeVehicle rebooted;
+        rebooted.time_us = now_us;
+        rebooted.watchdog_in_flight = in_flight;
+        rebooted.lock_value = 30000;
+        rebooted.lock_saved = 30000;
+        rebooted.set_config(config);
+        rebooted.boot();
+        EXPECT_EQ(rebooted.update_lock_active(), !in_flight);
+        for (uint8_t i = 0; i < 100; i++) {
+            rebooted.update();
+            rebooted.time_us += 20000 * 1000ULL;
+        }
+        rebooted.update();
+        EXPECT_EQ(rebooted.lock_value, in_flight ? 0 : 30000);
+        EXPECT_EQ(rebooted.lock_saved, in_flight ? 0 : 30000);
+        EXPECT_EQ(rebooted.lock_saves, in_flight ? 1 : 0);
+        EXPECT_EQ(rebooted.lock_cleared_texts, in_flight ? 1 : 0);
+        EXPECT_EQ(rebooted.lock_expired_texts, 0);
+    }
+}
+
+// a script or a file writes the parameter with no question to the vehicle
+TEST_F(UpdateLock, WhileArmedNoWriteStartsALock)
+{
+    hal.util->set_soft_armed(true);
+    uint16_t texts = 0;
+    for (const int16_t value : {1, 600, 1800, 30000, 32767}) {
+        write_lock(value);
+        EXPECT_EQ(vehicle.lock_value, 0) << value;
+        EXPECT_EQ(vehicle.lock_saved, 0) << value;
+        EXPECT_FALSE(vehicle.update_lock_active()) << value;
+        EXPECT_EQ(vehicle.lock_refused_texts, ++texts) << value;
+        advance_ms(1000);
+        EXPECT_EQ(vehicle.lock_refused_texts, texts) << value;
+    }
+    EXPECT_EQ(vehicle.lock_cleared_texts, 0);
+
+    // 0 is permitted, and a write of it gives no refusal
+    write_lock(0);
+    EXPECT_EQ(vehicle.lock_refused_texts, texts);
+
+    // after the disarm nothing comes back, and a new write starts a lock
+    hal.util->set_soft_armed(false);
+    advance_ms(1000);
+    EXPECT_EQ(vehicle.lock_value, 0);
+    write_lock(30000);
+    EXPECT_EQ(vehicle.lock_value, 30000);
+}
+
+// a write at the same time as an arm: the vehicle flies with no lock
+TEST_F(UpdateLock, AnArmEndsALockThatStarted)
+{
+    for (const int16_t value : {600, 30000}) {
+        hal.util->set_soft_armed(false);
+        write_lock(value);
+        hal.util->set_soft_armed(true);
+        vehicle.update();
+        EXPECT_EQ(vehicle.lock_value, 0) << value;
+        EXPECT_EQ(vehicle.lock_saved, 0) << value;
+    }
+    EXPECT_EQ(vehicle.lock_refused_texts, 2);
 }
 
 // a build with no DDS has no lease parameter, and thus no lock

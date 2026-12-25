@@ -178,6 +178,21 @@ uint32_t NavEKF3_core::getLastPosNorthEastReset(Vector2f &pos) const
     return lastPosReset_ms;
 }
 
+// Vortex: lastGpsPosPassTime_ms is the time of the last position from GPS or external navigation that passed the
+// innovation check, or that the filter took in a reset. In AID_NONE the filter fuses a constant position: that is no
+// measurement
+bool NavEKF3_core::isHorizPosMeasured(void) const
+{
+    if (PV_AidingMode != AID_ABSOLUTE) {
+        return false;
+    }
+    bool measured = imuSampleTime_ms - lastGpsPosPassTime_ms <= frontend->deadReckonDeclare_ms;
+#if EK3_FEATURE_BEACON_FUSION
+    measured |= imuSampleTime_ms - rngBcn.lastPassTime_ms <= frontend->deadReckonDeclare_ms;
+#endif
+    return measured;
+}
+
 // return the amount of vertical position change due to the last vertical position reset in metres
 // returns the time of the last reset or 0 if no reset has ever occurred
 uint32_t NavEKF3_core::getLastPosDownReset(float &posD) const

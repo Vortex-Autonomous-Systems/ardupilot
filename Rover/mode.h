@@ -340,7 +340,7 @@ private:
 
     bool check_trigger(void);
     bool start_loiter();
-    // continues: the segment that was interrupted continues with its limits
+    // continues: the segment that was interrupted continues with its start time and its start position
     void start_guided(const Location& target_loc, bool continues);
     void start_stop();
     void send_guided_position_target();
@@ -353,6 +353,9 @@ private:
     void do_RTL(void);
     bool do_nav_wp(const AP_Mission::Mission_Command& cmd, bool always_stop_at_destination);
     void do_nav_guided_enable(const AP_Mission::Mission_Command& cmd);
+    // Vortex: the limits of a companion segment, from the mission
+    bool read_guided_limits(uint16_t segment_index, AP_ExternalControl_SegmentRun::Limits &limits) const WARN_IF_UNUSED;
+    bool guided_limits_changed(const AP_Mission::Mission_Command& cmd) WARN_IF_UNUSED;
     void do_nav_set_yaw_speed(const AP_Mission::Mission_Command& cmd);
     void do_nav_delay(const AP_Mission::Mission_Command& cmd);
     bool verify_nav_delay(const AP_Mission::Mission_Command& cmd);
@@ -371,7 +374,6 @@ private:
     void do_change_speed(const AP_Mission::Mission_Command& cmd);
     void do_set_home(const AP_Mission::Mission_Command& cmd);
     void do_set_reverse(const AP_Mission::Mission_Command& cmd);
-    void do_guided_limits(const AP_Mission::Mission_Command& cmd);
 #if AP_SCRIPTING_ENABLED
     void do_nav_script_time(const AP_Mission::Mission_Command& cmd);
     bool verify_nav_script_time();
@@ -586,14 +588,10 @@ public:
     // guided limits
     void limit_set(uint32_t timeout_ms, float horiz_max);
     void limit_clear();
-    // Vortex: AUTO starts with no limits. The limits of an interrupted
-    // segment come back if the mission continues it (limit_start())
-    void limit_interrupt();
-    void limit_start(bool continues);
     void limit_init_time_and_location();
     bool limit_breached() const;
-    // Vortex: true if the limits have a time limit
-    bool limit_has_timeout() const { return limit.timeout_ms > 0; }
+    // Vortex: the time limit, 0 if the limits have none
+    uint32_t limit_timeout_ms() const { return limit.timeout_ms; }
 
 protected:
 
@@ -636,16 +634,12 @@ protected:
     float _strthr_throttle;     // direct throttle input in the range -1 to +1
 
     // limits
-    struct GuidedLimit {
+    struct {
         uint32_t timeout_ms;// timeout from the time that guided is invoked
         float horiz_max;    // horizontal position limit in meters from where guided mode was initiated (0 = no limit)
         uint32_t start_time_ms; // system time in milliseconds that control was handed to the external computer
         Location start_loc; // starting location for checking horiz_max limit
     } limit;
-
-    // Vortex: the limits of a companion segment that a mode change interrupted
-    GuidedLimit limit_interrupted;
-    bool limit_is_interrupted;
 };
 
 

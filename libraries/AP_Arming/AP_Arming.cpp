@@ -30,6 +30,8 @@
 #include <AP_Rally/AP_Rally.h>
 #include <SRV_Channel/SRV_Channel.h>
 #include <AC_Fence/AC_Fence.h>
+#include <AP_Gripper/AP_Gripper.h>
+#include "AP_Arming_SetupRules.h"
 #include <AP_InertialSensor/AP_InertialSensor.h>
 #include <AP_InternalError/AP_InternalError.h>
 #include <AP_GPS/AP_GPS.h>
@@ -42,6 +44,7 @@
 #include <AP_Terrain/AP_Terrain.h>
 #include <AP_ADSB/AP_ADSB.h>
 #include <AP_Scripting/AP_Scripting.h>
+#include <AP_Scripting/AP_Scripting_checksum.h>
 #include <AP_Camera/AP_RunCam.h>
 #include <AP_GyroFFT/AP_GyroFFT.h>
 #include <AP_VisualOdom/AP_VisualOdom.h>
@@ -1709,6 +1712,26 @@ bool AP_Arming::port_settings_checks(bool display_failure)
 }
 
 /*
+  Vortex R5: the companion can copy a script and start the vehicle again. The
+  station approves the script set with the pin SCR_LD_CHECKSUM. Thus a vehicle
+  with a link of the companion and with scripting on does not arm with no pin.
+  Mandatory, as the signing check above.
+ */
+bool AP_Arming::script_pin_checks(bool display_failure)
+{
+#if AP_SCRIPTING_ENABLED && HAL_GCS_ENABLED
+    const AP_Scripting *scripting = AP_Scripting::get_singleton();
+    if (scripting != nullptr &&
+        AP_Scripting_Checksum::pin_absent(scripting->enabled(), gcs().have_companion_link(),
+                                          scripting->get_required_loaded_checksum())) {
+        check_failed(display_failure, "Script pin not set (SCR_LD_CHECKSUM)");
+        return false;
+    }
+#endif
+    return true;
+}
+
+/*
   Vortex F-19 (owner rulings S-90 and S-105): a vehicle with companion
   control on and with no RC cut-off channel must not arm. The cut-off
   switch is the one control of the pilot that the companion cannot pass.
@@ -1730,6 +1753,26 @@ bool AP_Arming::companion_cutoff_checks(bool display_failure)
     if (external_control != nullptr && !external_control->prearm_check(failure_msg, ARRAY_SIZE(failure_msg))) {
         check_failed(display_failure, "%s", failure_msg);
         return false;
+    }
+#endif
+    return true;
+}
+
+/*
+  Vortex: a value that only the setup of a model knows is not set, and a
+  function that is on uses it. As the check above, this is a mandatory
+  check: it also applies to a forced arm and with ARMING_SKIPCHK -1.
+ */
+bool AP_Arming::setup_checks(bool display_failure)
+{
+#if AP_GRIPPER_ENABLED && AP_GRIPPER_MAVLINK_ENABLED
+    const AP_Gripper *gripper = AP_Gripper::get_singleton();
+    if (gripper != nullptr) {
+        const char *text = AP_Arming_SetupRules::payload_id(gripper->mavlink_type_selected(), gripper->config.mav_compid.get());
+        if (text != nullptr) {
+            check_failed(display_failure, "%s", text);
+            return false;
+        }
     }
 #endif
     return true;
@@ -1875,6 +1918,8 @@ bool AP_Arming::pre_arm_checks(bool report)
         &  signing_exemption_checks(report)
         &  port_settings_checks(report)
         &  companion_cutoff_checks(report)
+        &  script_pin_checks(report)
+        &  setup_checks(report)
         &  estop_checks(report);
 
     if (!checks_result && last_prearm_checks_result) { // check went from true to false
@@ -1980,6 +2025,8 @@ bool AP_Arming::mandatory_checks(bool report)
     ret &= signing_exemption_checks(report);
     ret &= port_settings_checks(report);
     ret &= companion_cutoff_checks(report);
+    ret &= script_pin_checks(report);
+    ret &= setup_checks(report);
     return ret;
 }
 

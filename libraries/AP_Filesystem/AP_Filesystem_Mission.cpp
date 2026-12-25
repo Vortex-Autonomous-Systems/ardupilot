@@ -107,6 +107,8 @@ int AP_Filesystem_Mission::close(int fd)
         if (!ok) {
             if (r.mtype == MAV_MISSION_TYPE_MISSION) {
                 GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Mission file refused, mission not changed");
+            } else if (r.mtype == MAV_MISSION_TYPE_RALLY) {
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Rally file refused, rally points not changed");
             }
             errno = EINVAL;
             return -1;
@@ -531,7 +533,14 @@ bool AP_Filesystem_Mission::finish_upload_fence(const struct header &hdr, const 
         }
     }
 
-    success = fence->polyfence().write_fence(new_items, hdr.num_items);
+    {
+        // Vortex: this is the thread of the FTP worker or of a script. The
+        // main loop must not load a fence that is not complete
+#if AP_SCHEDULER_ENABLED
+        WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+#endif
+        success = fence->polyfence().write_fence(new_items, hdr.num_items);
+    }
 
 OUT:
 
@@ -544,19 +553,25 @@ OUT:
 #if HAL_RALLY_ENABLED
 bool AP_Filesystem_Mission::finish_upload_rally(const struct header &hdr, const rfile &r, const uint8_t *b)
 {
-    bool success = false;
-
     auto *rally = AP::rally();
     if (rally == nullptr) {
-        goto OUT;
+        return false;
     }
 
     if ((hdr.options & unsigned(Options::NO_CLEAR)) != 0) {
         //only complete sets of rally points can be added ATM
-        goto OUT;
+        return false;
     }
 
-    rally->truncate(0);
+    // Vortex (R4): the new points replace the old ones in one step, or not at
+    // all. All points go into a list in memory first
+    if (hdr.num_items > rally->get_rally_max()) {
+        return false;
+    }
+    AP_Rally_PointList list;
+    if (!list.begin(0, hdr.num_items, hdr.num_items)) {
+        return false;
+    }
 
     for (uint32_t i=0; i<hdr.num_items; i++) {
         mavlink_mission_item_int_t m {};
@@ -564,18 +579,17 @@ bool AP_Filesystem_Mission::finish_upload_rally(const struct header &hdr, const 
         const uint8_t item_size = MAVLINK_MSG_ID_MISSION_ITEM_INT_LEN;
         memcpy(&m, &b[sizeof(hdr)+i*item_size], item_size);
         const MAV_MISSION_RESULT res = MissionItemProtocol_Rally::convert_MISSION_ITEM_INT_to_RallyLocation(m, cmd);
-        if (res != MAV_MISSION_ACCEPTED) {
-            goto OUT;
-        }
-
-        if (!rally->append(cmd)) {
-            goto OUT;
+        if (res != MAV_MISSION_ACCEPTED || !list.append(i, cmd)) {
+            return false;
         }
     }
-    success = true;
 
-OUT:
-    return success;
+    // this is the thread of the FTP worker or of a script: the main loop must
+    // not read the points during the change
+#if AP_SCHEDULER_ENABLED
+    WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+#endif
+    return rally->replace_points(list);
 }
 #endif  // HAL_RALLY_ENABLED
 

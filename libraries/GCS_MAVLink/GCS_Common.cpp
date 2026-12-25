@@ -113,6 +113,7 @@
 extern AP_IOMCU iomcu;
 #endif
 
+#include "GCS_ExactParam.h"
 #include "GCS_FTP.h"
 
 #include <ctype.h>
@@ -677,6 +678,7 @@ void GCS_MAVLINK::handle_mission_request_list(const mavlink_message_t &msg)
         return;
     }
 
+    station_takes_upload(msg, (MAV_MISSION_TYPE)packet.mission_type);
     prot->handle_mission_request_list(*this, packet, msg);
 }
 
@@ -693,6 +695,7 @@ void GCS_MAVLINK::handle_mission_request_int(const mavlink_message_t &msg)
         if (prot == nullptr) {
             return;
         }
+        station_takes_upload(msg, (MAV_MISSION_TYPE)packet.mission_type);
         prot->handle_mission_request_int(*this, packet, msg);
 }
 
@@ -707,6 +710,7 @@ void GCS_MAVLINK::handle_mission_request(const mavlink_message_t &msg)
         if (prot == nullptr) {
             return;
         }
+        station_takes_upload(msg, (MAV_MISSION_TYPE)packet.mission_type);
         prot->handle_mission_request(*this, packet, msg);
 }
 #endif
@@ -774,6 +778,7 @@ void GCS_MAVLINK::handle_mission_set_current(AP_Mission &mission, const mavlink_
 
     // set current command
     if (mission.set_current_cmd(packet.seq)) {
+        note_mission_jump(msg);
         // because MISSION_SET_CURRENT is a message not a command,
         // there is not ACK associated with us successfully changing
         // our waypoint.  Some GCSs use the fact we return exactly the
@@ -1100,7 +1105,8 @@ bool GCS_MAVLINK::companion_upload_refused(const mavlink_message_t &msg, MAV_MIS
 /*
   Vortex F-18: the station has a higher rank than the companion. A companion
   that starts an upload again and again, and never completes it, must not
-  keep the station from the mission.
+  keep the station from the mission. An upload and a download of the station
+  stop the upload of the companion.
  */
 bool GCS_MAVLINK::upload_gives_way(SourceClass active, SourceClass source)
 {
@@ -1117,6 +1123,32 @@ void GCS_MAVLINK::station_takes_upload(const mavlink_message_t &msg, MAV_MISSION
     if (upload_gives_way(active, source_class(msg))) {
         prot->cancel_for_station();
     }
+}
+
+/*
+  Vortex F-18: a person at the station must see that the companion changed the
+  mission: the station does not read the mission again by itself. The text of
+  an upload ("Flight plan received") goes only to the link of its source.
+ */
+bool GCS_MAVLINK::change_text_due(SourceClass source, MAV_MISSION_TYPE mission_type)
+{
+    return source == SourceClass::COMPANION && mission_type == MAV_MISSION_TYPE_MISSION;
+}
+
+void GCS_MAVLINK::mission_items_changed(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type) const
+{
+#if AP_MISSION_ENABLED
+    const AP_Mission *mission = AP::mission();
+    if (mission == nullptr || !change_text_due(source_class(msg), mission_type)) {
+        return;
+    }
+    // the item 0 is home
+    if (mission->num_commands() <= 1) {
+        GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Companion cleared the mission");
+    } else {
+        GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Companion changed the mission, %u items", unsigned(mission->num_commands() - 1));
+    }
+#endif
 }
 
 ap_message GCS_MAVLINK::mavlink_id_to_ap_message_id(const uint32_t mavlink_id) const
@@ -1674,8 +1706,10 @@ void GCS_MAVLINK::update_send()
     // check for any in-progress tasks; check_tasks does its own rate-limiting
     GCS_MAVLINK_InProgress::check_tasks();
 
+#if AP_MAVLINK_VORTEX_EVENTS_ENABLED
     // Vortex (F-13, CR-0022): the VX_ values for the companion and the station
     send_vortex_events();
+#endif
 
     const uint32_t start = AP_HAL::millis();
     const uint16_t start16 = start & 0xFFFF;
@@ -2085,7 +2119,10 @@ GCS_MAVLINK::update_receive(uint32_t max_time_us)
         bool parsed_packet = false;
 
         // Try to get a new message
-        const uint8_t framing = mavlink_frame_char_buffer(channel_buffer(), channel_status(), c, &msg, &status);
+        // Vortex: a link that needs signatures leaves a wrong start sign
+        const uint8_t framing = frame_char(_channel_buffer, _channel_status,
+                                           link_needs_signature(chan == MAVLINK_COMM_0, _channel_status.signing != nullptr),
+                                           c, msg, status);
         if (framing != MAVLINK_FRAMING_INCOMPLETE) {
             hal.util->persistent_data.last_mavlink_msgid = msg.msgid;
             raw_packetReceived(framing, status, msg);
@@ -3316,11 +3353,14 @@ void GCS_MAVLINK::send_heartbeat() const
 #if AP_RC_CHANNEL_ENABLED
 MAV_RESULT GCS_MAVLINK::handle_command_do_aux_function(const mavlink_command_int_t &packet)
 {
-    if (packet.param2 > 2) {
+    // Vortex: only exact numbers. A switch function can move the gripper
+    uint16_t function_number, position_number;
+    if (!GCS_ExactParam::whole(packet.param1, GCS_ExactParam::AUX_FUNCTION_HIGHEST, function_number) ||
+        !GCS_ExactParam::whole(packet.param2, GCS_ExactParam::AUX_POSITION_HIGHEST, position_number)) {
         return MAV_RESULT_DENIED;
     }
-    const RC_Channel::AUX_FUNC aux_func = (RC_Channel::AUX_FUNC)packet.param1;
-    const RC_Channel::AuxSwitchPos position = (RC_Channel::AuxSwitchPos)packet.param2;
+    const RC_Channel::AUX_FUNC aux_func = (RC_Channel::AUX_FUNC)function_number;
+    const RC_Channel::AuxSwitchPos position = (RC_Channel::AuxSwitchPos)position_number;
     if (!rc().run_aux_function(aux_func, position, RC_Channel::AuxFuncTrigger::Source::MAVLINK, chan)) {
         // note that this is not quite right; we could be more nuanced
         // about our return code here.
@@ -3416,9 +3456,11 @@ uint8_t GCS::get_channel_from_port_number(uint8_t port_num)
 MAV_RESULT GCS_MAVLINK::handle_command_request_message(const mavlink_command_int_t &packet)
 {
     const uint32_t mavlink_id = (uint32_t)packet.param1;
+    // Vortex: NaN is "not set", and thus the default 0
+    const float param2 = isnan(packet.param2) ? 0.0f : packet.param2;
 
     if (mavlink_id == MAVLINK_MSG_ID_MESSAGE_INTERVAL) {
-        const mavlink_command_int_t msg_interval_cmd = { .param1 = packet.param2, };
+        const mavlink_command_int_t msg_interval_cmd = { .param1 = param2, };
         return handle_command_get_message_interval(msg_interval_cmd);
     }
 
@@ -3431,7 +3473,7 @@ MAV_RESULT GCS_MAVLINK::handle_command_request_message(const mavlink_command_int
     case MSG_AVAILABLE_MODES:
         available_modes.should_send = true;
         available_modes.next_index = 1;
-        available_modes.requested_index = (uint8_t)packet.param2;
+        available_modes.requested_index = (uint8_t)param2;
 
         // After the first request sequnece is streamed in the AVAILABLE_MODES_MONITOR message
         // This allows the GCS to re-request modes if there is a change
@@ -3441,10 +3483,10 @@ MAV_RESULT GCS_MAVLINK::handle_command_request_message(const mavlink_command_int
 #if AP_CAMERA_ENABLED
     case MSG_CAMERA_INFORMATION:
         // param2 selects a specific camera instance (1-based); 0 means all
-        if (packet.param2 >= 1) {
+        if (param2 >= 1) {
             AP_Camera *camera = AP::camera();
             if (camera != nullptr) {
-                camera->set_camera_information_send_instance((int16_t)(packet.param2 - 1));
+                camera->set_camera_information_send_instance((int16_t)(param2 - 1));
             }
         }
         break;
@@ -5337,16 +5379,26 @@ MAV_RESULT GCS_MAVLINK::handle_command_do_gripper(const mavlink_command_int_t &p
 {
     AP_Gripper &gripper = AP::gripper();
 
-    // param1 : gripper number (ignored)
+    // param1 : gripper number (0 or 1: the vehicle has one gripper)
     // param2 : action (0=release, 1=grab). See GRIPPER_ACTIONS enum.
     if(!gripper.enabled()) {
         return MAV_RESULT_FAILED;
     }
 
-    const uint8_t action = (uint8_t)packet.param2;
-    if (action != GRIPPER_ACTION_RELEASE && action != GRIPPER_ACTION_GRAB) {
-        return MAV_RESULT_FAILED;
+    // Vortex: only exact numbers. With a refusal the gripper does not move
+    static_assert(GRIPPER_ACTION_RELEASE == 0 && GRIPPER_ACTION_GRAB == GCS_ExactParam::GRIPPER_ACTION_HIGHEST,
+                  "the actions of a gripper");
+    uint16_t gripper_number, action_number;
+    if (!GCS_ExactParam::whole(packet.param1, GCS_ExactParam::GRIPPER_HIGHEST, gripper_number) ||
+        !GCS_ExactParam::whole(packet.param2, GCS_ExactParam::GRIPPER_ACTION_HIGHEST, action_number)) {
+        return MAV_RESULT_DENIED;
     }
+    const uint8_t action = action_number;
+
+    // Vortex: the source for VX_GRIP. A script sends the dummy message
+    const AP_Gripper::Source source = msg.sysid == 0 ? AP_Gripper::Source::SCRIPT :
+                                      source_class(msg) == SourceClass::COMPANION ? AP_Gripper::Source::COMPANION :
+                                      AP_Gripper::Source::STATION;
 
 #if AP_GRIPPER_MAVLINK_ENABLED
     // Vortex F-9: a MAVLink requester. Lua's run_command_int uses a dummy
@@ -5356,18 +5408,16 @@ MAV_RESULT GCS_MAVLINK::handle_command_do_gripper(const mavlink_command_int_t &p
     // grab or release and give ACCEPTED, as before
     if (msg.sysid != 0) {
         uint8_t result_param2 = 0;
-        const MAV_RESULT result = (MAV_RESULT)gripper.command_from(action, uint8_t(chan), msg.sysid, msg.compid, result_param2);
+        const MAV_RESULT result = (MAV_RESULT)gripper.command_from(action, uint8_t(chan), msg.sysid, msg.compid, result_param2, source);
         command_ack_result_param2 = result_param2;
         return result;
     }
-#else
-    (void)msg;
 #endif
 
     if (action == GRIPPER_ACTION_RELEASE) {
-        gripper.release();
+        gripper.release(source);
     } else {
-        gripper.grab();
+        gripper.grab(source);
     }
     return MAV_RESULT_ACCEPTED;
 }
@@ -5558,11 +5608,17 @@ MAV_RESULT GCS_MAVLINK::try_command_long_as_command_int(const mavlink_command_lo
 
 // returns a value suitable for COMMAND_INT.x or y based on a value
 // coming in from COMMAND_LONG.p5 or p6:
-static int32_t convert_COMMAND_LONG_loc_param(float param, bool stores_location)
+int32_t GCS_MAVLINK::convert_COMMAND_LONG_loc_param(float param, bool stores_location)
 {
     if (isnan(param)) {
         return 0;
     }
+
+    // Vortex: the limits of the integer. The conversion of a value that does not
+    // fit has no defined result, and it stops a simulator. The limits are the
+    // largest numbers that fit after the conversion of a float
+    const float limit = stores_location ? 214.7483f : 2147483520.0f;
+    param = constrain_float(param, -limit, limit);
 
     if (stores_location) {
         return param *1e7;
@@ -5859,6 +5915,13 @@ MAV_RESULT GCS_MAVLINK::handle_command_do_follow(const mavlink_command_int_t &pa
 }
 #endif  // AP_MAVLINK_FOLLOW_HANDLING_ENABLED
 
+// Vortex: true if value is this number. The check for NaN is first: a
+// comparison with NaN is a floating point exception, and it stops a simulator
+bool GCS_MAVLINK::is_number(float value, uint8_t number)
+{
+    return !isnan(value) && is_equal(value, float(number));
+}
+
 /*
   Vortex: the commands that are only for a disarmed vehicle, for each source.
   They write the program flash, reset the stored parameters, stop the
@@ -5876,11 +5939,11 @@ bool GCS_MAVLINK::command_needs_disarm(const mavlink_command_int_t &packet)
         return true;
     case MAV_CMD_PREFLIGHT_STORAGE:
         // the reset of all parameters
-        return is_equal(packet.param1, 2.0f);
+        return is_number(packet.param1, 2);
     case MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN:
         // the DFU mode. handle_preflight_reboot() has the check of the other values
-        return is_equal(packet.param1, 42.0f) && is_equal(packet.param2, 24.0f) &&
-               is_equal(packet.param3, 71.0f) && is_equal(packet.param4, 99.0f);
+        return is_number(packet.param1, 42) && is_number(packet.param2, 24) &&
+               is_number(packet.param3, 71) && is_number(packet.param4, 99);
     default:
         break;
     }
@@ -5957,10 +6020,14 @@ MAV_RESULT GCS_MAVLINK::handle_command_int_packet(const mavlink_command_int_t &p
 
 #if AP_MISSION_ENABLED
     case MAV_CMD_DO_JUMP_TAG:
-        return handle_command_do_jump_tag(packet);
-
-    case MAV_CMD_DO_SET_MISSION_CURRENT:
-        return handle_command_do_set_mission_current(packet);
+    case MAV_CMD_DO_SET_MISSION_CURRENT: {
+        const MAV_RESULT result = packet.command == MAV_CMD_DO_JUMP_TAG ?
+                                  handle_command_do_jump_tag(packet) : handle_command_do_set_mission_current(packet);
+        if (result == MAV_RESULT_ACCEPTED) {
+            note_mission_jump(msg);
+        }
+        return result;
+    }
 #endif
 
     case MAV_CMD_DO_SET_MODE:

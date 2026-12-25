@@ -6,11 +6,10 @@
 
 - A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the date of
   this book, no release tag exists.
-- This build is the next version after fleet commit f22d5ac267. The fleet has
-  steps 1 to 3.
-- The fleet branch takes this build only after its gate record is GREEN and
-  the owner approves.
-- The gate record of this build is not in this book. A gate is CI and
+- This build is fleet commit ede993e815. The fleet has steps 1 to 3.
+- The fleet branch moved to this build on 2026-12-25, after a GREEN gate record
+  and the approval of the owner.
+- A gate is CI and
   simulation evidence only. Refer to
   [the gate of this build](#the-gate-of-this-build).
 - Owner ruling S-78: the target of the current work is a gated head, not a
@@ -42,10 +41,10 @@ the owner. Do the first power-up on the bench, with the propellers removed.
 
 ### The gate of this build
 
-This book gives no gate result for this build. The gate record is the file
-`<sha>.json` on the branch `gate-records` of the firmware repository. The
-commit status `vortex fleet gate` on the commit of this build shows the
-verdict. The developer guide
+The gate record of this build (fleet commit ede993e815) is GREEN. 158 GitHub
+jobs were green on attempt 1, and AWS gave 333 of 333 results. The SENTINEL and
+Ranger runs passed. The gate record is in the contracts repository
+(`gate/records/fw-e2e`). The developer guide
 ([chapter 5](../developer-guide/05-change-workflow.md)) gives the gate rule.
 
 The gate record of step 1 (fleet commit abf4282edf) is GREEN. It was made on
@@ -54,7 +53,7 @@ The gate record of step 1 (fleet commit abf4282edf) is GREEN. It was made on
 this build.
 
 The gate records of fleet commits 0ecdbdd169, 67859ab324 and f22d5ac267
-(2026-12-24) are GREEN. For f22d5ac267, the present fleet head, 27 GitHub
+(2026-12-24) are GREEN. For f22d5ac267, the fleet head before this build, 27 GitHub
 workflows were green on attempt 1, and AWS gave 303 of 303 results. The
 SENTINEL and Ranger runs passed. For 67859ab324, 27 GitHub workflows were green, and AWS gave 303 of 303
 results. For 0ecdbdd169, AWS gave 360 of 360 results. The SENTINEL and Ranger
@@ -163,8 +162,8 @@ them. These parts are open:
 
 | Problem | Effect | Interim rule | Fix |
 |---|---|---|---|
-| A strong updraft directly after a descent | An upstream limit: a level hold in an updraft of about 17 m/s (a calculation) can look like a landing | Do not fly in such wind | None. Item F-20 does not change this upstream rule |
-| A payload place after an old release | If the gripper state is "released" before the place item starts, the mission goes on and drops nothing | Command a grab before the flight | None in this build |
+| A strong updraft while a descent is demanded | An updraft of about 15 m/s to 17 m/s (a calculation for the simulator quad) can look like a landing. A level hold with no descent demand does not | Do not fly in such wind | None |
+| A payload place after an old release | If the gripper state is "released" before the place item starts, the mission goes on and drops nothing | Command a grab before the flight | A text tells you "not released" (in this tree, gate pending) |
 | Values of the setup files (item F-25) | Some values of the parameter files and scripts need a correction (owner ruling S-94) | Read the values from the drone-setup repository. Refer to [chapter 7](07-safety-and-operating-rules.md#failsafes-of-the-aircraft) | In the drone-setup repository |
 
 A build without item F-11, for example fleet commit 810072ac39, has one
@@ -200,12 +199,11 @@ in this build:
 
 ## New in this build
 
-These points are built, gate pending. The simulator tests of the stop at
-obstacles, the Return, the landing pad, the moving pad, Remote ID, the status
-values, the land detector and the access rules ran on 2026-12-25 and were
-green. No aircraft flew these functions.
+These points are in the fleet since `ede993e815` (gate GREEN, 2026-12-25). No
+aircraft flew these functions.
 
-- The rule for commands that are only for a disarmed aircraft
+- More commands are only for a disarmed aircraft, for example the reset of all
+  parameters and the test of an ESC
   ([chapter 8](08-logs-and-troubleshooting.md#other)).
 - Remote ID is in the image, off by default
   ([chapter 3](03-from-build-to-aircraft.md#set-up-remote-id)).
@@ -222,6 +220,128 @@ green. No aircraft flew these functions.
 - A landing needs a descent demand, a constant height for 10 s, or a
   rangefinder that shows the ground
   ([chapter 7](07-safety-and-operating-rules.md#when-the-autopilot-detects-a-landing)).
+
+## Release notes of the next fleet version
+
+State: in this tree, gate pending. These notes are for the version after
+`ede993e815`. It has no gate record. No aircraft flew it. `DDS_IF_VER` is 6.
+
+### Before you load this version
+
+WARNING: The image has no value of a drone model any more. Do not arm an aircraft
+before you load the setup file of its model.
+
+1. Save the parameters of the aircraft in a file.
+2. Load the image.
+3. Load the setup file of the model. Restart the autopilot. Read each value back
+   ([the values](09-parameter-reference.md#values-that-the-setup-of-each-model-must-have)).
+4. Make sure that the software of the companion supports `DDS_IF_VER` 6.
+5. If the aircraft has a companion link and scripting, set `SCR_LD_CHECKSUM`
+   ([chapter 3](03-from-build-to-aircraft.md#the-script-checksum-pin)).
+
+The aircraft does not arm in these new cases
+([chapter 4](04-arming.md#summary-of-the-vortex-arming-checks)):
+
+- a function is on, and its model value is not set;
+- the cut-off channel is above 16;
+- a time limit of the companion watchdog is wrong;
+- there is no script pin on an aircraft with a companion link and with scripting on;
+- an update is not complete.
+
+### What the aircraft does in a different way
+
+- **A lost position (Copter).** If no pilot flies with the sticks, the aircraft holds its
+  height for 60 s (`FS_EKF_HOLD_S`). Then it lands where it is. If the position comes back
+  before that, the aircraft stops, waits, and returns
+  ([chapter 7](07-safety-and-operating-rules.md#a-lost-position-in-a-flight)).
+- **A lost position in the last descent.** The landing continues.
+- **A lost position in a wait.** The return waits for the position
+  ([chapter 7](07-safety-and-operating-rules.md#a-lost-position-in-the-wait)).
+- **A failsafe at the touchdown.** Before a return the aircraft finishes the landing
+  ([chapter 7](07-safety-and-operating-rules.md#a-failsafe-at-the-touchdown)).
+- **The throttle stick.** If the companion or the autopilot selected the mode, the stick acts
+  after it was in the middle one time
+  ([chapter 5](05-companion-control.md#the-throttle-stick-after-the-companion-selected-loiter)).
+- **The Return around obstacles.** It has new rules for its heights. The function is off
+  ([chapter 7](07-safety-and-operating-rules.md#the-return-around-obstacles)).
+- **SMART_RTL with `RTL_ALT_FINAL_M` above 0.** The aircraft holds at this height above home, as in
+  RTL. It does not land.
+- **A strong vertical wind.** The aircraft comes back to its height with the climb speed up and
+  the descent speed down at most.
+
+### The companion
+
+- The operator wins: a target of the ground station ends the control of the companion. To give
+  it back, select GUIDED ([chapter 5](05-companion-control.md#the-operator-wins)).
+- After such a target in a companion segment, the companion cannot change the mission until the
+  segment ends.
+- The companion cannot change the mission while the aircraft is armed on the ground in its
+  mission. It cannot disarm a Rover that moves.
+- The cut-off switch also operates with `DDS_ENABLE` 0, but not for the gripper.
+- A text comes if the heartbeat of the companion stops while it does not fly the aircraft
+  ([chapter 5](05-companion-control.md#a-silent-companion-that-does-not-fly-the-aircraft)).
+- The limits of a companion segment belong to the segment
+  ([chapter 6](06-payload-and-plane-guided.md#the-time-limit-of-a-segment)).
+- The update lock can have no end by time. No source starts a lock while the aircraft is armed
+  ([chapter 8](08-logs-and-troubleshooting.md#the-update-is-not-complete)).
+- A position from the companion (VIO) has a setup and limits. It is off, and it is not ready for
+  a flight ([chapter 5](05-companion-control.md#a-position-from-the-companion-vio)).
+
+### Missions, the fence and the rally points
+
+- An upload of rally points is all or nothing, as for a mission. A mission with a jump to a tag
+  that does not exist is refused
+  ([chapter 7](07-safety-and-operating-rules.md#how-to-change-a-mission-in-flight)).
+- The speeds and the landing state of a mission stay after a pause, and the
+  landing of an RTL item disarms a Copter
+  ([chapter 7](07-safety-and-operating-rules.md#a-pause-of-the-mission-copter)).
+- A Continue command with no pause is DENIED
+  ([chapter 8](08-logs-and-troubleshooting.md#missions)).
+- A text tells you about a rally point outside the fence.
+- If you enable a fence and the aircraft is outside it, the fence does its action.
+
+### The payload
+
+- A gripper command needs exactly 0 or 1
+  ([chapter 6](06-payload-and-plane-guided.md#the-answers-to-a-mavlink-requester)).
+- Texts tell you if a payload place or the mission item "gripper" releases nothing. The
+  mission continues ([chapter 6](06-payload-and-plane-guided.md#the-mission-item-gripper)).
+- After a touchdown and a failed release, the aircraft climbs only if its height shows that it
+  is in the air. After a failed release in the air, it climbs at once. It stops a climb
+  that makes no progress for 60 s
+  ([chapter 6](06-payload-and-plane-guided.md#a-payload-place-that-does-not-release-f-21)).
+- `PLDP_DELAY` starts when the release is complete.
+
+### What the ground station shows
+
+- Texts for a position that is only an estimate, that moved in one step, or that
+  comes from the backup estimator
+  ([chapter 8](08-logs-and-troubleshooting.md#the-position-of-the-aircraft)).
+- A text if the wind is too strong
+  ([chapter 7](07-safety-and-operating-rules.md#a-wind-that-is-too-strong-copter)).
+- A checksum of the fence and the source of the last gripper command
+  ([chapter 5](05-companion-control.md#the-reason-of-the-mode-and-the-active-failsafes-cr-0022)).
+- The wind, only while the aircraft estimates it in flight.
+- A text if a parameter is not saved
+  ([chapter 8](08-logs-and-troubleshooting.md#a-parameter-is-not-saved)). A parameter file with
+  an error changes no parameter.
+- `boot_count` and `time_since_boot_ms` in `@SYS/build.json`.
+
+The aircraft also searches for a MAVLink gimbal and a MAVLink camera in flight, each 10 s
+until it finds one.
+
+### Boards with 1 MB of flash
+
+A board with 1 MB of flash has no VX_ values, no upload of a parameter file and no
+`@MISSION` files. The developer guide has the full list
+([compile-time switches](../developer-guide/03-architecture.md#compile-time-switches)). The Cube
+Orange+ has all functions.
+
+### The tests of this version
+
+The tree has 325 Vortex autotests. The companion flights give 352 results (companion 236,
+ppp 116). The rules have 2401 mutants. These numbers are the size of the tests, not their
+result. The gate record will give the result.
 
 ## Work not in this build
 

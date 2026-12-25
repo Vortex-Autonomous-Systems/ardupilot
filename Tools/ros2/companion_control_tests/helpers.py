@@ -95,13 +95,19 @@ def wait_hold(flight, since, timeout=2.0):
     return took
 
 
-def check_companion_writes_the_lease(flight, write, where):
+# the value of DDS_UPD_LOCK with no end by time (S-150)
+UPDATE_LOCK_HOLD = 30000
+
+
+def check_companion_writes_the_lease(flight, write, where, try_write=None):
     """The positive control of the refused parameter writes: the one parameter that the companion writes is the
     update lease DDS_UPD_LOCK (owner ruling 2026-12-24). The companion starts a lease and ends it. The station
     reads each value. The vehicle must be disarmed.
 
     write: a function that writes a value to DDS_UPD_LOCK over the link where. The vehicle counts the lease down
-    by 1 each second, so the station can read a smaller value."""
+    by 1 each second, so the station can read a smaller value. The value 30000 has no count, and the companion
+    cannot replace it by a time.
+    try_write: the same as write, for a value that the vehicle must refuse. The default is write."""
     check(not flight.gcs.armed(), "scenario expects a disarmed vehicle")
 
     def lease():
@@ -113,6 +119,13 @@ def check_companion_writes_the_lease(flight, write, where):
         wait_until(lambda: 590 <= lease() <= 600, 5, f"the lease of 600 s that the companion wrote over {where}")
         write(0)
         wait_until(lambda: lease() == 0, 5, f"the end of the lease that the companion wrote over {where}")
+        write(UPDATE_LOCK_HOLD)
+        wait_until(lambda: lease() == UPDATE_LOCK_HOLD, 5, f"the lock with no end that the companion wrote over {where}")
+        for value in (600, 1800):
+            (try_write or write)(value)
+            stays_true(lambda: lease() == UPDATE_LOCK_HOLD, 2, f"the lock with no end stays after a write of {value}")
+        write(0)
+        wait_until(lambda: lease() == 0, 5, f"the end of the lock that the companion wrote over {where}")
     except CheckFailed:
         # a lease stops each arm: the next scenarios need none
         flight.gcs.param_set("DDS_UPD_LOCK", 0)
@@ -360,6 +373,97 @@ def check_arming_needs_the_cutoff(flight, guided_mode, cutoff_channel, options, 
     if not leave_armed:
         check(companion.arm(False), "the companion could not disarm on the ground")
         wait_until(lambda: not flight.gcs.armed(), 5, "disarmed state on the ground station")
+
+
+def station_target_ends_control(flight, send):
+    """The station gives a guided target with `send` while the companion is in control (owner ruling 2026-12-25). The
+    control ends with the reason OTHER_TARGET and one count. Returns the count of the changes before the target."""
+    companion = flight.companion
+    before = status(flight)
+    check(before.in_control, f"scenario expects the companion in control; {companion.describe()}")
+    send()
+    companion.wait_control(False, 2, ControlStatus.REASON_OTHER_TARGET)
+    after = status(flight)
+    check(
+        after.change_count == (before.change_count + 1) & 0xFFFF,
+        f"the change count was {before.change_count} before the target; {companion.describe()}",
+    )
+    check(after.target_owner == ControlStatus.TARGET_OTHER, f"the owner is not the station; {companion.describe()}")
+    return before.change_count
+
+
+def check_station_target_takes_control(flight, guided_mode, safety_modes, target, distance_m, margin_m, timeout):
+    """Owner ruling 2026-12-25: the operator wins. The companion streams `target` at 20 Hz, and the station sends a
+    "go to" distance_m north. The vehicle flies to the place of the station and stays there, and each setpoint of the
+    stream is refused (NOT_READY).
+
+    The companion then has no right: a hold gets NOT_READY, and each safety
+    mode gets DENIED. Its heartbeat does not give the control back. The
+    station selects GUIDED again, with GUIDED as the present mode: the
+    companion is in control, and the vehicle stays at the place until the
+    first setpoint.
+
+    margin_m is the distance from the place that counts as an arrival. The
+    target of the companion must be east or west: a vehicle that follows it
+    never gets distance_m north. Returns the time of the flight."""
+    companion = flight.companion
+    ensure_control(flight, guided_mode)
+    companion.stream(companion.pub_traj, target)
+    wait_until(
+        lambda: status(flight).target_owner == ControlStatus.TARGET_COMPANION, 3, "the companion as the owner of the target"
+    )
+    time.sleep(2)
+    start = flight.gcs.local()
+    changes = station_target_ends_control(flight, lambda: flight.gcs.send_reposition(north_m=distance_m))
+    since = time.monotonic()
+    refused = rejected(flight)
+    wait_until(lambda: rejected(flight) > refused + 60, 6, "60 setpoints of the stream to be refused")
+    result = status(flight).last_result
+    check(result == ControlStatus.RESULT_NOT_READY, f"the stream was refused with result {result}, expected NOT_READY")
+
+    def arrived():
+        local = flight.gcs.local()
+        return local is not None and abs(local.x - start.x - distance_m) < margin_m
+
+    wait_until(arrived, timeout, "the vehicle at the place of the station")
+    took = time.monotonic() - since
+    stays_true(arrived, 4, "the vehicle stays at the place of the station")
+    response = companion.command(VehicleCommand.Request.CMD_HOLD)
+    check(
+        not response.accepted and response.result == ControlStatus.RESULT_NOT_READY,
+        f"a hold after the target of the station gave the result {response.result}, expected NOT_READY",
+    )
+    companion.stop_stream()
+    # a setpoint that is on its way arrives before the modes
+    time.sleep(0.3)
+    safety_modes_are_refused(flight, safety_modes, "the station")
+    message = status(flight)
+    check(
+        not message.in_control
+        and message.reason == ControlStatus.REASON_OTHER_TARGET
+        and message.change_count == (changes + 1) & 0xFFFF,
+        f"the state changed with no act of the station; {companion.describe()}",
+    )
+
+    # GUIDED is the present mode, and the station selects it again
+    station_gives_control(flight, guided_mode, ask=False)
+    message = status(flight)
+    check(
+        message.change_count == (changes + 2) & 0xFFFF and message.setpoint_type == ControlStatus.SETPOINT_NONE,
+        f"the new control has more than one count, or an old setpoint; {companion.describe()}",
+    )
+    stays_true(
+        lambda: arrived() and status(flight).in_control and status(flight).target_owner == ControlStatus.TARGET_OTHER,
+        3,
+        "the vehicle stays at the place of the station until the first setpoint",
+    )
+    companion.pub_traj.publish(target)
+    wait_until(
+        lambda: status(flight).target_owner == ControlStatus.TARGET_COMPANION, 3, "the companion as the owner again"
+    )
+    response = companion.command(VehicleCommand.Request.CMD_HOLD)
+    check(response.accepted, f"a hold in control gave the result {response.result}")
+    return took
 
 
 def check_mode_rule_in_flight(flight, guided_mode, safety_modes, last_mode=28):

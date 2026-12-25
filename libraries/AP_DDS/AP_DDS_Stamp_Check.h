@@ -49,7 +49,7 @@ public:
         if (nanosec >= 1000000000UL) {
             return Verdict::WRONG;
         }
-        const uint64_t stamp_us = uint64_t(uint32_t(sec)) * 1000000ULL + nanosec / 1000U;
+        const uint64_t stamp_us = microseconds(sec, nanosec);
         const Verdict verdict = compare(stamp_us, boot_us);
         if (verdict == Verdict::WRONG && utc_us != 0) {
             return compare(stamp_us, utc_us);
@@ -57,7 +57,33 @@ public:
         return verdict;
     }
 
+    // The time since the boot, in ms, of a measurement with this stamp. The
+    // clock of the vehicle for sensor data is the time since the boot. False:
+    // the stamp gives no time. This includes a stamp of 0 and a late one. A
+    // stamp ahead of the vehicle gives the time now
+    static bool boot_time_ms(const int32_t sec, const uint32_t nanosec, const uint64_t boot_us, const uint64_t utc_us,
+                             uint32_t &time_ms)
+    {
+        if (check(sec, nanosec, boot_us, utc_us) != Verdict::FRESH) {
+            return false;
+        }
+        const uint64_t stamp_us = microseconds(sec, nanosec);
+        const uint64_t clock_us = compare(stamp_us, boot_us) == Verdict::FRESH ? boot_us : utc_us;
+        const uint64_t age_us = clock_us > stamp_us ? clock_us - stamp_us : 0;
+        if (age_us > boot_us) {
+            // before the boot
+            return false;
+        }
+        time_ms = uint32_t((boot_us - age_us) / 1000U);
+        return true;
+    }
+
 private:
+    static uint64_t microseconds(const int32_t sec, const uint32_t nanosec)
+    {
+        return uint64_t(uint32_t(sec)) * 1000000ULL + nanosec / 1000U;
+    }
+
     static Verdict compare(const uint64_t stamp_us, const uint64_t clock_us)
     {
         if (stamp_us > clock_us) {

@@ -222,6 +222,7 @@ jobs:
             sitltest-plane-tests1a,
             sitltest-plane-tests1b,
             sitltest-plane-tests1c,
+            sitltest-plane-tests1m,
             sitltest-quadplane,
         ]
 

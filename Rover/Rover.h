@@ -314,7 +314,9 @@ private:
 
     // failsafe.cpp
     void failsafe_trigger(uint8_t failsafe_type, const char* type_str, bool on);
+#if AP_VEHICLE_MODE_STATUS_ENABLED
     bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const override;
+#endif
     void handle_battery_failsafe(const char* type_str, const int8_t action);
 #if AP_ROVER_ADVANCED_FAILSAFE_ENABLED
     void afs_fs_check(void);

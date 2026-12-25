@@ -28,6 +28,7 @@ from helpers import (
     rejected,
     safety_modes_are_refused,
     station_gives_control,
+    station_target_ends_control,
     status,
 )
 from pymavlink import mavutil
@@ -267,6 +268,61 @@ def fence_return_wins_over_the_guided_of_the_station(flight):
     return _fence_returns_the_aircraft(flight)
 
 
+def a_station_heading_ends_with_the_next_target(flight):
+    """The station gives a course with GUIDED_CHANGE_HEADING, and this ends the control of the companion (owner ruling
+    2026-12-25). The station gives the control back. Then the next position target ends the course, from each source:
+
+    1. a target of the companion 400 m from the aircraft, against the course:
+       the aircraft goes there;
+    2. the hold of the loss action (DDS_LOSS_ACT 0): the aircraft circles at
+       the place of the loss.
+
+    At 15 m/s or more an aircraft that keeps its course is 450 m away after
+    30 s. The loiter circle has a radius of 80 m."""
+    companion, gcs = flight.companion, flight.gcs
+    gcs.param_set("DDS_LOSS_ACT", 0)
+    gcs.param_set("DDS_HB_TIMEOUT", 2000)
+    _ensure_forward_flight(flight)
+
+    def distance(x, y):
+        local = gcs.local()
+        return math.hypot(local.x - x, local.y - y)
+
+    def fly_a_course(heading_deg):
+        """The aircraft flies the course of the station for 5 s, and the companion has the control."""
+        station_target_ends_control(flight, lambda: gcs.send_change_heading(heading_deg))
+        east = 1 if heading_deg == 90 else -1
+        wait_until(
+            lambda: east * gcs.local().vy > 10 and abs(gcs.local().vx) < 5, 60, f"the course of {heading_deg} degrees"
+        )
+        station_gives_control(flight, GUIDED, ask=False)
+        stays_true(lambda: east * gcs.local().vy > 8, 5, "the aircraft keeps the course of the station")
+
+    fly_a_course(90)
+    here = gcs.local()
+    goal = (here.x, here.y - 400)
+    target = companion.trajectory(NED, position=(goal[0], goal[1], -60.0))
+    for _ in range(3):
+        companion.pub_traj.publish(target)
+        time.sleep(0.05)
+    took = wait_until(lambda: distance(*goal) < 150, 90, "the aircraft at the target of the companion")
+    check(status(flight).in_control, f"the control ended on the way to the target; {companion.describe()}")
+
+    fly_a_course(270)
+    died = time.monotonic()
+    companion.heartbeat_enabled = False
+    try:
+        companion.wait_control(False, 4, ControlStatus.REASON_HEARTBEAT_LOST)
+        gcs.wait_text("companion lost, holding", died, "operator was not told the companion was lost")
+        place = gcs.local()
+        stays_true(lambda: distance(place.x, place.y) < 300, 40, "the aircraft circles at the place of the loss", period=0.5)
+        check(gcs.ground_speed() > 8.0 and gcs.mode() == GUIDED, "the aircraft does not circle in GUIDED")
+    finally:
+        companion.heartbeat_enabled = True
+    companion.wait_control(True, 2)
+    return f"at the target of the companion after {took:.0f}s; circled at the place of the loss"
+
+
 def _companion_dies_in_forward_flight(flight):
     """The loss action RTL in forward flight. Returns the time from the last heartbeat to RTL."""
     companion = flight.companion
@@ -357,6 +413,7 @@ SCENARIOS = [
     lost_companion_leaves_the_aircraft_hovering,
     position_target_takes_the_aircraft_into_forward_flight,
     hold_in_forward_flight_circles,
+    a_station_heading_ends_with_the_next_target,
     fence_return_wins_over_the_guided_of_the_companion,
     lost_companion_circles_and_then_returns,
     lost_companion_in_forward_flight_returns,

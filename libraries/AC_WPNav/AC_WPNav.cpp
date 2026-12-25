@@ -234,6 +234,12 @@ void AC_WPNav::wp_and_spline_init_m(float speed_ms, Vector3p stopping_point_ned_
     _pos_control.D_set_max_speed_accel_m(get_default_speed_down_ms(), get_default_speed_up_ms(), get_accel_D_mss());
     _pos_control.D_set_correction_speed_accel_m(get_default_speed_down_ms(), get_default_speed_up_ms(), get_accel_D_mss());
 
+    // Vortex: this function used the present parameters. An older change of them must not replace a speed that the
+    // mission sets after this point (see update_wpnav())
+    _last_wp_speed_ms = _wp_speed_ms;
+    _last_wp_speed_up_ms = _wp_speed_up_ms;
+    _last_wp_speed_down_ms = _wp_speed_down_ms;
+
     // calculate jerk limit if not explicitly set by parameter
     if (!is_positive(_wp_jerk_msss)) {
         _wp_jerk_msss.set(get_wp_acceleration_mss());

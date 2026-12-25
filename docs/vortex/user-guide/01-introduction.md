@@ -9,16 +9,15 @@ aircraft. It is ArduPilot `Copter-4.7.3` plus the Vortex commits. The branch
 is `vortex/fleet-4.7`. GitHub and GitLab always show the same commit of this
 branch.
 
-This book describes the next version after fleet commit f22d5ac267 of the
+This book describes fleet commit ede993e815 of the
 branch `vortex/fleet-4.7`. The fleet has steps 2 and 3 since commit
 0ecdbdd169: the items F-18 to F-22, F-26 and the fault tests of F-24. Step 1
 (fleet commit abf4282edf) is fleet commit 810072ac39 plus F-17, F-23, F-11,
 the test part of F-26, F-29 and F-30. Fleet commit 810072ac39 contains the
 items F-8, F-9, F-9b, F-10, F-12, F-13, F-14 and F-16.
 
-This build is not a release. The fleet branch takes it only after its gate
-record is GREEN and the owner approves. Its gate record is not in this book.
-Its new points are built, gate pending. Refer to
+This build is not a release. The fleet branch moved to it on 2026-12-25, after
+a GREEN gate record and the approval of the owner. For its new points, refer to
 [chapter 10](10-limits-and-pending-changes.md#new-in-this-build).
 
 Most aircraft models fly the same fleet build. The setup of each model goes
@@ -99,15 +98,15 @@ The Vortex commits add these functions to ArduPilot `Copter-4.7.3`:
 - **Build identity.** The autopilot reports the full commit, a dirty flag and
   the SHA-256 of the image that runs. Refer to
   [chapter 2](02-versions-and-build-identity.md).
-- **DDS topic rates for a serial link.** The IMU, time and clock topics run
-  at 10 Hz, not at the upstream rates (owner decision D-50).
+- **DDS topic rates for a serial link.** The setup of a model can make the
+  IMU, time and clock topics slower, for example 10 Hz (owner decision D-50).
 - **No developer failure creation on flight controllers.** The reboot
   command cannot stop the main loop, cause a panic or erase the
   parameters on a Cube.
 - **Companion segments in AUTO for Plane and QuadPlane** (item F-10). Refer
   to [chapter 6](06-payload-and-plane-guided.md).
-- **Vortex boot tune.** The buzzer plays the Vortex tune at boot
-  (`NTF_BOOT_TUNE`).
+- **Vortex boot tune.** The buzzer can play the Vortex tune at boot
+  (`NTF_BOOT_TUNE` 1).
 - **Fixes for some upstream faults.** A barometer that gives no data at boot
   gets a late calibration. A VectorNav external AHRS ignores a bad position.
   An Aeron external AHRS drops a frame with a value that is not finite or

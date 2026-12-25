@@ -168,12 +168,13 @@ void ModeSmartRTL::pre_land_position_run()
 {
     // if we are close to 2m above start point, we are ready to land.
     if (wp_nav->reached_wp_destination()) {
-        // choose descend and hold, or land based on user parameter rtl_alt_final_cm
-        if (get_alt_final_m() <= 0 || copter.failsafe.radio) {
+        // choose descend and hold, or land based on user parameter RTL_ALT_FINAL_M
+        // Vortex: read it from mode_rtl. This class inherits the variables of ModeRTL, and its own copy has only the defaults
+        const float final_height_m = copter.mode_rtl.get_alt_final_m();
+        if (final_height_m <= 0 || copter.failsafe.radio || !set_descent_target_above_home_m(final_height_m)) {
             land_start();
             smart_rtl_state = SubMode::LAND;
         } else {
-            set_descent_target_alt(get_alt_final_m() * 100);
             descent_start();
             smart_rtl_state = SubMode::DESCEND;
         }

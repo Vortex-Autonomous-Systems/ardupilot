@@ -39,6 +39,12 @@ public:
         return _flying_ms != 0;
     }
 
+    // Vortex: the number of the boots, with this one after init(). It starts
+    // again when the statistics or the parameters are erased
+    uint16_t get_boot_count() const {
+        return uint16_t(params.bootcount.get());
+    }
+
     // accessor for flighttime. Returns 0 if not flying, otherwise
     // total time flying since boot in seconds
     uint32_t get_flight_time_s(void);

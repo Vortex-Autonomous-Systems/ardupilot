@@ -3,6 +3,7 @@
 #if HAL_RALLY_ENABLED
 
 #include "AP_Rally.h"
+#include "AP_Rally_PointList.h"
 
 #include <AP_AHRS/AP_AHRS.h>
 #include <AP_Logger/AP_Logger.h>
@@ -112,6 +113,28 @@ bool AP_Rally::append(const RallyLocation &loc)
     return true;
 }
 
+// Vortex (R4): writes a complete list of points to storage in one step
+bool AP_Rally::replace_points(const AP_Rally_PointList &list)
+{
+    const uint8_t old_total = get_rally_total();
+    if (!list.complete() ||
+        list.total() > get_rally_max() ||
+        list.end() > list.total() ||
+        list.first() > old_total ||
+        (list.end() < list.total() && list.total() > old_total)) {
+        return false;
+    }
+    if (list.count() > 0) {
+        _storage.write_block(list.first() * sizeof(RallyLocation), list.points(), list.count() * sizeof(RallyLocation));
+    }
+    _rally_point_total_count.set_and_save_ifchanged(list.total());
+
+    // each replacement has a new time, also two in one millisecond
+    const uint32_t now_ms = AP_HAL::millis();
+    _last_change_time_ms = (now_ms == _last_change_time_ms) ? now_ms + 1 : now_ms;
+    return true;
+}
+
 // save a rally point to EEPROM - this assumes that the RALLY_TOTAL param has been incremented beforehand, which is the case in Mission Planner
 bool AP_Rally::set_rally_point_with_index(uint8_t i, const RallyLocation &rallyLoc)
 {
@@ -149,7 +172,7 @@ Location AP_Rally::rally_location_to_location(const RallyLocation &rally_loc) co
 }
 
 // returns true if a valid rally point is found, otherwise returns false to indicate home position should be used
-bool AP_Rally::find_nearest_rally_point(const Location &current_loc, RallyLocation &return_loc) const
+bool AP_Rally::find_nearest(const Location &current_loc, RallyLocation &return_loc, bool only_valid) const
 {
     float min_dis = -1;
 
@@ -161,7 +184,7 @@ bool AP_Rally::find_nearest_rally_point(const Location &current_loc, RallyLocati
         Location rally_loc = rally_location_to_location(next_rally);
         float dis = current_loc.get_distance(rally_loc);
 
-        if (is_valid(rally_loc) && (dis < min_dis || min_dis < 0)) {
+        if ((!only_valid || is_valid(rally_loc)) && (dis < min_dis || min_dis < 0)) {
             min_dis = dis;
             return_loc = next_rally;
         }
@@ -179,12 +202,23 @@ bool AP_Rally::find_nearest_rally_point(const Location &current_loc, RallyLocati
 // return best RTL location from current position
 Location AP_Rally::calc_best_rally_or_home_location(const Location &current_loc, float rtl_home_alt_amsl_cm) const
 {
+    return calc_best(current_loc, rtl_home_alt_amsl_cm, true);
+}
+
+bool AP_Rally::best_rally_refused(const Location &current_loc) const
+{
+    // the altitude of home has no effect on the choice
+    return !calc_best(current_loc, 0, true).same_latlon_as(calc_best(current_loc, 0, false));
+}
+
+Location AP_Rally::calc_best(const Location &current_loc, float rtl_home_alt_amsl_cm, bool only_valid) const
+{
     // if no valid rally point, return home position:
     Location return_loc { AP::ahrs().get_home() };
     return_loc.set_alt_cm(rtl_home_alt_amsl_cm, Location::AltFrame::ABSOLUTE);
 
     RallyLocation ral_loc;
-    if (find_nearest_rally_point(current_loc, ral_loc)) {
+    if (find_nearest(current_loc, ral_loc, only_valid)) {
         Location loc = rally_location_to_location(ral_loc);
         // use the rally point if it's closer then home, or we aren't generally considering home as acceptable
         if (!_rally_incl_home  || (current_loc.get_distance(loc) < current_loc.get_distance(return_loc))) {

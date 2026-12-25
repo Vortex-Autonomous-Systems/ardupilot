@@ -59,21 +59,25 @@ protected:
     // Vortex F-19: the vehicle interface of the front door
     bool companion_mode(uint8_t &mode) const override WARN_IF_UNUSED;
     bool landed() const override WARN_IF_UNUSED;
+    // Vortex: also a QuadPlane with idle lift motors
+    bool mission_on_ground() const override WARN_IF_UNUSED;
+    // Vortex: the items after the companion segment
+    bool segment_end_can_lift() const override WARN_IF_UNUSED;
     // Vortex F-19 (EC-02): the takeoff height of a QuadPlane is above the vehicle
     bool takeoff_target(float alt_m, Location &loc) const override WARN_IF_UNUSED;
     // Vortex F-18, F-19 (S-124): QLAND, QRTL, RTL, LOITER, QLOITER
     bool companion_safety_mode(uint8_t mode) const override WARN_IF_UNUSED;
+    // Vortex: LOITER, QLOITER
+    bool companion_hold_mode(uint8_t mode) const override WARN_IF_UNUSED;
     // Vortex F-19 (S-112 with S-106): a companion segment of a mission runs
     bool in_companion_segment() const override WARN_IF_UNUSED;
     // Vortex F-19: the identity of the companion segment that runs now
     uint32_t companion_segment_id() const override WARN_IF_UNUSED;
-    // Vortex: the stick mixing moves the aircraft in a guided mode
+    // Vortex: the stick mixing moves the aircraft in a guided mode and in LOITER.
+    // In QLOITER each stick counts
     bool pilot_moves_vehicle() const override WARN_IF_UNUSED;
     // Vortex: each segment of Plane has a time limit (S-106)
-    bool segment_has_time_limit() const override WARN_IF_UNUSED
-    {
-        return true;
-    }
+    uint32_t segment_time_limit_ms() const override WARN_IF_UNUSED;
     // Vortex F-19: a Lua script flies a NAV_SCRIPT_TIME item of a mission
     bool in_script_control() const override WARN_IF_UNUSED;
     // Vortex F-18: AUTO, and each return that uses the mission
@@ -83,6 +87,10 @@ protected:
     {
         return AP_ExternalControl_FenceRule::action_acts(AP_ExternalControl_FenceRule::Vehicle::PLANE, action);
     }
+
+private:
+    // Vortex: a take-off or a script comes after the present mission item
+    bool takeoff_follows() const WARN_IF_UNUSED;
 };
 
 #endif // AP_EXTERNAL_CONTROL_ENABLED

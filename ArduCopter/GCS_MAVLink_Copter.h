@@ -90,6 +90,8 @@ private:
 #endif
 
     void send_wind() const;
+    // Vortex: the present estimate of the wind (NED, m/s). Returns false if there is none
+    bool present_wind(Vector3f &wind) const;
 
 #if HAL_HIGH_LATENCY2_ENABLED
     int16_t high_latency_target_altitude() const override;
@@ -102,7 +104,7 @@ private:
 
 
     MAV_RESULT handle_MAV_CMD_CONDITION_YAW(const mavlink_command_int_t &packet);
-    MAV_RESULT handle_MAV_CMD_DO_CHANGE_SPEED(const mavlink_command_int_t &packet);
+    MAV_RESULT handle_MAV_CMD_DO_CHANGE_SPEED(const mavlink_command_int_t &packet, const mavlink_message_t &msg);
     MAV_RESULT handle_MAV_CMD_DO_MOTOR_TEST(const mavlink_command_int_t &packet);
     MAV_RESULT handle_MAV_CMD_DO_PARACHUTE(const mavlink_command_int_t &packet);
 

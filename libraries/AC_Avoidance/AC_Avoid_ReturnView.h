@@ -44,12 +44,16 @@ public:
              uint16_t min_distance_cm, uint16_t max_distance_cm, float yaw_deg, const Vector2f &position,
              uint32_t reset_ms)
     {
-        if (!(width_deg >= 1.0f && width_deg <= 45.0f)) {
-            // also for a number that is not finite
+        // the check for a number that is not finite is before each comparison
+        if (!isfinite(width_deg) || width_deg < 1.0f || width_deg > 45.0f) {
+            return;
+        }
+        const float offset_deg = message_offset_deg + setup.yaw_correction_deg;
+        if (!isfinite(offset_deg)) {
+            // as no message: the direction of the distances is not known
             return;
         }
         sign = setup.upside_down ? -1.0f : 1.0f;
-        const float offset_deg = message_offset_deg + setup.yaw_correction_deg;
         const uint8_t new_num = uint8_t(MIN((360.0f / width_deg) + 0.5f, float(NUM)));
         bool same = count > 0 && new_num == num;
         bool obstacle = false;

@@ -44,6 +44,7 @@ static Wait::Vehicle in_flight(Flight flight, ModeReason reason)
 }
 
 static const Wait::Vehicle brakes = vehicle(Flight::BRAKE);
+static const Wait::Vehicle battery_return = in_flight(Flight::RTL, ModeReason::BATTERY_FAILSAFE);
 
 // one letter for each step, for the tables
 static char letter(Step step)
@@ -123,11 +124,12 @@ TEST(FenceBrakeWait, TheParameterHasLimits)
     EXPECT_EQ(900U, Wait::limit_wait_s(900));
     EXPECT_EQ(900U, Wait::limit_wait_s(901));
     EXPECT_EQ(900U, Wait::limit_wait_s(INT16_MAX));
-    // an error of the operator does not switch the return off
+    // a value that is not set does not switch the return off. 5 minutes is the
+    // ruling of the owner
     EXPECT_EQ(300U, Wait::limit_wait_s(-1));
     EXPECT_EQ(300U, Wait::limit_wait_s(INT16_MIN));
-    // 5 minutes is the ruling of the owner
-    EXPECT_EQ(300, int(Wait::WAIT_S_DEFAULT));
+    // the default is "not set": the setup of the model has the value
+    EXPECT_EQ(-1, int(Wait::PARAMETER_DEFAULT));
 }
 
 TEST(FenceBrakeWait, TheReturnComesAtTheEndOfTheWait)
@@ -156,9 +158,42 @@ TEST(FenceBrakeWait, ANewBreachInTheWaitDoesNotStartTheTimeAgain)
     Wait w;
     EXPECT_TRUE(w.start(1000, 20));
     EXPECT_FALSE(w.start(15000, 20));
-    EXPECT_EQ('-', letter(w.breach(brakes, Battery::GOOD, 20)));
+    EXPECT_EQ('-', letter(w.breach(brakes, Battery::GOOD, 20, true)));
     EXPECT_EQ('-', letter(w.update(20999, brakes, Battery::GOOD, 20)));
     EXPECT_EQ('S', letter(w.update(21000, brakes, Battery::GOOD, 20)));
+}
+
+// A breach that waited for the end of the manual recovery. In this time a
+// failsafe can select a return or a landing: it continues, with each fence action
+TEST(FenceBrakeWait, AKeptBreachDoesNotStopTheReturnOfAFailsafe)
+{
+    for (const Flight flight : flights) {
+        const bool to_ground = flight == Flight::SMART_RTL || flight == Flight::RTL || flight == Flight::LAND;
+        for (const uint16_t wait_s : { uint16_t(0), uint16_t(300) }) {
+            for (const bool brake_action : booleans) {
+                SCOPED_TRACE(testing::Message() << "mode " << unsigned(flight) << " wait " << wait_s
+                             << " brake " << brake_action);
+                for (const ModeReason reason : { ModeReason::RADIO_FAILSAFE, ModeReason::GCS_FAILSAFE,
+                                                 ModeReason::EKF_FAILSAFE }) {
+                    Wait::Vehicle v = in_flight(flight, reason);
+                    EXPECT_EQ(to_ground ? 'K' : '-', letter(Wait().breach(v, Battery::GOOD, wait_s, brake_action, true)));
+                    // control: a breach with no manual recovery has the fence action
+                    EXPECT_EQ('-', letter(Wait().breach(v, Battery::GOOD, wait_s, brake_action)));
+                    v.flies = false;
+                    EXPECT_EQ('-', letter(Wait().breach(v, Battery::GOOD, wait_s, brake_action, true)));
+                }
+                // a person or the companion selected the mode: the fence action comes
+                for (const ModeReason reason : { ModeReason::RC_COMMAND, ModeReason::GCS_COMMAND,
+                                                 ModeReason::DDS_COMMAND }) {
+                    EXPECT_EQ('-', letter(Wait().breach(in_flight(flight, reason), Battery::GOOD, wait_s, brake_action, true)));
+                }
+            }
+        }
+    }
+    // a low battery keeps its rule: the straight return, or the landing
+    const Wait::Vehicle smart_rtl = in_flight(Flight::SMART_RTL, ModeReason::BATTERY_FAILSAFE);
+    EXPECT_EQ('R', letter(Wait().breach(smart_rtl, Battery::RETURN, 300, true, true)));
+    EXPECT_EQ('L', letter(Wait().breach(smart_rtl, Battery::LAND, 300, true, true)));
 }
 
 TEST(FenceBrakeWait, NoStartNoReturn)
@@ -178,7 +213,7 @@ TEST(FenceBrakeWait, TheValueZeroSwitchesTheRuleOff)
     EXPECT_EQ('-', letter(w.update(10000000, brakes, Battery::GOOD, 0)));
     EXPECT_EQ(0U, w.reminder(1000, 0));
     EXPECT_EQ(0U, w.seconds_left(1000, 0));
-    // the upstream action comes, also with a low battery
+    // no wait and no return of this rule
     static const Row rows[5] = {
         { Flight::OTHER,     "---", "---", "---", "---", "---", "---" },
         { Flight::BRAKE,     "---", "---", "---", "---", "---", "---" },
@@ -187,11 +222,107 @@ TEST(FenceBrakeWait, TheValueZeroSwitchesTheRuleOff)
         { Flight::LAND,      "---", "---", "---", "---", "---", "---" },
     };
     check_table(rows, [](const Wait::Vehicle &v, Battery battery) {
-        return Wait().breach(v, battery, 0);
-    });
-    check_table(rows, [](const Wait::Vehicle &v, Battery battery) {
         return Wait().update(1000, v, battery, 0);
     });
+    // a different FENCE_ACTION: its action comes, also with a low battery
+    check_table(rows, [](const Wait::Vehicle &v, Battery battery) {
+        return Wait().breach(v, battery, 0, false);
+    });
+}
+
+TEST(FenceBrakeWait, Active)
+{
+    Wait w;
+    EXPECT_FALSE(w.active(brakes, 20));
+    EXPECT_TRUE(w.start(1000, 20));
+    EXPECT_TRUE(w.active(brakes, 20));
+    EXPECT_FALSE(w.active(brakes, 0));
+    EXPECT_FALSE(w.active(vehicle(Flight::OTHER), 20));
+    EXPECT_FALSE(w.active(vehicle(Flight::BRAKE, false), 20));
+
+    // A lost position stops the wait with no text. Then BRAKE comes again, and the wait has its full time
+    EXPECT_EQ('-', letter(w.update(15000, in_flight(Flight::OTHER, ModeReason::EKF_FAILSAFE), Battery::GOOD, 20)));
+    EXPECT_FALSE(w.active(brakes, 20));
+    EXPECT_TRUE(w.start(100000, 20));
+    EXPECT_EQ('-', letter(w.update(119999, brakes, Battery::GOOD, 20)));
+    EXPECT_EQ('S', letter(w.update(120000, brakes, Battery::GOOD, 20)));
+
+    // with a low battery the straight return comes at once
+    Wait w2;
+    EXPECT_TRUE(w2.start(1000, 20));
+    EXPECT_EQ('R', letter(w2.update(1040, brakes, Battery::RETURN, 20)));
+}
+
+TEST(FenceBrakeWait, TheReturnAfterTheWait)
+{
+    const Wait::Vehicle smart = vehicle(Flight::SMART_RTL);
+    const Wait::Vehicle rtl = vehicle(Flight::RTL);
+    const Wait::Vehicle alt_hold = in_flight(Flight::OTHER, ModeReason::EKF_FAILSAFE);
+    for (const Battery battery : { Battery::GOOD, Battery::RETURN }) {
+        const char step = battery == Battery::GOOD ? 'S' : 'R';
+        Wait w;
+        EXPECT_FALSE(w.returns_after_wait(smart, 20));
+        EXPECT_TRUE(w.start(1000, 20));
+        EXPECT_FALSE(w.returns_after_wait(brakes, 20));
+        EXPECT_EQ(step, letter(w.update(21000, brakes, battery, 20)));
+        // two times
+        for (uint32_t t = 30000; t < 50000; t += 10000) {
+            EXPECT_EQ('-', letter(w.update(t, rtl, battery, 20)));
+            EXPECT_TRUE(w.returns_after_wait(rtl, 20));
+            EXPECT_TRUE(w.returns_after_wait(smart, 20));
+            EXPECT_TRUE(w.returns_after_wait(vehicle(Flight::RTL, true, true, true), 20));
+            EXPECT_FALSE(w.returns_after_wait(vehicle(Flight::LAND), 20));
+            EXPECT_FALSE(w.returns_after_wait(vehicle(Flight::RTL, false), 20));
+            EXPECT_FALSE(w.returns_after_wait(vehicle(Flight::RTL, true, false), 20));
+            EXPECT_FALSE(w.returns_after_wait(rtl, 0));
+            // the position is lost. Then the return starts again, with no wait and to home
+            EXPECT_EQ('-', letter(w.update(t + 1000, alt_hold, battery, 20)));
+            EXPECT_FALSE(w.returns_after_wait(rtl, 20));
+            EXPECT_EQ(step, letter(w.start_return(alt_hold, battery)));
+            EXPECT_TRUE(w.returns_home(rtl));
+        }
+        // the critical battery
+        EXPECT_EQ('L', letter(w.start_return(alt_hold, Battery::LAND)));
+        // a person ends it, and a later return of the fence has no wait before it
+        EXPECT_EQ('-', letter(w.update(60000, in_flight(Flight::OTHER, ModeReason::RC_COMMAND), battery, 20)));
+        EXPECT_EQ('-', letter(w.update(61000, rtl, battery, 20)));
+        EXPECT_FALSE(w.returns_after_wait(rtl, 20));
+    }
+    // a low battery at the breach: RTL with no wait
+    Wait w;
+    EXPECT_EQ('R', letter(w.breach(vehicle(Flight::OTHER, false), Battery::RETURN, 20, true)));
+    EXPECT_EQ('-', letter(w.update(2000, rtl, Battery::RETURN, 20)));
+    EXPECT_FALSE(w.returns_after_wait(rtl, 20));
+}
+
+TEST(FenceBrakeWait, ALowBatteryWithTheValueZero)
+{
+    // Nobody ends a BRAKE that has no wait. So a low battery has the same rule as with a wait: RTL and LAND continue, and
+    // each other mode returns. With a good battery BRAKE comes
+    static const Row rows[5] = {
+        { Flight::OTHER,     "-RL", "-LL", "-RL", "-LL", "-RL", "-LL" },
+        { Flight::BRAKE,     "-RL", "-LL", "-RL", "-LL", "-RL", "-LL" },
+        { Flight::SMART_RTL, "-RL", "-LL", "-RL", "-LL", "-RL", "-LL" },
+        { Flight::RTL,       "-KK", "-LL", "-KK", "-LL", "-KK", "-LL" },
+        { Flight::LAND,      "-RL", "-LL", "-RL", "-LL", "-RL", "-LL" },
+    };
+    check_table(rows, [](const Wait::Vehicle &v, Battery battery) {
+        return Wait().breach(v, battery, 0, true);
+    });
+
+    // some fences on the way home: the RTL continues at each one
+    Wait w;
+    EXPECT_FALSE(w.start(1000, 0));
+    Wait::Vehicle v = battery_return;
+    for (uint32_t t = 2000; t < 60000; t += 40) {
+        EXPECT_EQ('-', letter(w.update(t, v, Battery::RETURN, 0)));
+        if (t % 10000 == 0) {
+            const Step step = w.breach(v, Battery::RETURN, 0, true);
+            EXPECT_EQ('K', letter(step));
+            EXPECT_EQ(2, w.due_breaches(t, v, step, true, true, 2, 2));
+            v.fence_reason = true;
+        }
+    }
 }
 
 TEST(FenceBrakeWait, ANewBreach)
@@ -206,7 +337,7 @@ TEST(FenceBrakeWait, ANewBreach)
         { Flight::LAND,      "-RL", "-LL", "KKK", "KKK", "-RL", "-LL" },
     };
     check_table(rows, [](const Wait::Vehicle &v, Battery battery) {
-        return Wait().breach(v, battery, 300);
+        return Wait().breach(v, battery, 300, true);
     });
 }
 
@@ -441,7 +572,7 @@ TEST(FenceStopHome, ALowBatteryInTheWait)
     EXPECT_EQ('-', letter(w2.update(2000, battery_rtl, Battery::RETURN, 300)));
     EXPECT_TRUE(w2.returns_home(battery_rtl));
     // the fence of the way home changes only the reason
-    EXPECT_EQ('K', letter(w2.breach(battery_rtl, Battery::RETURN, 300)));
+    EXPECT_EQ('K', letter(w2.breach(battery_rtl, Battery::RETURN, 300, true)));
     EXPECT_TRUE(w2.returns_home(fence_rtl));
 }
 
@@ -512,14 +643,14 @@ TEST(FenceStopHome, NoStop)
     Wait w;
     EXPECT_FALSE(w.returns_home(battery_rtl));
     EXPECT_EQ('-', letter(w.update(1000, battery_rtl, Battery::RETURN, 300)));
-    EXPECT_EQ('K', letter(w.breach(battery_rtl, Battery::RETURN, 300)));
+    EXPECT_EQ('K', letter(w.breach(battery_rtl, Battery::RETURN, 300, true)));
     EXPECT_FALSE(w.returns_home(fence_rtl));
     EXPECT_EQ('-', letter(w.update(2000, fence_rtl, Battery::RETURN, 300)));
     EXPECT_FALSE(w.returns_home(fence_rtl));
 
     // a breach with a battery that is low before: RTL at once, and no stop
     Wait w2;
-    EXPECT_EQ('R', letter(w2.breach(vehicle(Flight::OTHER, false), Battery::RETURN, 300)));
+    EXPECT_EQ('R', letter(w2.breach(vehicle(Flight::OTHER, false), Battery::RETURN, 300, true)));
     EXPECT_FALSE(w2.returns_home(fence_rtl));
 }
 
@@ -659,14 +790,14 @@ TEST(FenceLateBreach, ALowBattery)
 {
     // no wait in BRAKE: the straight return has the same short time
     Wait w;
-    const Step straight = w.breach(hovers, Battery::RETURN, 300);
+    const Step straight = w.breach(hovers, Battery::RETURN, 300, true);
     EXPECT_EQ(0, w.due_breaches(5000, hovers, straight, true, false, POLYGON, POLYGON));
     EXPECT_EQ(POLYGON, w.due_breaches(6200, hovers, straight, true, true, 0, POLYGON));
 
     // the battery failsafe demands a landing in this time: the vehicle lands at once
     Wait w2;
     EXPECT_EQ(0, w2.due_breaches(5000, hovers, straight, true, false, POLYGON, POLYGON));
-    EXPECT_EQ(POLYGON, w2.due_breaches(5040, hovers, w2.breach(hovers, Battery::LAND, 300), true, false, 0, POLYGON));
+    EXPECT_EQ(POLYGON, w2.due_breaches(5040, hovers, w2.breach(hovers, Battery::LAND, 300, true), true, false, 0, POLYGON));
 }
 
 AP_GTEST_MAIN()

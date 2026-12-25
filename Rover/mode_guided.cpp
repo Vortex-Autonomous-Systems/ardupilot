@@ -427,31 +427,8 @@ void ModeGuided::limit_clear()
     limit.horiz_max = 0.0f;
 }
 
-// Vortex: AUTO starts: keep the limits of the segment, then clear them. A second start of AUTO before
-// the mission runs keeps the first copy
-void ModeGuided::limit_interrupt()
-{
-    if (!limit_is_interrupted) {
-        limit_interrupted = limit;
-        limit_is_interrupted = true;
-    }
-    limit_clear();
-}
-
-// Vortex: a companion segment starts. A segment that continues keeps its limits, its start time and
-// its start position
-void ModeGuided::limit_start(bool continues)
-{
-    if (!continues) {
-        limit_init_time_and_location();
-    } else if (limit_is_interrupted) {
-        limit = limit_interrupted;
-    }
-    limit_is_interrupted = false;
-}
-
 // initialise guided start time and location as reference for limit checking
-//  only called from limit_start()
+//  only called from ModeAuto::start_guided(). Vortex: no other function changes them, so a segment can continue
 void ModeGuided::limit_init_time_and_location()
 {
     limit.start_time_ms = AP_HAL::millis();

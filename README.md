@@ -78,11 +78,11 @@ The full rules are in
 | Signed MAVLink over off-the-shelf radios | SiYi and Skydroid links carry signed MAVLink as a transparent transport. A bench checklist checks each radio model | [radio_signing_bench.md](Tools/ros2/companion_setup/radio_signing_bench.md) |
 | One normal arm | The pilot arms with the sticks or an RC switch, the ground station with `MAV_CMD_COMPONENT_ARM_DISARM` on its signed link. A cloud-commanded flight has the same arm. The cloud arming lock of earlier builds is gone (owner ruling 2026-12-24) | [3.4 Arming](docs/vortex/developer-guide/03-4-arming.md) |
 | Build identity | The full commit, a dirty flag and a SHA-256 of the running image, in `@SYS/build.json` (MAVLink FTP) and the `VBLD` log message, so the staff console can match a drone to an admitted build | [AP_BuildIdentity/README.md](libraries/AP_BuildIdentity/README.md) |
-| DDS topic rates for a serial link | IMU, time and clock at 10 Hz, not upstream's 200/100/100 Hz, so DDS and MAVLink fit one 921600 baud PPP link (decision D-50). The periods can be set per airframe | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md#parameters) |
+| DDS topic rates for a serial link | The setup of a model can set longer periods for the IMU, the time and the clock topic, for example 10 Hz (decision D-50), so DDS and MAVLink fit one 921600 baud PPP link. The defaults are ArduPilot's 200/100/100 Hz | [COMPANION_CONTROL.md](libraries/AP_DDS/COMPANION_CONTROL.md#parameters) |
 | No developer failure creation on flight controllers | The reboot command's lock-up, panic and parameter-wipe sequences are compiled out of every ChibiOS board (`AP_MAVLINK_FAILURE_CREATION_ENABLED` 0). SITL keeps them for fault tests | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
 | Status for the station and the companion | A signed link of the station and the companion's link get the reason of the mode (`VX_MODE`), the active failsafes (`VX_FSAFE`) and the seconds to the return after a fence stop (`VX_FWAIT`) as `NAMED_VALUE_INT` (CR-0022) | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
 | Companion events | The companion's link gets `VX_FENCE` (the enabled and present fences, at 1 Hz and at once on a change, at most every 100 ms) and `VX_CRASH` (cause and count of a crash-check disarm, a Plane crash detection or a parachute release, three times at 1 Hz, then every 10 s until reboot) as `NAMED_VALUE_INT` (F-13). A signed link of the station gets `VX_FENCE` too | [VORTEX.md](VORTEX.md#what-the-vortex-commits-change) |
-| Vortex boot tune | The buzzer plays the Vortex tune at boot (`NTF_BOOT_TUNE`) | [Vortex parameters](#vortex-parameters) |
+| Vortex boot tune | The buzzer can play the Vortex tune at boot (`NTF_BOOT_TUNE` 1) | [Vortex parameters](#vortex-parameters) |
 | Simulation additions | SITL JSON RPM and compass inputs, IMU saturation and GPS fix type, for vortex-sim. CI proves they leave the flight controller image byte for byte unchanged | [SITL JSON readme](libraries/SITL/examples/JSON/readme.md), [vortex_check_sim_only.sh](Tools/scripts/vortex_check_sim_only.sh) |
 
 For every commit, run `git log --first-parent Copter-4.7.3..vortex/fleet-4.7`.
@@ -192,22 +192,22 @@ ArduPilot 4.7: see the
 | Parameter | Default | Meaning |
 |---|---|---|
 | `DDS_OPTIONS` | 0 | Bits 0 and 1: reserved, with no function. Bit 2: the airframe has no RC by design. Bit 3: use external odometry from DDS. Leave 0 on a vehicle that flies |
-| `DDS_SP_TIMEOUT` | 500 ms | Hold when no setpoint arrives for this long. 0 disables |
-| `DDS_HB_TIMEOUT` | 5000 ms | Run `DDS_LOSS_ACT` when no companion heartbeat arrives for this long. 0 disables |
+| `DDS_SP_TIMEOUT` | 500 ms | Hold when no setpoint arrives for this long, 1 to 1000 ms. With a different value the vehicle does not arm |
+| `DDS_HB_TIMEOUT` | 5000 ms | Run `DDS_LOSS_ACT` when no companion heartbeat arrives for this long. 1 to 10000 ms. With a different value the vehicle does not arm |
 | `DDS_LOSS_ACT` | 0 | 0 Hold, 1 RTL (SmartRTL first where available), 2 Land |
 | `DDS_LOSS_WAIT` | 0 s | With `DDS_LOSS_ACT` 0, hold for this long and then return. 0: no return |
 | `DDS_RC_CUT_CH` | 0 | RC channel of the pilot's companion cut-off switch (high locks the companion out). With 0 and companion control on, the vehicle does not arm |
 | `DDS_SERVO_MASK` | 0 | Output channels the companion may drive |
-| `DDS_IMU_MS` | 100 | Period of the DDS IMU topic in ms, never shorter than 5 |
-| `DDS_TIME_MS` | 100 | Period of `/ap/time` in ms, never shorter than 10 |
-| `DDS_CLK_MS` | 100 | Period of `/ap/clock` in ms, never shorter than 10 |
+| `DDS_IMU_MS` | 5 | Period of the DDS IMU topic in ms, never shorter than 5. A model with a serial link needs a longer period |
+| `DDS_TIME_MS` | 10 | Period of `/ap/time` in ms, never shorter than 10. The same applies |
+| `DDS_CLK_MS` | 10 | Period of `/ap/clock` in ms, never shorter than 10. The same applies |
 | `MAV_CC_PORT` | -1 | The companion's port, which may accept unsigned MAVLink (1 to 9: `SERIALn`; 21 to 24: `NET_Pn`) |
 | `MAV_ADSB_PORT` | -1 | A MAVLink 1 ADS-B receiver's port, which may accept unsigned MAVLink |
 | `MAV_PAY_PORTS` | 0 | Bitmask of the payload boards' ports (bit n: `SERIALn`; bit 20+n: `NET_Pn`). Such a port may accept unsigned MAVLink and is restricted |
 | `GRIP_TYPE` | 0 | Upstream, plus 3: MAVLink, a payload board that releases on `MAV_CMD_DO_GRIPPER` |
-| `GRIP_MAV_COMPID` | 26 | The component id of that payload board |
+| `GRIP_MAV_COMPID` | 0 | The component id of that payload board, 25 to 99. 0: not set. The vehicle then does not arm with `GRIP_TYPE` 3 |
 | `MAVn_OPTIONS` | 0 | Upstream bitmask, plus bit 14: this link is the companion's, so it is restricted. A link that had bit 0 (accept unsigned messages) since the boot is restricted also |
-| `NTF_BOOT_TUNE` | 1 | -1 silent, 0 ArduPilot's tune, 1 the Vortex tune, 2 the first line of `APM/boot_tune.txt` |
+| `NTF_BOOT_TUNE` | 0 | -1 silent, 0 ArduPilot's tune, 1 the Vortex tune, 2 the first line of `APM/boot_tune.txt` |
 
 The companion reads each parameter. It writes only `DDS_UPD_LOCK`, on DDS
 and on MAVLink, and only while disarmed. The value 0 is permitted at all

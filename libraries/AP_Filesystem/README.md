@@ -113,6 +113,22 @@ that means to download 10 parameters starting with parameter number
 that means to include the default values in the returned data, where
 it is different from the parameter's set value.
 
+- @PARAM/param.pck?stored=1
+
+that means to give the saved values: each value comes from the
+parameter storage, or it is the default if the storage does not have
+the parameter. A value that a script or the vehicle code set with no
+save is not in this file. The file also has each saved parameter of a
+function that is off (its ENABLE is 0). The format does not change, and
+num_params and total_params are the counts of this list. The names are
+from the time of the open. stored=0 is the usual file, and each other
+value gives an error. A firmware with no such option ignores the text,
+so an open of @PARAM/param.pck?stored=2 shows if the option is there.
+
+An upload to param.pck gives an error at the end of the session when
+the parameter storage has no room for a new name (ENOSPC). The names
+that have room are saved.
+
 ### Parameter Client Examples
 
 The script Tools/scripts/param_unpack.py can be used to unpack a

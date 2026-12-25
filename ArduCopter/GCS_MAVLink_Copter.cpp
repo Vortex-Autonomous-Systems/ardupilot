@@ -3,6 +3,7 @@
 #include "GCS_MAVLink_Copter.h"
 #include <AP_RPM/AP_RPM_config.h>
 #include <AP_EFI/AP_EFI_config.h>
+#include <GCS_MAVLink/GCS_ExactParam.h>
 
 MAV_TYPE GCS_Copter::frame_type() const
 {
@@ -507,7 +508,10 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_command_int_packet(const mavlink_command_i
 
 #if AP_AVOIDANCE_ENABLED && AP_RC_CHANNEL_ENABLED
     case MAV_CMD_DO_AUX_FUNCTION: {
-        const bool obstacles = RC_Channel::AUX_FUNC(packet.param1) == RC_Channel::AUX_FUNC::AVOID_PROXIMITY;
+        // Vortex: no conversion of a value that is no number or too large. The parent refuses it
+        uint16_t function = 0;
+        const bool obstacles = GCS_ExactParam::whole(packet.param1, GCS_ExactParam::AUX_FUNCTION_HIGHEST, function) &&
+                               RC_Channel::AUX_FUNC(function) == RC_Channel::AUX_FUNC::AVOID_PROXIMITY;
         if (obstacles && (isnan(packet.param2) || is_negative(packet.param2))) {
             return MAV_RESULT_DENIED;
         }
@@ -518,7 +522,7 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_command_int_packet(const mavlink_command_i
 #endif
 
     case MAV_CMD_DO_CHANGE_SPEED:
-        return handle_MAV_CMD_DO_CHANGE_SPEED(packet);
+        return handle_MAV_CMD_DO_CHANGE_SPEED(packet, msg);
 
     case MAV_CMD_DO_REPOSITION:
         return handle_command_int_do_reposition(packet);
@@ -608,6 +612,10 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_command_mount(const mavlink_command_int_t 
         if (((MAV_MOUNT_MODE)packet.z == MAV_MOUNT_MODE_MAVLINK_TARGETING) &&
             (copter.camera_mount.get_mount_type() != AP_Mount::Type::None) &&
             !copter.camera_mount.has_pan_control()) {
+            if (!isfinite(packet.param3)) {
+                // Vortex: the heading target must stay a number
+                return MAV_RESULT_FAILED;
+            }
             // Per the handler in AP_Mount, DO_MOUNT_CONTROL yaw angle is in body frame, which is
             // equivalent to an offset to the current yaw demand.
             copter.flightmode->auto_yaw.set_yaw_angle_offset_deg(packet.param3);
@@ -672,7 +680,7 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_MAV_CMD_CONDITION_YAW(const mavlink_comman
         return MAV_RESULT_FAILED;
 }
 
-MAV_RESULT GCS_MAVLINK_Copter::handle_MAV_CMD_DO_CHANGE_SPEED(const mavlink_command_int_t &packet)
+MAV_RESULT GCS_MAVLINK_Copter::handle_MAV_CMD_DO_CHANGE_SPEED(const mavlink_command_int_t &packet, const mavlink_message_t &msg)
 {
     if (!is_positive(packet.param2)) {
         // Target speed must be larger than zero
@@ -682,6 +690,7 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_MAV_CMD_DO_CHANGE_SPEED(const mavlink_comm
     const float speed_ms = packet.param2;
 
     bool success = false;
+    AP_Mission_Speeds::Axis axis = AP_Mission_Speeds::Axis::HORIZONTAL;
     switch (SPEED_TYPE(packet.param1)) {
         case SPEED_TYPE_ENUM_END:
             return MAV_RESULT_DENIED;
@@ -689,16 +698,27 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_MAV_CMD_DO_CHANGE_SPEED(const mavlink_comm
         case SPEED_TYPE_AIRSPEED: // Airspeed is treated as ground speed for GCS compatibility
         case SPEED_TYPE_GROUNDSPEED:
             success = copter.flightmode->set_speed_NE_ms(speed_ms);
+            axis = AP_Mission_Speeds::Axis::HORIZONTAL;
             break;
 
         case SPEED_TYPE_CLIMB_SPEED:
             success = copter.flightmode->set_speed_up_ms(speed_ms);
+            axis = AP_Mission_Speeds::Axis::CLIMB;
             break;
 
         case SPEED_TYPE_DESCENT_SPEED:
             success = copter.flightmode->set_speed_down_ms(speed_ms);
+            axis = AP_Mission_Speeds::Axis::DESCENT;
             break;
     }
+#if MODE_AUTO_ENABLED
+    // Vortex: in a pause of the mission, the speed of a person is also the speed of the mission after the pause
+    if (!mode_reason_is_companion(mode_reason(msg)) && copter.mode_auto.set_speed_in_pause(axis, speed_ms)) {
+        success = true;
+    }
+#else
+    (void)axis;
+#endif
 
     return success ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
 }
@@ -713,7 +733,7 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_MAV_CMD_MISSION_START(const mavlink_comman
         if (copter.set_mode(Mode::Number::AUTO, ModeReason::GCS_COMMAND)) {
             copter.set_auto_armed(true);
             if (copter.mode_auto.mission.state() != AP_Mission::MISSION_RUNNING) {
-                copter.mode_auto.mission.start_or_resume();
+                copter.mode_auto.start_or_resume_mission();
             }
             return MAV_RESULT_ACCEPTED;
         }
@@ -871,7 +891,8 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_command_pause_continue(const mavlink_comma
             return MAV_RESULT_ACCEPTED;
         }
         send_text(MAV_SEVERITY_INFO, "Failed to resume");
-        return MAV_RESULT_FAILED;
+        // Vortex: nothing is paused, so the sender must not think that the flight continues
+        return MAV_RESULT_DENIED;
     }
     return MAV_RESULT_DENIED;
 }
@@ -1312,15 +1333,29 @@ MAV_LANDED_STATE GCS_MAVLINK_Copter::landed_state() const
     return MAV_LANDED_STATE_IN_AIR;
 }
 
-void GCS_MAVLINK_Copter::send_wind() const
+bool GCS_MAVLINK_Copter::present_wind(Vector3f &wind) const
 {
+    const AP_AHRS &ahrs = AP::ahrs();
     Vector3f airspeed_vec_bf;
-    if (!AP::ahrs().airspeed_vector_TAS(airspeed_vec_bf)) {
+    if (!ahrs.airspeed_vector_TAS(airspeed_vec_bf)) {
         // if we don't have an airspeed estimate then we don't have a
         // valid wind estimate on copters
+        return false;
+    }
+    // the EKF estimates the wind only in the air, and only with the drag parameters (EK3_DRAG_) of the vehicle
+    if (!ahrs.wind_estimate(wind)) {
+        return false;
+    }
+    // dead reckoning uses the last wind as a known value, so there is no new estimate
+    return !ahrs.has_status(AP_AHRS::Status::DEAD_RECKONING);
+}
+
+void GCS_MAVLINK_Copter::send_wind() const
+{
+    Vector3f wind;
+    if (!present_wind(wind)) {
         return;
     }
-    const Vector3f wind = AP::ahrs().wind_estimate();
     mavlink_msg_wind_send(
         chan,
         degrees(atan2f(-wind.y, -wind.x)),
@@ -1374,11 +1409,9 @@ uint8_t GCS_MAVLINK_Copter::high_latency_tgt_airspeed() const
 
 uint8_t GCS_MAVLINK_Copter::high_latency_wind_speed() const
 {
-    Vector3f airspeed_vec_bf;
     Vector3f wind;
     // return units are m/s*5
-    if (AP::ahrs().airspeed_vector_TAS(airspeed_vec_bf)) {
-        wind = AP::ahrs().wind_estimate();
+    if (present_wind(wind)) {
         return wind.xy().length() * 5;
     }
     return 0; 
@@ -1386,11 +1419,9 @@ uint8_t GCS_MAVLINK_Copter::high_latency_wind_speed() const
 
 uint8_t GCS_MAVLINK_Copter::high_latency_wind_direction() const
 {
-    Vector3f airspeed_vec_bf;
     Vector3f wind;
     // return units are deg/2
-    if (AP::ahrs().airspeed_vector_TAS(airspeed_vec_bf)) {
-        wind = AP::ahrs().wind_estimate();
+    if (present_wind(wind)) {
         // need to convert -180->180 to 0->360/2
         return wrap_360(degrees(atan2f(-wind.y, -wind.x))) / 2;
     }

@@ -1330,19 +1330,39 @@ void RC_Channel::do_aux_function_sprayer(const AuxSwitchPos ch_flag)
 #endif // HAL_SPRAYER_ENABLED
 
 #if AP_GRIPPER_ENABLED
-void RC_Channel::do_aux_function_gripper(const AuxSwitchPos ch_flag)
+void RC_Channel::do_aux_function_gripper(const AuxSwitchPos ch_flag, AuxFuncTrigger::Source source)
 {
     AP_Gripper &gripper = AP::gripper();
 
+    // Vortex: the source for VX_GRIP
+    AP_Gripper::Source by = AP_Gripper::Source::NOT_KNOWN;
+    switch (source) {
+    case AuxFuncTrigger::Source::INIT:
+    case AuxFuncTrigger::Source::RC:
+    case AuxFuncTrigger::Source::BUTTON:
+        by = AP_Gripper::Source::PILOT;
+        break;
+    case AuxFuncTrigger::Source::MAVLINK:
+        // the companion cannot send this command
+        by = AP_Gripper::Source::STATION;
+        break;
+    case AuxFuncTrigger::Source::MISSION:
+        by = AP_Gripper::Source::MISSION;
+        break;
+    case AuxFuncTrigger::Source::SCRIPTING:
+        by = AP_Gripper::Source::SCRIPT;
+        break;
+    }
+
     switch (ch_flag) {
     case AuxSwitchPos::LOW:
-        gripper.release();
+        gripper.release(by);
         break;
     case AuxSwitchPos::MIDDLE:
         // nothing
         break;
     case AuxSwitchPos::HIGH:
-        gripper.grab();
+        gripper.grab(by);
         break;
     }
 }
@@ -1501,7 +1521,7 @@ bool RC_Channel::do_aux_function(const AuxFuncTrigger &trigger)
 
 #if AP_GRIPPER_ENABLED
     case AUX_FUNC::GRIPPER:
-        do_aux_function_gripper(ch_flag);
+        do_aux_function_gripper(ch_flag, trigger.source);
         break;
 #endif
 

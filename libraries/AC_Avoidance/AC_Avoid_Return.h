@@ -18,6 +18,13 @@
     straight home. From a stop it climbs first. If the height for this climb is
     less than one step, it stays in the wait: the obstacle can still be there.
 
+  - Data that comes back in the flight home stops the vehicle at once if it
+    shows an obstacle in the way: two good messages, as with no gap. Only
+    "the way is free" needs GOOD_MS.
+  - After a climb the vehicle flies over the obstacle only with AVOID_MARGIN
+    above the last height at which it saw it. If the ceiling does not permit
+    this height, the wait goes on.
+
   A climb, and a leg around the obstacle, start only when the vehicle stands:
   an obstacle can be in front of it, and the start of a movement in the brake
   makes the way to the stop longer.
@@ -38,6 +45,8 @@ public:
     static constexpr uint32_t REMIND_MS = 60000;    // the text of the wait comes again after this time
     static constexpr float STEP_MIN_M = 1.0f;       // the smallest climb of one try
     static constexpr float HEIGHT_ERROR_M = 1.0f;   // the error of the height after some climbs, or in a hold
+    static constexpr float HEIGHT_NEAR_M = 0.3f;    // so much less than the height above an obstacle is no new climb
+    static constexpr uint32_t LAND_AGAIN_MS = 1000; // the vehicle asks for the landing again after this time
 
     // The time limit of a movement: two times the time at its speed, and 10 s for the start, the end and wind
     static uint32_t travel_ms(float distance_m, float speed_ms)
@@ -120,6 +129,7 @@ public:
         bool can_go_back;
         float back_m;                       // RTL_OBS_BACK
         float back_speed_ms;                // AVOID_BACKUP_SPD
+        float up_m;                         // the height of the vehicle above the origin
         float room_m;                       // the height to the ceiling
         float step_m;                       // RTL_OBS_STEP
         float climb_min_m;                  // AVOID_MARGIN: less room than this is no climb
@@ -175,9 +185,18 @@ public:
         return critical ? Battery::LAND : Battery::NONE;
     }
     // true while the vehicle brakes, or holds its place. A movement that starts can have the brake first
-    bool holds() const { return state == State::LOOK || state == State::WAIT || next != Action::NONE; }
-    // true while the range of the data limits the speed
-    bool limits_speed() const { return state == State::CLEAR || state == State::DETOUR || state == State::BACK; }
+    // LANDS: until the mode changes, the vehicle must not fly to its last target
+    bool holds() const
+    {
+        return state == State::LOOK || state == State::WAIT || state == State::LANDS || next != Action::NONE;
+    }
+    // True while the range of the data limits the speed. After a gap the vehicle must be able to stop in this range, so
+    // the limit stays in the flight with no check for GOOD_MS after the last data of the way
+    bool limits_speed() const
+    {
+        return state == State::CLEAR || state == State::DETOUR || state == State::BACK ||
+               (state == State::STRAIGHT && !given_up && way_seen && last_ms - way_ms < GOOD_MS);
+    }
 
     Goal goal() const
     {
@@ -193,8 +212,16 @@ public:
         const uint32_t step_ms = MIN(now_ms - last_ms, uint32_t(1000));
         last_ms = now_ms;
 
-        if (state == State::OFF || state == State::HOME || state == State::LANDS) {
+        if (state == State::OFF || state == State::HOME) {
             return Action::NONE;
+        }
+        if (state == State::LANDS) {
+            // the mode did not change: ask again
+            if (now_ms - move_ms < LAND_AGAIN_MS) {
+                return Action::NONE;
+            }
+            move_ms = now_ms;
+            return Action::LAND;
         }
         note(now_ms, in);
 
@@ -290,8 +317,17 @@ public:
                 try_ms = now_ms;
                 text_ms = now_ms;
             }
+            low = false;
             if (in.way == Way::FREE && now_ms - not_free_ms >= FREE_MS) {
-                return fly_home(State::CLEAR, Cause::NONE, now_ms);
+                const float over_m = climbed ? top_m + in.climb_min_m - in.up_m : 0.0f;
+                if (over_m <= HEIGHT_NEAR_M) {
+                    return fly_home(State::CLEAR, Cause::NONE, now_ms);
+                }
+                if (in.room_m >= over_m - HEIGHT_NEAR_M) {
+                    return climb_over(MIN(over_m, in.room_m), in, now_ms);
+                }
+                // the ceiling is too low to fly over the obstacle with the margin
+                low = true;
             }
             if (in.path_points > 0 && takes_way()) {
                 leg = 0;
@@ -331,12 +367,18 @@ public:
         case State::BACK:
             if (in.arrived || blocked >= 2 || now_ms - move_ms >= back_ms) {
                 went_back = true;
+                if (in.room_m < in.climb_min_m) {
+                    // the ceiling came lower in the flight back: no climb
+                    enter(State::WAIT, Cause::OBSTACLE, now_ms);
+                    try_ms = now_ms;
+                    return Action::HOLD;
+                }
                 return climb(State::CLIMB, Cause::OBSTACLE, in, now_ms);
             }
             break;
 
         case State::CLIMB:
-            if (in.arrived || now_ms - move_ms >= climb_ms) {
+            if (in.arrived || ceiling_is_lower(in) || now_ms - move_ms >= climb_ms) {
                 enter(State::WAIT, Cause::OBSTACLE, now_ms);
                 try_ms = now_ms;
                 return Action::HOLD;
@@ -344,7 +386,11 @@ public:
             break;
 
         case State::RISE:
-            if (in.arrived || now_ms - move_ms >= climb_ms) {
+            if (ceiling_is_lower(in) && !given_up && in.up_m - from_m < blind_climb_m(in)) {
+                // this height does not show that the way is free
+                return wait_blind(cause, now_ms);
+            }
+            if (in.arrived || ceiling_is_lower(in) || now_ms - move_ms >= climb_ms) {
                 return fly_home(State::STRAIGHT, cause, now_ms);
             }
             if (data_is_back(now_ms)) {
@@ -355,13 +401,13 @@ public:
             break;
 
         case State::STRAIGHT:
-            if (!data_is_back(now_ms)) {
-                break;
-            }
-            if (in.way == Way::BLOCKED) {
+            if (!given_up && blocked >= 2) {
+                // good data shows an obstacle: no time to wait for more of it
                 return wait(now_ms);
             }
-            enter(State::CLEAR, Cause::NONE, now_ms);
+            if (data_is_back(now_ms) && in.way != Way::BLOCKED) {
+                enter(State::CLEAR, Cause::NONE, now_ms);
+            }
             break;
 
         case State::OFF:
@@ -392,7 +438,7 @@ public:
         case State::DETOUR:
             return leg == 0 ? "way around the obstacle" : nullptr;
         case State::CLIMB:
-            return "no way, climb and try again";
+            return over ? "way is free, climb above the obstacle" : "no way, climb and try again";
         case State::RISE:
         case State::STRAIGHT:
             if (before == State::RISE) {
@@ -450,12 +496,21 @@ public:
         case Cause::BATTERY:
             break;
         }
+        if (low) {
+            return "ceiling too low, select a mode";
+        }
         return "obstacle, wait. Way out: straight home";
     }
 
-    // true each 60 s while an obstacle holds the vehicle: the text of the wait comes again
+    // true each 60 s while an obstacle holds the vehicle: the text of the wait comes again. The first text for a ceiling
+    // that is too low comes at once
     bool remind(uint32_t now_ms)
     {
+        if (low && !low_told) {
+            low_told = true;
+            text_ms = now_ms;
+            return true;
+        }
         if (!stopped || state == State::RISE || state == State::LANDS || now_ms - text_ms < REMIND_MS) {
             return false;
         }
@@ -508,22 +563,36 @@ private:
         not_known = 0;
         not_free_ms = now_ms;
         known_ms = now_ms;
+        over = false;
+        low = false;
         if (s == State::CLEAR || s == State::STRAIGHT || s == State::SWITCHED_OFF) {
             stopped = false;
             went_back = false;
             to_leg = false;
             no_way = false;
+            climbed = false;
+            low_told = false;
         }
     }
 
     // the state of the data for the rules with a time
     void note(uint32_t now_ms, const Input &in)
     {
+        const bool good = in.data_good && in.data_plausible;
         if (in.messages != seen) {
-            // one wrong message does not stop the vehicle
+            // one wrong message does not stop the vehicle, and data that is not good does not count
             seen = in.messages;
-            blocked = in.way == Way::BLOCKED ? MIN(blocked + 1, 100) : 0;
+            blocked = good && in.way == Way::BLOCKED ? MIN(blocked + 1, 100) : 0;
             not_known = in.way == Way::NOT_KNOWN ? MIN(not_known + 1, 100) : 0;
+        }
+        const bool climbs = state == State::CLIMB || state == State::RISE;
+        if ((climbs || state == State::WAIT) && (blocked >= 2 || (climbs && (!good || not_known >= 2)))) {
+            // the obstacle has this height at least. In a climb a height with no data is no height above it
+            top_m = in.up_m;
+        }
+        if (good && in.way != Way::NOT_KNOWN) {
+            way_seen = true;
+            way_ms = now_ms;
         }
         if (in.way != Way::FREE || !in.data_good || !in.data_plausible) {
             // the last way before the data stopped is no free way
@@ -579,13 +648,42 @@ private:
     Action climb(State s, Cause c, const Input &in, uint32_t now_ms)
     {
         enter(s, c, now_ms);
+        from_m = in.up_m;
+        if (!climbed) {
+            // the obstacle stopped the vehicle at this height
+            climbed = true;
+            top_m = in.up_m;
+        }
         climb_m = s == State::CLIMB ? MAX(in.step_m, float(STEP_MIN_M)) : in.room_m;
         if (in.room_m - climb_m < in.climb_min_m) {
             // the step ends above the ceiling, or the rest is too small for one more climb: climb to the ceiling
             climb_m = in.room_m;
         }
+        // a climb never goes down
+        climb_m = MAX(climb_m, 0.0f);
         climb_ms = travel_ms(climb_m, in.climb_speed_ms);
         return stand_first(s == State::CLIMB ? Action::CLIMB_STEP : Action::CLIMB_ALL, in);
+    }
+
+    // An obstacle above the vehicle that its sensor sees only now, or a new limit of the station: the end of this climb is
+    // above the ceiling. The climb stops, and the next one has the correct height
+    bool ceiling_is_lower(const Input &in) const
+    {
+        return in.room_m < climb_m - (in.up_m - from_m) - HEIGHT_ERROR_M;
+    }
+
+    // the smallest climb after which the vehicle flies home with no new look
+    static float blind_climb_m(const Input &in) { return MAX(in.climb_min_m, in.step_m - HEIGHT_ERROR_M); }
+
+    // The way is free, and the vehicle is too near to the top of the obstacle: climb the rest of the margin, and look again
+    Action climb_over(float height_m, const Input &in, uint32_t now_ms)
+    {
+        enter(State::CLIMB, Cause::OBSTACLE, now_ms);
+        over = true;
+        from_m = in.up_m;
+        climb_m = height_m;
+        climb_ms = travel_ms(climb_m, in.climb_speed_ms);
+        return stand_first(Action::CLIMB_STEP, in);
     }
 
     // No more checks: straight home. After a stop at an obstacle the vehicle climbs first. With no height for a climb it
@@ -594,8 +692,7 @@ private:
     // height can be exactly one step, and an error of the height must not change the decision
     Action leave(Cause c, const Input &in, uint32_t now_ms)
     {
-        const float step_m = given_up ? 0.0f : in.step_m - HEIGHT_ERROR_M;
-        if (stopped && in.room_m >= MAX(in.climb_min_m, step_m)) {
+        if (stopped && in.room_m >= (given_up ? in.climb_min_m : blind_climb_m(in))) {
             return climb(State::RISE, c, in, now_ms);
         }
         if (stopped && !given_up) {
@@ -659,6 +756,14 @@ private:
     bool no_way = false;            // the text for the last height came
     bool given_up = false;          // the time limit ended the tries
     bool time_limit = false;
+    bool climbed = false;           // the vehicle climbed in this stop: top_m applies
+    bool over = false;              // the climb to the margin above the obstacle
+    bool low = false;               // the way is free, and the ceiling does not permit the margin above the obstacle
+    bool low_told = false;
+    bool way_seen = false;
+    uint32_t way_ms = 0;            // the last good data of the way
+    float top_m = 0;                // the last height with the obstacle in the way, above the origin
+    float from_m = 0;               // the height at the start of the climb
     uint32_t seen = 0;
     uint32_t last_ms = 0;
     uint32_t state_ms = 0;

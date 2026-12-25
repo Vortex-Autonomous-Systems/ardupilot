@@ -27,7 +27,10 @@ from vehicle_test_suite import MAV_POS_TARGET_TYPE_MASK
 from vortex_access_tests import VortexAccessTests
 from vortex_fault_tests import VortexFaultPlaneTests
 from vortex_mission_tests import VortexMissionTests
+from vortex_companion_rule_tests import VortexCompanionRuleTests
+from vortex_segment_tests import VortexSegmentTests
 from vortex_status_tests import VortexStatusTests
+from vortex_vehicle_safety_tests import VortexVehicleSafetyTests
 
 from pysim import vehicleinfo
 from pysim import util
@@ -40,7 +43,8 @@ SITL_START_LOCATION = mavutil.location(-35.362938, 149.165085, 585, 354)
 WIND = "0,180,0.2"  # speed,direction,variance
 
 
-class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests, VortexStatusTests,
+class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests, VortexCompanionRuleTests, VortexSegmentTests,
+                    VortexStatusTests, VortexVehicleSafetyTests,
                     vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
@@ -1410,6 +1414,13 @@ class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests
 
     def TestGripperMission(self):
         '''Test Gripper mission items'''
+        # with no gripper the mission says "NOT released"
+        self.set_parameters({
+            "GRIP_ENABLE": 1,
+            "GRIP_TYPE": 1,
+            "SERVO14_FUNCTION": 28,
+        })
+        self.reboot_sitl()
         self.set_parameter("RTL_AUTOLAND", 1)
         self.load_mission("plane-gripper-mission.txt")
         self.set_current_waypoint(1)
@@ -4573,6 +4584,9 @@ class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests
         self.do_fence_enable()
         self.assert_fence_enabled()
         self.wait_mode("GUIDED", timeout=120) # We should RTL because of fence breach
+        # Vortex: the default of FENCE_OPTIONS refuses a mode change outside of the fence. The answer tells this
+        self.run_cmd(mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, want_result=mavutil.mavlink.MAV_RESULT_FAILED)
+        self.assert_mode_is("GUIDED")
         self.delay_sim_time(60)
 
         items = self.download_using_mission_protocol(mavutil.mavlink.MAV_MISSION_TYPE_FENCE)
@@ -6367,12 +6381,13 @@ class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests
             self.mission_anonymous_waypoint(),
         ]
         self.renumber_mission_items(mission)
-        self.check_mission_upload_download(mission)
-        self.change_mode('AUTO')
-        self.arm_vehicle()
-        self.set_current_waypoint(2, check_afterwards=False)
-        self.assert_mode('RTL')
-        self.disarm_vehicle()
+        # Vortex (R4): the vehicle refuses a mission with a jump to a tag that does not exist. The old mission stays
+        old = self.vortex_mission_read()
+        result = self.vortex_mission_send(mission)
+        if result != mavutil.mavlink.MAV_MISSION_ERROR:
+            raise NotAchievedException("a jump to a bad tag gave %s, want MAV_MISSION_ERROR" % result)
+        if self.vortex_mission_read() != old:
+            raise NotAchievedException("the refused upload changed the mission")
 
     def MissionJumpTags_jump_tag_at_end_of_mission(self, target_system=1, target_component=1):
         mission = [
@@ -8353,6 +8368,7 @@ class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests
         ret.extend(self.tests1a())
         ret.extend(self.tests1b())
         ret.extend(self.tests1c())
+        ret.extend(self.tests1m())
         return ret
 
     def tests1a(self):
@@ -8537,8 +8553,7 @@ class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests
             self.ScriptedArmingChecksAppletRally,
             self.PlaneFollowAppletSanity,
             self.PreflightRebootComponent,
-        ] + (self.vortex_access_tests_plane() + self.vortex_mission_tests_plane() + self.vortex_fault_tests_plane() +
-             self.vortex_status_tests_plane())
+        ]
 
     def tests1c(self):
         '''kind of reserved for flapping tests which we still have hopes for'''
@@ -8546,13 +8561,24 @@ class AutoTestPlane(VortexAccessTests, VortexFaultPlaneTests, VortexMissionTests
             self.DeadreckoningNoAirSpeed,
         ]
 
+    def tests1m(self):
+        '''the Vortex tests of the companion rules, the faults, the segments and the status values on Plane'''
+        return (self.vortex_access_tests_plane() + self.vortex_mission_tests_plane() + self.vortex_fault_tests_plane() +
+                self.vortex_segment_tests() + self.vortex_status_tests_plane() + self.vortex_companion_rule_tests_plane() +
+                self.vortex_vehicle_safety_tests_plane())
+
     def disabled_tests(self):
-        return {
+        ret = {
             "LandingDrift": "Flapping test. See https://github.com/ArduPilot/ardupilot/issues/20054",
             "InteractTest": "requires user interaction",
             "ClimbThrottleSaturation": "requires https://github.com/ArduPilot/ardupilot/pull/27106 to pass",
             "SoaringClimbRate": "very bad sink rate",
+            **self.VORTEX_ACCESS_DISABLED,
+            **self.VORTEX_SEGMENT_DISABLED,
+            **self.VORTEX_COMPANION_RULE_DISABLED,
         }
+        ret.update(self.VORTEX_VEHICLE_SAFETY_DISABLED)
+        return ret
 
 
 class AutoTestPlaneTests1a(AutoTestPlane):
@@ -8568,3 +8594,8 @@ class AutoTestPlaneTests1b(AutoTestPlane):
 class AutoTestPlaneTests1c(AutoTestPlane):
     def tests(self):
         return self.tests1c()
+
+
+class AutoTestPlaneTests1m(AutoTestPlane):
+    def tests(self):
+        return self.tests1m()

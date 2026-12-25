@@ -23,3 +23,9 @@
 #ifndef AP_GRIPPER_MAVLINK_ENABLED
 #define AP_GRIPPER_MAVLINK_ENABLED (AP_GRIPPER_BACKEND_DEFAULT_ENABLED && HAL_GCS_ENABLED && HAL_PROGRAM_SIZE_LIMIT_KB > 1024)
 #endif
+
+// Vortex: the last change of the gripper for a program (VX_GRIP, see
+// AP_Gripper_Record.h). The texts of the gripper do not need it
+#ifndef AP_GRIPPER_RECORD_ENABLED
+#define AP_GRIPPER_RECORD_ENABLED (AP_GRIPPER_ENABLED && HAL_GCS_ENABLED && HAL_PROGRAM_SIZE_LIMIT_KB > 1024)
+#endif

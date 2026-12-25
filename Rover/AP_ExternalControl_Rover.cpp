@@ -8,6 +8,8 @@
 
 #include "Rover.h"
 
+#include <AP_ExternalControl/AP_ExternalControl_RoverStop.h>
+
 /*
   set linear velocity and yaw rate. Pass NaN for yaw_rate_rads to not control yaw
   velocity is in earth frame, NED, m/s
@@ -100,6 +102,9 @@ bool AP_ExternalControl_Rover::hold()
         return false;
     }
     rover.mode_guided.start_stop();
+    // Vortex: start_stop() is also a part of the entry into GUIDED, so it
+    // does not tell the companion control
+    note_vehicle_target();
     return true;
 }
 
@@ -145,9 +150,9 @@ uint32_t AP_ExternalControl_Rover::companion_segment_id() const
 /*
   Vortex: a segment of Rover has a time limit only if the mission gives it
  */
-bool AP_ExternalControl_Rover::segment_has_time_limit() const
+uint32_t AP_ExternalControl_Rover::segment_time_limit_ms() const
 {
-    return rover.mode_guided.limit_has_timeout();
+    return rover.mode_guided.limit_timeout_ms();
 }
 
 /*
@@ -158,6 +163,15 @@ bool AP_ExternalControl_Rover::in_script_control() const
 {
     return rover.control_mode == &rover.mode_auto &&
            rover.mode_auto.mission.get_current_nav_cmd().id == MAV_CMD_NAV_SCRIPT_TIME;
+}
+
+// Vortex F-19 (S-125): in each mode, also with the pilot or a failsafe
+bool AP_ExternalControl_Rover::landed() const
+{
+    Vector3f velocity_ned_ms;
+    const bool speed_known = AP::ahrs().get_velocity_NED(velocity_ned_ms);
+    return AP_ExternalControl_RoverStop::stands(speed_known, velocity_ned_ms.xy().length(),
+            rover.g2.attitude_control.get_stop_speed(), rover.g2.motors.active());
 }
 
 // Vortex F-18: AUTO. The returns do not use the mission
@@ -203,6 +217,12 @@ bool AP_ExternalControl_Rover::companion_safety_mode(uint8_t mode) const
         break;
     }
     return false;
+}
+
+// Vortex: the mode that stops the vehicle at its place
+bool AP_ExternalControl_Rover::companion_hold_mode(uint8_t mode) const
+{
+    return Mode::Number(mode) == Mode::Number::HOLD;
 }
 
 bool AP_ExternalControl_Rover::ready_for_external_control()

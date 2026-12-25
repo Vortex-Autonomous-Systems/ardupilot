@@ -883,6 +883,9 @@ bool NavEKF3::InitialiseFilter(void)
     // zero the structs used capture reset events
     memset(&yaw_reset_data, 0, sizeof(yaw_reset_data));
     memset((void *)&pos_reset_data, 0, sizeof(pos_reset_data));
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    pos_reset_sum = {};
+#endif
     memset(&pos_down_reset_data, 0, sizeof(pos_down_reset_data));
 
     return ret;
@@ -940,6 +943,11 @@ void NavEKF3::UpdateFilter(void)
         }
         core[i].UpdateFilter(allow_state_prediction);
     }
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: before a switch of the primary core
+    update_pos_reset_sum();
+#endif
 
     // If the current core selected has a bad error score or is unhealthy, switch to a healthy core with the lowest fault score
     // Don't start running the check until the primary core has started returned healthy for at least 10 seconds to avoid switching
@@ -2111,6 +2119,45 @@ void NavEKF3::updateLaneSwitchPosResetData(uint8_t new_primary, uint8_t old_prim
     pos_reset_data.last_primary_change = imuSampleTime_us / 1000;
     pos_reset_data.core_changed = true;
 
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: the older resets of the new primary core are not a change of the position of the vehicle
+    pos_reset_sum.sum += (pos_new_primary - pos_old_primary).tofloat();
+    pos_reset_sum.count++;
+    pos_reset_sum.core_index = new_primary;
+    pos_reset_sum.seen_ms = core[new_primary].getLastPosNorthEastReset(old_pos_delta);
+#endif
+}
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+// Vortex: UpdateFilter() calls this after each update of the cores, so it sees each reset
+void NavEKF3::update_pos_reset_sum(void)
+{
+    Vector2f delta;
+    const uint32_t reset_ms = core[primary].getLastPosNorthEastReset(delta);
+    if (pos_reset_sum.core_index != primary) {
+        // while the vehicle is disarmed, the primary core can change with no reset data
+        pos_reset_sum.core_index = primary;
+        pos_reset_sum.seen_ms = reset_ms;
+        return;
+    }
+    if (reset_ms == pos_reset_sum.seen_ms) {
+        return;
+    }
+    pos_reset_sum.seen_ms = reset_ms;
+    pos_reset_sum.sum += delta;
+    pos_reset_sum.count++;
+}
+
+void NavEKF3::getPosNorthEastResetSum(Vector2f &sum, uint16_t &count) const
+{
+    sum = pos_reset_sum.sum;
+    count = pos_reset_sum.count;
+}
+#endif  // AP_VEHICLE_POSITION_WATCH_ENABLED
+
+bool NavEKF3::isHorizPosMeasured(void) const
+{
+    return core != nullptr && core[primary].isHorizPosMeasured();
 }
 
 // Update the vertical position reset data to capture changes due to a core switch

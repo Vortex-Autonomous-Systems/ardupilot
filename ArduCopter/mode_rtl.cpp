@@ -62,7 +62,7 @@ const AP_Param::GroupInfo ModeRTL::var_info[] = {
 
     // @Param: OBS_CLIMB
     // @DisplayName: RTL largest climb at obstacles
-    // @Description: The largest height that RTL climbs because of obstacles, above the height at the start of the return leg. One climb is RTL_OBS_STEP. A height of less than AVOID_MARGIN gives no climb. The altitude fence and the height limit of the EKF also limit the climb. With 0 there is no climb. A vehicle that loses the obstacle data in a stop, and that has less than RTL_OBS_STEP of this height left, stays there
+    // @Description: The largest height that RTL climbs because of obstacles, above the height at the start of the return leg. One climb is RTL_OBS_STEP. A height of less than AVOID_MARGIN gives no climb. The altitude fence and the height limit of the EKF also limit the climb. After a climb RTL flies over the obstacle only with AVOID_MARGIN above it: if this limit is too low, the vehicle stays there. With 0 there is no climb. A vehicle that loses the obstacle data in a stop, and that has less than RTL_OBS_STEP of this height left, stays there
     // @Units: m
     // @Range: 0 100
     // @Increment: 1
@@ -146,6 +146,7 @@ bool ModeRTL::init(bool ignore_checks)
     _state = SubMode::STARTING;
     _state_complete = true; // see run() method below
     terrain_following_allowed = !copter.failsafe.terrain;
+    rally_text_done = false;
     // reset flag indicating if pilot has applied roll or pitch inputs during landing
     copter.ap.land_repo_active = false;
 
@@ -159,6 +160,7 @@ bool ModeRTL::init(bool ignore_checks)
 
 #if AP_COPTER_RETURN_OBSTACLES_ENABLED
     obs.rule.stop();
+    obs.start.close();
     obs.straight = false;
     obs.speed_ms = is_positive(speed_ms.get()) ? speed_ms.get() : wp_nav->get_default_speed_NE_ms();
 #endif
@@ -542,6 +544,13 @@ void ModeRTL::build_path()
     rtl_path.land = alt_final_m.get() <= 0;
 }
 
+bool ModeRTL::set_descent_target_above_home_m(float height_m)
+{
+    const Location &home = ahrs.get_home();
+    rtl_path.descent_target = Location(home.lat, home.lng, height_m * 100, Location::AltFrame::ABOVE_HOME);
+    return rtl_path.descent_target.change_alt_frame(Location::AltFrame::ABOVE_ORIGIN);
+}
+
 // Vortex: the point to which an RTL returns if it starts now: the nearest rally point or home
 Location ModeRTL::return_point() const
 {
@@ -567,6 +576,14 @@ void ModeRTL::compute_return_target()
 {
     // set return target to nearest rally point or home position
     rtl_path.return_target = return_point();
+#if HAL_RALLY_ENABLED && AP_FENCE_ENABLED
+    // Vortex: one text for each Return. A start again with no terrain data is the same Return
+    if (!rally_text_done && !copter.fence_stop_returns_home() && copter.rally.best_rally_refused(copter.current_loc)) {
+        rally_text_done = true;
+        const bool to_home = rtl_path.return_target.same_latlon_as(ahrs.get_home());
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "RTL: rally point outside fence, flies %s", to_home ? "home" : "to next");
+    }
+#endif
 
     // get position controller Z-axis offset in cm above EKF origin
     float pos_offset_u_m = pos_control->get_pos_offset_U_m();

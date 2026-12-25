@@ -636,6 +636,13 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
 
     def GripperMission(self):
         '''Test gripper mission items'''
+        # with no gripper the mission says "NOT released"
+        self.set_parameters({
+            "GRIP_ENABLE": 1,
+            "GRIP_TYPE": 1,
+            "SERVO14_FUNCTION": 28,
+        })
+        self.reboot_sitl()
         self.load_mission("sub-gripper-mission.txt")
         self.wait_ready_to_arm()
         self.arm_vehicle()

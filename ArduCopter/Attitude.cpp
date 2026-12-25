@@ -72,7 +72,7 @@ float Copter::get_pilot_desired_climb_rate_ms()
 {
     // throttle failsafe check
     if (!rc().has_valid_input()) {
-        return 0.0f;
+        return climb_stick.climb_rate(motors->armed(), false, 0.0f, millis());
     }
 
     float throttle_control = copter.channel_throttle->get_control_in();
@@ -100,14 +100,22 @@ float Copter::get_pilot_desired_climb_rate_ms()
     if (throttle_control < deadband_bottom) {
         // below the deadband
         desired_rate_ms = get_pilot_speed_dn_ms() * (throttle_control - deadband_bottom) / deadband_bottom;
-        // Vortex: this is true for each mode in which the pilot controls the climb rate
-        descends_to_land();
     } else if (throttle_control > deadband_top) {
         // above the deadband
         desired_rate_ms = g2.pilot_speed_up_ms * (throttle_control - deadband_top) / (1000.0 - deadband_top);
     } else {
         // must be in the deadband
         desired_rate_ms = 0.0f;
+    }
+
+    // Vortex: in a mode that the companion selected, the stick acts after it was in the middle
+    desired_rate_ms = climb_stick.climb_rate(motors->armed(), true, desired_rate_ms, millis());
+    if (climb_stick.text_due(millis())) {
+        gcs().send_text(MAV_SEVERITY_WARNING, "%s", AP_ExternalControl_ClimbStick::text());
+    }
+    if (is_negative(desired_rate_ms)) {
+        // Vortex: this is true for each mode in which the pilot controls the climb rate
+        descends_to_land();
     }
 
     return desired_rate_ms;

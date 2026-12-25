@@ -22,6 +22,7 @@
 #include <AP_HAL/AP_HAL.h>
 #include <AP_Logger/AP_Logger.h>
 #include <AP_Math/AP_Math.h>
+#include <AP_Stats/AP_Stats.h>
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 #include <GCS_MAVLink/GCS.h>
 
@@ -362,6 +363,17 @@ void AP_BuildIdentity::write_json(ExpandingString &str) const
     json_string(str, fwver.fw_string);
     str.printf(",\"vendor_line\":");
     json_string(str, AP_BUILD_IDENTITY_VENDOR_LINE);
+    // the two values show if the autopilot started again since the last read
+#if AP_STATS_ENABLED
+    const AP_Stats *stats = AP::stats();
+    if (stats != nullptr) {
+        str.printf(",\"boot_count\":%u", unsigned(stats->get_boot_count()));
+    } else
+#endif
+    {
+        str.printf(",\"boot_count\":null");
+    }
+    str.printf(",\"time_since_boot_ms\":%lu", (unsigned long)AP_HAL::millis());
     str.printf("}\n");
 }
 

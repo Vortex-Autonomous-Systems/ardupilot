@@ -533,44 +533,27 @@ void AP_AHRS::update(bool skip_ins_update)
     // update AOA and SSA
     update_AOA_SSA();
 
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: the position before this update, for update_position_steps()
+    const EKFType old_type = state.active_EKF;
+    const bool old_location_ok = state.location_ok;
+    const Location old_location = state.location;
+#endif
+
     state.active_EKF = _active_EKF_type();
 #if HAL_GCS_ENABLED
     if (state.active_EKF != last_active_ekf_type) {
         last_active_ekf_type = state.active_EKF;
-        const char *shortname = "???";
-        switch ((EKFType)state.active_EKF) {
-#if AP_AHRS_DCM_ENABLED
-        case EKFType::DCM:
-            shortname = "DCM";
-            break;
-#endif
-#if AP_AHRS_SIM_ENABLED
-        case EKFType::SIM:
-            shortname = "SIM";
-            break;
-#endif
-#if AP_AHRS_EXTERNAL_ENABLED
-        case EKFType::EXTERNAL:
-            shortname = "External";
-            break;
-#endif
-#if HAL_NAVEKF3_AVAILABLE
-        case EKFType::THREE:
-            shortname = "EKF3";
-            break;
-#endif
-#if HAL_NAVEKF2_AVAILABLE
-        case EKFType::TWO:
-            shortname = "EKF2";
-            break;
-#endif
-        }
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "AHRS: %s active", shortname);
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "AHRS: %s active", active_estimator_name());
     }
 #endif // HAL_GCS_ENABLED
 
     // update published state
     update_state();
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    update_position_steps(old_type, old_location_ok, old_location);
+#endif
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
     /*
@@ -582,6 +565,99 @@ void AP_AHRS::update(bool skip_ins_update)
     }
 #endif
 }
+
+const char *AP_AHRS::active_estimator_name(void) const
+{
+    switch (active_EKF_type()) {
+#if AP_AHRS_DCM_ENABLED
+    case EKFType::DCM:
+        return "DCM";
+#endif
+#if AP_AHRS_SIM_ENABLED
+    case EKFType::SIM:
+        return "SIM";
+#endif
+#if AP_AHRS_EXTERNAL_ENABLED
+    case EKFType::EXTERNAL:
+        return "External";
+#endif
+#if HAL_NAVEKF3_AVAILABLE
+    case EKFType::THREE:
+        return "EKF3";
+#endif
+#if HAL_NAVEKF2_AVAILABLE
+    case EKFType::TWO:
+        return "EKF2";
+#endif
+    }
+    return "???";
+}
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+bool AP_AHRS::ekf3_is_active(void) const
+{
+#if HAL_NAVEKF3_AVAILABLE
+    return active_EKF_type() == EKFType::THREE;
+#else
+    return false;
+#endif
+}
+
+// Vortex: update() calls this one time in each loop, after update_state()
+void AP_AHRS::update_position_steps(EKFType old_type, bool old_location_ok, const Location &old_location)
+{
+#if HAL_NAVEKF3_AVAILABLE
+    Vector2f ekf3_sum;
+    uint16_t ekf3_count;
+    EKF3.getPosNorthEastResetSum(ekf3_sum, ekf3_count);
+    if (old_type == EKFType::THREE && state.active_EKF == EKFType::THREE) {
+        position_steps.sum += ekf3_sum - position_steps.ekf3_sum;
+        position_steps.count += uint16_t(ekf3_count - position_steps.ekf3_count);
+    }
+    position_steps.ekf3_sum = ekf3_sum;
+    position_steps.ekf3_count = ekf3_count;
+#endif
+    // the movement of the vehicle in one loop is a part of this step: some centimetres
+    if (state.active_EKF != old_type && old_location_ok && state.location_ok) {
+        position_steps.sum += old_location.get_distance_NE(state.location);
+        position_steps.count++;
+    }
+}
+
+AP_AHRS::PositionSource AP_AHRS::get_position_source(void) const
+{
+    bool measured = false;
+    switch (active_EKF_type()) {
+#if AP_AHRS_DCM_ENABLED
+    case EKFType::DCM: {
+        // DCM takes each new position of the GPS. The time limit is the one of EKF3
+        const auto &gps = AP::gps();
+        measured = _gps_use != GPSUse::Disable && gps.status() > AP_GPS::NO_FIX &&
+                   AP_HAL::millis() - gps.last_fix_time_ms() <= 1000;
+        break;
+    }
+#endif
+#if HAL_NAVEKF3_AVAILABLE
+    case EKFType::THREE:
+        measured = EKF3.isHorizPosMeasured();
+        break;
+#endif
+#if HAL_NAVEKF2_AVAILABLE
+    case EKFType::TWO:
+        return PositionSource::UNKNOWN;
+#endif
+#if AP_AHRS_SIM_ENABLED
+    case EKFType::SIM:
+        return PositionSource::UNKNOWN;
+#endif
+#if AP_AHRS_EXTERNAL_ENABLED
+    case EKFType::EXTERNAL:
+        return PositionSource::UNKNOWN;
+#endif
+    }
+    return measured ? PositionSource::MEASURED : PositionSource::NOT_MEASURED;
+}
+#endif  // AP_VEHICLE_POSITION_WATCH_ENABLED
 
 /*
  * copy results from a backend over AP_AHRS canonical results.

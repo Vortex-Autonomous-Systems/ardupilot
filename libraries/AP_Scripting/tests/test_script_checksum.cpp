@@ -114,6 +114,17 @@ TEST(ScriptChecksum, ASecondStartOfTheEngineGivesTheSameValue)
     EXPECT_EQ(first, c.param_value());
 }
 
+// only -1 is no pin. The pin 0 is the pin of a set with no script
+TEST(ScriptChecksum, ACompanionNeedsAPin)
+{
+    for (const int32_t pin : { -1, -2, 0, 5, 0x007FFFFF }) {
+        EXPECT_EQ(AP_Scripting_Checksum::pin_absent(true, true, pin), pin == -1) << pin;
+        EXPECT_FALSE(AP_Scripting_Checksum::pin_absent(false, true, pin)) << pin;
+        EXPECT_FALSE(AP_Scripting_Checksum::pin_absent(true, false, pin)) << pin;
+        EXPECT_FALSE(AP_Scripting_Checksum::pin_absent(false, false, pin)) << pin;
+    }
+}
+
 TEST(ScriptChecksum, ThePin)
 {
     // no pin: each value is correct

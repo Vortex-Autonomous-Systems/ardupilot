@@ -30,6 +30,9 @@ Rules for an aircraft with a companion (S-121 to S-129, and R1 to R7 of
   station arms.
 - A mode change by the pilot or the ground station always takes the
   aircraft from the companion.
+- A target, a take-off or a pause of the ground station also takes the aircraft
+  from the companion. Select GUIDED again to give it back (in this tree, gate
+  pending). Refer to [chapter 5](05-companion-control.md#the-operator-wins).
 - The aircraft does not arm when companion control is on and no RC channel
   is set for the cut-off switch (`DDS_RC_CUT_CH`). Refer to
   [chapter 4](04-arming.md#the-companion-cut-off-check).
@@ -46,6 +49,12 @@ Rules for an aircraft with a companion (S-121 to S-129, and R1 to R7 of
   after a reboot. The companion can start the lock only while the aircraft is
   disarmed. After a watchdog reset in flight, the lock is cleared, so that
   the station can arm again.
+- The lock with the value 30000 has no end by time (in this tree, gate pending).
+  The message is `PreArm: Update not complete (DDS_UPD_LOCK)`. The lock stays after
+  a power loss. The companion ends it after a complete update. You can also end it.
+  Refer to [chapter 8](08-logs-and-troubleshooting.md#the-update-is-not-complete).
+- While the aircraft is armed, nobody can start the lock, also not the ground
+  station (in this tree, gate pending).
 - CAUTION: After a watchdog reset in flight, the motors of a copter stay off.
   Only the forced arm of the station starts them. The sticks and the normal
   arm are refused, because the reset is an internal error.
@@ -62,7 +71,13 @@ the aircraft flies it (owner rulings R3 and R4, in the fleet since
 `0ecdbdd169`). The
 aircraft takes a new mission only when it has all the items. A stopped,
 refused or late upload leaves the old mission. The text ends with
-"mission not changed".
+"mission not changed". A mission with a jump to a tag that does not exist is
+refused. The rally points have the same rule (the last two points: in this tree,
+gate pending).
+
+When the companion changes the mission, the text is "Companion changed the
+mission, <n> items" or "Companion cleared the mission" (in this tree, gate
+pending). Read the mission from the aircraft again after this text.
 
 - To change the path ahead, to add items or to cut items: keep the items up
   to the present item. Then upload the mission.
@@ -83,16 +98,71 @@ The companion cannot change the mission, clear it or select an item in these
 cases:
 
 - the RC cut-off switch is on;
-- a failsafe flies the mission, or a safety action selected the mode.
+- a failsafe flies the mission, or a safety action selected the mode;
+- the aircraft is armed, on the ground and in its mission (in this tree, gate
+  pending). The ground station can start the mission there.
+
+WARNING: An aircraft that is armed on the ground in AUTO can take off when the
+ground station starts the mission. Disarm it before you go near it.
 
 The companion also cannot write dangerous items, for example a parachute, a
 switch function, a servo or set home.
+
+### A pause of the mission (Copter)
+
+State: in this tree, gate pending.
+
+If you stop the mission with a different flight mode and then select AUTO, the
+mission continues at the same item. The speeds of the mission
+(DO_CHANGE_SPEED) are active again: along the ground, up and down.
+
+- To change the speed in the pause, send DO_CHANGE_SPEED from the ground
+  station. This speed replaces the speed of the mission.
+- After an upload, the selection of an item, a new arm or a restart of the
+  mission, the aircraft flies with `WP_SPD`, `WP_SPD_UP` and `WP_SPD_DN`. The
+  next DO_CHANGE_SPEED item changes the speed.
+- A landing sequence stays a landing sequence after the pause.
+
+CAUTION: If you select an item behind a DO_CHANGE_SPEED item, the aircraft does
+not use the speed of that item. Set the speed again.
+
+### The end of a mission with an RTL item (Copter)
+
+State: in this tree, gate pending.
+
+After the landing of an RTL item the aircraft disarms, as after a NAV_LAND item.
+A takeoff item behind it does not start. For a delivery that takes off again, set
+bit 2 of `MIS_OPTIONS`, and put the takeoff directly behind the landing.
+
+WARNING: With bit 2 of `MIS_OPTIONS` the aircraft stays armed after the landing
+and takes off again with no command. Keep all persons away from it.
+
+### The storage of a new mission
 
 CAUTION: The autopilot writes a new mission to its storage in the
 background. A calculation gives about 1.3 s for 700 items and about 2.5 s for
 the largest mission. If the power goes off in this time, the storage can hold
 a mix of the old and the new mission. Then upload the mission again before the
 next flight.
+
+## A wind that is too strong (Copter)
+
+State: in this tree, gate pending.
+
+In a strong wind the aircraft can need more lean than its limit permits. It then
+drifts with the wind. The text "Wind too strong, drifting at the lean limit"
+tells you this. The autopilot does not change the mode.
+
+1. Make sure that the drift does not go to persons or obstacles.
+2. Fly lower. The wind is usually less there.
+3. Land, or fly with the wind to a safe place.
+
+The text "Drift ended, lean below its limit" tells you that the aircraft can
+hold its place again. The first text comes after 5 s or more. In a gust that is
+shorter there is no text.
+
+CAUTION: No text is not a proof that the wind is safe. Obey the wind limit of the
+aircraft.
 
 ## The emergency stop
 
@@ -270,6 +340,10 @@ aircraft, and after each change of the sensor or of the landing gear:
 5. Make sure that no cable, load or part of the aircraft is in front of the
    sensor.
 
+WARNING: The autopilot detects no landing while a rangefinder shows 2 m or more. If the
+sensor shows this on the ground, the aircraft stays armed, and a failsafe with RTL makes it
+climb. Do not go near it. Send the forced disarm from the signed ground station.
+
 A wrong `RNGFND1_GNDCLR` does not give a landing in the air. The aircraft then
 only stays armed longer after a touchdown.
 
@@ -413,11 +487,16 @@ pilot does nothing, the aircraft returns.
 WARNING: The sticks do nothing in BRAKE. Select a flight mode to take
 control.
 
+After you select a mode, you have 10 seconds with no fence action to fly back. If the
+aircraft enters a second fence area in this time and is still there after the 10
+seconds, it stops again in BRAKE. Each further mode change starts the 10 seconds
+again. This is in this tree, gate pending.
+
 ### What the aircraft does
 
 1. At the fence the aircraft stops and hovers in BRAKE. The ground station
    shows "Fence: select a mode, else return in 300 s".
-2. The aircraft waits 5 minutes (`FENCE_BRK_WAIT`). The ground station shows
+2. The aircraft waits 5 minutes (`FENCE_BRK_WAIT` 300 in the setup of the model). The ground station shows
    the text again 60 s and 10 s before the end.
 3. If no person selects a mode, the aircraft returns on the same way
    (SMART_RTL) and lands.
@@ -432,13 +511,91 @@ straight line home (RTL) at once, also across an exclusion zone. Select a
 different mode if the straight line is not safe.
 
 The low level can come before the fence, in the wait or on the way back. The
-result is the same.
+result is the same. It is also the same with `FENCE_BRK_WAIT` 0 (in this tree,
+gate pending).
 
 WARNING: On this return the aircraft does not stop at a second fence, and it
 does not wait again. It can fly through a zone that the way out crossed.
 
 A return that a person, the companion or a lost link started is different. It
 stops at its first fence and waits.
+
+### A lost position in the wait
+
+State: in this tree, gate pending. This applies to the wait at a fence, and to the
+wait after a lost companion ([chapter 5](05-companion-control.md#the-watchdog)).
+
+1. The aircraft changes to ALT_HOLD. The ground station shows "Fence: no position,
+   the return waits for it", or the same text with "ExtCtrl".
+
+WARNING: ALT_HOLD does not hold the place. The aircraft moves with the wind. If you
+have the RC link, fly the aircraft.
+
+The aircraft holds its height, also if the throttle stick is low. The ground station
+then shows "Throttle ignored: move the stick to the middle". To fly the aircraft, move
+the stick to the middle. This is an act of the pilot: no return comes after it.
+
+2. When the position is good for 5 seconds, the aircraft stops in BRAKE and waits
+   again, with the full time. The ground station shows "Fence: position good, home in
+   300 s, select mode".
+3. If no person acts, the aircraft returns. It also returns if it is not in the zone
+   any more.
+4. If the position is lost on this return, the aircraft changes to ALT_HOLD again. When
+   the position is good for 5 seconds, the return continues with no new wait.
+
+To stop this return, select a mode or move a stick for more than 0.5 seconds. A stick
+that you do not move has no effect on this rule, also if it is low. In
+ALT_HOLD you can select ALT_HOLD again. The ground station then shows "Fence: wait
+ended, no return". In the new BRAKE at a fence the sticks do nothing: select a mode.
+
+CAUTION: After your act the aircraft stays in ALT_HOLD, and no return comes for this
+wait.
+
+- With a low battery the aircraft does not wait again. It returns on the straight
+  line when the position is good, or it lands if it has no position.
+- If the RC link is lost too, or if `FS_EKF_ACTION` is 1 or 3, the aircraft lands.
+- If no position comes for 60 seconds and no person acts, the aircraft lands
+  ([below](#a-lost-position-in-a-flight)).
+
+### A lost position in a flight
+
+State: in this tree, gate pending. This applies with `FS_EKF_ACTION` 2, if no pilot flies
+with the sticks: in AUTO, GUIDED and a return, and in LOITER if no stick moved in the last
+10 seconds and each stick is in its middle.
+
+1. The aircraft changes to ALT_HOLD. It holds its height and moves with the wind. The
+   ground station shows "No position: holds height, drifts. Take the stick".
+2. Each 10 seconds the ground station shows the time to the landing: "No position: lands
+   in 50 s. Take the stick".
+3. After 60 seconds (`FS_EKF_HOLD_S`) the aircraft lands where it is.
+
+WARNING: The landing comes at each place, also above water, roads and persons. If you
+have the RC link, take the aircraft before the end of the time.
+
+To take the aircraft:
+
+1. Move the throttle stick to the middle.
+2. Move a stick for more than 0.5 seconds, or select ALT_HOLD.
+3. Fly the aircraft to a safe place, and land it.
+
+If the position is good again before the landing:
+
+1. The aircraft stops in BRAKE after 5 seconds. The ground station shows "Nav: position
+   good, home in 300 s, select mode".
+2. Select a mode. To continue a mission, select AUTO.
+3. If no person acts for 5 minutes (`FENCE_BRK_WAIT`), the aircraft returns.
+
+CAUTION: After your act no landing and no return come by this rule. The other failsafes
+stay active.
+
+If the aircraft is in its last descent to the ground (RTL, SmartRTL or a land item of the
+mission), it does not hold its height. It continues the landing at once and moves with the
+wind. The ground station shows "No position: the landing continues here". To stop this
+landing, select ALT_HOLD and fly the aircraft. The sticks also move the aircraft in the
+landing.
+
+If the position is good again in the landing, the landing continues. The aircraft then
+holds its place while it goes down.
 
 ### What the pilot does
 
@@ -466,10 +623,12 @@ position, you can select a mode. Keep this bit clear.
   back in this time, the aircraft lands.
 - A fence that you switch off in the wait does not end the wait. The return
   comes.
+- The aircraft does not arm with `FENCE_ACTION` 4 and a negative
+  `FENCE_BRK_WAIT` ("not set"). If you write a negative value in flight, the
+  aircraft waits 300 s and then returns.
 - If you set `FENCE_BRK_WAIT` to 0 or change `FENCE_ACTION` in the wait, the
   wait ends. The aircraft stays in BRAKE.
-- A critical battery, a lost position or dead reckoning ends the wait. Their
-  actions come.
+- A critical battery or dead reckoning ends the wait. Their actions come.
 - If `FS_THR_ENABLE` or `FS_GCS_ENABLE` selects Land, a lost link lands the
   aircraft at once, also in the wait.
 - A battery monitor that gives no data has the effect of a low battery. The
@@ -492,7 +651,8 @@ LOITER the aircraft then slows, and stops about 2 m before an obstacle
 > **CAUTION:** This function is new. No aircraft flew it. It is off by default:
 > `PRX1_TYPE` is 0, and `AVOID_OBS_STOP` is 0. The setup of the model sets 1 for
 > `AVOID_OBS_STOP`, after the sensor is tuned and the reaction time of the model
-> is measured (`AVOID_OBS_DELAY`).
+> is measured (`AVOID_OBS_DELAY`). The aircraft does not arm with this function on
+> and `AVOID_OBS_DELAY` 0 or less.
 
 WARNING: With a sensor and `AVOID_OBS_STOP` 0 the aircraft has the behaviour of
 ArduPilot. It then slides along an obstacle and moves back from it. This section
@@ -545,8 +705,9 @@ A low battery starts its return and a critical battery starts its landing, also
 when false data holds the aircraft. If `RTL_OBS_ENABLE` is 1, the return can stop
 at an obstacle too.
 
-The range of the sensor limits the speed in LOITER: 4.5 m/s for 10 m, 7.8 m/s
-for 20 m and 10.3 m/s for 30 m. Refer to the
+The range of the sensor and the reaction time (`AVOID_OBS_DELAY`) limit the speed in
+LOITER. With 1 s the limit is 4.5 m/s for 10 m, 7.8 m/s for 20 m and 10.3 m/s for
+30 m. A longer reaction time gives a lower limit. Refer to the
 [developer guide](../developer-guide/03-7-other-changes.md#the-limits). When the
 data stops, this limit stays while you hold the stick. It ends when you move the
 stick back one time.
@@ -567,7 +728,9 @@ What the aircraft does at an obstacle:
    way around the obstacle. The aircraft then examines the way and flies it.
 2. With no way, it flies back (`RTL_OBS_BACK`, 5 m) and climbs (`RTL_OBS_STEP`,
    10 m). Then it tries again.
-3. It climbs `RTL_OBS_CLIMB` at most (30 m). Then it holds its place.
+3. It climbs `RTL_OBS_CLIMB` at most (30 m). Then it holds its place. It flies over
+   the obstacle only with `AVOID_MARGIN` (2 m) above it. If the largest height is too
+   low for this, it holds its place, also when the way is free.
 4. It lands at its place when the battery is critical. A low battery changes
    nothing.
 5. If the obstacle data stops, the aircraft climbs to the largest height and
@@ -581,12 +744,41 @@ WARNING: The landing at a critical battery also comes over water. It goes before
 the parameter `BATT_FS_CRT_ACT`. If an obstacle holds the aircraft over water,
 select "straight home" or an other mode before the battery is critical.
 
+No lost link, no fence and no return of a second battery changes the landing of a
+critical battery (in this tree, gate pending). To take over, select a different mode.
+
+WARNING: A flight termination stops the motors, also in this landing. A second battery
+with the action 5 (terminate) starts it.
+
+When the text "Return: ceiling too low, select a mode" comes:
+
+1. Look at the battery. The aircraft holds until you act, or until the battery is
+   critical. Then it lands at its place.
+2. If you see the obstacle and its top, select LOITER. Fly around it or above it.
+   Then select RTL.
+3. If you do not see it, and a higher flight is permitted, make `RTL_OBS_CLIMB` larger
+   at the ground station. The aircraft then climbs and flies home. This has no effect
+   if the altitude fence is the limit.
+
+WARNING: "Straight home" flies at the present height, less than 2 m above the last
+place of the obstacle. Select it only if you see that the obstacle is not there.
+
 What the pilot does:
 
 - To fly home with no stop, select "straight home" at the station, or set the
   switch with the function 40 to low. The aircraft then flies through the place
   of the obstacle.
 - To stop the return, select a different mode. LOITER is the usual one.
+
+Set a critical battery action if you switch the Return around obstacles on. Without it, the
+wait ends after 5 minutes. The aircraft then climbs and flies straight home. The action needs
+these parameters on one battery monitor:
+
+- `BATTn_FS_CRT_ACT` is more than 0, and
+- `BATTn_CRT_VOLT` and `BATTn_LOW_TIMER` are more than 0, or `BATTn_CRT_MAH` is more than 0 and
+  the monitor has a current sensor.
+
+The aircraft also arms without them.
 
 "Straight home" of the station acts on the present return only. The station can
 end it. The next return stops at obstacles again. In each other mode the station
@@ -605,6 +797,9 @@ gets the text "Straight home: only in a Return", and nothing changes.
 | "Return: ways at limit. Way out: straight home" | The aircraft refused a way, because the ways together are too long. It continues to wait and to climb. You can select "straight home" |
 | "Return: no way, climb and try again" | The aircraft climbs |
 | "Return: no way, select a mode or straight home" | The aircraft cannot climb higher. It holds until you select something, or until the battery is critical |
+| "Return: way is free, climb above the obstacle" | The aircraft is too near to the top of the obstacle. It climbs more and looks again |
+| "Return: ceiling too low, select a mode" | The way is free, but the largest height is too low to fly 2 m (`AVOID_MARGIN`) above the obstacle. The aircraft holds. Refer to the procedure above. The text comes again each 60 s |
+| "Return: no position, no check of obstacles" | The aircraft has no position. It does not stop at obstacles until the position is back |
 | "Return: way is free" | The aircraft flies home |
 | "Return: no obstacle data, straight home" | The data stopped. The aircraft flies straight home. From a stop at an obstacle it climbs first |
 | "Return: no data of the way, straight home" | The sensor does not see the direction to home. The same action |
@@ -653,6 +848,31 @@ breach stays. Keep this bit clear.
 
 Without bit 3, a fence breach in a landing starts `FENCE_ACTION`, for
 example RTL. The aircraft can then climb with a low battery.
+
+### A failsafe at the touchdown
+
+State: in this tree, gate pending. This rule applies in each mode with an automatic
+height control, for example LOITER, GUIDED and a payload place. It does not depend on
+`FS_OPTIONS`.
+
+If the aircraft went down to land and it has the first signs of the ground, a failsafe
+that starts a return finishes the landing first. The aircraft does not climb in this time.
+The ground station shows "Failsafe: landing first". The rule applies to a lost RC link, a
+lost ground station, a low battery, a fence breach, dead reckoning and missing terrain data.
+
+CAUTION: The actions LAND, Brake (also `FENCE_ACTION` 4) and terminate do not wait. They
+come at once.
+
+- The landing is complete in 13 seconds at most. The aircraft changes to LAND and
+  disarms.
+- If the aircraft is not on the ground, the failsafe does its action, for example RTL. This
+  is 13 seconds later at most.
+- A mode that the pilot or the ground station selects ends the wait. The failsafe then does
+  no action. The throttle stick up also ends the wait in LOITER, and the failsafe does its
+  action.
+
+WARNING: The motors turn in this time, and the aircraft can climb after it. Do not go near
+the aircraft until it is disarmed.
 
 ## The landing pad
 
@@ -770,7 +990,7 @@ S-94). An aircraft with older parameters can still have 16. Read
 | Already in a landing | The landing continues (`FS_OPTIONS` 24, refer to the caution) | The landing continues (`FS_OPTIONS` 24, refer to the caution) |
 | Battery low | RTL when 3900 mAh (10 %) remain, voltage backstop 19.2 V | RTL at 20.0 V |
 | Battery critical | Land when 1950 mAh (5 %) remain, voltage backstop 18.6 V | Land at 19.0 V |
-| Position estimate lost | ALT_HOLD, the pilot flies the aircraft | ALT_HOLD, the pilot flies the aircraft |
+| Position estimate lost | ALT_HOLD, the pilot flies the aircraft. If no person acts: LAND after 60 s (in this tree, gate pending) | The same as SENTINEL |
 | GPS lost | Refer to the caution below | Refer to the caution below |
 | Ground station link lost | Nothing (RC is the primary link) | Nothing (RC is the primary link) |
 | Minimum battery voltage to arm | 24.0 V | 22.44 V |
@@ -778,8 +998,14 @@ S-94). An aircraft with older parameters can still have 16. Read
 
 **Caution:** A low battery can start a return (RTL), and the GPS can then
 be lost. The aircraft then holds in ALT_HOLD (`FS_EKF_ACTION` 2). It stays
-there until the pilot acts or the critical battery stage comes. Take control
-at once.
+there until the pilot acts or the critical battery stage comes, and for 60 seconds at
+most if no person acts ([above](#a-lost-position-in-a-flight), in this tree, gate
+pending). Take control at once.
+
+If the aircraft was in AUTO, GUIDED or a return before, the throttle stick acts in
+this ALT_HOLD after it was in the middle one time (in this tree, gate pending).
+Until then the aircraft holds its height
+([chapter 5](05-companion-control.md#the-throttle-stick-after-the-companion-selected-loiter)).
 
 **Caution:** After a GPS loss, the pilot must be ready to fly the aircraft
 at once. The action depends on the set-up of the aircraft. Before the flight,
@@ -790,7 +1016,9 @@ endurance.lua. Then the 10 % RTL only gives a warning. The 5 % Land stays.
 
 For the companion, `DDS_LOSS_ACT` gives the action when its heartbeat
 stops or when its link stops. With the action "hold", `DDS_LOSS_WAIT` gives
-the time before the aircraft returns. With 0 it does not return.
+the time before the aircraft returns. With 0 it does not return. This time also
+applies when the fence goes off in a flight of the companion, and when the
+companion stops in a hold that it selected itself (in this tree, gate pending).
 Refer to [chapter 5](05-companion-control.md#the-watchdog).
 
 Each failsafe action of this table that changes the flight mode also ends

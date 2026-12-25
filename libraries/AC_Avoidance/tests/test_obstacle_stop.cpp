@@ -5,7 +5,10 @@
  */
 #include <AP_gtest.h>
 
+#include <float.h>
+
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Math/AP_Math.h>
 #include <AC_Avoidance/AC_Avoid_ObstacleStop.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
@@ -247,7 +250,16 @@ TEST(ObstacleRange, ShortRangeIsSlowAndNeverStops)
     EXPECT_FLOAT_EQ(Stop::speed_for_range(-1, 2, 1, 3), 0.2f);
     EXPECT_FLOAT_EQ(Stop::speed_for_range(20, 2, 1, 0), 0.2f);
     EXPECT_FLOAT_EQ(Stop::speed_for_range(20, 2, 1, -1), 0.2f);
-    EXPECT_FLOAT_EQ(Stop::speed_for_range(20, 2, -5, 3), Stop::speed_for_range(20, 2, 0.1f, 3));
+    // a delay that is not set (0), a negative one and one that is not a number give the speed of 5 s: 3.25 m/s, and not
+    // the 10.1 m/s of 0.1 s
+    for (const float delay : { 0.0f, -0.1f, -5.0f, float(NAN) }) {
+        EXPECT_NEAR(Stop::speed_for_range(20, 2, delay, 3), 3.248f, 0.01f) << delay;
+        EXPECT_FLOAT_EQ(Stop::speed_for_range(20, 2, delay, 3), Stop::speed_for_range(20, 2, 5, 3)) << delay;
+        // the vehicle flies 2 m/s toward an obstacle 9 m away: it needs 10 m for the delay, so it stops now
+        EXPECT_FLOAT_EQ(Stop::speed_at_distance(9, 2, delay, 3), 0) << delay;
+    }
+    // a small value is a value: 0.1 s at least
+    EXPECT_FLOAT_EQ(Stop::speed_for_range(20, 2, 0.05f, 3), Stop::speed_for_range(20, 2, 0.1f, 3));
 }
 
 TEST(ObstacleRange, OneTextForAShortRange)

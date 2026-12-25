@@ -23,7 +23,10 @@ from vehicle_test_suite import NotAchievedException
 from vehicle_test_suite import PreconditionFailedException
 from vehicle_test_suite import Test
 from vortex_access_tests import VortexAccessTests
+from vortex_companion_rule_tests import VortexCompanionRuleTests
+from vortex_segment_tests import VortexSegmentTests
 from vortex_status_tests import VortexStatusTests
+from vortex_vehicle_safety_tests import VortexVehicleSafetyTests
 
 from pymavlink import mavextra
 from pymavlink import mavutil
@@ -37,7 +40,9 @@ SITL_START_LOCATION = mavutil.location(40.071374969556928,
                                        246)
 
 
-class AutoTestRover(VortexAccessTests, VortexStatusTests, vehicle_test_suite.TestSuite):
+class AutoTestRover(VortexAccessTests, VortexCompanionRuleTests, VortexSegmentTests, VortexStatusTests,
+                    VortexVehicleSafetyTests,
+                    vehicle_test_suite.TestSuite):
     @staticmethod
     def get_not_armable_mode_list():
         return ["RTL", "SMART_RTL"]
@@ -435,6 +440,13 @@ class AutoTestRover(VortexAccessTests, VortexStatusTests, vehicle_test_suite.Tes
 
     def GripperMission(self):
         '''Test Gripper Mission Items'''
+        # with no gripper the mission says "NOT released"
+        self.set_parameters({
+            "GRIP_ENABLE": 1,
+            "GRIP_TYPE": 1,
+            "SERVO14_FUNCTION": 28,
+        })
+        self.reboot_sitl()
         self.load_mission("rover-gripper-mission.txt")
         self.change_mode('AUTO')
         self.wait_ready_to_arm()
@@ -7421,6 +7433,10 @@ return update()
 
     def tests(self):
         '''return list of all tests'''
+        return self.tests1a() + self.tests1m()
+
+    def tests1a(self):
+        '''the tests of ArduPilot'''
         ret = super(AutoTestRover, self).tests()
 
         ret.extend([
@@ -7535,16 +7551,24 @@ return update()
             self.DriveEachFrame,
             self.AP_ROVER_AUTO_ARM_ONCE_ENABLED,
         ])
-        ret.extend(self.vortex_access_tests_rover())
-        ret.extend(self.vortex_status_tests_rover())
         return ret
 
+    def tests1m(self):
+        '''the Vortex tests of the companion rules, the segments and the status values on Rover'''
+        return (self.vortex_access_tests_rover() + self.vortex_segment_tests() + self.vortex_status_tests_rover() +
+                self.vortex_companion_rule_tests_rover() + self.vortex_vehicle_safety_tests_rover())
+
     def disabled_tests(self):
-        return {
+        ret = {
             "SlewRate": "got timing report failure on CI",
             "MAV_CMD_NAV_SET_YAW_SPEED": "compiled out of code by default",
             "PolyFenceObjectAvoidanceBendyRuler": "unreliable",
+            **self.VORTEX_ACCESS_DISABLED,
+            **self.VORTEX_SEGMENT_DISABLED,
+            **self.VORTEX_COMPANION_RULE_DISABLED,
         }
+        ret.update(self.VORTEX_VEHICLE_SAFETY_DISABLED)
+        return ret
 
     def rc_defaults(self):
         ret = super(AutoTestRover, self).rc_defaults()
@@ -7557,3 +7581,13 @@ return update()
 
     def default_mode(self):
         return 'MANUAL'
+
+
+class AutoTestRoverTests1a(AutoTestRover):
+    def tests(self):
+        return self.tests1a()
+
+
+class AutoTestRoverTests1m(AutoTestRover):
+    def tests(self):
+        return self.tests1m()

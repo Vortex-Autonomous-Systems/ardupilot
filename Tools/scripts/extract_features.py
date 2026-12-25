@@ -146,7 +146,11 @@ class ExtractFeatures(BuildScriptBase):
 
             ('HAL_PARACHUTE_ENABLED', 'AP_Parachute::update',),
             ('AP_FENCE_ENABLED', r'AC_Fence::check\b',),
-            ('HAL_RALLY_ENABLED', 'AP_Rally::find_nearest_rally_point',),
+            ('AP_FENCE_SUM_ENABLED', r'AC_PolyFence_loader::add_to_sum\b',),
+            ('AP_MAVLINK_VORTEX_EVENTS_ENABLED', r'GCS_MAVLINK::send_vortex_events\b',),
+            ('AP_VEHICLE_MODE_STATUS_ENABLED', r'AP_Vehicle::mode_status_update\b',),
+            ('AP_VEHICLE_POSITION_WATCH_ENABLED', r'AP_Vehicle::position_watch_update\b',),
+            ('HAL_RALLY_ENABLED', r'AP_Rally::find_nearest\b',),
             ('AP_AVOIDANCE_ENABLED', 'AC_Avoid::AC_Avoid',),
             ('AP_AVOIDANCE_ALTHOLD_ENABLED', 'AC_Avoid::adjust_roll_pitch',),
             ('AP_OAPATHPLANNER_ENABLED', 'AP_OAPathPlanner::AP_OAPathPlanner',),
@@ -179,6 +183,7 @@ class ExtractFeatures(BuildScriptBase):
 
             ('AP_GRIPPER_ENABLED', r'AP_Gripper::init\b',),
             ('AP_GRIPPER_MAVLINK_ENABLED', r'AP_Gripper_MAVLink::grab\b',),
+            ('AP_GRIPPER_RECORD_ENABLED', r'AP_Gripper::note_command\b',),
             ('HAL_SPRAYER_ENABLED', 'AC_Sprayer::AC_Sprayer',),
             ('AP_LANDINGGEAR_ENABLED', r'AP_LandingGear::init\b',),
             ('AP_WINCH_ENABLED', 'AP_Winch::AP_Winch',),
@@ -239,6 +244,8 @@ class ExtractFeatures(BuildScriptBase):
             ('AP_NOTIFY_NEOPIXEL_ENABLED', r'NeoPixel::init_ports'),
             ('AP_FILESYSTEM_FORMAT_ENABLED', r'AP_Filesystem::format'),
 
+            ('AP_FILESYSTEM_PARAM_UPLOAD_ENABLED', r'AP_Filesystem_Param::param_upload_parse\b'),
+            ('AP_FILESYSTEM_PARAM_STORED_ENABLED', r'AP_Filesystem_Param::next_stored_param\b'),
             ('AP_FILESYSTEM_{type}_ENABLED', r'AP_Filesystem_(?P<type>.*)::open'),
 
             ('AP_INERTIALSENSOR_KILL_IMU_ENABLED', r'AP_InertialSensor::kill_imu'),

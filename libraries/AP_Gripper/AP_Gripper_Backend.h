@@ -61,6 +61,9 @@ public:
     // answer). The other types have no such failure
     virtual bool release_needs_confirmation() const { return false; }
 
+    // Vortex: a release or a grab of the mission item DO_GRIPPER. This default is for a type with no confirmation
+    virtual AP_Gripper_Mission::Start mission_command(bool do_release);
+
 #if AP_GRIPPER_MAVLINK_ENABLED
     // Vortex F-9: a COMMAND_ACK that this vehicle received on a MAVLink
     // channel

@@ -65,6 +65,10 @@ jobs:
       # the pre-arm check of a high mode button (S-93)
       - name: The lists of the aux functions that select a mode
         run: python Tools/scripts/vortex_check_aux_modes.py
+      # the values that only the setup of a model knows
+      - name: The defaults of the model values
+        if: always()
+        run: python Tools/scripts/vortex_check_presets.py
       # the modes that the companion can select, and the modes that fly the
       # mission (R2, R3)
       - name: The mode lists of the companion rules

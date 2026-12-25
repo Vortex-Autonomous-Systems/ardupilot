@@ -929,7 +929,7 @@ void Aircraft::update_dynamics(const Vector3f &rot_accel)
 
     // update tether
 #if AP_SIM_TETHER_ENABLED
-    sitl->models.tether_sim.update(location);
+    sitl->models.tether_sim.update(location, get_position_relhome());
 #endif
 
     // allow for changes in physics step

@@ -5,8 +5,6 @@
 
 extern const AP_HAL::HAL& hal;
 
-#define AP_CAMERA_MAVLINKCAMV2_SEARCH_MS    60000   // search for camera for 60 seconds after startup
-
 // update - should be called at 50hz
 void AP_Camera_MAVLinkCamV2::update()
 {
@@ -191,14 +189,9 @@ void AP_Camera_MAVLinkCamV2::send_camera_information(mavlink_channel_t chan) con
 // search for camera in GCS_MAVLink routing table
 void AP_Camera_MAVLinkCamV2::find_camera()
 {
-    // do not look for camera for first 10 seconds so user may see banner
-    uint32_t now_ms = AP_HAL::millis();
-    if (now_ms < 10000) {
-        return;
-    }
-
-    // search for camera for 60 seconds or until armed
-    if ((now_ms > AP_CAMERA_MAVLINKCAMV2_SEARCH_MS) && hal.util->get_soft_armed()) {
+    // Vortex: while armed the search continues with a longer interval (GCS_DeviceSearch)
+    const uint32_t now_ms = AP_HAL::millis();
+    if (!_search.due(now_ms, hal.util->get_soft_armed(), _got_camera_info)) {
         return;
     }
 

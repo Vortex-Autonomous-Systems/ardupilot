@@ -200,14 +200,16 @@ jobs:
       - name: Install rosdep dependencies
         shell: 'bash'
         run: |
-          apt update
-          rosdep update
-          python3 -m pip install flake8
+          # Vortex: 3 tries for the downloads. A server can be busy for a short time
+          try() { "$@" || { sleep 30; "$@"; } || { sleep 60; "$@"; }; }
+          try apt update
+          try rosdep update
+          try python3 -m pip install flake8
           # Vortex: a per-test time limit for the DDS tests (2.1.0 supports
           # the pytest of ROS 2 Humble)
-          python3 -m pip install pytest-timeout==2.1.0
+          try python3 -m pip install pytest-timeout==2.1.0
           source /opt/ros/humble/setup.bash
-          rosdep install --from-paths src --ignore-src --default-yes --skip-keys microxrcedds_agent
+          try rosdep install --from-paths src --ignore-src --default-yes --skip-keys microxrcedds_agent
       - name: Install MAVProxy
         run: |
           # Install this specific version just to prevent rolling updates.

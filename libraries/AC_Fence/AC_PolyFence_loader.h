@@ -48,6 +48,7 @@ public:
 
 #if AP_FENCE_ENABLED
 
+#include "AC_Fence_Sum.h"
 #include <AP_Common/AP_Common.h>
 #include <AP_Common/Location.h>
 #include <GCS_MAVLink/GCS_MAVLink.h>
@@ -212,6 +213,20 @@ public:
     }
 #endif
 
+    // Vortex: true while the vehicle does not use the stored fence: from the boot
+    // or from a change of it until update() loads it, and after a load with no
+    // memory
+    bool load_waits() const { return _load_waits || !loaded(); }
+
+    // Vortex: it changes each time that update() loads the stored fence
+    uint8_t load_count() const { return _load_count; }
+
+#if AP_FENCE_SUM_ENABLED
+    // Vortex: add each item of the stored fence to the checksum. Use it in the
+    // main thread, while load_waits() is false
+    void add_to_sum(AC_Fence_Sum &sum) const;
+#endif
+
 private:
     // multi-thread access support
     HAL_Semaphore _loaded_fence_sem;
@@ -354,6 +369,10 @@ private:
     // from storage into _loaded_circle_exclusion_boundary,
     // _loaded_offsets_from_origin etc etc
     bool _load_attempted;
+
+    // Vortex: the stored fence changed after the last load, see load_waits()
+    bool _load_waits;
+    uint8_t _load_count;
 
     // _load_time_ms - from millis(), system time when fence load last
     // succeeded.  Will be zero if fences are not loaded

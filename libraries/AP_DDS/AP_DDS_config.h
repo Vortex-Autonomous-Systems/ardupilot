@@ -31,22 +31,22 @@
 #define AP_DDS_IMU_PUB_ENABLED AP_DDS_EXPERIMENTAL_ENABLED
 #endif
 
-// Vortex (owner decision D-50): the IMU, time and clock topics default to
-// 10 Hz, not upstream's 200/100/100 Hz. At the upstream rates DDS alone
-// used 59 of the 92 KB/s that a 921600 baud PPP link carries; at
-// 10 Hz the link ran at 21 %. These are the defaults of DDS_IMU_MS,
-// DDS_TIME_MS and DDS_CLK_MS, which set the periods at run time.
+// Vortex: the defaults of DDS_IMU_MS, DDS_TIME_MS and DDS_CLK_MS, which set
+// the periods at run time. They are the values of ArduPilot: 200, 100 and
+// 100 Hz. The setup of a model with a serial link to the companion must set
+// longer periods. At these rates DDS alone used 59 of the 92 KB/s that a
+// 921600 baud PPP link carries; at 10 Hz the link ran at 21 %.
 #ifndef AP_DDS_DELAY_IMU_TOPIC_MS
-#define AP_DDS_DELAY_IMU_TOPIC_MS 100
+#define AP_DDS_DELAY_IMU_TOPIC_MS 5
 #endif
 
 #ifndef AP_DDS_TIME_PUB_ENABLED
 #define AP_DDS_TIME_PUB_ENABLED 1
 #endif
 
-// Vortex D-50: 10 Hz, see AP_DDS_DELAY_IMU_TOPIC_MS
+// Vortex: see AP_DDS_DELAY_IMU_TOPIC_MS
 #ifndef AP_DDS_DELAY_TIME_TOPIC_MS
-#define AP_DDS_DELAY_TIME_TOPIC_MS 100
+#define AP_DDS_DELAY_TIME_TOPIC_MS 10
 #endif
 
 #ifndef AP_DDS_NAVSATFIX_PUB_ENABLED
@@ -121,9 +121,9 @@
 #define AP_DDS_CLOCK_PUB_ENABLED 1
 #endif
 
-// Vortex D-50: 10 Hz, see AP_DDS_DELAY_IMU_TOPIC_MS
+// Vortex: see AP_DDS_DELAY_IMU_TOPIC_MS
 #ifndef AP_DDS_DELAY_CLOCK_TOPIC_MS
-#define AP_DDS_DELAY_CLOCK_TOPIC_MS 100
+#define AP_DDS_DELAY_CLOCK_TOPIC_MS 10
 #endif
 
 #ifndef AP_DDS_GOAL_PUB_ENABLED
@@ -208,8 +208,14 @@
 // - DDS: the companion has control only while a fence limits the distance.
 //   ControlStatus has the new reason REASON_FENCE_OFF. The format of the
 //   messages did not change
+// 6: owner rulings of 2026-12-25:
+// - a guided target of the station or of a script ends the control of the
+//   companion, with the new reason REASON_OTHER_TARGET. A person who selects
+//   GUIDED gives the control back
+// - ControlStatus has three new fields at its end: target_owner,
+//   segment_limit_ms and boot_id. The format of the message changed
 #ifndef AP_DDS_COMPANION_INTERFACE_VERSION
-#define AP_DDS_COMPANION_INTERFACE_VERSION 5
+#define AP_DDS_COMPANION_INTERFACE_VERSION 6
 #endif
 
 #ifndef AP_DDS_COMPANION_CONTROL_ENABLED

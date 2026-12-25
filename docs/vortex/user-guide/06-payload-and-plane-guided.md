@@ -75,7 +75,7 @@ autopilot sends `MAV_CMD_DO_GRIPPER` to the board for each grab or release.
 |---|---|
 | `GRIP_ENABLE` | 1, then reboot |
 | `GRIP_TYPE` | 3 (MAVLink) |
-| `GRIP_MAV_COMPID` | The component ID of the board, 25 to 99. Default 26 |
+| `GRIP_MAV_COMPID` | The component ID of the board, 25 to 99. The default 0 is "not set": the aircraft then does not arm with `GRIP_TYPE` 3 |
 | `MAV_PAY_PORTS` | The port of the board |
 | `GRIP_AUTOCLOSE` | 0. With `GRIP_TYPE` 3 it has no effect: the autopilot never grabs by itself |
 
@@ -144,6 +144,10 @@ answers:
 | `MAV_RESULT_DENIED` | The sender is on a restricted link that cannot command the gripper (an unsigned link, a payload port or the ADS-B port). Nothing was sent |
 | `MAV_RESULT_FAILED` | No link to the board. Nothing was sent |
 
+The action must be exactly 0 (release) or 1 (grab), and the number of the gripper 0 or 1. All other
+values get `MAV_RESULT_DENIED`, and nothing moves. A mission with such a value is
+refused at its upload. This rule applies to each gripper type. It is in this tree, gate pending.
+
 A new request from a source without a MAVLink requester (for example the RC
 switch) can replace a request that waits. The requester of the replaced
 request then gets the final answer `MAV_RESULT_FAILED` with
@@ -165,6 +169,26 @@ request then gets the final answer `MAV_RESULT_FAILED` with
 A late answer to a replaced or timed-out command gives no message. At the
 date of this book, no fielded aircraft uses `GRIP_TYPE` 3.
 
+The ground station can also show who gave the last command to the gripper: the
+pilot, the station, the companion, a mission or a script. It gets this as the
+value VX_GRIP on a signed link. This part is in this tree, gate pending.
+
+### The mission item "gripper"
+
+This part is in this tree, gate pending. The mission always continues after this item, also
+when the load is not released. The aircraft then flies on with the load, for example back
+home.
+
+| Message | Description | What to do |
+|---|---|---|
+| `Gripper Released` or `Gripper Grabbed` | A servo or EPM gripper got the command. It has no sensor that confirms the result | Examine the load, if you can see it |
+| `Gripper release sent` or `Gripper grab sent` | The command went to the payload board | Wait for `Gripper load released` or `Gripper load grabbed` |
+| `Mission: load NOT released` or `Mission: load NOT grabbed` | The board refused the command, or the command was not sent (no gripper, no servo output, no link or a busy link) | Decide if the aircraft continues the mission |
+| `Mission: load release not confirmed` or `Mission: load grab not confirmed` | The board did not answer in 3 seconds, or a new command replaced this one | The state of the load is not known. Do not assume a release |
+
+WARNING: After `Mission: load NOT released` or `Mission: load release not confirmed` the load
+can still be on the aircraft. Keep persons away from the landing point.
+
 ### A payload place that does not release (F-21)
 
 In AUTO, the mission item "payload place" lowers the aircraft and then
@@ -177,17 +201,32 @@ rule depends on the place of the aircraft (owner ruling R6, in the fleet since
 After a good release the mission continues: the aircraft climbs, also when it
 waited on the ground for the answer of the board.
 
+`PLDP_DELAY` (0 s to 120 s) is the wait on the ground before this climb. It starts
+when the release is complete: with `GRIP_TYPE` 3 this is the answer of the board. So
+the time on the ground is `PLDP_DELAY` plus the time of the release, 5 s at most.
+State: in this tree, gate pending.
+
+WARNING: The motors turn in this wait, and the aircraft then climbs. Do not go near
+the aircraft.
+
 The next two rules are for a release that failed.
 
 **The aircraft landed.** It does not take off again. The motors stay at
 ground idle. The mission stops with
-`PayloadPlace: mission stopped, on the ground`. Disarm it as usual.
+`PayloadPlace: mission stopped, on the ground`. Disarm it as usual. The
+companion cannot start the mission again or change it there. The ground station
+can (in this tree, gate pending).
 
 WARNING: The motors turn at ground idle. Do not go near the aircraft until it
 is disarmed.
 
 After a touch-down that the land detector did not confirm, the aircraft first
-descends slowly (0.5 m/s or less) for 3 s. It does this to be sure.
+descends slowly (0.5 m/s or less) for 3 s or more. It does this to be sure. It climbs
+only if its height falls in this time. State of this rule: in this tree, gate pending.
+
+If the aircraft lands before the place starts its release, it sends
+`PayloadPlace: release failed, landed, not released`. The load is still on the
+aircraft. State: in this tree, gate pending.
 
 **The aircraft is in the air.** It does these steps:
 
@@ -197,6 +236,14 @@ descends slowly (0.5 m/s or less) for 3 s. It does this to be sure.
    The aircraft holds its position in AUTO. The mission does not go to the
    next item.
 
+The load can hang on something at the ground, and then the aircraft cannot climb. If it does
+not come 0.5 m higher in 60 s, it stops the climb. It sends
+`PayloadPlace: no climb, mission stopped, holding` and holds 0.3 m lower, so that it does
+not pull. It does not land by itself. This part is in this tree, gate pending.
+
+WARNING: After `no climb` the aircraft can be attached to the ground. Do not select RTL or a
+climb. Select LAND only if the area below the aircraft is clear of the load and of persons.
+
 WARNING: The load is still on the aircraft. Examine the board and its link
 before you start the item again.
 
@@ -204,6 +251,14 @@ To end the hold, change the flight mode (for example to LOITER or RTL). A
 return to AUTO starts the place item again, from the beginning of the item
 (with `MIS_RESTART` 0). The ground station can also send the mission start
 command. If you do not want a new try, do not return to AUTO.
+
+### A payload place that ends in the air
+
+The aircraft can end the descent before the load touches the ground. This occurs after the
+largest descent of the item (param1), and with `PLDP_RNG_MAX` when no rangefinder operates.
+The aircraft climbs, and the mission continues with the load. It gives the reason and then
+the warning `PayloadPlace: not released, load on board`. This warning is in this tree, gate
+pending.
 
 ### A payload place with a landing pad
 
@@ -219,9 +274,13 @@ does not release: it climbs with the load and the mission stops.
 
 CAUTION: Close the gripper (LATCH or a grab command) after you attach the
 load, and before the mission starts. If the last known state of the gripper
-is "released", the place item sends `PayloadPlace: Abort: Gripper Open`. The
-aircraft then does not descend and does not release. The mission goes to the
-next item.
+is "released", the place item sends `PayloadPlace: Abort: Gripper Open` and
+`PayloadPlace: not released, gripper is open`. The aircraft then does not
+descend and does not release. The mission goes to the next item. The second text
+is in this tree, gate pending.
+
+If you change the mode after a release and then select AUTO again, the same item can start
+again. Its load is delivered, so only the first text comes.
 
 ## The Ranger drop release today
 
@@ -254,7 +313,7 @@ Plane and QuadPlane.
 
 ### The mission items
 
-- `MAV_CMD_DO_GUIDED_LIMITS` sets the limits of the next segment.
+- `MAV_CMD_DO_GUIDED_LIMITS` sets the limits of the segment that comes after it.
 - `MAV_CMD_NAV_GUIDED_ENABLE` with param1 1 starts the segment.
 
 | Limit of `MAV_CMD_DO_GUIDED_LIMITS` | Description |
@@ -265,8 +324,18 @@ Plane and QuadPlane.
 | param4 | Largest horizontal distance in metres from the start of the segment |
 
 A zero disables a height limit or the distance limit. A zero does not
-disable the time limit. AUTO clears the limits each time it starts. The
-limits stay after a segment ends, until a new limits item sets them.
+disable the time limit.
+
+The limits belong to the segment (in this tree, gate pending). This applies to
+Copter, Rover and Plane:
+
+- At each start of a segment, the aircraft reads its limits item from the
+  mission. A jump directly to the segment item, an upload and a new AUTO give the
+  same limits.
+- A segment does not use the limits of a different segment. With no limits item
+  of its own it has no limits on Copter and Rover, and 60 seconds on Plane.
+- If you upload a mission with different limits for the active segment, it
+  starts again with the new limits.
 
 ### The time limit of a segment
 
@@ -287,9 +356,9 @@ Thus a segment always ends, also when the companion does nothing.
 - The aircraft stays in AUTO. It accepts the companion's setpoints as in
   GUIDED.
 - It holds its position until the first setpoint comes.
-- When AUTO continues at the same segment item, the segment keeps its
-  limits, its start time and its start position. This applies to Copter,
-  Rover and Plane.
+- When AUTO continues at the same segment item with the same limits, the segment
+  keeps its start time and its start position. This applies to Copter, Rover and
+  Plane.
 - When a limit trips, the segment ends. AUTO continues with the next item.
 - A ground station can end the segment with
   `MAV_CMD_DO_SET_MISSION_CURRENT`.
@@ -299,8 +368,6 @@ Thus a segment always ends, also when the companion does nothing.
 - A VTOL transition in a segment is not possible. `Q_GUIDED_MODE` does not
   change a forward-flight segment into a VTOL loiter.
 - A segment uses `WP_LOITER_RAD`, not the radius of a reposition.
-- When AUTO resumes a segment, for example after a fence return, the segment
-  keeps its limits, its start time and its start position.
 - A jump to the item of the active segment does not start the segment
   again. The segment continues. It keeps its target, its start time and its
   start position. The autopilot sends `Guided segment continues (...)`.
@@ -310,7 +377,9 @@ Thus a segment always ends, also when the companion does nothing.
 These commands operate only in GUIDED, not in a segment: the guided speed,
 altitude and heading changes, the airspeed setpoint and
 `SET_ATTITUDE_TARGET`. A station `MAV_CMD_DO_REPOSITION` operates in a
-segment, and the aircraft stays in AUTO.
+segment, and the aircraft stays in AUTO. After it the companion has no control
+until the segment ends (in this tree, gate pending, refer to
+[chapter 5](05-companion-control.md#the-operator-wins)).
 
 ### The early end of a segment
 
@@ -328,6 +397,8 @@ early end (item F-19):
 - The command needs control: the segment is active and the aircraft is
   armed. The companion is in control in its segment with no request.
 - With no active segment the command is refused, and nothing changes.
+- While the aircraft is on the ground, the command is refused if the mission
+  can lift the aircraft after the segment. On a QuadPlane this is always so.
 - The command changes no flight mode. The aircraft stays in AUTO.
 - While the RC cut-off switch is on, the command is refused. Refer to
   [chapter 5](05-companion-control.md).
@@ -337,17 +408,15 @@ early end (item F-19):
 1. Give each segment its own limits item.
 2. Put a time limit in param1 of each limits item. Use a whole number from
    1 to 65535.
-3. Put the limits item directly before the segment item, with no other DO
-   item between the last NAV item and the limits item.
+3. Put the limits item before the segment item, with no NAV item between.
 4. Put a NAV item after each segment item. The aircraft flies that item
    when the segment ends.
 5. Make the time limit longer than the task of the companion.
 6. Do not use a jump to the segment item to get more time. The segment
    keeps its first start time.
 
-If a different DO item is before the limits item, the limits start a short
-time after the segment. For that time, the segment has the limits of the
-last limits item, or the 60-second default.
+CAUTION: Two segment items after one limits item are an error. The second
+segment has no limits on Copter and Rover, and only 60 seconds on Plane.
 
 ### Segment messages
 
@@ -358,7 +427,9 @@ last limits item, or the 60-second default.
 | `Guided segment: no position, skipped` | The aircraft had no position from the EKF origin. The segment did not start |
 | `Guided segment: fence off, skipped` | No fence that limits the distance was on. The segment did not start. AUTO continues |
 | `Guided segment: default time limit 60 s` | The mission gave no time limit. The segment ends after 60 seconds |
-| `Guided segment: new time limit <n> s` | A limits item changed the time limit after the start of the segment |
+| `Guided segment: no limits` | Copter and Rover: the segment has no limits item, or a limits item with only zeros. It ends when a person acts |
+| `Guided segment: new limits` | An upload changed the limits of this segment. The segment started again with the new limits |
+| `Guided segment: limits not read, skipped` | The aircraft could not read the limits from its mission. The segment did not start. AUTO continues. Upload the mission again |
 | `Guided segment: time limit` | The time limit tripped. AUTO continues |
 | `Guided segment: ended, failsafe` | A failsafe or the fence flies the mission. The companion has no control. AUTO continues |
 | `Guided segment: lowest height` | The lowest height limit tripped. AUTO continues |

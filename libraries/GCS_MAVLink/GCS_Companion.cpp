@@ -57,6 +57,7 @@
 #include "GCS.h"
 #include "GCS_Message_Time.h"
 #include "GCS_Companion_Tables.h"
+#include "MissionItemProtocol.h"
 
 #include <string.h>
 #include <AP_HAL/AP_HAL.h>
@@ -78,7 +79,9 @@
 #include <AP_Scripting/AP_Scripting.h>
 #endif
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
+#include <AP_ExternalControl/AP_ExternalControl_UpdateLock.h>
 #include <AP_Vehicle/AP_Vehicle.h>
+#include <AP_Gripper/AP_Gripper.h>
 
 // the companion control over DDS: the RC cut-off and the mode rule
 #ifndef GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
@@ -280,6 +283,17 @@ bool GCS_MAVLINK::port_settings_changed() const
                         g.companion_port_live(), g.adsb_port_live(), g.payload_ports_live());
 }
 
+bool GCS::have_companion_link() const
+{
+    for (uint8_t i=0; i<_num_gcs; i++) {
+        const GCS_MAVLINK *c = _chan[i];
+        if (c != nullptr && c->link_class() == GCS_MAVLINK::SourceClass::COMPANION) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool GCS::port_settings_prearm_check(char *failure_msg, uint8_t failure_msg_len) const
 {
     for (uint8_t i=0; i<_num_gcs; i++) {
@@ -349,6 +363,16 @@ static bool companion_mode_permitted(uint32_t mode)
 }
 #endif
 
+void GCS_MAVLINK::note_mission_jump(const mavlink_message_t &msg) const
+{
+#if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
+    AP_ExternalControl *external_control = AP::externalcontrol();
+    if (external_control != nullptr && source_class(msg) == SourceClass::UNRESTRICTED) {
+        external_control->note_person();
+    }
+#endif
+}
+
 /*
   Vortex F-18 (R1): the state that the rules of the companion use. The
   rules are pure functions of this state, so that a test can give each
@@ -359,6 +383,8 @@ GCS_MAVLINK::CompanionState GCS_MAVLINK::companion_state()
     CompanionState state {};
     state.armed = hal.util->get_soft_armed();
     state.landing_target_limited = gcs().landing_target_limited();
+    // a vehicle with no companion control has only the upstream checks
+    state.disarm_permitted = true;
     state.boot_us = AP_HAL::micros64();
 #if AP_RTC_ENABLED
     const AP_RTC *rtc = AP_RTC::get_singleton();
@@ -375,9 +401,11 @@ GCS_MAVLINK::CompanionState GCS_MAVLINK::companion_state()
 #if GCS_COMPANION_EXTERNAL_CONTROL_ENABLED
     const AP_ExternalControl *external_control = AP::externalcontrol();
     if (external_control != nullptr) {
-        state.cut_off = external_control->companion_locked_out();
+        state.cut_off = external_control->companion_cut_off();
+        state.gripper_locked = external_control->companion_locked_out();
         state.safety_mode_permitted = external_control->companion_mode_class_allowed(true);
         state.mission_permitted = external_control->companion_mission_change_allowed();
+        state.disarm_permitted = external_control->companion_disarm_allowed();
         state.mode_permitted = companion_mode_permitted;
 #if GCS_COMPANION_UPDATE_LOCK_ENABLED
         state.bootloader_permitted = external_control->update_lock_active();
@@ -683,17 +711,46 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
     return GateResult::REFUSE_SILENT;
 }
 
-bool GCS_MAVLINK::companion_parameter_permitted(const char *name, float value, bool armed)
+/*
+  Vortex: true if the fields that the command can use are numbers. The check is
+  before each comparison and each conversion of a value: a value that is no
+  number has no order and no integer, and it stops a simulator there. numbers
+  comes from the row of the command (CommandNumbers).
+ */
+static bool command_values_usable(const mavlink_command_int_t &packet, uint8_t numbers)
+{
+    // the sequence of the bits in CommandNumbers
+    const float values[] { packet.z, packet.param1, packet.param2, packet.param3, packet.param4 };
+    // the first field where NaN is "not set", 0 for none
+    const uint8_t nan_from = numbers / NAN_FROM_1;
+
+    for (size_t i = 0; i < ARRAY_SIZE(values); i++) {
+        if ((numbers & (1U << i)) == 0 || isfinite(values[i])) {
+            continue;
+        }
+        if (!isnan(values[i]) || nan_from == 0 || i < nan_from) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool GCS_MAVLINK::companion_parameter_permitted(const char *name, float value, bool armed, float present)
 {
     for (const auto &row : companion_parameters) {
         // AP_Param::find() ignores the case of the letters, so this test
         // also does. A name of 16 characters can have no zero at its end
         if (strncasecmp(name, row.name, AP_MAX_NAME_SIZE) == 0) {
-            // a value that is not a number is not zero
-            return !armed || is_zero(value);
+            return AP_ExternalControl_UpdateLock::companion_write_permitted(value, armed, present);
         }
     }
     return false;
+}
+
+bool GCS_MAVLINK::update_lock_write_refused(const char *name, float value, bool armed)
+{
+    return strncasecmp(name, "DDS_UPD_LOCK", AP_MAX_NAME_SIZE) == 0 &&
+           !AP_ExternalControl_UpdateLock::write_permitted(value, armed);
 }
 
 /*
@@ -845,6 +902,9 @@ bool GCS_MAVLINK::restricted_command_refused(SourceClass source, const mavlink_c
     if (row == nullptr) {
         return true;
     }
+    if (!command_values_usable(packet, row->numbers)) {
+        return true;
+    }
 
     switch (row->rule) {
     case CommandRule::ALWAYS:
@@ -857,20 +917,20 @@ bool GCS_MAVLINK::restricted_command_refused(SourceClass source, const mavlink_c
         return state.cut_off || !state.mission_permitted;
 
     case CommandRule::GRIPPER:
-        // S-101: the pilot's RC switch and the station can always release
-        if (state.cut_off) {
+        // S-101: the pilot's RC switch and the station can always release.
+        // With no DDS client the cut-off does not stop the gripper
+        if (state.gripper_locked) {
             result = MAV_RESULT_TEMPORARILY_REJECTED;
         }
-        return state.cut_off;
+        return state.gripper_locked;
 
     case CommandRule::DISARM:
-        // a disarm has the upstream checks. param2 is the force value. The
-        // cut-off refuses it, as on DDS
-        return state.cut_off || !is_zero(packet.param1) || !is_zero(packet.param2);
+        // param2 is the force value. The cut-off and a vehicle that flies or
+        // moves refuse the disarm, as on DDS. Then come the upstream checks
+        return state.cut_off || !state.disarm_permitted || !is_number(packet.param1, 0) || !is_number(packet.param2, 0);
 
     case CommandRule::MODE:
-        if (!isfinite(packet.param1) || !isfinite(packet.param2) ||
-            packet.param1 < 0 || packet.param1 > UINT8_MAX ||
+        if (packet.param1 < 0 || packet.param1 > UINT8_MAX ||
             packet.param2 < 0 || packet.param2 > UINT8_MAX) {
             return true;
         }
@@ -886,11 +946,11 @@ bool GCS_MAVLINK::restricted_command_refused(SourceClass source, const mavlink_c
     case CommandRule::REBOOT: {
         // each other field has a second meaning: a reboot while armed
         // (param6), the DFU mode, or a test fault
-        const bool to_bootloader = is_equal(packet.param1, 3.0f);
+        const bool to_bootloader = is_number(packet.param1, 3);
         if (state.armed ||
-            !(is_equal(packet.param1, 1.0f) || to_bootloader) ||
-            !is_zero(packet.param2) || !is_zero(packet.param3) || !is_zero(packet.param4) ||
-            packet.x != 0 || packet.y != 0 || !is_zero(packet.z)) {
+            !(is_number(packet.param1, 1) || to_bootloader) ||
+            !is_number(packet.param2, 0) || !is_number(packet.param3, 0) || !is_number(packet.param4, 0) ||
+            packet.x != 0 || packet.y != 0 || !is_number(packet.z, 0)) {
             return true;
         }
         // the lease stops each arm during the install (S-150)
@@ -1058,6 +1118,19 @@ bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const
   - VX_RETURN: the state of the Return around obstacles (Copter), only in
     that part of the return, then the value 0 one time. AC_Avoid_Return.h has
     the numbers and the bits. time_boot_ms is the start of the state.
+  - VX_POS: does the vehicle know its position? Bit 0: the position is only an
+    estimate, because the active estimator uses no measurement of it. Bit 1:
+    the estimator moved the position by 10 m or more in the last 10 s, while
+    the vehicle was armed. Bit 2: a different estimator than EKF3 is active.
+    AP_Vehicle_PositionWatch.h has the rules. The rate is the one of VX_FENCE.
+  - VX_FSUM: the checksum of the active fence (AC_Fence_Sum.h). 0 with no fence
+    type on, while an upload of a fence runs, and until the vehicle loads a new
+    fence. 1 Hz. A change has no send of its own.
+  - VX_GRIP: the last change of the gripper. Bits 0-3 are the state, bits 4-7
+    the source of the command, bits 8-15 the gripper, bits 16-30 the number of
+    the change, see AP_Gripper_Record.h. time_boot_ms is the time of the change.
+    Nothing is sent before the first change. A change is sent at once, 3 times
+    at 1 Hz, then each 10 s.
   - VX_CRASH: (cause << 24) | count, see GCS::VortexCrashCause. The count
     is 0 at boot and goes up by one at each event, so the first event has
     count 1. time_boot_ms is the time of the event. Each event is sent
@@ -1065,8 +1138,14 @@ bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const
     time with the same value and time_boot_ms. A newer event replaces an
     older one.
 
+  A build for a small flash sends none of them (AP_MAVLINK_VORTEX_EVENTS_ENABLED).
+  All but VX_FENCE and VX_CRASH also have a build option of their own:
+  AP_VEHICLE_MODE_STATUS_ENABLED, AP_VEHICLE_POSITION_WATCH_ENABLED,
+  AP_FENCE_SUM_ENABLED and AP_GRIPPER_RECORD_ENABLED.
+
   Names are NUL-filled to the 10 bytes of the field.
  */
+#if AP_MAVLINK_VORTEX_EVENTS_ENABLED
 void GCS::vortex_crash_event(VortexCrashCause cause)
 {
     WITH_SEMAPHORE(vortex_crash_sem);
@@ -1086,7 +1165,15 @@ bool GCS::vortex_crash_last(uint32_t &count, uint8_t &cause, uint32_t &time_boot
     time_boot_ms = vortex_crash_ms;
     return true;
 }
+#endif  // AP_MAVLINK_VORTEX_EVENTS_ENABLED
 
+bool GCS::fence_upload_runs() const
+{
+    const MissionItemProtocol *protocol = get_prot_for_mission_type(MAV_MISSION_TYPE_FENCE);
+    return protocol != nullptr && protocol->receiving;
+}
+
+#if AP_MAVLINK_VORTEX_EVENTS_ENABLED
 void GCS_MAVLINK::send_vortex_named_int(const char *name, uint32_t time_boot_ms, int32_t value)
 {
     char nul_filled_name[MAVLINK_MSG_NAMED_VALUE_INT_FIELD_NAME_LEN+1] {};
@@ -1124,7 +1211,18 @@ void GCS_MAVLINK::send_vortex_events()
 #endif
     send_vortex_state(vortex_events.fence, "VX_FENCE", now_ms, now_ms, fence_value, 0);
 
-#if AP_VEHICLE_ENABLED
+#if AP_FENCE_SUM_ENABLED
+    if (now_ms - vortex_events.fence_sum_ms >= 1000 && HAVE_PAYLOAD_SPACE(chan, NAMED_VALUE_INT)) {
+        int32_t fence_sum = 0;
+        if (fence != nullptr && !gcs().fence_upload_runs()) {
+            fence_sum = fence->get_content_sum();
+        }
+        send_vortex_named_int("VX_FSUM", now_ms, fence_sum);
+        vortex_events.fence_sum_ms = now_ms;
+    }
+#endif
+
+#if AP_VEHICLE_MODE_STATUS_ENABLED
     const AP_Vehicle *vehicle = AP::vehicle();
     if (vehicle != nullptr && vehicle->get_mode_status().valid()) {
         const AP_Vehicle_ModeStatus &status = vehicle->get_mode_status();
@@ -1138,6 +1236,20 @@ void GCS_MAVLINK::send_vortex_events()
         const int32_t return_value = status.return_value();
         if (return_value != 0 || vortex_events.return_state.sent_nonzero()) {
             send_vortex_state(vortex_events.return_state, "VX_RETURN", now_ms, status.return_start_ms(), return_value, status.return_start_ms());
+        }
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+        send_vortex_state(vortex_events.position, "VX_POS", now_ms, now_ms, vehicle->get_position_watch().value(), 0);
+#endif
+    }
+#endif
+
+#if AP_GRIPPER_RECORD_ENABLED
+    const AP_Gripper *gripper = AP_Gripper::get_singleton();
+    if (gripper != nullptr) {
+        const AP_Gripper_Record &record = gripper->get_record();
+        if (vortex_events.gripper.due(now_ms, record.change_number()) && HAVE_PAYLOAD_SPACE(chan, NAMED_VALUE_INT)) {
+            send_vortex_named_int("VX_GRIP", record.change_time_ms(), record.value());
+            vortex_events.gripper.sent(now_ms, record.change_number());
         }
     }
 #endif
@@ -1174,5 +1286,6 @@ void GCS_MAVLINK::send_vortex_events()
         vortex_events.crash_last_ms = now_ms;
     }
 }
+#endif  // AP_MAVLINK_VORTEX_EVENTS_ENABLED
 
 #endif  // HAL_GCS_ENABLED

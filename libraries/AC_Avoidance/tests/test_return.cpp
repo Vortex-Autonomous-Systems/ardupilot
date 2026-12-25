@@ -6,6 +6,7 @@
 #include <AP_gtest.h>
 
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Math/AP_Math.h>
 #include <AC_Avoidance/AC_Avoid_Return.h>
 
 #include <string.h>
@@ -39,6 +40,7 @@ protected:
         in.can_go_back = true;
         in.back_m = 5;
         in.back_speed_ms = 2;
+        in.up_m = 20;
         in.room_m = 30;
         in.step_m = 10;
         in.climb_min_m = 2;
@@ -49,8 +51,15 @@ protected:
         in.path_m = 185;
         in.battery_ends = true;
         in.wait_ms = 5000;
-        now = 100000;
+        now = first_ms;
         r.start(now);
+    }
+    // the end of a climb of height_m
+    void climbs(float height_m)
+    {
+        in.up_m += height_m;
+        in.room_m -= height_m;
+        in.arrived = true;
     }
     // one message each 100 ms, and one call each 100 ms
     Action step(uint32_t ms = 100)
@@ -92,6 +101,7 @@ protected:
     Return::Input in;
     Return r;
     uint32_t now;
+    uint32_t first_ms = 100000;     // the start of the return leg
 };
 
 TEST_F(ReturnRules, OffDoesNothing)
@@ -193,16 +203,17 @@ TEST_F(ReturnRules, WaitBackClimbTry)
     EXPECT_EQ(Action::CLIMB_STEP, step());
     in.way = Way::BLOCKED;
     EXPECT_EQ(Action::NONE, step(12000));
-    in.arrived = true;
+    climbs(10);
     EXPECT_EQ(Action::HOLD, step());
     EXPECT_EQ(State::WAIT, r.get_state());
     // the second climb: the vehicle left the place of the stop
     EXPECT_EQ(Action::CLIMB_STEP, step(5000));
     EXPECT_EQ(2, r.get_tries());
-    in.arrived = true;
-    EXPECT_EQ(Action::HOLD, step());
-    // the way over the obstacle is free for 2 s
+    // the way over the obstacle gets free in the climb, 10 m below its end
     in.way = Way::FREE;
+    climbs(10);
+    EXPECT_EQ(Action::HOLD, step());
+    // it must be free for 2 s
     EXPECT_EQ(Action::NONE, step(1900));
     EXPECT_EQ(Action::FLY_HOME, step(200));
     EXPECT_EQ(State::CLEAR, r.get_state());
@@ -282,9 +293,37 @@ TEST_F(ReturnRules, TheBrakeCanEndWithNoClimb)
     ASSERT_EQ(Action::HOLD, step());
     in.battery_critical = true;
     EXPECT_EQ(Action::LAND, step());
-    EXPECT_FALSE(r.holds());
+    EXPECT_TRUE(r.holds());
     in.stands = true;
-    EXPECT_EQ(Action::NONE, step(1000));
+    EXPECT_EQ(Action::NONE, step(900));
+}
+
+// The mode does not change to LAND: the vehicle holds its place, also with a movement before, and it asks each second
+TEST_F(ReturnRules, LandsAgain)
+{
+    for (uint8_t i = 0; i < 3; i++) {
+        SetUp();
+        if (i == 0) {
+            to_wait();
+        } else if (i == 1) {
+            to_wait();
+            ASSERT_EQ(Action::FLY_BACK, step(5000));
+        } else {
+            to_climb();
+        }
+        in.battery_critical = true;
+        ASSERT_EQ(Action::LAND, step());
+        const uint32_t state_ms = r.get_state_ms();
+        for (uint8_t k = 0; k < 20; k++) {
+            EXPECT_TRUE(r.holds());
+            EXPECT_FALSE(r.flies_home());
+            EXPECT_EQ(Action::NONE, step(900));
+            EXPECT_EQ(Action::LAND, step());
+            EXPECT_EQ(State::LANDS, r.get_state());
+        }
+        // the start of the state for VX_RETURN does not change
+        EXPECT_EQ(state_ms, r.get_state_ms());
+    }
 }
 
 // a brake that is longer than RTL_OBS_WAIT
@@ -357,7 +396,7 @@ TEST_F(ReturnRules, CeilingAndNoEndWithAGoodBattery)
     EXPECT_EQ(Action::LAND, step());
     EXPECT_EQ(State::LANDS, r.get_state());
     EXPECT_EQ(Cause::BATTERY, r.get_cause());
-    EXPECT_EQ(Action::NONE, step(10000));
+    EXPECT_EQ(Action::NONE, step(900));
 }
 
 TEST_F(ReturnRules, CriticalBatteryInEachStop)
@@ -544,20 +583,107 @@ TEST_F(ReturnRules, LostDataInFlight)
     EXPECT_EQ(Action::NONE, step());
     EXPECT_EQ(State::STRAIGHT, r.get_state());
     EXPECT_EQ(Cause::NO_DATA, r.get_cause());
-    EXPECT_FALSE(r.limits_speed());
     in.data_good = true;
     EXPECT_EQ(Action::NONE, step(2900));
     EXPECT_EQ(State::STRAIGHT, r.get_state());
     EXPECT_EQ(Action::NONE, step(200));
     EXPECT_EQ(State::CLEAR, r.get_state());
-    // it comes back with an obstacle
-    in.data_plausible = false;
-    EXPECT_EQ(Action::NONE, step());
-    EXPECT_EQ(Cause::NOT_PLAUSIBLE, r.get_cause());
-    in.data_plausible = true;
+}
+
+// Data that comes back with an obstacle in the way: two messages, as with no gap. The free way needs its 3 s
+TEST_F(ReturnRules, ObstacleAfterAGapOfTheData)
+{
+    for (const uint32_t gap_ms : { 100, 600, 3000, 3600000 }) {
+        for (uint8_t i = 0; i < 4; i++) {
+            SCOPED_TRACE(testing::Message() << "gap " << gap_ms << " case " << unsigned(i));
+            SetUp();
+            to_clear();
+            if (i == 0) {
+                in.data_good = false;
+            } else if (i == 1) {
+                // the wrong data shows an obstacle all the time. It does not count
+                in.data_plausible = false;
+                in.way = Way::BLOCKED;
+            } else if (i == 2) {
+                in.avoid = false;
+                in.way = Way::BLOCKED;
+            } else {
+                in.battery_critical = true;
+                in.way = Way::NOT_KNOWN;
+            }
+            step(gap_ms + 100);
+            ASSERT_EQ(i == 2 ? State::SWITCHED_OFF : State::STRAIGHT, r.get_state());
+            in.battery_critical = false;
+            in.avoid = true;
+            in.data_good = true;
+            in.data_plausible = true;
+            // one message with an obstacle is not sufficient
+            in.way = Way::BLOCKED;
+            EXPECT_EQ(Action::NONE, step());
+            in.way = Way::FREE;
+            EXPECT_EQ(Action::NONE, step());
+            in.way = Way::BLOCKED;
+            EXPECT_EQ(Action::NONE, step());
+            EXPECT_EQ(State::STRAIGHT, r.get_state());
+            EXPECT_EQ(Action::HOLD, step(i == 2 ? 200 : 100));
+            EXPECT_EQ(State::WAIT, r.get_state());
+            EXPECT_EQ(Cause::OBSTACLE, r.get_cause());
+            EXPECT_TRUE(r.held());
+        }
+    }
+    // the same message two times does not count
+    SetUp();
+    to_clear();
+    in.data_good = false;
+    step(600);
+    in.data_good = true;
     in.way = Way::BLOCKED;
-    EXPECT_EQ(Action::HOLD, step(3100));
-    EXPECT_EQ(State::WAIT, r.get_state());
+    EXPECT_EQ(Action::NONE, step());
+    now += 100;
+    EXPECT_EQ(Action::NONE, r.update(now, in));
+}
+
+// After a gap the vehicle must be able to stop in the range of its data
+TEST_F(ReturnRules, SpeedInAGapOfTheData)
+{
+    to_clear();
+    in.data_good = false;
+    step(2900);
+    EXPECT_EQ(State::STRAIGHT, r.get_state());
+    EXPECT_TRUE(r.limits_speed());
+    step(200);
+    EXPECT_FALSE(r.limits_speed());
+    step(60000);
+    EXPECT_FALSE(r.limits_speed());
+    // the data is back: the limit comes at once
+    in.data_good = true;
+    step();
+    EXPECT_EQ(State::STRAIGHT, r.get_state());
+    EXPECT_TRUE(r.limits_speed());
+    // data that does not show the way gives no limit
+    in.way = Way::NOT_KNOWN;
+    step(2900);
+    EXPECT_TRUE(r.limits_speed());
+    step(200);
+    EXPECT_EQ(State::STRAIGHT, r.get_state());
+    EXPECT_FALSE(r.limits_speed());
+
+    // no data from the start: there is no range. The return starts soon after the start of the autopilot
+    first_ms = 0;
+    SetUp();
+    in.data_good = false;
+    step();
+    EXPECT_EQ(State::STRAIGHT, r.get_state());
+    EXPECT_FALSE(r.limits_speed());
+
+    // after the time limit the vehicle does not stop any more, and it needs no limit
+    SetUp();
+    in.battery_ends = false;
+    in.room_m = 0;
+    to_wait();
+    EXPECT_EQ(Action::FLY_HOME, step(300000));
+    EXPECT_EQ(State::STRAIGHT, r.get_state());
+    EXPECT_FALSE(r.limits_speed());
 }
 
 TEST_F(ReturnRules, LostDataAtTheStart)
@@ -706,8 +832,7 @@ TEST_F(ReturnRules, SmallClimbWithNoGoodData)
     to_wait();
     for (uint8_t i = 0; i < 2; i++) {
         ASSERT_EQ(Action::CLIMB_STEP, step(5000));
-        in.room_m -= r.get_climb_m();
-        in.arrived = true;
+        climbs(r.get_climb_m());
         ASSERT_EQ(Action::HOLD, step());
     }
     ASSERT_FLOAT_EQ(5, in.room_m);
@@ -727,7 +852,7 @@ TEST_F(ReturnRules, SmallClimbWithNoGoodData)
     to_wait();
     in.data_good = false;
     ASSERT_EQ(Action::CLIMB_ALL, step());
-    for (in.room_m = 30; in.room_m > 0.5f; in.room_m -= 1) {
+    for (in.room_m = 30; in.room_m > 0.5f; in.room_m -= 1, in.up_m += 1) {
         EXPECT_EQ(Action::NONE, step(1000));
         EXPECT_EQ(State::RISE, r.get_state());
     }
@@ -1040,6 +1165,7 @@ TEST_F(ReturnRules, StepAndCeiling)
                     if (step(1000) == Action::CLIMB_STEP) {
                         ASSERT_GE(r.get_climb_m(), 1.0f) << ceiling << " " << step_m << " " << min_m;
                         height += r.get_climb_m();
+                        in.up_m = 20 + height;
                         in.room_m = ceiling - height;
                         in.arrived = true;
                         climbs++;
@@ -1059,6 +1185,254 @@ TEST_F(ReturnRules, StepAndCeiling)
     in.data_good = false;
     ASSERT_EQ(Action::CLIMB_ALL, step());
     EXPECT_FLOAT_EQ(30, r.get_climb_m());
+}
+
+// The vehicle flies over an obstacle only AVOID_MARGIN (2 m) or more above the last height with the obstacle in the way.
+// The way gets free top_m below the end of the climb of 10 m
+TEST_F(ReturnRules, HeightAboveTheObstacle)
+{
+    for (const float top_m : { 0.0f, 0.2f, 1.0f, 1.6f, 1.8f, 2.5f, 9.0f }) {
+        SCOPED_TRACE(top_m);
+        SetUp();
+        to_climb();
+        // the vehicle sees the obstacle up to its top
+        in.up_m = 30 - top_m;
+        in.room_m = 20 + top_m;
+        EXPECT_EQ(Action::NONE, step(1000));
+        in.way = Way::FREE;
+        climbs(top_m);
+        EXPECT_EQ(Action::HOLD, step());
+        EXPECT_EQ(Action::NONE, step(1900));
+        if (top_m > 1.7f) {
+            EXPECT_EQ(Action::FLY_HOME, step());
+            continue;
+        }
+        EXPECT_EQ(Action::CLIMB_STEP, step());
+        EXPECT_EQ(State::CLIMB, r.get_state());
+        EXPECT_NEAR(2 - top_m, r.get_climb_m(), 0.01f);
+        EXPECT_STREQ("way is free, climb above the obstacle", r.text(State::WAIT, false));
+        EXPECT_LE(strlen("Return: ") + strlen(r.text(State::WAIT, false)), 50U);
+        // it is no new try
+        EXPECT_EQ(1, r.get_tries());
+        climbs(r.get_climb_m());
+        EXPECT_EQ(Action::HOLD, step());
+        // it looks again
+        EXPECT_EQ(Action::NONE, step(1900));
+        EXPECT_EQ(Action::FLY_HOME, step());
+        EXPECT_EQ(State::CLEAR, r.get_state());
+        // the next obstacle has its own height: it goes away in the wait
+        in.way = Way::BLOCKED;
+        EXPECT_EQ(Action::HOLD, step(200));
+        EXPECT_EQ(Action::NONE, step(1000));
+        in.way = Way::FREE;
+        EXPECT_EQ(Action::FLY_HOME, step(2100));
+    }
+
+    // in the climb to the margin there is an obstacle again: a new climb with its rule
+    SetUp();
+    to_climb();
+    climbs(10);
+    in.arrived = false;
+    ASSERT_EQ(Action::NONE, step(300));
+    in.arrived = true;
+    ASSERT_EQ(Action::HOLD, step());
+    in.way = Way::FREE;
+    ASSERT_EQ(Action::CLIMB_STEP, step(2100));
+    in.way = Way::BLOCKED;
+    climbs(2);
+    EXPECT_EQ(Action::HOLD, step());
+    EXPECT_EQ(Action::CLIMB_STEP, step(5000));
+    EXPECT_FLOAT_EQ(10, r.get_climb_m());
+    EXPECT_STREQ("no way, climb and try again", r.text(State::WAIT, false));
+
+    // a height with no data of the way is no height above the obstacle
+    SetUp();
+    to_climb();
+    in.way = Way::NOT_KNOWN;
+    climbs(10);
+    in.arrived = false;
+    ASSERT_EQ(Action::NONE, step(300));
+    in.way = Way::FREE;
+    in.arrived = true;
+    ASSERT_EQ(Action::HOLD, step());
+    EXPECT_EQ(Action::CLIMB_STEP, step(2000));
+    EXPECT_FLOAT_EQ(2, r.get_climb_m());
+
+    // the same for the climb with no data: the data comes back 9 m above the start and shows a free way
+    SetUp();
+    to_wait();
+    in.data_good = false;
+    ASSERT_EQ(Action::CLIMB_ALL, step());
+    climbs(9);
+    in.arrived = false;
+    ASSERT_EQ(Action::NONE, step());
+    in.data_good = true;
+    in.way = Way::FREE;
+    climbs(1);
+    in.arrived = false;
+    ASSERT_EQ(Action::HOLD, step(3000));
+    EXPECT_EQ(Action::CLIMB_STEP, step(2000));
+    EXPECT_FLOAT_EQ(1, r.get_climb_m());
+}
+
+// The ceiling is less than the margin above the obstacle: the vehicle does not fly over it. The ends are the ones of a wait
+TEST_F(ReturnRules, CeilingTooLowAboveTheObstacle)
+{
+    auto too_low = [&]() -> void {
+        SetUp();
+        in.room_m = 10;
+        to_climb();
+        // the top is 0.5 m below the ceiling
+        in.up_m = 29.5f;
+        in.room_m = 0.5f;
+        ASSERT_EQ(Action::NONE, step(1000));
+        in.way = Way::FREE;
+        climbs(0.5f);
+        ASSERT_EQ(Action::HOLD, step());
+        ASSERT_EQ(Action::NONE, step(1900));
+        ASSERT_FALSE(r.remind(now));
+        ASSERT_STREQ("obstacle, wait. Way out: straight home", r.wait_text());
+        ASSERT_EQ(Action::NONE, step());
+    };
+    too_low();
+    // the text comes at once, one time, and then each 60 s
+    const uint32_t start = now;
+    EXPECT_TRUE(r.remind(now));
+    EXPECT_STREQ("ceiling too low, select a mode", r.wait_text());
+    EXPECT_LE(strlen("Return: ") + strlen(r.wait_text()), 50U);
+    EXPECT_FALSE(r.remind(start + 59900));
+    EXPECT_TRUE(r.remind(start + 60000));
+    for (uint32_t s = 0; s < 3600; s++) {
+        ASSERT_EQ(Action::NONE, step(1000));
+    }
+    EXPECT_EQ(State::WAIT, r.get_state());
+    EXPECT_TRUE(r.held());
+    in.battery_critical = true;
+    EXPECT_EQ(Action::LAND, step());
+
+    // a person selects straight home
+    too_low();
+    in.avoid = false;
+    EXPECT_EQ(Action::FLY_HOME, step());
+
+    // the station permits more height
+    too_low();
+    in.room_m = 1.1f;
+    EXPECT_EQ(Action::NONE, step(1000));
+    in.room_m = 1.3f;
+    EXPECT_EQ(Action::CLIMB_STEP, step());
+    EXPECT_FLOAT_EQ(1.3f, r.get_climb_m());
+    EXPECT_STREQ("obstacle, wait. Way out: straight home", r.wait_text());
+    // the companion knows a way
+    too_low();
+    in.path_points = 1;
+    EXPECT_EQ(Action::HOLD, step());
+    EXPECT_EQ(Goal::LEG, r.goal());
+    EXPECT_STREQ("obstacle, wait. Way out: straight home", r.wait_text());
+    // the time limit, if the battery cannot end it
+    too_low();
+    in.battery_ends = false;
+    EXPECT_EQ(Action::FLY_HOME, step(300000));
+    EXPECT_EQ(Cause::TIME, r.get_cause());
+
+    // with an obstacle in the way again the text is the usual one
+    too_low();
+    in.way = Way::BLOCKED;
+    step(200);
+    EXPECT_STREQ("obstacle, wait. Way out: straight home", r.wait_text());
+}
+
+// With no climb the obstacle went away: the vehicle flies home with no more height, also with no room
+TEST_F(ReturnRules, ObstacleThatGoesAway)
+{
+    in.room_m = 0;
+    to_wait();
+    EXPECT_EQ(Action::NONE, step(20000));
+    in.way = Way::FREE;
+    EXPECT_EQ(Action::NONE, step(1900));
+    EXPECT_EQ(Action::FLY_HOME, step());
+}
+
+// The ceiling comes lower in the flight back, for example with a new RTL_OBS_CLIMB: no climb, and never a descent
+TEST_F(ReturnRules, NoClimbWithNoRoom)
+{
+    for (const float room_m : { -20.0f, -1.5f, 0.0f, 0.5f, 1.9f }) {
+        for (const bool stands : { true, false }) {
+            SCOPED_TRACE(room_m);
+            SetUp();
+            to_wait();
+            ASSERT_EQ(Action::FLY_BACK, step(5000));
+            in.room_m = room_m;
+            in.arrived = true;
+            in.stands = stands;
+            EXPECT_EQ(Action::HOLD, step());
+            EXPECT_EQ(State::WAIT, r.get_state());
+            in.stands = true;
+            for (uint8_t s = 0; s < 120; s++) {
+                ASSERT_EQ(Action::NONE, step(1000));
+                ASSERT_EQ(State::WAIT, r.get_state());
+                ASSERT_GE(r.get_climb_m(), 0.0f);
+            }
+            // the height is there again: the vehicle climbs, with no second flight back
+            in.room_m = 2;
+            EXPECT_EQ(Action::CLIMB_STEP, step(5000));
+            EXPECT_FLOAT_EQ(2, r.get_climb_m());
+        }
+    }
+}
+
+// An obstacle above the vehicle comes into the view of its sensor in a climb: the climb stops
+TEST_F(ReturnRules, CeilingThatComesLowerInAClimb)
+{
+    // 3 m of the 10 m are flown, and only 4 m are permitted
+    to_climb();
+    in.up_m = 23;
+    in.room_m = 27;
+    EXPECT_EQ(Action::NONE, step());
+    // less than 1 m is an error of the height
+    in.room_m = 6.1f;
+    EXPECT_EQ(Action::NONE, step());
+    in.room_m = 4;
+    EXPECT_EQ(Action::HOLD, step());
+    EXPECT_EQ(State::WAIT, r.get_state());
+    EXPECT_EQ(Action::CLIMB_STEP, step(5000));
+    EXPECT_FLOAT_EQ(4, r.get_climb_m());
+
+    // The climb with no data. After less than one step the vehicle stays there: nothing shows that the way is free
+    SetUp();
+    to_wait();
+    in.data_good = false;
+    ASSERT_EQ(Action::CLIMB_ALL, step());
+    in.up_m = 28;
+    in.room_m = 5;
+    EXPECT_EQ(Action::HOLD, step());
+    EXPECT_EQ(State::WAIT, r.get_state());
+    EXPECT_EQ(Cause::NO_DATA, r.get_cause());
+    EXPECT_EQ(Action::NONE, step(60000));
+    // the height is there again
+    in.room_m = 9;
+    EXPECT_EQ(Action::CLIMB_ALL, step());
+
+    // after one step it flies home
+    SetUp();
+    to_wait();
+    in.data_good = false;
+    ASSERT_EQ(Action::CLIMB_ALL, step());
+    in.up_m = 29;
+    in.room_m = 5;
+    EXPECT_EQ(Action::FLY_HOME, step());
+    EXPECT_EQ(State::STRAIGHT, r.get_state());
+
+    // the time limit ended the tries: each climb is sufficient
+    SetUp();
+    in.battery_ends = false;
+    in.wait_ms = 400000;
+    to_wait();
+    ASSERT_EQ(Action::CLIMB_ALL, step(300000));
+    in.up_m = 22;
+    in.room_m = 0;
+    EXPECT_EQ(Action::FLY_HOME, step());
+    EXPECT_EQ(Cause::TIME, r.get_cause());
 }
 
 TEST_F(ReturnRules, WrongWaysDoNotStopTheClimbs)
@@ -1223,6 +1597,35 @@ TEST_F(ReturnRules, NoWayTextOneTime)
     EXPECT_GT(r.get_tries(), 5);
 }
 
+// The time of the autopilot starts again after 49 days. Here this comes 100 s after the start of the return leg
+TEST_F(ReturnRules, TheTimeStartsAgain)
+{
+    first_ms = UINT32_MAX - 100000U;
+    SetUp();
+    in.battery_ends = false;
+    in.room_m = 1;
+    to_wait();
+    EXPECT_EQ(Action::NONE, step(299000));
+    EXPECT_EQ(1, r.seconds_left());
+    EXPECT_EQ(Action::FLY_HOME, step(1000));
+    EXPECT_EQ(State::STRAIGHT, r.get_state());
+
+    // the data stops before it and comes back after it
+    SetUp();
+    to_clear();
+    step(99000);
+    in.data_good = false;
+    step(2900);
+    EXPECT_TRUE(r.limits_speed());
+    step(200);
+    EXPECT_FALSE(r.limits_speed());
+    in.data_good = true;
+    step(2900);
+    EXPECT_EQ(State::STRAIGHT, r.get_state());
+    step(200);
+    EXPECT_EQ(State::CLEAR, r.get_state());
+}
+
 // Random inputs: with no battery end, the time of the stops has a limit. A
 // critical battery ends each stop
 TEST_F(ReturnRules, EachStateHasAnEnd)
@@ -1233,6 +1636,8 @@ TEST_F(ReturnRules, EachStateHasAnEnd)
         return (seed >> 16) % below;
     };
     for (uint16_t run = 0; run < 200; run++) {
+        // the time also starts again in some of the runs
+        first_ms = run % 4 == 0 ? UINT32_MAX - 100000U : 100000U;
         SetUp();
         in.battery_ends = false;
         uint32_t away_ms = 0;
@@ -1250,10 +1655,13 @@ TEST_F(ReturnRules, EachStateHasAnEnd)
             in.stands = random(3) != 0;
             in.path_points = random(40) == 0 ? 1 + random(5) : 0;
             in.can_go_back = random(2) == 0;
-            in.room_m = random(35);
+            in.room_m = float(random(40)) - 5.0f;
+            in.up_m = 20 + random(30);
             now += 100;
             in.messages++;
             r.update(now, in);
+            // a climb never goes down
+            ASSERT_GE(r.get_climb_m(), 0.0f);
             // the rise to the ceiling has its own time limit
             away_ms += r.flies_home() || r.get_state() == State::RISE ? 0 : 100;
         }

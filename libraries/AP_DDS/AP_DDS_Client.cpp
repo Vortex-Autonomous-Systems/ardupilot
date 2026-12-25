@@ -17,9 +17,11 @@
 #include <GCS_MAVLink/GCS.h>
 #include <AP_BattMonitor/AP_BattMonitor.h>
 #include <AP_AHRS/AP_AHRS.h>
+#include <AP_Notify/AP_Notify.h>
 #if AP_DDS_ARM_SERVER_ENABLED
 #include <AP_Arming/AP_Arming.h>
 # endif // AP_DDS_ARM_SERVER_ENABLED
+#include <AP_Stats/AP_Stats.h>
 #include <AP_Vehicle/AP_Vehicle.h>
 #include <AP_Common/AP_FWVersion.h>
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
@@ -49,11 +51,13 @@
 #include "AP_DDS_ExternalControl.h"
 #endif // AP_EXTERNAL_CONTROL_ENABLED
 #include "AP_DDS_Frames.h"
+#include "AP_DDS_Message_Values.h"
 
 #include "AP_DDS_Client.h"
 #include "AP_DDS_Topic_Table.h"
 #include "AP_DDS_Service_Table.h"
 #include "AP_DDS_External_Odom.h"
+#include "AP_DDS_Boot_Id.h"
 #include "AP_DDS_Update_Lock.h"
 #if AP_DDS_PARAMETER_SERVER_ENABLED
 #include "AP_DDS_Param_Value.h"
@@ -215,21 +219,21 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _SP_TIMEOUT
     // @DisplayName: DDS setpoint timeout
-    // @Description: If the companion is streaming a velocity, acceleration, attitude or rate setpoint and stops for longer than this, the vehicle stops and holds position. The companion stays in control and resumes by sending setpoints again. Set to 0 to disable.
+    // @Description: If the companion is streaming a velocity, acceleration, attitude or rate setpoint and stops for longer than this, the vehicle stops and holds position. The companion stays in control and resumes by sending setpoints again. The limit is never off: with companion control on the vehicle does not arm with a value that is not 1 to 1000. If such a value comes in flight, 500 ms operates.
     // @Units: ms
-    // @Range: 0 10000
+    // @Range: 1 1000
     // @Increment: 50
     // @User: Standard
-    AP_GROUPINFO("_SP_TIMEOUT", 11, AP_DDS_Client, setpoint_timeout_ms, 500),
+    AP_GROUPINFO("_SP_TIMEOUT", 11, AP_DDS_Client, setpoint_timeout_ms, AP_ExternalControl_TimeLimit::SETPOINT_DEFAULT_MS),
 
     // @Param: _HB_TIMEOUT
     // @DisplayName: DDS companion heartbeat timeout
-    // @Description: If the companion is in control (the vehicle is armed in GUIDED or in a companion segment of a mission) and its heartbeat stops for longer than this, the vehicle does the action selected by DDS_LOSS_ACT. The companion is then not in control until its next heartbeat, a disarm, or a new choice of GUIDED by the pilot or the station. Set to 0 to disable.
+    // @Description: If the companion is in control (the vehicle is armed in GUIDED or in a companion segment of a mission) and its heartbeat stops for longer than this, the vehicle does the action selected by DDS_LOSS_ACT. The companion is then not in control until its next heartbeat, a disarm, or a new choice of GUIDED by the pilot or the station. The limit is never off: with companion control on the vehicle does not arm with a value that is not 1 to 10000. If such a value comes in flight, 5000 ms operates.
     // @Units: ms
-    // @Range: 0 30000
+    // @Range: 1 10000
     // @Increment: 100
     // @User: Standard
-    AP_GROUPINFO("_HB_TIMEOUT", 12, AP_DDS_Client, heartbeat_timeout_ms, 5000),
+    AP_GROUPINFO("_HB_TIMEOUT", 12, AP_DDS_Client, heartbeat_timeout_ms, AP_ExternalControl_TimeLimit::HEARTBEAT_DEFAULT_MS),
 
     // @Param: _LOSS_ACT
     // @DisplayName: DDS companion loss action
@@ -240,7 +244,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _RC_CUT_CH
     // @DisplayName: DDS companion RC cut-off channel
-    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (1700 or above) the companion is not in control, and its setpoints, its commands and its mode changes are refused, over DDS and over MAVLink. The lock-out ends when the channel stays at 1500 or below for 0.5 s with valid RC input. With DDS_ENABLE at 1 and this parameter at 0 the vehicle does not arm, unless DDS_OPTIONS bit 2 (No RC by design) is set.
+    // @Description: RC input channel used by the pilot to lock the companion out. While this channel is high (1700 or above) the companion is not in control, and its setpoints, its commands and its mode changes are refused, over DDS and over MAVLink. The lock-out ends when the channel stays at 1500 or below for 0.5 s with valid RC input. With DDS_ENABLE at 1 and this parameter not from 1 to 16 the vehicle does not arm, unless DDS_OPTIONS bit 2 (No RC by design) is set.
     // @Range: 0 16
     // @Increment: 1
     // @User: Standard
@@ -257,7 +261,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 #if AP_DDS_IMU_PUB_ENABLED
     // @Param: _IMU_MS
     // @DisplayName: DDS IMU topic period
-    // @Description: Time between messages on the IMU topic (ap/imu/experimental/data). The default of 100 ms (10 Hz) leaves room on a serial PPP link; upstream ArduPilot uses 5 ms (200 Hz), which is also the shortest period used whatever this is set to.
+    // @Description: Time between messages on the IMU topic (ap/imu/experimental/data). The default is the value of ArduPilot, 5 ms (200 Hz). It is also the shortest period. A serial link to the companion can not carry this rate: the setup of the model then sets a longer period, for example 100 ms (10 Hz).
     // @Units: ms
     // @Range: 5 1000
     // @Increment: 1
@@ -268,7 +272,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 #if AP_DDS_TIME_PUB_ENABLED
     // @Param: _TIME_MS
     // @DisplayName: DDS time topic period
-    // @Description: Time between messages on the time topic (ap/time). The default of 100 ms (10 Hz) leaves room on a serial PPP link; upstream ArduPilot uses 10 ms (100 Hz), which is also the shortest period used whatever this is set to.
+    // @Description: Time between messages on the time topic (ap/time). The default is the value of ArduPilot, 10 ms (100 Hz). It is also the shortest period. A serial link to the companion can not carry this rate: the setup of the model then sets a longer period, for example 100 ms (10 Hz).
     // @Units: ms
     // @Range: 10 1000
     // @Increment: 1
@@ -295,16 +299,16 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 
     // @Param: _UPD_LOCK
     // @DisplayName: Update lock
-    // @Description: The lease of an update install (OTA), in seconds. While the value is above 0, the vehicle does not arm, with each method of arming, the RC included. The vehicle counts the value down by 1 each second and does not save each step. Each write starts the count again from the value written and saves it, so the lock also holds after a reboot. At 0 the vehicle saves 0 and sends a text to the station. The companion sets the lease before an install and sets 0 after it. The station can set 0. 0 is off.
+    // @Description: The lock of an update install (OTA). While the value is above 0, the vehicle does not arm, with each method of arming, the RC included. 30000 holds the lock until a write of 0, also after a restart or a power loss. A value from 1 to 1800 is a time in seconds: the vehicle counts it down by 1 each second and does not save each step. Each write starts the count again and saves the value, so the lock also holds after a reboot. Each other value above 1800 becomes 1800. At 0 the vehicle saves 0 and sends a text to the station. The companion sets the lock before an install and sets 0 after a complete update. The companion cannot replace 30000 by a time. The station can set 0 at all times. While the vehicle is armed only 0 is permitted. 0 is off.
     // @Units: s
-    // @Range: 0 1800
+    // @Range: 0 30000
     // @Increment: 1
     // @User: Advanced
     AP_GROUPINFO("_UPD_LOCK", AP_DDS_Update_Lock::PARAM_INDEX, AP_DDS_Client, update_lock_s, 0),
 
     // @Param: _LOSS_WAIT
     // @DisplayName: DDS companion loss wait
-    // @Description: With DDS_LOSS_ACT 0 (Hold), the time that the vehicle holds after the companion was lost, before it returns as with DDS_LOSS_ACT 1. It also applies when the fence goes off in a mission segment with no time limit. The return does not come if a person acts: a mode change, a new target, a takeoff or a pause of the station, or a stick that moves the vehicle. The heartbeat of the companion does not stop the time. A setpoint or a command of the companion that the vehicle accepts stops it. With a low battery the vehicle returns at once. A new value also applies to a wait that runs, from the start of that wait. The value 0 sets this function to off: the vehicle holds. Values from 1 to 9 give 10 s. A negative value gives 900 s.
+    // @Description: With DDS_LOSS_ACT 0 (Hold), the time that the vehicle holds after the companion was lost, before it returns as with DDS_LOSS_ACT 1. It also applies when the fence goes off in a mission segment with no time limit, when the fence goes off while the companion flies in GUIDED, and when the companion was lost in a hold mode that it selected itself (BRAKE, LOITER, QLOITER, HOLD). The return does not come if a person acts: a mode change, a new target, a takeoff or a pause of the station, or a stick that moves the vehicle. The heartbeat of the companion does not stop the time, but it ends the wait in a hold mode of the companion. A setpoint or a command of the companion that the vehicle accepts stops it. With a low battery the vehicle returns at once. A new value also applies to a wait that runs, from the start of that wait. The value 0 sets this function to off: the vehicle holds. Values from 1 to 9 give 10 s. A negative value gives 900 s.
     // @Units: s
     // @Range: 0 900
     // @Increment: 1
@@ -315,7 +319,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
 #if AP_DDS_CLOCK_PUB_ENABLED
     // @Param: _CLK_MS
     // @DisplayName: DDS clock topic period
-    // @Description: Time between messages on the clock topic (ap/clock). The default of 100 ms (10 Hz) leaves room on a serial PPP link; upstream ArduPilot uses 10 ms (100 Hz), which is also the shortest period used whatever this is set to.
+    // @Description: Time between messages on the clock topic (ap/clock). The default is the value of ArduPilot, 10 ms (100 Hz). It is also the shortest period. A serial link to the companion can not carry this rate: the setup of the model then sets a longer period, for example 100 ms (10 Hz).
     // @Units: ms
     // @Range: 10 1000
     // @Increment: 1
@@ -326,7 +330,7 @@ const AP_Param::GroupInfo AP_DDS_Client::var_info[] {
     AP_GROUPEND
 };
 
-#if AP_DDS_STATIC_TF_PUB_ENABLED | AP_DDS_LOCAL_POSE_PUB_ENABLED | AP_DDS_GEOPOSE_PUB_ENABLED | AP_DDS_IMU_PUB_ENABLED
+#if AP_DDS_STATIC_TF_PUB_ENABLED
 static void initialize(geometry_msgs_msg_Quaternion& q)
 {
     q.x = 0.0;
@@ -334,7 +338,7 @@ static void initialize(geometry_msgs_msg_Quaternion& q)
     q.z = 0.0;
     q.w = 1.0;
 }
-#endif // AP_DDS_STATIC_TF_PUB_ENABLED | AP_DDS_LOCAL_POSE_PUB_ENABLED | AP_DDS_GEOPOSE_PUB_ENABLED | AP_DDS_IMU_PUB_ENABLED
+#endif // AP_DDS_STATIC_TF_PUB_ENABLED
 
 AP_DDS_Client::~AP_DDS_Client()
 {
@@ -420,8 +424,8 @@ bool AP_DDS_Client::update_topic(sensor_msgs_msg_NavSatFix& msg, const uint8_t i
         break;
     }
     const auto loc = gps.location(instance);
-    msg.latitude = loc.lat * 1E-7;
-    msg.longitude = loc.lng * 1E-7;
+    msg.latitude = AP_DDS_Frames::degrees_from_1e7(loc.lat);
+    msg.longitude = AP_DDS_Frames::degrees_from_1e7(loc.lng);
 
     int32_t alt_cm;
     if (!loc.get_alt_cm(Location::AltFrame::ABSOLUTE, alt_cm)) {
@@ -524,7 +528,7 @@ void AP_DDS_Client::update_topic(sensor_msgs_msg_BatteryState& msg, const uint8_
     const float design_capacity = (float)battery.pack_capacity_mah(instance) * 0.001;
     msg.design_capacity = design_capacity;
 
-    uint8_t percentage;
+    uint8_t percentage = 0;
     if (battery.capacity_remaining_pct(percentage, instance)) {
         msg.percentage = percentage * 0.01;
         msg.charge = (percentage * design_capacity) * 0.01;
@@ -553,24 +557,47 @@ void AP_DDS_Client::update_topic(sensor_msgs_msg_BatteryState& msg, const uint8_
 
     msg.power_supply_technology = 0; //POWER_SUPPLY_TECHNOLOGY_UNKNOWN
 
-    if (battery.has_cell_voltages(instance)) {
-        const auto &cells = battery.get_cell_voltages(instance);
-        const uint8_t ncells_max = MIN(ARRAY_SIZE(msg.cell_voltage), ARRAY_SIZE(cells.cells));
-        for (uint8_t i=0; i< ncells_max; i++) {
-            msg.cell_voltage[i] = cells.cells[i] * 0.001;
-        }
-    }
+    // Vortex: a battery with no cell voltages gets zeros
+    const auto &cells = battery.get_cell_voltages(instance);
+    AP_DDS_Message_Values::copy_cell_voltages(cells.cells,
+            battery.has_cell_voltages(instance) ? ARRAY_SIZE(cells.cells) : 0,
+            msg.cell_voltage);
 }
 #endif // AP_DDS_BATTERY_STATE_PUB_ENABLED
 
-#if AP_DDS_LOCAL_POSE_PUB_ENABLED
-void AP_DDS_Client::update_topic(geometry_msgs_msg_PoseStamped& msg)
+/*
+  Vortex: the state of the estimate, for AP_DDS_Estimate. The caller holds the
+  semaphore of the AHRS: the flags and the values are then from the same update
+ */
+AP_DDS_Estimate::Input AP_DDS_Client::estimate_state()
 {
-    update_topic(msg.header.stamp);
-    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
+    const auto &ahrs = AP::ahrs();
+    AP_DDS_Estimate::Input in {};
+    if (!ahrs.get_filter_status(in.filter)) {
+        in.filter.value = 0;
+    }
+    in.inertial_nav = ahrs.have_inertial_nav();
+    in.ekf_bad = AP_Notify::flags.ekf_bad;
+    return in;
+}
 
+#if AP_DDS_LOCAL_POSE_PUB_ENABLED
+bool AP_DDS_Client::update_topic(geometry_msgs_msg_PoseStamped& msg)
+{
     auto &ahrs = AP::ahrs();
     WITH_SEMAPHORE(ahrs.get_semaphore());
+
+    // no message while the position or the attitude is not known
+    Vector3f position;
+    Quaternion orientation;
+    if (!AP_DDS_Estimate::position_known(estimate_state()) ||
+        !ahrs.get_relative_position_NED_home(position) ||
+        !ahrs.get_quaternion(orientation)) {
+        return false;
+    }
+
+    update_topic(msg.header.stamp);
+    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
 
     // ROS REP 103 uses the ENU convention:
     // X - East
@@ -584,12 +611,9 @@ void AP_DDS_Client::update_topic(geometry_msgs_msg_PoseStamped& msg)
     // As a consequence, to follow ROS REP 103, it is necessary to switch X and Y,
     // as well as invert Z
 
-    Vector3f position;
-    if (ahrs.get_relative_position_NED_home(position)) {
-        msg.pose.position.x = position[1];
-        msg.pose.position.y = position[0];
-        msg.pose.position.z = -position[2];
-    }
+    msg.pose.position.x = position[1];
+    msg.pose.position.y = position[0];
+    msg.pose.position.z = -position[2];
 
     // In ROS REP 103, axis orientation uses the following convention:
     // X - Forward
@@ -599,27 +623,27 @@ void AP_DDS_Client::update_topic(geometry_msgs_msg_PoseStamped& msg)
     // As a consequence, to follow ROS REP 103, it is necessary to switch X and Y,
     // as well as invert Z (NED to ENU conversion) as well as a 90 degree rotation in the Z axis
     // for x to point forward
-    Quaternion orientation;
-    if (ahrs.get_quaternion(orientation)) {
-        orientation = AP_DDS_Frames::attitude_ned_frd_to_enu_flu(orientation);
-        msg.pose.orientation.w = orientation[0];
-        msg.pose.orientation.x = orientation[1];
-        msg.pose.orientation.y = orientation[2];
-        msg.pose.orientation.z = orientation[3];
-    } else {
-        initialize(msg.pose.orientation);
-    }
+    orientation = AP_DDS_Frames::attitude_ned_frd_to_enu_flu(orientation);
+    AP_DDS_Frames::copy_quaternion(orientation, msg.pose.orientation);
+    return true;
 }
 #endif // AP_DDS_LOCAL_POSE_PUB_ENABLED
 
 #if AP_DDS_LOCAL_VEL_PUB_ENABLED
-void AP_DDS_Client::update_topic(geometry_msgs_msg_TwistStamped& msg)
+bool AP_DDS_Client::update_topic(geometry_msgs_msg_TwistStamped& msg)
 {
-    update_topic(msg.header.stamp);
-    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
-
     auto &ahrs = AP::ahrs();
     WITH_SEMAPHORE(ahrs.get_semaphore());
+
+    // no message while the velocity is not known. The IMU topic has the
+    // rates of the body at all times
+    Vector3f velocity;
+    if (!AP_DDS_Estimate::velocity_known(estimate_state()) || !ahrs.get_velocity_NED(velocity)) {
+        return false;
+    }
+
+    update_topic(msg.header.stamp);
+    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
 
     // ROS REP 103 uses the ENU convention:
     // X - East
@@ -632,12 +656,9 @@ void AP_DDS_Client::update_topic(geometry_msgs_msg_TwistStamped& msg)
     // Z - Down
     // As a consequence, to follow ROS REP 103, it is necessary to switch X and Y,
     // as well as invert Z
-    Vector3f velocity;
-    if (ahrs.get_velocity_NED(velocity)) {
-        msg.twist.linear.x = velocity[1];
-        msg.twist.linear.y = velocity[0];
-        msg.twist.linear.z = -velocity[2];
-    }
+    msg.twist.linear.x = velocity[1];
+    msg.twist.linear.y = velocity[0];
+    msg.twist.linear.z = -velocity[2];
 
     // In ROS REP 103, axis orientation uses the following convention:
     // X - Forward
@@ -653,15 +674,21 @@ void AP_DDS_Client::update_topic(geometry_msgs_msg_TwistStamped& msg)
     msg.twist.angular.x = angular_velocity[0];
     msg.twist.angular.y = -angular_velocity[1];
     msg.twist.angular.z = -angular_velocity[2];
+    return true;
 }
 #endif // AP_DDS_LOCAL_VEL_PUB_ENABLED
 #if AP_DDS_AIRSPEED_PUB_ENABLED
 bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_Airspeed& msg)
 {
-    update_topic(msg.header.stamp);
-    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
     auto &ahrs = AP::ahrs();
     WITH_SEMAPHORE(ahrs.get_semaphore());
+    // Vortex: the vector is the velocity of the filter minus its wind. So
+    // there is no message while the velocity is not known
+    if (!AP_DDS_Estimate::velocity_known(estimate_state())) {
+        return false;
+    }
+    update_topic(msg.header.stamp);
+    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
     // In ROS REP 103, axis orientation uses the following convention:
     // X - Forward
     // Y - Left
@@ -695,7 +722,11 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_Rc& msg)
 
     // Is connected if not in failsafe.
     // This is only valid if the RC has been connected at least once
-    msg.is_connected = !rc->in_rc_failsafe();
+    // Vortex: the main thread writes the time of the last frame, so read it
+    // before the time now
+    const uint32_t last_input_ms = rc->last_input_ms();
+    msg.is_connected = AP_DDS_Message_Values::rc_connected(rc->in_rc_failsafe(), AP_HAL::millis(), last_input_ms,
+                       rc->get_fs_timeout_ms());
     // Receiver RSSI is reported between 0.0 and 1.0.
     msg.receiver_rssi = static_cast<uint8_t>(ap_rssi->read_receiver_rssi()*100.f);
 
@@ -718,22 +749,28 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_Rc& msg)
 #endif // AP_DDS_RC_PUB_ENABLED
 
 #if AP_DDS_GEOPOSE_PUB_ENABLED
-void AP_DDS_Client::update_topic(geographic_msgs_msg_GeoPoseStamped& msg)
+bool AP_DDS_Client::update_topic(geographic_msgs_msg_GeoPoseStamped& msg)
 {
-    update_topic(msg.header.stamp);
-    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
-
     auto &ahrs = AP::ahrs();
     WITH_SEMAPHORE(ahrs.get_semaphore());
 
+    // no message while the position or the attitude is not known
     Location loc;
-    if (ahrs.get_location(loc)) {
-        msg.pose.position.latitude = loc.lat * 1E-7;
-        msg.pose.position.longitude = loc.lng * 1E-7;
-        // TODO this is assumed to be absolute frame in WGS-84 as per the GeoPose message definition in ROS.
-        // Use loc.get_alt_frame() to convert if necessary.
-        msg.pose.position.altitude = loc.alt * 0.01; // Transform from cm to m
+    Quaternion orientation;
+    if (!AP_DDS_Estimate::position_known(estimate_state()) ||
+        !ahrs.get_location(loc) ||
+        !ahrs.get_quaternion(orientation)) {
+        return false;
     }
+
+    update_topic(msg.header.stamp);
+    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
+
+    msg.pose.position.latitude = AP_DDS_Frames::degrees_from_1e7(loc.lat);
+    msg.pose.position.longitude = AP_DDS_Frames::degrees_from_1e7(loc.lng);
+    // TODO this is assumed to be absolute frame in WGS-84 as per the GeoPose message definition in ROS.
+    // Use loc.get_alt_frame() to convert if necessary.
+    msg.pose.position.altitude = loc.alt * 0.01; // Transform from cm to m
 
     // In ROS REP 103, axis orientation uses the following convention:
     // X - Forward
@@ -743,16 +780,9 @@ void AP_DDS_Client::update_topic(geographic_msgs_msg_GeoPoseStamped& msg)
     // As a consequence, to follow ROS REP 103, it is necessary to switch X and Y,
     // as well as invert Z (NED to ENU conversion) as well as a 90 degree rotation in the Z axis
     // for x to point forward
-    Quaternion orientation;
-    if (ahrs.get_quaternion(orientation)) {
-        orientation = AP_DDS_Frames::attitude_ned_frd_to_enu_flu(orientation);
-        msg.pose.orientation.w = orientation[0];
-        msg.pose.orientation.x = orientation[1];
-        msg.pose.orientation.y = orientation[2];
-        msg.pose.orientation.z = orientation[3];
-    } else {
-        initialize(msg.pose.orientation);
-    }
+    orientation = AP_DDS_Frames::attitude_ned_frd_to_enu_flu(orientation);
+    AP_DDS_Frames::copy_quaternion(orientation, msg.pose.orientation);
+    return true;
 }
 #endif // AP_DDS_GEOPOSE_PUB_ENABLED
 
@@ -766,9 +796,12 @@ bool AP_DDS_Client::update_topic_goal(geographic_msgs_msg_GeoPointStamped& msg)
     if (!vehicle->get_target_location(target_loc)) {
         return false;
     }
-    target_loc.change_alt_frame(Location::AltFrame::ABSOLUTE);
-    msg.position.latitude = target_loc.lat * 1e-7;
-    msg.position.longitude = target_loc.lng * 1e-7;
+    // Vortex: with no terrain data or no home the altitude is not known
+    if (!target_loc.change_alt_frame(Location::AltFrame::ABSOLUTE)) {
+        return false;
+    }
+    msg.position.latitude = AP_DDS_Frames::degrees_from_1e7(target_loc.lat);
+    msg.position.longitude = AP_DDS_Frames::degrees_from_1e7(target_loc.lng);
     msg.position.altitude = target_loc.alt * 1e-2;
 
     // Check whether the goal has changed or if the topic has never been published.
@@ -801,14 +834,8 @@ void AP_DDS_Client::update_topic(sensor_msgs_msg_Imu& msg)
     WITH_SEMAPHORE(ahrs.get_semaphore());
 
     Quaternion orientation;
-    if (ahrs.get_quaternion(orientation)) {
-        msg.orientation.x = orientation[0];
-        msg.orientation.y = orientation[1];
-        msg.orientation.z = orientation[2];
-        msg.orientation.w = orientation[3];
-    } else {
-        initialize(msg.orientation);
-    }
+    const bool orientation_known = ahrs.get_quaternion(orientation);
+    AP_DDS_Message_Values::copy_orientation(orientation_known, orientation, msg);
 
     uint8_t accel_index = ahrs.get_primary_accel_index();
     uint8_t gyro_index = ahrs.get_primary_gyro_index();
@@ -834,22 +861,27 @@ void AP_DDS_Client::update_topic(rosgraph_msgs_msg_Clock& msg)
 #endif // AP_DDS_CLOCK_PUB_ENABLED
 
 #if AP_DDS_GPS_GLOBAL_ORIGIN_PUB_ENABLED
-void AP_DDS_Client::update_topic(geographic_msgs_msg_GeoPointStamped& msg)
+bool AP_DDS_Client::update_topic(geographic_msgs_msg_GeoPointStamped& msg)
 {
-    update_topic(msg.header.stamp);
-    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
-
     auto &ahrs = AP::ahrs();
     WITH_SEMAPHORE(ahrs.get_semaphore());
 
+    // no message while there is no origin. The origin is the reference of the
+    // local setpoints. It stays when the position is lost
     Location ekf_origin;
+    if (!ahrs.get_origin(ekf_origin)) {
+        return false;
+    }
+
+    update_topic(msg.header.stamp);
+    STRCPY(msg.header.frame_id, BASE_LINK_FRAME_ID);
+
     // LLA is WGS-84 geodetic coordinate.
     // Altitude converted from cm to m.
-    if (ahrs.get_origin(ekf_origin)) {
-        msg.position.latitude = ekf_origin.lat * 1E-7;
-        msg.position.longitude = ekf_origin.lng * 1E-7;
-        msg.position.altitude = ekf_origin.alt * 0.01;
-    }
+    msg.position.latitude = AP_DDS_Frames::degrees_from_1e7(ekf_origin.lat);
+    msg.position.longitude = AP_DDS_Frames::degrees_from_1e7(ekf_origin.lng);
+    msg.position.altitude = ekf_origin.alt * 0.01;
+    return true;
 }
 #endif // AP_DDS_GPS_GLOBAL_ORIGIN_PUB_ENABLED
 
@@ -917,6 +949,27 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_Status& msg)
     }
 }
 #endif // AP_DDS_STATUS_PUB_ENABLED
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+// Vortex: the number of this boot. It does not wait for the random generator
+uint32_t AP_DDS_Client::make_boot_id()
+{
+    // some generators write one byte more than the size: the second word
+    uint32_t random[2] {};
+    if (!hal.util->get_random_vals((uint8_t *)random, sizeof(random[0]))) {
+        random[0] = 0;
+    }
+    uint32_t boot_count = 0;
+#if AP_STATS_ENABLED
+    // AP_Vehicle::setup() counted this boot before
+    const AP_Stats *stats = AP::stats();
+    if (stats != nullptr) {
+        boot_count = stats->get_boot_count();
+    }
+#endif
+    return AP_DDS_Boot_Id::make(random[0], AP_HAL::micros(), boot_count);
+}
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+
 /*
   start the DDS thread
  */
@@ -928,6 +981,7 @@ bool AP_DDS_Client::start(void)
     // Vortex S-120: the value of this build, also when a stored value is
     // different (not saved)
     interface_version.set(AP_DDS_COMPANION_INTERFACE_VERSION);
+    boot_id = make_boot_id();
     // Vortex S-150: the update lock counts and stops the arm also when DDS
     // is off (DDS_ENABLE 0)
     AP_ExternalControl *external_control = AP::externalcontrol();
@@ -1187,9 +1241,13 @@ bool AP_DDS_Client::set_parameter(const rcl_interfaces_msg_Parameter &request, c
     {
         WITH_SEMAPHORE(AP::scheduler().get_semaphore());
 
+        enum ap_var_type var_type;
+        uint16_t parameter_flags = 0;
+        AP_Param *vp = AP_Param::find(param_key, &var_type, &parameter_flags);
 #if HAL_GCS_ENABLED
         // a value that has no valid conversion is 0 here. It is refused below
-        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(param_key, value, hal.util->get_soft_armed());
+        const float present = vp != nullptr ? vp->cast_to_float(var_type) : 0.0f;
+        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(param_key, value, hal.util->get_soft_armed(), present);
 #else
         // the list is in GCS_MAVLink. With no list nothing is permitted
         const bool permitted = false;
@@ -1199,9 +1257,6 @@ bool AP_DDS_Client::set_parameter(const rcl_interfaces_msg_Parameter &request, c
             return false;
         }
 
-        enum ap_var_type var_type;
-        uint16_t parameter_flags = 0;
-        AP_Param *vp = AP_Param::find(param_key, &var_type, &parameter_flags);
         if (vp == nullptr || !value_valid || !AP_DDS_Param_Value::type_supported(var_type)) {
             reason = "Parameter not found";
             return false;
@@ -1212,6 +1267,12 @@ bool AP_DDS_Client::set_parameter(const rcl_interfaces_msg_Parameter &request, c
         }
         if (AP_Param::save_queue_space() <= SAVE_QUEUE_RESERVE) {
             reason = "Busy, try again";
+            return false;
+        }
+        if (!is_zero(value) && !vp->can_save(true)) {
+            // the storage has no room for a new name. The value 0 of a
+            // permitted parameter ends its effect, so it always operates
+            reason = "Parameter storage is full";
             return false;
         }
 
@@ -1375,7 +1436,11 @@ void AP_DDS_Client::on_request(uxrSession* uxr_session, uxrObjectId object_id, u
         if (deserialize_success == false) {
             break;
         }
-        prearm_check_response.success = AP::arming().pre_arm_checks(false);
+        {
+            // Vortex: the main thread runs the same checks and uses their results
+            WITH_SEMAPHORE(AP::scheduler().get_semaphore());
+            prearm_check_response.success = AP::arming().pre_arm_checks(false);
+        }
         STRCPY(prearm_check_response.message, prearm_check_response.success ? "Vehicle is Armable" : "Vehicle is Not Armable");
 
         const uxrObjectId replier_id = {
@@ -1621,6 +1686,7 @@ void AP_DDS_Client::main_loop(void)
 
     //! @todo check for request to stop task
     while (true) {
+        link_count.loop();
         if (comm == nullptr) {
             GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "%s transport invalid, exiting", msg_prefix);
             return;
@@ -1673,6 +1739,7 @@ void AP_DDS_Client::main_loop(void)
         uint8_t num_pings_missed{0};
         bool had_ping_reply{false};
         while (connected) {
+            link_count.loop();
             hal.scheduler->delay(1);
 
             // publish topics
@@ -1775,6 +1842,7 @@ bool AP_DDS_Client::init_session()
     uxr_set_request_callback(&session, AP_DDS_Client::on_request_trampoline, this);
 
     while (!uxr_create_session(&session)) {
+        link_count.loop();
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "%s Initialization waiting...", msg_prefix);
         hal.scheduler->delay(1000);
     }
@@ -1966,13 +2034,21 @@ bool AP_DDS_Client::create()
     return true;
 }
 
+// Vortex: reserve the place of a topic message in the output stream. A stream
+// with no place gives an error in ub: the serialization then fails, and this
+// sample is lost. The log record DDSL has the number of these samples
+void AP_DDS_Client::prepare_topic(const uxrObjectId &dw_id, ucdrBuffer &ub, uint32_t topic_size)
+{
+    link_count.prepared(uxr_prepare_output_stream(&session, reliable_out, dw_id, &ub, topic_size) != UXR_INVALID_REQUEST_ID);
+}
+
 void AP_DDS_Client::write_time_topic()
 {
     WITH_SEMAPHORE(csem);
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = builtin_interfaces_msg_Time_size_of_topic(&time_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::TIME_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::TIME_PUB)].dw_id, ub, topic_size);
         const bool success = builtin_interfaces_msg_Time_serialize_topic(&ub, &time_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -1988,7 +2064,7 @@ void AP_DDS_Client::write_nav_sat_fix_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = sensor_msgs_msg_NavSatFix_size_of_topic(&nav_sat_fix_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::NAV_SAT_FIX_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::NAV_SAT_FIX_PUB)].dw_id, ub, topic_size);
         const bool success = sensor_msgs_msg_NavSatFix_serialize_topic(&ub, &nav_sat_fix_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2005,7 +2081,7 @@ void AP_DDS_Client::write_static_transforms()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = tf2_msgs_msg_TFMessage_size_of_topic(&tx_static_transforms_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::STATIC_TRANSFORMS_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::STATIC_TRANSFORMS_PUB)].dw_id, ub, topic_size);
         const bool success = tf2_msgs_msg_TFMessage_serialize_topic(&ub, &tx_static_transforms_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2022,7 +2098,7 @@ void AP_DDS_Client::write_battery_state_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = sensor_msgs_msg_BatteryState_size_of_topic(&battery_state_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::BATTERY_STATE_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::BATTERY_STATE_PUB)].dw_id, ub, topic_size);
         const bool success = sensor_msgs_msg_BatteryState_serialize_topic(&ub, &battery_state_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2039,7 +2115,7 @@ void AP_DDS_Client::write_local_pose_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = geometry_msgs_msg_PoseStamped_size_of_topic(&local_pose_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::LOCAL_POSE_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::LOCAL_POSE_PUB)].dw_id, ub, topic_size);
         const bool success = geometry_msgs_msg_PoseStamped_serialize_topic(&ub, &local_pose_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2056,7 +2132,7 @@ void AP_DDS_Client::write_tx_local_velocity_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = geometry_msgs_msg_TwistStamped_size_of_topic(&tx_local_velocity_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::LOCAL_VELOCITY_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::LOCAL_VELOCITY_PUB)].dw_id, ub, topic_size);
         const bool success = geometry_msgs_msg_TwistStamped_serialize_topic(&ub, &tx_local_velocity_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2072,7 +2148,7 @@ void AP_DDS_Client::write_tx_local_airspeed_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = ardupilot_msgs_msg_Airspeed_size_of_topic(&tx_local_airspeed_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::LOCAL_AIRSPEED_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::LOCAL_AIRSPEED_PUB)].dw_id, ub, topic_size);
         const bool success = ardupilot_msgs_msg_Airspeed_serialize_topic(&ub, &tx_local_airspeed_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2088,7 +2164,7 @@ void AP_DDS_Client::write_tx_local_rc_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = ardupilot_msgs_msg_Rc_size_of_topic(&tx_local_rc_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::LOCAL_RC_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::LOCAL_RC_PUB)].dw_id, ub, topic_size);
         const bool success = ardupilot_msgs_msg_Rc_serialize_topic(&ub, &tx_local_rc_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2104,7 +2180,7 @@ void AP_DDS_Client::write_imu_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = sensor_msgs_msg_Imu_size_of_topic(&imu_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::IMU_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::IMU_PUB)].dw_id, ub, topic_size);
         const bool success = sensor_msgs_msg_Imu_serialize_topic(&ub, &imu_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2121,7 +2197,7 @@ void AP_DDS_Client::write_geo_pose_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = geographic_msgs_msg_GeoPoseStamped_size_of_topic(&geo_pose_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::GEOPOSE_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::GEOPOSE_PUB)].dw_id, ub, topic_size);
         const bool success = geographic_msgs_msg_GeoPoseStamped_serialize_topic(&ub, &geo_pose_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2138,7 +2214,7 @@ void AP_DDS_Client::write_clock_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = rosgraph_msgs_msg_Clock_size_of_topic(&clock_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::CLOCK_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::CLOCK_PUB)].dw_id, ub, topic_size);
         const bool success = rosgraph_msgs_msg_Clock_serialize_topic(&ub, &clock_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2155,7 +2231,7 @@ void AP_DDS_Client::write_gps_global_origin_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = geographic_msgs_msg_GeoPointStamped_size_of_topic(&gps_global_origin_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::GPS_GLOBAL_ORIGIN_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::GPS_GLOBAL_ORIGIN_PUB)].dw_id, ub, topic_size);
         const bool success = geographic_msgs_msg_GeoPointStamped_serialize_topic(&ub, &gps_global_origin_topic);
         if (!success) {
             // AP_HAL::panic("FATAL: DDS_Client failed to serialize");
@@ -2171,7 +2247,7 @@ void AP_DDS_Client::write_goal_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = geographic_msgs_msg_GeoPointStamped_size_of_topic(&goal_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::GOAL_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::GOAL_PUB)].dw_id, ub, topic_size);
         const bool success = geographic_msgs_msg_GeoPointStamped_serialize_topic(&ub, &goal_topic);
         if (!success) {
             // AP_HAL::panic("FATAL: DDS_Client failed to serialize");
@@ -2187,7 +2263,7 @@ void AP_DDS_Client::write_status_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = ardupilot_msgs_msg_Status_size_of_topic(&status_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::STATUS_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::STATUS_PUB)].dw_id, ub, topic_size);
         const bool success = ardupilot_msgs_msg_Status_serialize_topic(&ub, &status_topic);
         if (!success) {
             // TODO sometimes serialization fails on bootup. Determine why.
@@ -2222,9 +2298,13 @@ bool AP_DDS_Client::update_topic(ardupilot_msgs_msg_ControlStatus& msg)
     msg.accepted_count = status.accepted_count;
     msg.rejected_count = status.rejected_count;
     msg.change_count = status.change_count;
-    msg.setpoint_timeout_ms = uint16_t(MAX(setpoint_timeout_ms.get(), 0));
-    msg.heartbeat_timeout_ms = uint16_t(MAX(heartbeat_timeout_ms.get(), 0));
+    // Vortex: the limits that operate, also while a parameter is wrong
+    msg.setpoint_timeout_ms = AP_ExternalControl_TimeLimit::setpoint_ms(setpoint_timeout_ms.get());
+    msg.heartbeat_timeout_ms = AP_ExternalControl_TimeLimit::heartbeat_ms(heartbeat_timeout_ms.get());
     msg.loss_action = uint8_t(loss_action.get());
+    msg.target_owner = uint8_t(status.target_owner);
+    msg.segment_limit_ms = status.segment_limit_ms;
+    msg.boot_id = boot_id;
 
     // publish straight away at each change of the control state
     const auto cur_time_ms = AP_HAL::millis64();
@@ -2244,7 +2324,7 @@ void AP_DDS_Client::write_control_status_topic()
     if (connected) {
         ucdrBuffer ub {};
         const uint32_t topic_size = ardupilot_msgs_msg_ControlStatus_size_of_topic(&control_status_topic, 0);
-        uxr_prepare_output_stream(&session, reliable_out, topics[to_underlying(TopicIndex::CONTROL_STATUS_PUB)].dw_id, &ub, topic_size);
+        prepare_topic(topics[to_underlying(TopicIndex::CONTROL_STATUS_PUB)].dw_id, ub, topic_size);
         const bool success = ardupilot_msgs_msg_ControlStatus_serialize_topic(&ub, &control_status_topic);
         if (!success) {
             // the output stream is full, the status is sent again on the next cycle
@@ -2300,11 +2380,13 @@ void AP_DDS_Client::update_control_config()
     }
 
     const AP_ExternalControl::Config config {
-        .setpoint_timeout_ms = uint16_t(constrain_int16(setpoint_timeout_ms.get(), 0, 10000)),
-        .heartbeat_timeout_ms = uint16_t(constrain_int16(heartbeat_timeout_ms.get(), 0, 30000)),
+        .setpoint_timeout_ms = setpoint_timeout_ms.get(),
+        .heartbeat_timeout_ms = heartbeat_timeout_ms.get(),
         .loss_action = action,
         .loss_wait_s = loss_wait_s.get(),
-        .rc_cutoff_channel = uint8_t(constrain_int16(rc_cutoff_channel.get(), 0, 16)),
+        // a number above 16 stays wrong, so that the pre-arm check finds it. A
+        // negative one is 0: no channel
+        .rc_cutoff_channel = uint8_t(MAX(rc_cutoff_channel.get(), 0)),
         // Vortex F-19 (S-90): companion control is on when the DDS thread
         // runs, and when DDS_ENABLE is set for the next boot
         .companion_enabled = thread_started || enabled.get() != 0,
@@ -2362,16 +2444,18 @@ void AP_DDS_Client::update()
 #endif // AP_DDS_BATTERY_STATE_PUB_ENABLED
 #if AP_DDS_LOCAL_POSE_PUB_ENABLED
     if (cur_time_ms - last_local_pose_time_ms > DELAY_LOCAL_POSE_TOPIC_MS) {
-        update_topic(local_pose_topic);
         last_local_pose_time_ms = cur_time_ms;
-        write_local_pose_topic();
+        if (update_topic(local_pose_topic)) {
+            write_local_pose_topic();
+        }
     }
 #endif // AP_DDS_LOCAL_POSE_PUB_ENABLED
 #if AP_DDS_LOCAL_VEL_PUB_ENABLED
     if (cur_time_ms - last_local_velocity_time_ms > DELAY_LOCAL_VELOCITY_TOPIC_MS) {
-        update_topic(tx_local_velocity_topic);
         last_local_velocity_time_ms = cur_time_ms;
-        write_tx_local_velocity_topic();
+        if (update_topic(tx_local_velocity_topic)) {
+            write_tx_local_velocity_topic();
+        }
     }
 #endif // AP_DDS_LOCAL_VEL_PUB_ENABLED
 #if AP_DDS_AIRSPEED_PUB_ENABLED
@@ -2399,9 +2483,10 @@ void AP_DDS_Client::update()
 #endif // AP_DDS_IMU_PUB_ENABLED
 #if AP_DDS_GEOPOSE_PUB_ENABLED
     if (cur_time_ms - last_geo_pose_time_ms > DELAY_GEO_POSE_TOPIC_MS) {
-        update_topic(geo_pose_topic);
         last_geo_pose_time_ms = cur_time_ms;
-        write_geo_pose_topic();
+        if (update_topic(geo_pose_topic)) {
+            write_geo_pose_topic();
+        }
     }
 #endif // AP_DDS_GEOPOSE_PUB_ENABLED
 #if AP_DDS_CLOCK_PUB_ENABLED
@@ -2413,9 +2498,10 @@ void AP_DDS_Client::update()
 #endif // AP_DDS_CLOCK_PUB_ENABLED
 #if AP_DDS_GPS_GLOBAL_ORIGIN_PUB_ENABLED
     if (cur_time_ms - last_gps_global_origin_time_ms > DELAY_GPS_GLOBAL_ORIGIN_TOPIC_MS) {
-        update_topic(gps_global_origin_topic);
         last_gps_global_origin_time_ms = cur_time_ms;
-        write_gps_global_origin_topic();
+        if (update_topic(gps_global_origin_topic)) {
+            write_gps_global_origin_topic();
+        }
     }
 #endif // AP_DDS_GPS_GLOBAL_ORIGIN_PUB_ENABLED
 #if AP_DDS_GOAL_PUB_ENABLED
@@ -2451,12 +2537,65 @@ void AP_DDS_Client::update()
 void AP_DDS_Client::check_output_stream()
 {
     uxrOutputReliableStream &stream = session.streams.output_reliable[reliable_out.index];
+    link_count.stream(stream.last_sent, stream.last_acknown);
     if (!stream_watch.ask(AP_HAL::millis(), stream.last_sent, stream.last_acknown)) {
         return;
     }
     stream.next_heartbeat_tries = 1;
     stream.next_heartbeat_timestamp = 0;
 }
+
+#if HAL_LOGGING_ENABLED
+/*
+  Vortex: the log record of the DDS link. The main thread calls it at 1 Hz and
+  waits for no DDS call, so the record continues when the DDS thread stops.
+ */
+void AP_DDS_Client::write_link_log() const
+{
+    AP_DDS_Link_Count::Values link;
+    if (!link_count.get(link)) {
+        // DDS does not run
+        return;
+    }
+    uint32_t heartbeat_age_ms = UINT32_MAX;
+    bool in_control = false;
+#if AP_DDS_COMPANION_CONTROL_ENABLED
+    const auto *external_control = AP::externalcontrol();
+    if (external_control != nullptr) {
+        AP_ExternalControl::Status status;
+        external_control->get_status(status);
+        heartbeat_age_ms = status.heartbeat_age_ms;
+        in_control = status.in_control;
+    }
+#endif // AP_DDS_COMPANION_CONTROL_ENABLED
+
+    // @LoggerMessage: DDSL
+    // @Description: State of the DDS link to the companion, at 1 Hz while DDS runs
+    // @Field: TimeUS: Time since system startup
+    // @Field: Con: 1 while the DDS session is open
+    // @Field: Loop: Loops of the DDS thread since the start. A number that stays is a thread that waits
+    // @Field: PrF: Topic messages that found no place in the output stream since the start. Each one is lost
+    // @Field: SnF: Writes of a packet that the transport did not take since the start
+    // @Field: Snt: Sequence number of the last sent message of the reliable output stream
+    // @Field: Ack: Sequence number of the last acknowledged message of that stream
+    // @Field: HbA: Age of the last companion heartbeat. 4294967295 ms (0xFFFFFFFF) if no heartbeat came
+    // @Field: Ctl: 1 while the companion is in control
+    AP::logger().WriteStreaming("DDSL",
+                                "TimeUS,Con,Loop,PrF,SnF,Snt,Ack,HbA,Ctl",
+                                "s------s-",
+                                "F------C-",
+                                "QBIIIHHIB",
+                                AP_HAL::micros64(),
+                                uint8_t(connected),
+                                link.loops,
+                                link.failed_prepares,
+                                link.failed_sends,
+                                link.sent,
+                                link.acknowledged,
+                                heartbeat_age_ms,
+                                uint8_t(in_control));
+}
+#endif // HAL_LOGGING_ENABLED
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS
 extern "C" {

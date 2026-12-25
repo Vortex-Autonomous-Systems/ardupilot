@@ -249,6 +249,26 @@ uint32_t Plane::get_available_mode_enabled_mask() const
     return ~uint32_t(flight_mode_GCS_block);
 }
 
+#if HAL_QUADPLANE_ENABLED
+// Vortex: the throttle stick gives the climb rate or the thrust of the lift motors in this mode
+static bool throttle_stick_lifts(Mode::Number mode)
+{
+    switch (mode) {
+    case Mode::Number::QSTABILIZE:
+    case Mode::Number::QHOVER:
+    case Mode::Number::QLOITER:
+    case Mode::Number::QACRO:
+#if QAUTOTUNE_ENABLED
+    case Mode::Number::QAUTOTUNE:
+#endif
+        return true;
+    default:
+        break;
+    }
+    return false;
+}
+#endif
+
 bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
 {
     // Vortex CR-0022: take the present mode and its reason before they
@@ -279,6 +299,9 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
         if (new_owner) {
             control_mode_reason = reason;
         }
+#if HAL_QUADPLANE_ENABLED
+        climb_stick.same_mode(reason);
+#endif
 #if AP_EXTERNAL_CONTROL_ENABLED
         // Vortex: a person is there (AP_ExternalControl_LossWait)
         external_control.note_same_mode(reason);
@@ -365,6 +388,10 @@ bool Plane::set_mode(Mode &new_mode, const ModeReason reason)
 
 #if AP_EXTERNAL_CONTROL_ENABLED
     external_control.note_mode_entry();
+#endif
+#if HAL_QUADPLANE_ENABLED
+    // Vortex: a mode that no person selected ignores a stick that did not fly the vehicle before
+    climb_stick.mode_entry(reason, arming.is_armed(), throttle_stick_lifts(old_mode.mode_number()));
 #endif
 
     // exit previous mode

@@ -49,17 +49,22 @@ protected:
     bool companion_mode(uint8_t &mode) const override WARN_IF_UNUSED;
     // Vortex F-18, F-19 (S-124): HOLD, RTL, SMART_RTL
     bool companion_safety_mode(uint8_t mode) const override WARN_IF_UNUSED;
+    // Vortex: HOLD. The sticks have no effect there
+    bool companion_hold_mode(uint8_t mode) const override WARN_IF_UNUSED;
     // Vortex F-19 (S-112 with S-106): a companion segment of a mission runs
     bool in_companion_segment() const override WARN_IF_UNUSED;
     // Vortex F-19: the identity of the companion segment that runs now
     uint32_t companion_segment_id() const override WARN_IF_UNUSED;
+    // Vortex F-19 (S-125): the vehicle stands. Only the disarm of the
+    // companion uses it
+    bool landed() const override WARN_IF_UNUSED;
     // Vortex: a Rover has no landing
     bool flies() const override
     {
         return true;
     }
     // Vortex: DO_GUIDED_LIMITS gave a time limit
-    bool segment_has_time_limit() const override WARN_IF_UNUSED;
+    uint32_t segment_time_limit_ms() const override WARN_IF_UNUSED;
     // Vortex F-19: a Lua script drives a NAV_SCRIPT_TIME item of a mission
     bool in_script_control() const override WARN_IF_UNUSED;
     // Vortex F-18: AUTO, and each return that uses the mission

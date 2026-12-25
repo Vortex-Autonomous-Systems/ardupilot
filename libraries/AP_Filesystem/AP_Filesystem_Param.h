@@ -24,6 +24,9 @@
 
 #include <AP_Param/AP_Param.h>
 
+// Vortex: @PARAM/param.pck?stored=1
+#define AP_FILESYSTEM_PARAM_HAVE_STORED (AP_FILESYSTEM_PARAM_STORED_ENABLED && AP_PARAM_DEFAULTS_ENABLED)
+
 class AP_Filesystem_Param : public AP_Filesystem_Backend
 {
 public:
@@ -33,7 +36,9 @@ public:
     int32_t read(int fd, void *buf, uint32_t count) override;
     int32_t lseek(int fd, int32_t offset, int whence) override;
     int stat(const char *pathname, struct stat *stbuf) override;
+#if AP_FILESYSTEM_PARAM_UPLOAD_ENABLED
     int32_t write(int fd, const void *buf, uint32_t count) override;
+#endif
 
 private:
     // we maintain two cursors per open file to minimise seeking
@@ -59,6 +64,12 @@ private:
 
     struct cursor {
         AP_Param::ParamToken token;
+#if AP_FILESYSTEM_PARAM_HAVE_STORED
+        // Vortex, with stored=1: the next parameter of the usual list. The
+        // token above also goes through the functions that are off
+        AP_Param::ParamToken usual;
+        bool usual_end;
+#endif
         uint32_t token_ofs;
         char last_name[AP_MAX_NAME_SIZE+1];
         uint8_t trailer_len;
@@ -75,16 +86,45 @@ private:
         uint32_t file_ofs;
         uint32_t file_size;
         struct cursor *cursors;
+#if AP_FILESYSTEM_PARAM_UPLOAD_ENABLED
         ExpandingString *writebuf; // for upload
+#endif
+#if AP_FILESYSTEM_PARAM_HAVE_STORED
+        // Vortex, with stored=1: the names in the parameter storage. The
+        // values of the file are the saved values
+        AP_Param::StoredIndex *stored;
+        uint16_t num_stored; // the count of the parameters of this list. 0: not known
+#endif
     } file[max_open_file];
 
     bool token_seek(const struct rfile &r, const uint32_t data_ofs, struct cursor &c);
     uint8_t pack_param(const struct rfile &r, struct cursor &c, uint8_t *buf);
+
+    // the first and the next parameter of the file. nullptr at the end
+    AP_Param *first_param(const struct rfile &r, struct cursor &c, enum ap_var_type &ptype, float &default_val);
+    AP_Param *next_param(const struct rfile &r, struct cursor &c, enum ap_var_type &ptype, float &default_val);
+
+#if AP_FILESYSTEM_PARAM_HAVE_STORED
+    // the next parameter of the file with stored=1
+    AP_Param *next_stored_param(const struct rfile &r, struct cursor &c, enum ap_var_type &ptype, float &default_val) NOINLINE;
+#endif
+
+    // the count of all parameters that this file can have
+    uint16_t count_params(struct rfile &r);
+
+    // release the memory of an open file
+    void free_file(struct rfile &r);
+
     bool check_file_name(const char *fname);
 
+#if AP_FILESYSTEM_PARAM_UPLOAD_ENABLED
     // finish uploading parameters
-    bool finish_upload(const rfile &r);
-    bool param_upload_parse(const rfile &r, bool &need_retry);
+    // Vortex: not_saved is true if the parameter storage had no room for a
+    // new name
+    bool finish_upload(const rfile &r, bool &not_saved);
+    static bool upload_is_complete(const uint8_t *b, uint32_t length, uint16_t num_params);
+    bool param_upload_parse(const rfile &r, bool &need_retry, bool &not_saved) NOINLINE;
+#endif
 };
 
 #endif  // AP_FILESYSTEM_PARAM_ENABLED

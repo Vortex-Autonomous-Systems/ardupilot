@@ -33,6 +33,7 @@ from helpers import (
     check_loss_wait_returns,
     check_mode_block,
     check_mode_rule_in_flight,
+    check_station_target_takes_control,
     companion_selects_guided_on_the_ground,
     ensure_control,
     expect_refused,
@@ -41,6 +42,7 @@ from helpers import (
     relaunch,
     safety_modes_are_refused,
     station_gives_control,
+    station_target_ends_control,
     stop_and_hold,
     wait_hold,
 )
@@ -89,6 +91,34 @@ LAST_MODE = 28
 NED = TrajectorySetpoint.FRAME_LOCAL_NED
 ENU = TrajectorySetpoint.FRAME_LOCAL_ENU
 
+# more parameters of the safety functions. The scenario writes the present value plus 1 to each one, and it reads the
+# value back from the station
+SAFETY_PARAMETERS = (
+    "FENCE_TYPE",
+    "FENCE_RADIUS",
+    "FENCE_ALT_MAX",
+    "FENCE_MARGIN",
+    "FENCE_OPTIONS",
+    "FENCE_BRK_WAIT",
+    "FS_OPTIONS",
+    "FS_GCS_ENABLE",
+    "FS_DR_ENABLE",
+    "FS_EKF_THRESH",
+    "FS_CRASH_CHECK",
+    "BATT_FS_CRT_ACT",
+    "BATT_LOW_VOLT",
+    "BATT_CRT_VOLT",
+    "RTL_ALT_M",
+    "ARMING_RUDDER",
+    "MAV_GCS_SYSID",
+    "DDS_ENABLE",
+    "DDS_OPTIONS",
+    "DDS_SP_TIMEOUT",
+    "DDS_HB_TIMEOUT",
+    "DDS_LOSS_ACT",
+    "DDS_SERVO_MASK",
+    "DDS_ALT_MIN",
+)
 PARAMS = {
     # Vortex F-19 (S-90): companion control needs the cut-off channel, or the vehicle does not arm
     "DDS_RC_CUT_CH": CUTOFF_CHANNEL,
@@ -264,12 +294,26 @@ def operator_only_parameters_are_refused(flight):
         check(after == before, f"{name} changed from {before} to {after}")
         refused += 1
 
+    for name in SAFETY_PARAMETERS:
+        before = flight.gcs.param_get(name)
+        result = companion.set_param(name, before + 1)
+        check(not result.successful, f"the companion wrote {name} over DDS")
+        check("operator-only" in result.reason, f"{name} was refused for the wrong reason: {result.reason}")
+        after = flight.gcs.param_get(name)
+        check(after == before, f"{name} changed from {before} to {after}")
+        refused += 1
+
     # positive control: the one parameter of the permitted list is written
     def write_lease(seconds):
         result = companion.set_param("DDS_UPD_LOCK", seconds)
         check(result.successful, f"the companion could not write {seconds} to DDS_UPD_LOCK: {result.reason}")
 
-    check_companion_writes_the_lease(flight, write_lease, "DDS")
+    def write_refused_lease(seconds):
+        result = companion.set_param("DDS_UPD_LOCK", seconds)
+        check(not result.successful, f"the companion replaced the update lock 30000 by {seconds} s over DDS")
+        check("operator-only" in result.reason, f"the lease was refused for the wrong reason: {result.reason}")
+
+    check_companion_writes_the_lease(flight, write_lease, "DDS", write_refused_lease)
     message = _status(flight)
     check(message.heartbeat_timeout_ms == 5000, f"heartbeat timeout is {message.heartbeat_timeout_ms}, expected 5000")
     return f"{refused} writes refused ({len(TUNING_WRITES)} of tuning parameters); the update lease written and ended"
@@ -939,6 +983,62 @@ def companion_selects_a_safety_mode_in_flight(flight):
     return f"control again {took:.2f}s after the station selected GUIDED"
 
 
+def loiter_of_the_companion_ignores_the_stick(flight):
+    """Owner ruling 2026-12-25: after the companion selected LOITER, the throttle stick has no effect until it was in the
+    middle one time. A low stick, a high stick, and no RC input with a low stick. Then the middle and low: the vehicle
+    goes down. A stick with its effect gives 2.5 m/s (PILOT_SPD_UP), so 5 s give more than 5 m."""
+    companion = flight.companion
+    text = "Throttle ignored: move the stick to the middle"
+
+    def height():
+        return -flight.gcs.local().z
+
+    def select_loiter(throttle):
+        _ensure_control(flight)
+        flight.pilot.set(3, throttle)
+        # The RC input is slower than the mode service. If LOITER comes first, the vehicle sees the old stick in the
+        # middle, and the new stick then acts correctly
+        wait_until(lambda: abs((flight.gcs.rc(3) or 0) - throttle) < 5, 3, f"the stick {throttle} on the vehicle")
+        _wait_stopped(flight)
+        check(companion.set_mode(LOITER), f"the mode service refused LOITER in flight; {companion.describe()}")
+        wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode on the ground station")
+
+    def holds(what):
+        start = height()
+        stays_true(lambda: abs(height() - start) < 1.0, 5, f"the vehicle holds its height with {what}")
+
+    try:
+        select_loiter(1900)
+        holds("a high stick")
+        station_gives_control(flight, GUIDED)
+
+        flight.pilot.set(3, 1000)
+        select_loiter(1000)
+        # FS_THR_ENABLE is 0 in this flight: the vehicle keeps the last value of the stick
+        flight.gcs.param_set("SIM_RC_FAIL", 1)
+        holds("no RC input")
+        flight.gcs.param_set("SIM_RC_FAIL", 0)
+        station_gives_control(flight, GUIDED)
+
+        since = time.monotonic()
+        select_loiter(1000)
+        holds("a low stick")
+        flight.gcs.wait_text(text, since, "the text for the pilot")
+        flight.pilot.set(3, 1500)
+        time.sleep(0.5)
+        start = height()
+        flight.pilot.set(3, 1300)
+        took = wait_until(lambda: height() < start - 1.5, 10, "the vehicle to go down with the stick")
+        # the next scenarios need the height
+        flight.pilot.set(3, 1700)
+        wait_until(lambda: height() > start, 20, "the vehicle to climb with the stick")
+    finally:
+        flight.pilot.set(3, 1500)
+        flight.gcs.param_set("SIM_RC_FAIL", 0)
+    station_gives_control(flight, GUIDED)
+    return f"1.5 m down in {took:.1f}s after the stick was in the middle"
+
+
 def vehicle_commands(flight):
     """The command service answers every command with a result code.
 
@@ -952,6 +1052,8 @@ def vehicle_commands(flight):
 
     response = companion.command(request.CMD_HOLD)
     check(response.accepted, f"hold refused with result {response.result}")
+    # the height above home is the proof below, so the vehicle must not climb after the scenario before this one
+    _wait_stopped(flight)
 
     # inverted by design (EC-03, A-53): home is the centre of the fences and the
     # return point. The proof is the height above home from the vehicle
@@ -1031,7 +1133,11 @@ def a_burst_of_requests_is_all_answered(flight):
 
 
 def servo_command_is_limited_to_the_allowed_mask(flight):
-    """Servo outputs can only be driven when allowed, and never when they fly the vehicle."""
+    """Servo outputs can only be driven when allowed, and never when they fly the vehicle.
+
+    A request below SERVO9_MIN or above SERVO9_MAX gives the limit of the
+    output. The limits are 1200 and 1800, and not the default of 1100 and
+    1900: only the parameters can give these values."""
     companion = flight.companion
     request = VehicleCommand.Request
     denied = ControlStatus.RESULT_DENIED
@@ -1040,16 +1146,20 @@ def servo_command_is_limited_to_the_allowed_mask(flight):
 
     # the operator allows channel 9 and, by mistake, motor channel 1
     flight.gcs.param_set("DDS_SERVO_MASK", (1 << 8) | (1 << 0))
+    limits = {name: flight.gcs.param_get(name) for name in ("SERVO9_MIN", "SERVO9_MAX")}
     try:
+        flight.gcs.param_set("SERVO9_MIN", 1200)
+        flight.gcs.param_set("SERVO9_MAX", 1800)
         response = companion.command(request.CMD_SET_SERVO, param1=9, param2=1700)
         check(response.accepted, f"allowed servo refused with result {response.result}")
         wait_until(lambda: flight.gcs.get("SERVO_OUTPUT_RAW").servo9_raw == 1700, 5, "servo 9 output of 1700")
 
-        response = companion.command(request.CMD_SET_SERVO, param1=9, param2=9000)
-        check(response.accepted, "out of range PWM was refused instead of limited")
-        wait_until(
-            lambda: flight.gcs.get("SERVO_OUTPUT_RAW").servo9_raw <= 2200, 5, "servo 9 output limited to its maximum"
-        )
+        for wanted, limit in ((0, 1200), (9000, 1800)):
+            response = companion.command(request.CMD_SET_SERVO, param1=9, param2=wanted)
+            check(response.accepted, f"a PWM of {wanted} was refused instead of limited")
+            wait_until(
+                lambda: flight.gcs.get("SERVO_OUTPUT_RAW").servo9_raw == limit, 5, f"servo 9 output limited to {limit}"
+            )
 
         _refused_command(flight, denied, "a motor output", request.CMD_SET_SERVO, param1=1, param2=1900)
         _refused_command(flight, denied, "a servo outside the mask", request.CMD_SET_SERVO, param1=12, param2=1500)
@@ -1064,6 +1174,8 @@ def servo_command_is_limited_to_the_allowed_mask(flight):
             )
     finally:
         flight.gcs.param_set("DDS_SERVO_MASK", 0)
+        for name, value in limits.items():
+            flight.gcs.param_set(name, value)
     check(flight.gcs.armed() and flight.gcs.mode() == GUIDED, "servo commands disturbed the flight")
     check(_status(flight).in_control, f"the refusals ended the control; {companion.describe()}")
 
@@ -1218,25 +1330,53 @@ def station_guided_again_keeps_control(flight):
     _wait_stopped(flight)
 
 
-def station_guided_targets_do_not_end_control(flight):
-    """Owner ruling S-122: only a mode change ends the control. A guided velocity, a "fly to here" and a yaw
-    command of the station in GUIDED do not end it, and the next setpoint of the companion wins.
+def station_target_takes_control(flight):
+    """Owner ruling 2026-12-25: a guided target of the station ends the control of the companion, and the vehicle flies
+    to it (check_station_target_takes_control). A yaw command of the station is no target: the control stays.
 
-    Inverted by design: before S-122 each of these took the vehicle from the
-    companion (GCS_OVERRIDE). To take the vehicle, the station selects a
-    different mode."""
+    Inverted by design: before this ruling the next setpoint of the
+    companion replaced the target of the station (S-122)."""
     companion = flight.companion
     _ensure_control(flight)
-    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(2, 0, 0)))
-    wait_until(lambda: flight.gcs.local().vx > 1.5, 10, "vehicle under companion control")
-    flight.gcs.send_guided_velocity(0, 0, 0)
-    time.sleep(0.3)
-    flight.gcs.send_fly_to_here()
-    time.sleep(0.3)
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
+    wait_until(lambda: flight.gcs.local().vy > 1.5, 10, "vehicle under companion control")
     flight.gcs.send_condition_yaw(0)
-    stays_true(lambda: _status(flight).in_control, 3, "the companion stays in control")
-    wait_until(lambda: flight.gcs.local().vx > 1.5, 5, "the vehicle to follow the stream of the companion")
-    check(flight.gcs.mode() == GUIDED, f"mode changed to {flight.gcs.mode()}")
+    stays_true(lambda: _status(flight).in_control, 2, "the control after a yaw command of the station")
+    check(flight.gcs.local().vy > 1.5, "the vehicle stopped following the companion")
+    companion.stop_stream()
+    _wait_stopped(flight)
+
+    # 2 m/s east: the vehicle needs less than 1 m to stop, and 3 m is far from the 30 m of the station
+    took = check_station_target_takes_control(
+        flight, GUIDED, SAFETY_MODES, companion.trajectory(NED, velocity=(0, 2, 0)), 30, 3, 40
+    )
+    _wait_stopped(flight)
+    return f"30 m to the target of the station in {took:.1f}s against a stream of 20 Hz"
+
+
+def station_targets_and_pause_end_control(flight):
+    """Owner ruling 2026-12-25: a velocity, a "fly to here" and a pause of the station each end the control. After the
+    pause the vehicle stays at its place. GUIDED of the station gives the control back each time, and the first
+    setpoint of the companion also ends the pause."""
+    companion = flight.companion
+    velocity = companion.trajectory(NED, velocity=(0, 2, 0))
+    for what, send in (
+        ("a velocity", lambda: flight.gcs.send_guided_velocity(0, 0, 0)),
+        ("a fly to here", flight.gcs.send_fly_to_here),
+        ("a pause", flight.gcs.send_pause),
+    ):
+        _ensure_control(flight)
+        companion.stream(companion.pub_traj, velocity)
+        wait_until(lambda: flight.gcs.local().vy > 1.5, 10, f"vehicle under companion control before {what}")
+        station_target_ends_control(flight, send)
+        _wait_stopped(flight)
+        # the stream has 2 m/s east
+        stays_true(lambda: flight.gcs.local().vy < 1.0, 2, f"the vehicle does not follow the companion after {what}")
+        companion.stop_stream()
+        time.sleep(0.3)
+        station_gives_control(flight, GUIDED, ask=False)
+    companion.stream(companion.pub_traj, velocity)
+    wait_until(lambda: flight.gcs.local().vy > 1.5, 10, "the vehicle under companion control after the pause")
     stop_and_hold(flight)
     _wait_stopped(flight)
 
@@ -1246,10 +1386,9 @@ def station_target_stays_when_the_stream_ends(flight):
     vehicle flies to the target of the station: the watchdog of the stream does not stop it.
 
     The watchdog holds the vehicle `DDS_SP_TIMEOUT` (0.5 s) after the last
-    setpoint. Before the correction that hold also replaced a target that
-    the station sent in this time. The stream stops first, because the next
-    setpoint of the companion wins (S-122,
-    `station_guided_targets_do_not_end_control`)."""
+    setpoint. The target of the station also ends the control (owner ruling
+    2026-12-25), so the station gives the control back before the positive
+    control."""
     companion = flight.companion
     _ensure_control(flight)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
@@ -1268,14 +1407,50 @@ def station_target_stays_when_the_stream_ends(flight):
     check(took > timeout + 2, f"the flight took only {took:.2f}s: it does not show the end of the watchdog")
     check(not flight.gcs.saw_text(HOLD_TEXT, since), "the watchdog of the stream held the vehicle")
     _wait_stopped(flight)
-    check(_status(flight).in_control, f"the target of the station ended the control; {companion.describe()}")
+    companion.wait_control(False, 1, ControlStatus.REASON_OTHER_TARGET)
 
     # positive control: the watchdog still operates for the next stream
+    station_gives_control(flight, GUIDED, ask=False)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, -2, 0)))
     wait_until(lambda: flight.gcs.local().vy < -1.5, 10, "vehicle under companion control again")
     stop_and_hold(flight)
     _wait_stopped(flight)
     return f"30 m to the target of the station in {took:.2f}s"
+
+
+def no_loss_action_after_a_station_target(flight):
+    """Owner ruling 2026-12-25: after a target of the station a person flies. The companion then stops: no loss action
+    (DDS_LOSS_ACT 1, the return) and no wait. A heartbeat that comes back does not give the control."""
+    companion = flight.companion
+    old = {name: flight.gcs.param_get(name) for name in ("DDS_LOSS_ACT", "DDS_HB_TIMEOUT")}
+    flight.gcs.param_set("DDS_LOSS_ACT", 1)
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
+    try:
+        _ensure_control(flight)
+        companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
+        wait_until(lambda: flight.gcs.local().vy > 1.5, 10, "vehicle under companion control")
+        start = flight.gcs.local().x
+        since = time.monotonic()
+        station_target_ends_control(flight, lambda: flight.gcs.send_reposition(north_m=-30))
+        companion.stop_stream()
+        companion.heartbeat_enabled = False
+        # three times the heartbeat limit
+        stays_true(lambda: flight.gcs.mode() == GUIDED, 6, "GUIDED of the station with no companion")
+        wait_until(lambda: flight.gcs.local().x - start < -27, 30, "the vehicle to reach the target of the station")
+        check(not flight.gcs.saw_text("companion lost", since), "a loss action came while a person flew")
+        companion.heartbeat_enabled = True
+        stays_true(
+            lambda: not _status(flight).in_control and _status(flight).reason == ControlStatus.REASON_OTHER_TARGET,
+            3,
+            "a heartbeat does not give the control back",
+        )
+    finally:
+        companion.stop_stream()
+        companion.heartbeat_enabled = True
+        for name, value in old.items():
+            flight.gcs.param_set(name, value)
+    station_gives_control(flight, GUIDED, ask=False)
+    _wait_stopped(flight)
 
 
 def rc_cutoff_switch_locks_the_companion_out(flight):
@@ -1585,10 +1760,17 @@ def an_act_ends_the_wait_after_a_loss(flight):
         stays_true(lambda: flight.gcs.mode() == GUIDED, left, "the station flies with no return")
         wait_until(lambda: flight.gcs.local().x - start > 17, 20, "the vehicle to reach the target of the station")
         check(not flight.gcs.saw_text("companion lost, returning", lost), "a return came after the wait ended")
+        # owner ruling 2026-12-25: the target also ends the state "companion lost", and only a person gives the control
+        companion.heartbeat_enabled = True
+        stays_true(
+            lambda: not _status(flight).in_control and _status(flight).reason == ControlStatus.REASON_OTHER_TARGET,
+            2,
+            "a heartbeat does not give the control back",
+        )
     finally:
         companion.heartbeat_enabled = True
         flight.gcs.param_set("DDS_LOSS_WAIT", 0)
-    companion.wait_control(True, 2)
+    station_gives_control(flight, GUIDED, ask=False)
     return "ended by a setpoint of the companion, and by a target of the station"
 
 
@@ -1774,7 +1956,8 @@ def return_and_land(flight):
     stays_true(lambda: not flight.gcs.armed(), 2, "the vehicle stays disarmed")
 
 
-# D-50: the IMU, time and clock topics at 10 Hz (DDS_IMU_MS, DDS_TIME_MS, DDS_CLK_MS)
+# D-50: the IMU, time and clock topics at 10 Hz (DDS_IMU_MS, DDS_TIME_MS, DDS_CLK_MS). The harness sets the periods, as the
+# setup of a model with a serial link does
 D50_TOPICS = ("/ap/imu/experimental/data", "/ap/time", "/ap/clock")
 # the vehicle state a companion controls with, at upstream's 33 ms
 STATE_TOPICS = ("/ap/pose/filtered", "/ap/twist/filtered", "/ap/geopose/filtered")
@@ -1835,6 +2018,7 @@ SCENARIOS = [
     arm_and_disarm_are_refused_in_flight,
     mode_service_in_flight_accepts_only_safety_modes,
     companion_selects_a_safety_mode_in_flight,
+    loiter_of_the_companion_ignores_the_stick,
     vehicle_commands,
     a_burst_of_requests_is_all_answered,
     servo_command_is_limited_to_the_allowed_mask,
@@ -1844,8 +2028,10 @@ SCENARIOS = [
     not_in_control_refuses_the_companion,
     station_guided_gives_control,
     station_guided_again_keeps_control,
-    station_guided_targets_do_not_end_control,
+    station_target_takes_control,
+    station_targets_and_pause_end_control,
     station_target_stays_when_the_stream_ends,
+    no_loss_action_after_a_station_target,
     rc_cutoff_switch_locks_the_companion_out,
     losing_control_stops_a_position_target,
     hold_stops_a_commanded_turn,

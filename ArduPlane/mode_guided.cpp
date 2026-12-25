@@ -23,7 +23,7 @@ bool ModeGuided::_enter()
     // set guided radius to WP_LOITER_RAD on mode change.
     active_radius_m = 0;
 
-    plane.set_guided_WP(loc);
+    plane.set_guided_WP(loc, Plane::GuidedTarget::VEHICLE);
     return true;
 }
 

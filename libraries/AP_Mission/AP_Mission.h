@@ -538,6 +538,15 @@ public:
     /// start_or_resume - if MIS_AUTORESTART=0 this will call resume(), otherwise it will call start()
     void start_or_resume();
 
+    // Vortex: true if start_or_resume() continues a mission that stopped at a navigation item
+    bool continues_at_item() const;
+
+    // Vortex: the number of resets since the boot. Each start at the first item and each disarm of a Copter has one
+    uint16_t num_resets() const
+    {
+        return _num_resets;
+    }
+
     /// check mission starts with a takeoff command
     bool starts_with_takeoff_cmd();
 
@@ -658,6 +667,18 @@ public:
     /// load_cmd_from_storage - load command from storage
     ///     true is return if successful
     bool read_cmd_from_storage(uint16_t index, Mission_Command& cmd) const;
+
+    /// Vortex: the search for the limits of a companion segment
+    enum class GuidedLimits : uint8_t {
+        NONE,       // the segment has no limits item
+        FOUND,      // the command is the limits item
+        FAILED,     // the storage does not have the segment at this index, or an item before it is damaged
+    };
+
+    /// Vortex: find_guided_limits - finds the DO_GUIDED_LIMITS item that belongs to the NAV_GUIDED_ENABLE item at segment_index
+    ///     It is one of the "do" items directly before the segment, back to the navigation item before it. The last one applies.
+    ///     The search uses the places in the list, thus the result does not change with a jump
+    GuidedLimits find_guided_limits(uint16_t segment_index, Mission_Command& cmd) const WARN_IF_UNUSED;
 
     /// write_home_to_storage - writes the special purpose cmd 0 (home) to storage
     ///     home is taken directly from ahrs
@@ -841,6 +862,8 @@ private:
     bool write_cmd_to_storage(uint16_t index, const Mission_Command& cmd);
 
     // Vortex (R4): helpers of replace_items()
+    // true if each DO_JUMP_TAG of the mission after the change has its JUMP_TAG. A text names the wrong item
+    bool jump_tags_exist(const AP_Mission_ItemList &list) const;
     static uint16_t storage_position(uint16_t index) { return 4 + (index * AP_MISSION_EEPROM_COMMAND_SIZE); }
     // true if the list changes, adds or removes the item with this index
     bool item_changes(const AP_Mission_ItemList &list, uint16_t index) const;
@@ -850,6 +873,8 @@ private:
     void drop_state_of_changed_items(const AP_Mission_ItemList &list);
     // true if the present item is between an item with this ID and a landing
     bool is_in_sequence(uint16_t start_id) const;
+    // the present item started again: it keeps the landing state from before
+    void keep_landing_state(const Mission_Flags &flags);
 
     /// complete - mission is marked complete and clean-up performed including calling the mission_complete_fn
     void complete();
@@ -951,6 +976,9 @@ private:
         uint16_t index;                 // index of do-jump commands in mission
         int16_t num_times_run;          // number of times this jump command has been run
     } _jump_tracking[AP_MISSION_MAX_NUM_DO_JUMP_COMMANDS];
+
+    // Vortex: see num_resets()
+    uint16_t _num_resets;
 
     // last time that mission changed
     uint32_t _last_change_time_ms;

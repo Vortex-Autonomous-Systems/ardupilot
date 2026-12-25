@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 # AP_FLAKE8_CLEAN
-"""The Copter flight: the scenarios of scenarios_copter, then four missions of the station.
+"""The Copter flight: the scenarios of scenarios_copter, then five missions of the station.
 
 Vortex F-19 (contract review of 2026-12-21, owner rulings S-116, S-122).
 The vehicle predicates of a mission have no unit test. These scenarios
 prove them in SITL:
 
 - segment: in a NAV_GUIDED_ENABLE item of a mission in AUTO the companion
-  is in control with no request. Two items one after the other are two
-  segments: the second one is a new start of the control. The end of the
-  last segment ends the control with the reason SEGMENT_END;
+  is in control with no request. Two segments with no other navigation
+  item between: the second one is a new start of the control. Each segment
+  has its own limits item. The end of the last segment ends the control
+  with the reason SEGMENT_END;
+- a target of the station in a segment (owner ruling 2026-12-25): the
+  companion has no control until the segment ends;
 - segment with no fence (owner ruling 2026-12-24): the vehicle skips the
   segment. When the fence goes off in the segment, the companion has no
   control until the station switches the fence on;
@@ -31,7 +34,14 @@ import time
 
 import scenarios_copter as copter
 from harness import FENCE_TEXT, SKIP_TEXT, check, stays_true, wait_until
-from helpers import expect_refused, refusals_before, safety_modes_are_refused, status, stop_and_hold
+from helpers import (
+    expect_refused,
+    refusals_before,
+    safety_modes_are_refused,
+    station_target_ends_control,
+    status,
+    stop_and_hold,
+)
 from pymavlink import mavutil
 
 from ardupilot_msgs.msg import ControlStatus
@@ -68,8 +78,8 @@ SCRIPT_DONE = "e2e script item done"
 
 # the mission items. Item 0 is home, item 1 the take-off
 FIRST_SEGMENT_ITEM = 3
-SECOND_SEGMENT_ITEM = 4
-SEGMENT_LAND_ITEM = 5
+SECOND_SEGMENT_ITEM = 5
+SEGMENT_LAND_ITEM = 6
 SCRIPT_ITEM = 2
 SCRIPT_LAND_ITEM = 3
 
@@ -124,7 +134,7 @@ def _relative_alt(flight):
 
 def two_segments_one_after_the_other(flight):
     """Owner rulings S-116, S-122: in a companion segment of a mission (NAV_GUIDED_ENABLE in AUTO) the companion
-    is in control with no request, and it flies. Two items one after the other are two segments: the second
+    is in control with no request, and it flies. Two segment items, each with its limits item: the second
     one is a new start of the control (the watchdog forgets the stream of the first segment). The end of the
     last segment ends the control with the reason SEGMENT_END.
 
@@ -140,9 +150,10 @@ def two_segments_one_after_the_other(flight):
     _upload(
         flight,
         [
-            # the time limit of the two segments: the limits stay for the next segment
+            # each segment has its own limits
             (m.MAV_FRAME_GLOBAL, m.MAV_CMD_DO_GUIDED_LIMITS, SEGMENT_TIME_S, 0, 0, 0, 0, 0, 0),
             (m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, m.MAV_CMD_NAV_GUIDED_ENABLE, 1, 0, 0, 0, 0, 0, 0),
+            (m.MAV_FRAME_GLOBAL, m.MAV_CMD_DO_GUIDED_LIMITS, SEGMENT_TIME_S, 0, 0, 0, 0, 0, 0),
             (m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, m.MAV_CMD_NAV_GUIDED_ENABLE, 1, 0, 0, 0, 0, 0, 0),
         ],
     )
@@ -211,6 +222,58 @@ def two_segments_one_after_the_other(flight):
     )
     wait_until(lambda: not flight.gcs.armed(), 90, "vehicle to land and disarm")
     return f"in control {took:.2f}s after the first segment item; the end of the last segment gave SEGMENT_END"
+
+
+def station_target_in_a_segment(flight):
+    """Owner ruling 2026-12-25: the station sends a "go to" while the companion flies in its segment. The vehicle flies to
+    the place of the station, in AUTO. The companion has no control until this segment ends: also AUTO, selected again by
+    the station, does not give it back. The time limit ends the segment as before, and the next segment gives the control.
+
+    The status has the time limit of the segment that runs."""
+    companion, gcs = flight.companion, flight.gcs
+    _on_the_ground(flight)
+    m = mavutil.mavlink
+    # 7 s to the flight, 15 s for the 15 m and 6 s of checks: less than 36 s
+    long_s = 3 * SEGMENT_TIME_S
+    segments = []
+    for limit_s in (long_s, SEGMENT_TIME_S):
+        segments += [
+            (m.MAV_FRAME_GLOBAL, m.MAV_CMD_DO_GUIDED_LIMITS, limit_s, 0, 0, 0, 0, 0, 0),
+            (m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, m.MAV_CMD_NAV_GUIDED_ENABLE, 1, 0, 0, 0, 0, 0, 0),
+        ]
+    _upload(flight, segments)
+    _station_starts_the_mission(flight)
+    wait_until(lambda: gcs.mission_current() == FIRST_SEGMENT_ITEM, 60, "the first segment item")
+    started = time.monotonic()
+    companion.wait_control(True, 3)
+    limit_ms = status(flight).segment_limit_ms
+    check(limit_ms == long_s * 1000, f"the status gives a time limit of {limit_ms} ms, expected {long_s} s")
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 1, 0)))
+    wait_until(lambda: gcs.local().vy > 0.7, 8, "the companion flies in the segment")
+    start = gcs.local().x
+    station_target_ends_control(flight, lambda: gcs.send_reposition(north_m=15))
+    check(status(flight).segment, f"the control status gives no segment; {companion.describe()}")
+    wait_until(lambda: gcs.local().x - start > 13, 15, "the vehicle at the place of the station")
+    gcs.set_mode(AUTO)
+    before = refusals_before(flight)
+    stays_true(
+        lambda: not status(flight).in_control and status(flight).segment and gcs.mode() == AUTO,
+        3,
+        "no control in this segment after AUTO of the station",
+    )
+    check(status(flight).rejected_count > before + 30, "the stream was not refused for 3 s")
+    companion.stop_stream()
+
+    wait_until(lambda: gcs.mission_current() == SECOND_SEGMENT_ITEM, long_s, "the second segment item")
+    took = time.monotonic() - started
+    check(long_s - 2 < took < long_s + 4, f"the first segment took {took:.1f}s, its limit is {long_s} s")
+    companion.wait_control(True, 3)
+    limit_ms = status(flight).segment_limit_ms
+    check(limit_ms == SEGMENT_TIME_S * 1000, f"the second segment has a time limit of {limit_ms} ms in the status")
+    companion.wait_control(False, SEGMENT_TIME_S + 10, ControlStatus.REASON_SEGMENT_END)
+    check(status(flight).segment_limit_ms == 0, "the status gives a time limit after the segments")
+    wait_until(lambda: not gcs.armed(), 90, "vehicle to land and disarm")
+    return f"no control to the end of the first segment ({took:.0f}s), control in the second one"
 
 
 def segment_is_skipped_with_the_fence_off(flight):
@@ -389,6 +452,7 @@ def script_item_is_not_the_control_of_the_companion(flight):
 
 SCENARIOS = copter.SCENARIOS + [
     two_segments_one_after_the_other,
+    station_target_in_a_segment,
     fence_off_in_a_segment_ends_control_until_it_is_on,
     segment_is_skipped_with_the_fence_off,
     script_item_is_not_the_control_of_the_companion,

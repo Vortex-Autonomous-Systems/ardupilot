@@ -24,6 +24,16 @@ uint8_t AP_Gripper_Backend::command_from(uint8_t action, uint8_t channel, uint8_
 }
 #endif
 
+AP_Gripper_Mission::Start AP_Gripper_Backend::mission_command(bool do_release)
+{
+    if (do_release) {
+        release();
+    } else {
+        grab();
+    }
+    return AP_Gripper_Mission::Start::COMMANDED;
+}
+
 void AP_Gripper_Backend::init()
 {
     init_gripper();

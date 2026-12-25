@@ -39,13 +39,21 @@ void ModeRTL::obstacles_start()
     // AUTO uses the code of RTL for a mission item. The function is off there.
     // With no terrain data RTL starts again, and this is not the return leg
     if (obs_enable <= 0 || copter.flightmode != this || _state != SubMode::RETURN_HOME) {
+        obs.start.close();
         return;
     }
     Vector3f here;
     Vector2f home;
     if (!ahrs.get_relative_position_NED_origin_float(here) ||
         !rtl_path.return_target.get_vector_xy_from_origin_NE_m(home)) {
+        // obstacles_run() tries it again
+        obs.start.open(millis());
         return;
+    }
+    obs.start.close();
+    if (rtl_path.return_target.get_alt_frame() != Location::AltFrame::ABOVE_TERRAIN) {
+        // the vehicle can set this target again after a stop. A new home altitude must not change its height
+        IGNORE_RETURN(rtl_path.return_target.change_alt_frame(Location::AltFrame::ABOVE_ORIGIN));
     }
     obs.start_up_m = -here.z;
     obs.best_m = FLT_MAX;
@@ -101,6 +109,10 @@ void ModeRTL::handle_obstacle_distance(const mavlink_message_t &msg)
     // a copy of the message: its numbers can have each address
     mavlink_obstacle_distance_t packet;
     mavlink_msg_obstacle_distance_decode(&msg, &packet);
+    if (!isfinite(packet.increment_f)) {
+        // the angle between two distances is not known
+        return;
+    }
     const float width_deg = is_zero(packet.increment_f) ? float(packet.increment) : packet.increment_f;
     // the setup of the sensor: its mount, its range and its ignore zones
     AP_Proximity_MAV_Setup setup;
@@ -235,25 +247,33 @@ float ModeRTL::obstacles_room_m() const
     if (!ahrs.get_relative_position_D_origin_float(down_m)) {
         return 0.0f;
     }
-    float room_m = obs.start_up_m + MAX(obs_climb_m.get(), 0.0f) + down_m;
-    float limit_m = 0.0f;
-    if (ahrs.get_hgt_ctrl_limit(limit_m)) {
-        room_m = MIN(room_m, limit_m + down_m);
-    }
+    AC_Avoid_ReturnHeight::Ceiling ceiling {};
+    ceiling.up_m = -down_m;
+    ceiling.start_up_m = obs.start_up_m;
+    ceiling.climb_m = obs_climb_m.get();
+    ceiling.has_limit = ahrs.get_hgt_ctrl_limit(ceiling.limit_up_m);
 #if AP_FENCE_ENABLED
-    if ((copter.fence.get_enabled_fences() & AC_FENCE_TYPE_ALT_MAX) != 0) {
-        float alt_m = 0.0f;
-        if (!copter.current_loc.get_alt_m(copter.fence.get_alt_max_frame(), alt_m)) {
-            return 0.0f;
-        }
-        room_m = MIN(room_m, copter.fence.get_safe_alt_max_m() - alt_m);
+    ceiling.has_fence = (copter.fence.get_enabled_fences() & AC_FENCE_TYPE_ALT_MAX) != 0;
+    if (ceiling.has_fence) {
+        ceiling.fence_alt_good = copter.current_loc.get_alt_m(copter.fence.get_alt_max_frame(), ceiling.fence_alt_m);
+        ceiling.fence_m = copter.fence.get_safe_alt_max_m();
     }
 #endif
-    float above_m = 0.0f;
-    if (copter.g2.proximity.get_upward_distance(above_m) && is_positive(above_m)) {
-        room_m = MIN(room_m, above_m - copter.avoid.get_margin_m());
+    ceiling.has_above = copter.g2.proximity.get_upward_distance(ceiling.above_m);
+    ceiling.margin_m = copter.avoid.get_margin_m();
+    return AC_Avoid_ReturnHeight::room_m(ceiling);
+}
+
+// The height of the vehicle in the frame of the return target. False if it is not known. wp_nav uses the same source for a
+// height above the terrain
+bool ModeRTL::obstacles_height_m(float &height_m) const
+{
+    const Location::AltFrame frame = rtl_path.return_target.get_alt_frame();
+    if (frame == Location::AltFrame::ABOVE_TERRAIN &&
+        wp_nav->get_terrain_source() == AC_WPNav::TerrainSource::TERRAIN_FROM_RANGEFINDER) {
+        return copter.get_rangefinder_height_interpolated_m(height_m);
     }
-    return room_m;
+    return copter.current_loc.get_alt_m(frame, height_m);
 }
 
 Vector2f ModeRTL::obstacles_goal(const Vector2f &home) const
@@ -273,6 +293,12 @@ Vector2f ModeRTL::obstacles_goal(const Vector2f &home) const
 // its place: then wp_nav does not run
 bool ModeRTL::obstacles_run()
 {
+    if (obs.start.is_open()) {
+        obstacles_start();
+        if (obs.start.late(millis())) {
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Return: no position, no check of obstacles");
+        }
+    }
     if (!obstacles_active() || is_disarmed_or_landed()) {
         return false;
     }
@@ -329,6 +355,7 @@ bool ModeRTL::obstacles_run()
         in.battery_critical |= copter.battery.critical_failsafe_active(i);
         in.battery_ends |= copter.battery.critical_failsafe_ready(i);
     }
+    in.up_m = -here.z;
     if (!obs.rule.flies_home()) {
         in.room_m = obstacles_room_m();
     }
@@ -461,11 +488,13 @@ void ModeRTL::obstacles_fly_home(const Vector2f &direction)
 {
     wp_nav->wp_and_spline_init_m(obs.speed_ms);
     obs.speed_set_ms = obs.speed_ms;
-    float alt_m = 0.0f;
-    if (copter.current_loc.get_alt_m(rtl_path.return_target.get_alt_frame(), alt_m)) {
-        const int32_t alt_cm = (alt_m - pos_control->get_pos_offset_U_m()) * 100.0f;
-        rtl_path.return_target.alt = MAX(rtl_path.return_target.alt, alt_cm);
-    }
+    float height_m = 0.0f;
+    const bool known = obstacles_height_m(height_m);
+    const AC_Avoid_ReturnHeight::Target target = AC_Avoid_ReturnHeight::flight_home(
+                rtl_path.return_target.alt * 0.01f, known, height_m, pos_control->get_pos_estimate_U_m(),
+                pos_control->get_pos_offset_U_m());
+    rtl_path.return_target.set_alt_m(target.alt_m, target.from_origin ? Location::AltFrame::ABOVE_ORIGIN :
+                                     rtl_path.return_target.get_alt_frame());
     if (!wp_nav->set_wp_destination_loc(rtl_path.return_target)) {
         // the same action as at the start of the return leg
         restart_without_terrain();

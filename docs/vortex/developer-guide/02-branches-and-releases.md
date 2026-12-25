@@ -244,8 +244,8 @@ No head of the fleet branch is released:
   of `test blimp` on that commit failed ([chapter 8](08-open-work.md)).
 - The gate record of step 1 (`abf4282edf`, 2026-12-21) is GREEN. A GREEN
   record is not a release.
-- The gate records of the fleet heads `0ecdbdd169` and `67859ab324`
-  (2026-12-24) are GREEN
+- The gate records of the fleet heads `0ecdbdd169`, `67859ab324` and
+  `f22d5ac267` (2026-12-24) and `ede993e815` (2026-12-25) are GREEN
   ([chapter 8](08-open-work.md#fleet-heads-and-their-gates)). They are not a
   release.
 - A green merge gate is CI and simulation evidence only. The SITL flight

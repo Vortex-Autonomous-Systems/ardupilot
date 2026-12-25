@@ -7,7 +7,8 @@ segments in AUTO that Copter has upstream. The user-level description is in
 [COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md#companion-segments-in-auto).
 
 Item F-22 (owner rulings S-92 and S-106) corrects the segment code of F-10.
-It changes Plane and QuadPlane only. Copter keeps the upstream behaviour.
+It changes Plane and QuadPlane only. The rule for the limits
+([below](#the-limits-belong-to-the-segment)) applies to Copter, Rover and Plane.
 
 ## What it does
 
@@ -31,29 +32,63 @@ on Plane since F-22: a value of 0 gives the default time limit.
 | param2, param3 | Lowest and highest height in metres above the EKF origin |
 | param4 | Largest horizontal distance in metres from the start of the segment |
 
+## The limits belong to the segment
+
+This rule is in this tree, gate pending. It applies to Copter, Rover and Plane.
+
+At each start of a segment item, the vehicle reads the limits item of the
+segment from the mission. `AP_Mission::find_guided_limits()` finds it:
+
+- It is one of the DO items directly before the segment item, back to the
+  navigation item before it. If there are two limits items, the last one
+  applies.
+- The search uses the places in the list. A jump, a DO_JUMP, an upload, a
+  mode change and a different DO item between do not change the result.
+- With no limits item there, the segment has no limits. A Plane segment then has
+  its default time limit. Copter and Rover send `Guided segment: no limits`.
+- If the vehicle cannot read an item, or a limit is not a number, the companion
+  gets no control. The vehicle sends `Guided segment: limits not read, skipped`,
+  and AUTO continues with the next item.
+- The start of the limits item itself does nothing.
+
+A segment continues, with its first start time and its first start position, only
+if all of these are the same (`AP_ExternalControl_SegmentRun`):
+
+- the number of the item and its param1;
+- the time of the arm: the segment does not continue in the next flight;
+- the limits.
+
+| Event | Result |
+|---|---|
+| A different mode, then AUTO again. Nothing changed | The segment continues |
+| `MIS_RESTART` 1 starts the mission again at the same segment item | The segment continues |
+| An upload with the same item and the same limits | The segment continues |
+| An upload with different limits, while the segment runs or in a pause | A new segment with the new limits. The text is `Guided segment: new limits` |
+| An upload while the segment runs, with no segment at this number | The segment continues to its end with its limits |
+| A limit trips, or a different navigation item starts. Then the same item starts | A new segment |
+
+On Copter and Rover each start of the item is a new start of the control, also
+when the segment continues. On Plane a jump to the active segment is not.
+
+The limits of a different segment do not apply. Thus a mission with one limits
+item and then two segment items gives limits only to the first segment.
+
 ## The time limit (F-22, S-106)
 
 Each segment has a time limit.
 
-- `Plane::nav_guided_time_limit_ms()` gives the time limit of a segment.
-  It gives the mission value if that value is not 0. If not, it gives the
-  constant `DEFAULT_TIMEOUT_MS` of the class
-  `AP_ExternalControl_SegmentLimits`, which is 60000 ms.
+- `AP_ExternalControl_SegmentLimits::time_limit_ms()` gives the time limit of a
+  segment. It gives the mission value if that value is not 0. If not, it gives
+  the constant `DEFAULT_TIMEOUT_MS`, which is 60000 ms.
 - The default applies to a limits item with param1 0. It also applies to a
-  segment with no limits item since the start of AUTO.
+  segment with no limits item.
 - The value 60 s comes from owner ruling S-106. It is a constant in
   `libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h`. No
   parameter changes it. The test is
   `libraries/AP_ExternalControl/tests/test_segment_limits.cpp`.
 - When the default applies, the station gets the text
-  `Guided segment: default time limit 60 s` one time.
-- `Plane::verify_nav_guided_enable()` sends that text, not
-  `Plane::do_nav_guided_enable()`. The reason: `ModeAuto::_enter()` puts
-  the limits of a resumed segment back after the start of the item.
-- If the time limit changes after the start, the station gets
-  `Guided segment: new time limit <n> s` or the default text. This occurs
-  when a limits item starts after its segment item. Refer to the rules for
-  a mission planner below.
+  `Guided segment: default time limit 60 s` at each start of the segment, also
+  when AUTO resumes it.
 - The trip text is the same for each time limit:
   `Guided segment: time limit`.
 
@@ -67,34 +102,25 @@ segment is active. For example, a station sends MISSION_SET_CURRENT or
 MAV_CMD_DO_SET_MISSION_CURRENT with the index of the segment item, or with
 the index of its limits item.
 
-- `Plane::start_command()` clears `nav_guided.started` for each new NAV
-  item. It does not clear it when the item is MAV_CMD_NAV_GUIDED_ENABLE
-  with the index of the active segment.
-- `Plane::do_nav_guided_enable()` then continues the segment. The segment
-  keeps its flight type, its target, its start time, its start position
-  and a request to end it.
+- `Plane::start_command()` ends the segment for each NAV item that is not
+  MAV_CMD_NAV_GUIDED_ENABLE.
+- `Plane::do_nav_guided_enable()` continues the segment if the item and its
+  limits are the same. The segment keeps its flight type, its target, its start
+  time, its start position and a request to end it.
 - The function sets the same target again, because `start_command()`
   cleared the VTOL loiter flag.
 - The station gets `Guided segment continues (fixed wing)` or
   `Guided segment continues (VTOL)`.
-- A limits item that starts again writes the same limits again. If the
-  mission changed, it writes the new limits.
 
 A jump to a different NAV item ends the segment. A later start of the same
 segment item is then a new segment, with a new start time and a new start
 position. A DO_JUMP loop in a mission thus gives a new segment for each
 turn, because the turn starts after the segment ended.
 
-`ModeAuto::_enter()` has the same rule for a segment that AUTO resumes
-(F-10). It did not change.
-
-## A resumed segment on Copter and Rover (F-22)
-
-When AUTO continues at the same segment item, for example after a LOITER of
-the pilot, the segment keeps its limits, its start time and its start
-position, as on Plane. A limit that trips, a different navigation item, a
-change of the item and a new arm end the segment. The test is
-`VortexFaultSegmentResume` (Copter).
+A segment that AUTO resumes has the same rule (F-10). It holds its position
+again until a new target comes, and its flight type is the present one. The test
+of Copter is `VortexFaultSegmentResume`. The test of the three vehicle types is
+`VortexSegmentLimits`.
 
 ## A segment in a safety mission (R2)
 
@@ -180,29 +206,28 @@ changes no flight mode, and it selects no mission item.
 - `Q_GUIDED_MODE` does not change a forward flight segment into a VTOL loiter.
 - In a segment these work: position targets, hold, a station
   MAV_CMD_DO_REPOSITION (the vehicle stays in AUTO), and the altitude of
-  SET_POSITION_TARGET_GLOBAL_INT.
+  SET_POSITION_TARGET_GLOBAL_INT. A target of the station ends the control of the
+  companion until the segment ends (in this tree, gate pending,
+  [section 3.1](03-1-companion-control.md#a-target-of-the-operator)).
+- A new position ends a heading and an altitude of the guided slews (in this tree,
+  gate pending). This applies to each new position: of the station, of the
+  companion, of a hold and of the return of the fence.
 - Only GUIDED mode accepts the guided slews (speed, altitude, heading), the
   airspeed setpoint and SET_ATTITUDE_TARGET.
 - A segment uses `WP_LOITER_RAD`, not the radius of a reposition.
-- AUTO clears the limits when it starts. A segment that AUTO resumes (for
-  example after a fence return) keeps its limits, its start time and its
-  start position. So a resume cannot give the companion more time or a new
-  centre.
-- The limits stay after a segment ends. A later segment with no limits
-  item of its own uses them. Only a new limits item or a new start of AUTO
-  changes them.
+- A segment that AUTO resumes (for example after a fence return) keeps its start
+  time and its start position. So a resume cannot give the companion more time or
+  a new centre.
 
 ## Rules for a mission planner
 
 1. Give each segment its own limits item, with a time limit in param1. The
    value is a whole number of seconds from 1 to 65535.
 2. If param1 is 0, the segment ends after 60 s.
-3. Put the limits item directly before the segment item. It must be the
-   first DO item after the NAV item that comes before the segment.
-4. If a different DO item is between that NAV item and the limits item,
-   AP_Mission starts the limits item some mission updates after the
-   segment item. For that short time the segment has the limits of the
-   last limits item, or the default time limit.
+3. Put the limits item before the segment item, with no NAV item between.
+   Other DO items can be between.
+4. Do not put a limits item in one place for two segments. Each segment reads
+   only its own item.
 5. Put a NAV item after each segment item. That item is the "on loss" item:
    the vehicle flies it after a limit trip, after an early end, and when
    the companion does nothing.
@@ -281,16 +306,23 @@ not give the condition with the default `AHRS_OPTIONS`. It can occur when
 
 | Part | File | Function |
 |---|---|---|
-| State of the segment | `ArduPlane/Plane.h` | struct `nav_guided`: started, vtol, end_requested, index, start_ms, start_ne_m, timeout_ms, told_limit_ms, no_position_ms, alt_min_m, alt_max_m, horiz_max_m |
-| The mission items | `ArduPlane/commands_logic.cpp` | `do_guided_limits()`, `do_nav_guided_enable()`, `verify_nav_guided_enable()`, `nav_guided_limit_tripped()`, `nav_guided_time_limit_ms()`, `nav_guided_clear_limits()`, `nav_guided_set_target()`, `nav_guided_active()` |
+| The limits item of a segment | `libraries/AP_Mission/AP_Mission.cpp` | `find_guided_limits()` |
+| The segment that continues | `libraries/AP_ExternalControl/AP_ExternalControl_SegmentLimits.h` | The class `AP_ExternalControl_SegmentRun`, for the three vehicle types |
+| Copter and Rover | `ArduCopter/mode_auto.cpp`, `Rover/mode_auto.cpp` | `read_guided_limits()`, `guided_limits_changed()`, `do_nav_guided_enable()`, `verify_nav_guided_enable()` |
+| State of the segment | `ArduPlane/Plane.h` | struct `nav_guided`: started, vtol, end_requested, starts, start_ms, start_ne_m, run, limits, limit_check |
+| The mission items | `ArduPlane/commands_logic.cpp` | `read_guided_limits()`, `guided_limits_changed()`, `do_nav_guided_enable()`, `verify_nav_guided_enable()`, `nav_guided_limit_tripped()`, `nav_guided_set_target()`, `nav_guided_active()` |
 | The restart rule | `ArduPlane/commands_logic.cpp` | `start_command()`, `do_nav_guided_enable()` |
 | The early end | `ArduPlane/commands_logic.cpp` | `nav_guided_end_segment()`, `verify_nav_guided_enable()` |
-| AUTO start and resume | `ArduPlane/mode_auto.cpp` | The limits are cleared, and restored for a resumed segment |
+| AUTO start and resume | `ArduPlane/mode_auto.cpp` | The segment item starts again |
 | VTOL segments | `ArduPlane/quadplane.cpp` | The segment in hover and the target height |
 | MAVLink | `ArduPlane/GCS_MAVLink_Plane.cpp` | DO_REPOSITION in a segment, the refused transition, guided control in a segment |
 | Companion backend | `ArduPlane/AP_ExternalControl_Plane.cpp` | `set_trajectory()`, `hold()`, `in_external_control_mode()` accept a segment as guided control |
 
 ## Segment texts
+
+These are the texts of Plane. Copter and Rover have the texts about the fence,
+the failsafe and the limits that are not read, `Guided segment: new limits`, and
+`Guided segment: no limits` (NOTICE).
 
 | Text | Function | Severity |
 |---|---|---|
@@ -298,8 +330,9 @@ not give the condition with the default `AHRS_OPTIONS`. It can occur when
 | `Guided segment continues (fixed wing)`, `Guided segment continues (VTOL)` | `do_nav_guided_enable()`, restart | INFO |
 | `Guided segment: no position, skipped` | `do_nav_guided_enable()` | WARNING |
 | `Guided segment: fence off, skipped` | `companion_segment_skipped()` | WARNING |
-| `Guided segment: default time limit 60 s` | `verify_nav_guided_enable()` | INFO |
-| `Guided segment: new time limit <n> s` | `verify_nav_guided_enable()` | INFO |
+| `Guided segment: limits not read, skipped` | `do_nav_guided_enable()` | WARNING |
+| `Guided segment: new limits` | `do_nav_guided_enable()`, after an upload | INFO |
+| `Guided segment: default time limit 60 s` | `do_nav_guided_enable()` | INFO |
 | `Guided segment: ended by companion` | `verify_nav_guided_enable()` | INFO |
 | `Guided segment: time limit` | `nav_guided_limit_tripped()` | INFO |
 | `Guided segment: lowest height`, `Guided segment: highest height` | `nav_guided_limit_tripped()` | INFO |
@@ -307,8 +340,7 @@ not give the condition with the default `AHRS_OPTIONS`. It can occur when
 | `Guided segment: position lost` | `nav_guided_limit_tripped()` | WARNING |
 
 An autotest that waits for `Guided segment: time limit` does not get the
-default text or the new-limit text: the words before "time limit" are
-different.
+default text: the words before "time limit" are different.
 
 ## Tests
 
@@ -316,8 +348,10 @@ different.
 |---|---|---|
 | `VortexPlaneNavGuided` | `Tools/autotest/arduplane.py` | Each limit trip (time, heights, distance), the station hand-back with MAV_CMD_DO_SET_MISSION_CURRENT, each kind of item after a segment, the default time limit, the restart rule |
 | `VortexQuadPlaneNavGuided` | `Tools/autotest/quadplane.py` | The same in VTOL flight, and a refused transition in a segment |
+| `VortexSegmentLimits` | `Tools/autotest/vortex_segment_tests.py` | Copter, Rover and Plane: the limits after a jump to the segment item, after a different segment, after a pause and after an upload. Time, distance and highest height |
+| `find_guided_limits()` and the rule for a segment that continues | `test_mission_upload.cpp`, `test_segment_limits.cpp` | Each case of the rule, also an item that the vehicle cannot read |
 
-Both call `vortex_nav_guided_segments()` in
+The first two call `vortex_nav_guided_segments()` in
 `Tools/autotest/vehicle_test_suite.py`.
 
 The F-22 parts of the helper:

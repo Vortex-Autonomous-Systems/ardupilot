@@ -39,7 +39,7 @@ void ModeAvoidADSB::run()
     ModeGuided::run();
 
     // Vortex: a descent away from a different aircraft is no landing
-    copter.landing_descent = {};
+    copter.landing_descent.clear();
 }
 
 #endif  // AP_ADSB_AVOIDANCE_ENABLED

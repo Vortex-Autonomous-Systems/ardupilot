@@ -214,7 +214,7 @@ struct ParameterRow {
 
 static const ParameterRow companion_parameters[] = {
     // VORTEX-TABLE-BEGIN companion-parameters
-    { "DDS_UPD_LOCK" }, // the update lease (S-150): it only stops an arm
+    { "DDS_UPD_LOCK" }, // the update lock (S-150): it only stops an arm
     // VORTEX-TABLE-END companion-parameters
 };
 
@@ -303,63 +303,80 @@ enum class CommandRule : uint8_t {
     NOT_CUT_OFF,    // not with the RC cut-off on
     MISSION_SELECT, // the same, and not while a failsafe flies the mission (R3)
     GRIPPER,        // not with the RC cut-off on: TEMPORARILY_REJECTED (S-101)
-    DISARM,         // only a disarm, never a forced one, and not with the cut-off on (S-125)
+    DISARM,         // only a disarm, never a forced one, not with the cut-off on, and only on the ground or while a Rover stands (S-125)
     MODE,           // the mode rule for the number of a mode (R2)
     SAFETY_MODE,    // the mode rule for a safety mode (R2)
     REBOOT,         // only while disarmed, and no other value than the reboot
 };
 
+/*
+  Vortex: the fields of a command that must be a number. NaN or infinity in such
+  a field gives DENIED. A command does not use its other fields, so that they can
+  have each value. x and y are integers.
+ */
+enum CommandNumbers : uint8_t {
+    PARAM7 = 1U << 0,       // z of COMMAND_INT
+    PARAM1 = 1U << 1,
+    PARAM2 = 1U << 2,
+    PARAM3 = 1U << 3,
+    PARAM4 = 1U << 4,
+    // NaN is "not set" from this field to param4. Infinity gives DENIED
+    NAN_FROM_1 = 1U << 5,
+    NAN_FROM_2 = 1U << 6,
+};
+
 struct CommandRow {
     uint16_t command;
     CommandRule rule;
+    uint8_t numbers;        // CommandNumbers. 0: no field, or the handler has the check
 };
 
 static const CommandRow companion_commands[] = {
     // VORTEX-TABLE-BEGIN companion-commands
-    { MAV_CMD_SET_MESSAGE_INTERVAL, CommandRule::ALWAYS }, // the streams of its link
-    { MAV_CMD_GET_MESSAGE_INTERVAL, CommandRule::ALWAYS }, // read only
-    { MAV_CMD_REQUEST_MESSAGE, CommandRule::ALWAYS }, // read only
-    { MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES, CommandRule::ALWAYS }, // read only
-    { MAV_CMD_GET_HOME_POSITION, CommandRule::ALWAYS }, // read only
-    { MAV_CMD_RUN_PREARM_CHECKS, CommandRule::ALWAYS }, // a report, it does not arm
-    { MAV_CMD_DO_SEND_BANNER, CommandRule::ALWAYS }, // read only
-    { MAV_CMD_DO_GRIPPER, CommandRule::GRIPPER }, // S-101
-    { MAV_CMD_DO_SET_MODE, CommandRule::MODE }, // R2
-    { MAV_CMD_NAV_RETURN_TO_LAUNCH, CommandRule::SAFETY_MODE }, // R2
-    { MAV_CMD_NAV_LAND, CommandRule::SAFETY_MODE }, // R2
-    { MAV_CMD_NAV_VTOL_LAND, CommandRule::SAFETY_MODE }, // R2
-    { MAV_CMD_COMPONENT_ARM_DISARM, CommandRule::DISARM }, // S-125
-    { MAV_CMD_DO_SET_MISSION_CURRENT, CommandRule::MISSION_SELECT }, // R3
-    { MAV_CMD_DO_JUMP_TAG, CommandRule::MISSION_SELECT }, // R3
-    { MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, CommandRule::REBOOT }, // the firmware update
-    { MAV_CMD_DO_DIGICAM_CONFIGURE, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_DO_DIGICAM_CONTROL, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_DO_SET_CAM_TRIGG_DIST, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_SET_CAMERA_ZOOM, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_SET_CAMERA_FOCUS, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_SET_CAMERA_SOURCE, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_IMAGE_START_CAPTURE, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_IMAGE_STOP_CAPTURE, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_CAMERA_TRACK_POINT, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_CAMERA_TRACK_RECTANGLE, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_CAMERA_STOP_TRACKING, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_VIDEO_START_CAPTURE, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_VIDEO_STOP_CAPTURE, CommandRule::ALWAYS }, // the camera
-    { MAV_CMD_DO_MOUNT_CONFIGURE, CommandRule::ALWAYS }, // the mount
-    { MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW, CommandRule::ALWAYS }, // the mount
-    { MAV_CMD_DO_GIMBAL_MANAGER_CONFIGURE, CommandRule::ALWAYS }, // the mount
-    { MAV_CMD_DO_MOUNT_CONTROL, CommandRule::NOT_CUT_OFF }, // a Copter with no pan axis turns its heading
-    { MAV_CMD_DO_SET_ROI, CommandRule::NOT_CUT_OFF }, // a Copter turns its heading to the target
-    { MAV_CMD_DO_SET_ROI_LOCATION, CommandRule::NOT_CUT_OFF }, // a Copter turns its heading to the target
-    { MAV_CMD_DO_SET_ROI_NONE, CommandRule::NOT_CUT_OFF }, // a Copter turns its heading to the path
-    { MAV_CMD_DO_SET_ROI_SYSID, CommandRule::ALWAYS }, // the mount
+    { MAV_CMD_SET_MESSAGE_INTERVAL, CommandRule::ALWAYS, PARAM1 | PARAM2 | PARAM3 }, // the streams of its link
+    { MAV_CMD_GET_MESSAGE_INTERVAL, CommandRule::ALWAYS, PARAM1 }, // read only
+    { MAV_CMD_REQUEST_MESSAGE, CommandRule::ALWAYS, PARAM1 | PARAM2 | NAN_FROM_2 }, // read only
+    { MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES, CommandRule::ALWAYS, PARAM1 }, // read only
+    { MAV_CMD_GET_HOME_POSITION, CommandRule::ALWAYS, 0 }, // read only
+    { MAV_CMD_RUN_PREARM_CHECKS, CommandRule::ALWAYS, 0 }, // a report, it does not arm
+    { MAV_CMD_DO_SEND_BANNER, CommandRule::ALWAYS, 0 }, // read only
+    { MAV_CMD_DO_GRIPPER, CommandRule::GRIPPER, 0 }, // S-101
+    { MAV_CMD_DO_SET_MODE, CommandRule::MODE, PARAM1 | PARAM2 }, // R2
+    { MAV_CMD_NAV_RETURN_TO_LAUNCH, CommandRule::SAFETY_MODE, 0 }, // R2
+    { MAV_CMD_NAV_LAND, CommandRule::SAFETY_MODE, 0 }, // R2
+    { MAV_CMD_NAV_VTOL_LAND, CommandRule::SAFETY_MODE, 0 }, // R2
+    { MAV_CMD_COMPONENT_ARM_DISARM, CommandRule::DISARM, PARAM1 | PARAM2 }, // S-125
+    { MAV_CMD_DO_SET_MISSION_CURRENT, CommandRule::MISSION_SELECT, PARAM1 | PARAM2 }, // R3
+    { MAV_CMD_DO_JUMP_TAG, CommandRule::MISSION_SELECT, PARAM1 }, // R3
+    { MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, CommandRule::REBOOT, PARAM1 | PARAM2 | PARAM3 | PARAM4 | PARAM7 }, // the firmware update
+    { MAV_CMD_DO_DIGICAM_CONFIGURE, CommandRule::ALWAYS, 0 }, // the camera
+    { MAV_CMD_DO_DIGICAM_CONTROL, CommandRule::ALWAYS, 0 }, // the camera
+    { MAV_CMD_DO_SET_CAM_TRIGG_DIST, CommandRule::ALWAYS, PARAM1 | PARAM3 }, // the camera
+    { MAV_CMD_SET_CAMERA_ZOOM, CommandRule::ALWAYS, PARAM1 | PARAM2 }, // the camera
+    { MAV_CMD_SET_CAMERA_FOCUS, CommandRule::ALWAYS, PARAM1 | PARAM2 }, // the camera
+    { MAV_CMD_SET_CAMERA_SOURCE, CommandRule::ALWAYS, PARAM1 | PARAM2 | PARAM3 }, // the camera
+    { MAV_CMD_IMAGE_START_CAPTURE, CommandRule::ALWAYS, PARAM1 | PARAM2 | PARAM3 }, // the camera
+    { MAV_CMD_IMAGE_STOP_CAPTURE, CommandRule::ALWAYS, PARAM1 }, // the camera
+    { MAV_CMD_CAMERA_TRACK_POINT, CommandRule::ALWAYS, PARAM1 | PARAM2 }, // the camera
+    { MAV_CMD_CAMERA_TRACK_RECTANGLE, CommandRule::ALWAYS, PARAM1 | PARAM2 | PARAM3 | PARAM4 }, // the camera
+    { MAV_CMD_CAMERA_STOP_TRACKING, CommandRule::ALWAYS, 0 }, // the camera
+    { MAV_CMD_VIDEO_START_CAPTURE, CommandRule::ALWAYS, PARAM1 }, // the camera
+    { MAV_CMD_VIDEO_STOP_CAPTURE, CommandRule::ALWAYS, PARAM1 }, // the camera
+    { MAV_CMD_DO_MOUNT_CONFIGURE, CommandRule::ALWAYS, PARAM1 }, // the mount
+    { MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW, CommandRule::ALWAYS, PARAM1 | PARAM2 | PARAM3 | PARAM4 | PARAM7 | NAN_FROM_1 }, // the mount
+    { MAV_CMD_DO_GIMBAL_MANAGER_CONFIGURE, CommandRule::ALWAYS, PARAM1 | PARAM2 | PARAM7 }, // the mount
+    { MAV_CMD_DO_MOUNT_CONTROL, CommandRule::NOT_CUT_OFF, PARAM1 | PARAM2 | PARAM3 | PARAM4 | PARAM7 }, // a Copter with no pan axis turns its heading
+    { MAV_CMD_DO_SET_ROI, CommandRule::NOT_CUT_OFF, PARAM7 }, // a Copter turns its heading to the target
+    { MAV_CMD_DO_SET_ROI_LOCATION, CommandRule::NOT_CUT_OFF, PARAM7 }, // a Copter turns its heading to the target
+    { MAV_CMD_DO_SET_ROI_NONE, CommandRule::NOT_CUT_OFF, 0 }, // a Copter turns its heading to the path
+    { MAV_CMD_DO_SET_ROI_SYSID, CommandRule::ALWAYS, PARAM1 }, // the mount
     // VORTEX-TABLE-END companion-commands
 };
 
 // Vortex F-18: the commands of a source on an unsigned link
 static const CommandRow unsigned_commands[] = {
     // VORTEX-TABLE-BEGIN unsigned-commands
-    { MAV_CMD_SET_MESSAGE_INTERVAL, CommandRule::ALWAYS }, // the streams of its link
-    { MAV_CMD_REQUEST_MESSAGE, CommandRule::ALWAYS }, // read only
+    { MAV_CMD_SET_MESSAGE_INTERVAL, CommandRule::ALWAYS, PARAM1 | PARAM2 | PARAM3 }, // the streams of its link
+    { MAV_CMD_REQUEST_MESSAGE, CommandRule::ALWAYS, PARAM1 | PARAM2 | NAN_FROM_2 }, // read only
     // VORTEX-TABLE-END unsigned-commands
 };

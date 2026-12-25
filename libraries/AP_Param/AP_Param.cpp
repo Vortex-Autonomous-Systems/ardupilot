@@ -1131,10 +1131,71 @@ void AP_Param::notify() const {
 }
 
 
+// Vortex: true if a new variable fits at the end of the used storage
+bool AP_Param::room_at(uint16_t ofs, enum ap_var_type type)
+{
+    return ofs + type_size(type) + 2*sizeof(Param_header) < _storage.size();
+}
+
+// Vortex: true if the value is the default for a save with no force
+bool AP_Param::is_default_for_save(enum ap_var_type type, const struct Info &info,
+                                   const struct GroupInfo *ginfo, float &default_value) const
+{
+    if (type > AP_PARAM_FLOAT) {
+        return false;
+    }
+    const float value = cast_to_float(type);
+    default_value = ginfo != nullptr ? get_default_value(this, *ginfo) : get_default_value(this, info);
+    if (is_equal(value, default_value)) {
+        return true;
+    }
+    // for other than 32 bit integers, we accept values within
+    // 0.01 percent of the current value as being the same
+    return type != AP_PARAM_INT32 && fabsf(value-default_value) < 0.0001f*fabsf(value);
+}
+
+/*
+  Vortex: can a save of the present value end well? The caller asks this
+  before the asynchronous save(), to give an answer to the source of the
+  write.
+ */
+bool AP_Param::can_save(bool force_save) const
+{
+    if (room_at(sentinel_offset, AP_PARAM_VECTOR3F)) {
+        // each type fits. This is the usual case, and it is cheap
+        return true;
+    }
+
+    uint32_t group_element = 0;
+    const struct GroupInfo *ginfo;
+    struct GroupNesting group_nesting {};
+    uint8_t idx;
+    const struct AP_Param::Info *info = find_var_info(&group_element, ginfo, group_nesting, &idx);
+    if (info == nullptr) {
+        return false;
+    }
+
+    struct Param_header phdr;
+    phdr.type = ginfo != nullptr ? ginfo->type : info->type;
+    set_key(phdr, info->key);
+    phdr.group_element = group_element;
+
+    uint16_t ofs;
+    if (scan(&phdr, &ofs)) {
+        // the save writes over the old value
+        return true;
+    }
+    float default_value = 0;
+    if (!force_save && is_default_for_save((enum ap_var_type)phdr.type, *info, ginfo, default_value)) {
+        return true;
+    }
+    return room_at(ofs, (enum ap_var_type)phdr.type);
+}
+
 /*
   Save the variable to HAL storage, synchronous version
 */
-void AP_Param::save_sync(bool force_save, bool send_to_gcs)
+bool AP_Param::save_sync(bool force_save, bool send_to_gcs)
 {
     uint32_t group_element = 0;
     const struct GroupInfo *ginfo;
@@ -1145,7 +1206,7 @@ void AP_Param::save_sync(bool force_save, bool send_to_gcs)
 
     if (info == nullptr) {
         // we don't have any info on how to store it
-        return;
+        return false;
     }
 
     struct Param_header phdr;
@@ -1168,7 +1229,7 @@ void AP_Param::save_sync(bool force_save, bool send_to_gcs)
     ap = this;
     if (phdr.type != AP_PARAM_VECTOR3F && idx != 0) {
         // only vector3f can have non-zero idx for now
-        return;
+        return false;
     }
     if (idx != 0) {
         ap = (const AP_Param *)((ptrdiff_t)ap) - (idx*sizeof(float));
@@ -1190,46 +1251,28 @@ void AP_Param::save_sync(bool force_save, bool send_to_gcs)
         if (send_to_gcs) {
             send_parameter(name, (enum ap_var_type)phdr.type, idx);
         }
-        return;
+        return true;
     }
     if (ofs == (uint16_t) ~0) {
         eeprom_full = true;
         DEV_PRINTF("EEPROM full\n");
-        return;
+        return false;
     }
 
     // if the value is the default value then don't save
-    if (phdr.type <= AP_PARAM_FLOAT) {
-        float v1 = cast_to_float((enum ap_var_type)phdr.type);
-        float v2;
-        if (ginfo != nullptr) {
-            v2 = get_default_value(this, *ginfo);
-        } else {
-            v2 = get_default_value(this, *info);
+    float default_value = 0;
+    if (!force_save && is_default_for_save((enum ap_var_type)phdr.type, *info, ginfo, default_value)) {
+        if (send_to_gcs) {
+            GCS_SEND_PARAM(name, (enum ap_var_type)info->type, default_value);
         }
-        if (is_equal(v1,v2) && !force_save) {
-            if (send_to_gcs) {
-                GCS_SEND_PARAM(name, (enum ap_var_type)info->type, v2);
-            }
-            return;
-        }
-        if (!force_save &&
-            (phdr.type != AP_PARAM_INT32 &&
-             (fabsf(v1-v2) < 0.0001f*fabsf(v1)))) {
-            // for other than 32 bit integers, we accept values within
-            // 0.01 percent of the current value as being the same
-            if (send_to_gcs) {
-                GCS_SEND_PARAM(name, (enum ap_var_type)info->type, v2);
-            }
-            return;
-        }
+        return true;
     }
 
-    if (ofs+type_size((enum ap_var_type)phdr.type)+2*sizeof(phdr) >= _storage.size()) {
+    if (!room_at(ofs, (enum ap_var_type)phdr.type)) {
         // we are out of room for saving variables
         eeprom_full = true;
         DEV_PRINTF("EEPROM full\n");
-        return;
+        return false;
     }
 
     // write a new sentinel, then the data, then the header
@@ -1240,6 +1283,7 @@ void AP_Param::save_sync(bool force_save, bool send_to_gcs)
     if (send_to_gcs) {
         send_parameter(name, (enum ap_var_type)phdr.type, idx);
     }
+    return true;
 }
 
 /*
@@ -1298,12 +1342,13 @@ void AP_Param::save_io_handler(void)
 }
 
 /*
-  wait for all parameters to save
+  wait for all parameters to save. Vortex: the wait is also for the permanent
+  storage: a save only gives its bytes to the storage thread
 */
 void AP_Param::flush(void)
 {
     uint16_t counter = 200; // 2 seconds max
-    while (counter-- && save_queue.available()) {
+    while (counter-- && (save_queue.available() || hal.storage->write_pending())) {
         hal.scheduler->expect_delay_ms(10);
         hal.scheduler->delay(10);
         hal.scheduler->expect_delay_ms(0);
@@ -1930,11 +1975,11 @@ AP_Param *AP_Param::next(ParamToken *token, enum ap_var_type *ptype, bool skip_d
 
 /// Returns the next scalar in _var_info, recursing into groups
 /// as needed
-AP_Param *AP_Param::next_scalar(ParamToken *token, enum ap_var_type *ptype, float *default_val)
+AP_Param *AP_Param::next_scalar(ParamToken *token, enum ap_var_type *ptype, float *default_val, bool skip_disabled)
 {
     AP_Param *ap;
     enum ap_var_type type;
-    while ((ap = next(token, &type, true, default_val)) != nullptr && type > AP_PARAM_FLOAT) ;
+    while ((ap = next(token, &type, skip_disabled, default_val)) != nullptr && type > AP_PARAM_FLOAT) ;
 
     if (ap != nullptr) {
         if (ptype != nullptr) {
@@ -1947,6 +1992,90 @@ AP_Param *AP_Param::next_scalar(ParamToken *token, enum ap_var_type *ptype, floa
     return ap;
 }
 
+
+/*
+  Vortex: the index of the names that the parameter storage has. A read of
+  one name with scan() reads the headers of the storage each time. With the
+  index, a reader of all names reads them one time only.
+ */
+struct AP_Param::StoredIndex::Entry {
+    Param_header phdr;
+    uint16_t ofs;   // the place of the value
+};
+
+AP_Param::StoredIndex::~StoredIndex()
+{
+    delete[] entries;
+}
+
+bool AP_Param::StoredIndex::init()
+{
+    // the first pass counts the names, the second pass keeps them
+    for (uint8_t pass=0; pass<2; pass++) {
+        uint16_t count = 0;
+        uint16_t ofs = sizeof(EEPROM_header);
+        while (ofs + sizeof(Param_header) <= _storage.size()) {
+            Param_header phdr;
+            _storage.read_block(&phdr, ofs, sizeof(phdr));
+            if (is_sentinel(phdr)) {
+                break;
+            }
+            ofs += sizeof(phdr);
+            if (pass == 1) {
+                if (count >= num_entries) {
+                    // a new name after the first pass
+                    break;
+                }
+                entries[count].phdr = phdr;
+                entries[count].ofs = ofs;
+            }
+            count++;
+            ofs += type_size((enum ap_var_type)phdr.type);
+        }
+        if (pass == 0) {
+            delete[] entries;
+            num_entries = 0;
+            entries = NEW_NOTHROW Entry[count+1];
+            if (entries == nullptr) {
+                return false;
+            }
+        }
+        num_entries = count;
+    }
+    return true;
+}
+
+const AP_Param::StoredIndex::Entry *AP_Param::StoredIndex::find(const ParamToken &token, enum ap_var_type ptype) const
+{
+    // the storage has a vector as one variable. The token gives each of its
+    // three elements an idx of 1 to 3
+    const uint32_t type = token.idx > 0 ? AP_PARAM_VECTOR3F : ptype;
+    const uint16_t key = get_persistent_key(token.key);
+    for (uint16_t i=0; i<num_entries; i++) {
+        const Param_header &phdr = entries[i].phdr;
+        if (phdr.group_element == token.group_element &&
+            get_key(phdr) == key &&
+            phdr.type == type) {
+            return &entries[i];
+        }
+    }
+    return nullptr;
+}
+
+bool AP_Param::StoredIndex::contains(const ParamToken &token, enum ap_var_type ptype) const
+{
+    return find(token, ptype) != nullptr;
+}
+
+bool AP_Param::StoredIndex::get(const ParamToken &token, enum ap_var_type ptype, void *value) const
+{
+    const Entry *entry = find(token, ptype);
+    if (entry == nullptr) {
+        return false;
+    }
+    const uint16_t element_ofs = token.idx > 0 ? (token.idx-1u)*sizeof(float) : 0;
+    return _storage.read_block(value, entry->ofs + element_ofs, type_size(ptype));
+}
 
 /// cast a variable to a float given its type
 float AP_Param::cast_to_float(enum ap_var_type type) const

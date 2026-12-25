@@ -286,7 +286,9 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
     // the permission error and the value, which did not change
     // (GCS_Companion.cpp)
     const SourceClass source = source_class(msg);
-    if (source == SourceClass::COMPANION && !companion_parameter_permitted(key, packet.param_value, hal.util->get_soft_armed())) {
+    const bool armed = hal.util->get_soft_armed();
+    if (source == SourceClass::COMPANION &&
+        !companion_parameter_permitted(key, packet.param_value, armed, vp->cast_to_float(var_type))) {
         // the refusal counts in the refusal text
         restricted_refusal(msg, false);
         send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
@@ -294,6 +296,14 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
         return;
     }
     if (source != SourceClass::UNRESTRICTED && source != SourceClass::COMPANION) {
+        send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
+        send_parameter_value(key, var_type, vp->cast_to_float(var_type));
+        return;
+    }
+    // Vortex S-150: while the vehicle is armed no source starts an update
+    // lock. The refusal is before the save, thus storage never has the value
+    if (update_lock_write_refused(key, packet.param_value, armed)) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Update lock refused: armed");
         send_param_error(msg, packet, MAV_PARAM_ERROR_PERMISSION_DENIED);
         send_parameter_value(key, var_type, vp->cast_to_float(var_type));
         return;
@@ -332,6 +342,17 @@ void GCS_MAVLINK::handle_param_set(const mavlink_message_t &msg)
      */
     bool force_save = !is_equal(packet.param_value, old_value);
 
+    /*
+      Vortex: the save is asynchronous, so its result comes too late for an
+      answer. When the parameter storage has no room for a new name, the
+      sender gets PARAM_ERROR and no PARAM_VALUE. The value operates until
+      the next restart
+     */
+    if (!vp->can_save(force_save)) {
+        send_param_error(msg, packet, MAV_PARAM_ERROR_READ_ONLY);
+        gcs().send_param_not_saved_text(key);
+    }
+
     // save the change
     vp->save(force_save);
 
@@ -359,6 +380,20 @@ void GCS_MAVLINK::send_parameter_value(const char *param_name, ap_var_type param
         mav_param_type(param_type),
         AP_Param::count_parameters(),
         -1);
+}
+
+/*
+  Vortex: one text for a parameter that the storage has no room for, at most
+  each 10 s. Each PARAM_SET gets its own PARAM_ERROR
+ */
+void GCS::send_param_not_saved_text(const char *param_name)
+{
+    const uint32_t now_ms = AP_HAL::millis();
+    if (param_not_saved_text_ms != 0 && now_ms - param_not_saved_text_ms < 10000U) {
+        return;
+    }
+    param_not_saved_text_ms = MAX(now_ms, 1U);
+    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Param %s not saved: storage full", param_name);
 }
 
 /*

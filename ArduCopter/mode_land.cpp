@@ -205,6 +205,18 @@ void ModeLand::do_not_use_GPS()
     control_position = false;
 }
 
+// Vortex: a landing with no position moves with the wind. From here it holds its place, and the descent continues.
+// init() set the limits of the horizontal controller
+bool ModeLand::use_position()
+{
+    if (control_position || !copter.position_ok()) {
+        return false;
+    }
+    pos_control->NE_init_controller();
+    control_position = true;
+    return true;
+}
+
 // returns true if pilot's yaw input should be used to adjust vehicle's heading
 bool ModeLand::use_pilot_yaw() const
 {

@@ -40,11 +40,31 @@ inline Quaternion attitude_enu_flu_to_ned_frd(const Quaternion& attitude_enu_flu
     return enu_to_ned * attitude_enu_flu * frd_to_flu;
 }
 
+// Vortex: copy a quaternion to a message. The first value of a Quaternion is
+// w. A ROS message has x first, so the names are necessary
+template <typename T>
+inline void copy_quaternion(const Quaternion& from, T& to)
+{
+    to.w = from.q1;
+    to.x = from.q2;
+    to.y = from.q3;
+    to.z = from.q4;
+}
+
 // Convert a heading measured counter-clockwise from east to one measured
 // clockwise from north
 inline float yaw_enu_to_ned(float yaw_enu_rad)
 {
     return wrap_PI(M_PI_2 - yaw_enu_rad);
+}
+
+// Vortex: convert a latitude or a longitude from 1e-7 degrees to degrees for a
+// message with 64 bits. The build makes each constant a float of 32 bits. The
+// product of an integer and such a constant has steps of up to 1.7 m, and
+// 1e-7 is not exact in 32 bits. So this divides by a number that is exact.
+inline double degrees_from_1e7(const int32_t degrees_1e7)
+{
+    return double(degrees_1e7) / double(10000000);
 }
 
 } // namespace AP_DDS_Frames

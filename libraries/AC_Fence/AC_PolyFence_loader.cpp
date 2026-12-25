@@ -345,6 +345,7 @@ uint16_t AC_PolyFence_loader::max_items() const
 
 bool AC_PolyFence_loader::format()
 {
+    _load_waits = true;
     uint16_t offset = 0;
     fence_storage.write_uint32(offset, 0);
     fence_storage.write_uint8(offset, new_fence_storage_magic);
@@ -668,6 +669,8 @@ bool AC_PolyFence_loader::load_from_storage()
     }
 
     _load_attempted = true;
+    _load_waits = false;
+    _load_count++;
 
     unload();
 
@@ -1183,14 +1186,20 @@ bool AC_PolyFence_loader::write_fence(const AC_PolyFenceItem *new_items, uint16_
         return false;
     }
 
-#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
-    // sanity-check the EEPROM in SITL to make sure we can read what
-    // we've just written.
+    // Vortex: count the new items now, on each board. A station that reads
+    // the fence, and the log, get the number of the new items at once. The
+    // loaded fence does not change here: the vehicle uses the old fence until
+    // load_from_storage() replaces it in the next update()
     if (!index_eeprom()) {
+#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
+        // we must be able to read what we've just written
         AP_HAL::panic("Failed to index eeprom");
-    }
-    GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "Fence Indexed OK");
 #endif
+        // the next update() tries again
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Fence index failed");
+    } else {
+        GCS_SEND_TEXT(MAV_SEVERITY_DEBUG, "Fence Indexed OK");
+    }
 
 #if HAL_LOGGING_ENABLED
     // start logger logging new fence
@@ -1208,10 +1217,68 @@ bool AC_PolyFence_loader::write_fence(const AC_PolyFenceItem *new_items, uint16_
         new_total = total_vertex_count+2;
     }
     _total.set_and_save(new_total);
+    // this is not a change by an older station: update() must not clear the
+    // new fence, for example a fence with only a circle (total 0)
+    _old_total = new_total;
 
     return true;
 }
 
+#if AP_FENCE_SUM_ENABLED
+void AC_PolyFence_loader::add_to_sum(AC_Fence_Sum &sum) const
+{
+    static_assert(uint16_t(AC_Fence_Sum::Item::RETURN_POINT) == MAV_CMD_NAV_FENCE_RETURN_POINT &&
+                  uint16_t(AC_Fence_Sum::Item::POLYGON_INCLUSION) == MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION &&
+                  uint16_t(AC_Fence_Sum::Item::POLYGON_EXCLUSION) == MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION &&
+                  uint16_t(AC_Fence_Sum::Item::CIRCLE_INCLUSION) == MAV_CMD_NAV_FENCE_CIRCLE_INCLUSION &&
+                  uint16_t(AC_Fence_Sum::Item::CIRCLE_EXCLUSION) == MAV_CMD_NAV_FENCE_CIRCLE_EXCLUSION,
+                  "the numbers of the items are different");
+
+    if (_index == nullptr) {
+        return;
+    }
+    for (uint16_t i=0; i<_num_fences; i++) {
+        const FenceIndex &index = _index[i];
+        uint16_t offset = index.storage_offset + 1; // skip the type
+        Vector2l point;
+        switch (index.type) {
+        case AC_PolyFenceType::POLYGON_INCLUSION:
+        case AC_PolyFenceType::POLYGON_EXCLUSION:
+            sum.polygon(index.type == AC_PolyFenceType::POLYGON_INCLUSION ?
+                        AC_Fence_Sum::Item::POLYGON_INCLUSION : AC_Fence_Sum::Item::POLYGON_EXCLUSION, index.count);
+            offset++; // skip the number of points
+            for (uint16_t j=0; j<index.count; j++) {
+                UNUSED_RESULT(read_latlon_from_storage(offset, point));
+                sum.vertex(point.x, point.y);
+            }
+            break;
+#if AC_POLYFENCE_CIRCLE_INT_SUPPORT_ENABLED
+        // get_item() gives the radius as a float to the station
+        case AC_PolyFenceType::CIRCLE_INCLUSION_INT:
+        case AC_PolyFenceType::CIRCLE_EXCLUSION_INT:
+            UNUSED_RESULT(read_latlon_from_storage(offset, point));
+            sum.circle(index.type == AC_PolyFenceType::CIRCLE_INCLUSION_INT ?
+                       AC_Fence_Sum::Item::CIRCLE_INCLUSION : AC_Fence_Sum::Item::CIRCLE_EXCLUSION,
+                       point.x, point.y, fence_storage.read_uint32(offset));
+            break;
+#endif  // AC_POLYFENCE_CIRCLE_INT_SUPPORT_ENABLED
+        case AC_PolyFenceType::CIRCLE_INCLUSION:
+        case AC_PolyFenceType::CIRCLE_EXCLUSION:
+            UNUSED_RESULT(read_latlon_from_storage(offset, point));
+            sum.circle(index.type == AC_PolyFenceType::CIRCLE_INCLUSION ?
+                       AC_Fence_Sum::Item::CIRCLE_INCLUSION : AC_Fence_Sum::Item::CIRCLE_EXCLUSION,
+                       point.x, point.y, fence_storage.read_float(offset));
+            break;
+        case AC_PolyFenceType::RETURN_POINT:
+            UNUSED_RESULT(read_latlon_from_storage(offset, point));
+            sum.return_point(point.x, point.y);
+            break;
+        case AC_PolyFenceType::END_OF_STORAGE:
+            break;
+        }
+    }
+}
+#endif  // AP_FENCE_SUM_ENABLED
 
 bool AC_PolyFence_loader::get_return_point(Vector2l &ret)
 {

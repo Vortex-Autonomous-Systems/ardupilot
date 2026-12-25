@@ -9,7 +9,9 @@
   Owner ruling of 2026-12-24: BRAKE is a wait for the choice of the pilot. If
   the pilot does nothing, the vehicle returns: on the same way (SmartRTL), else
   on the straight line (RTL), else LAND. With a low battery there is no wait:
-  the vehicle returns on the straight line at once.
+  the vehicle returns on the straight line at once. The rule for a low battery
+  has the priority: it also applies if FENCE_BRK_WAIT is 0, because nobody
+  ends a BRAKE that has no wait.
 
   A second ruling of the same day (CR-0026): after a stop at the fence, each RTL
   that the autopilot starts goes to home, and not to a rally point. returns_home()
@@ -33,7 +35,11 @@ class AC_Fence_BrakeWait
 public:
     // FENCE_BRK_WAIT in seconds. A pilot needs some seconds to read the text
     // and to select a mode: the minimum is 10 s
-    static constexpr int16_t WAIT_S_DEFAULT = 300;
+    // The value depends on the model and its use, so the default of the
+    // parameter is "not set". The vehicle does not arm with it. If it comes in
+    // flight, the wait is WAIT_S_NOT_SET
+    static constexpr int16_t PARAMETER_DEFAULT = -1;
+    static constexpr int16_t WAIT_S_NOT_SET = 300;
     static constexpr int16_t WAIT_S_MIN = 10;
     static constexpr int16_t WAIT_S_MAX = 900;
 
@@ -89,15 +95,15 @@ public:
         LAND,
     };
 
-    // the wait time in seconds from the parameter. A negative value is an
-    // error: it must not switch the return off
+    // the wait time in seconds from the parameter. A negative value says "not
+    // set": it must not switch the return off
     static uint16_t limit_wait_s(int16_t parameter)
     {
         if (parameter == 0) {
             return 0;
         }
         if (parameter < 0) {
-            return uint16_t(WAIT_S_DEFAULT);
+            return uint16_t(WAIT_S_NOT_SET);
         }
         if (parameter < WAIT_S_MIN) {
             return uint16_t(WAIT_S_MIN);
@@ -130,6 +136,7 @@ public:
     Step update(uint32_t now_ms, const Vehicle &v, Battery battery, uint16_t wait_s)
     {
         stopped = returns_home(v);
+        after_wait = after_wait && returns(v, wait_s);
         if (!waiting) {
             if (battery != Battery::GOOD && returns(v, wait_s) && v.flight == Flight::SMART_RTL && !v.landing) {
                 // the battery is low on the way back
@@ -143,27 +150,46 @@ public:
         }
         if (battery != Battery::GOOD) {
             waiting = false;
-            return low_battery(v, battery);
+            return start_return(v, battery);
         }
         if (now_ms - start_ms >= wait_s * 1000U) {
             waiting = false;
-            return Step::SAME_WAY;
+            return start_return(v, battery);
         }
         return Step::NOTHING;
     }
 
-    // A new breach, in flight. NOTHING: the fence action comes, and then
-    // start() if it is BRAKE
-    Step breach(const Vehicle &v, Battery battery, uint16_t wait_s) const
+    // The start of the return that follows a wait. The vehicle also calls it
+    // when a lost position stopped this return and the position is good again
+    Step start_return(const Vehicle &v, Battery battery)
     {
-        if (wait_s == 0) {
-            return Step::NOTHING;
-        }
+        after_wait = true;
+        return battery != Battery::GOOD ? low_battery(v, battery) : Step::SAME_WAY;
+    }
+
+    // True on the return that follows a wait, also in its landing part. False
+    // for a return with no wait before it, and in LAND
+    bool returns_after_wait(const Vehicle &v, uint16_t wait_s) const
+    {
+        return after_wait && returns(v, wait_s) && v.flight != Flight::LAND;
+    }
+
+    // A new breach, in flight. NOTHING: the fence action comes, and then
+    // start() if it is BRAKE. brake_action: FENCE_ACTION is BRAKE, with each
+    // value of FENCE_BRK_WAIT.
+    // kept: the breach came in the manual recovery time, and its action comes
+    // at the end of this time. If the autopilot selected a return or a landing
+    // in this time (a failsafe), it continues, with each FENCE_ACTION
+    Step breach(const Vehicle &v, Battery battery, uint16_t wait_s, bool brake_action, bool kept = false) const
+    {
         if (returns(v, wait_s)) {
             return Step::KEEP_MODE;
         }
-        if (battery != Battery::GOOD) {
+        if (brake_action && battery != Battery::GOOD) {
             return low_battery(v, battery);
+        }
+        if (kept && v.flies && !v.selected && goes_down(v)) {
+            return Step::KEEP_MODE;
         }
         return Step::NOTHING;
     }
@@ -251,6 +277,9 @@ public:
         return 0;
     }
 
+    // true if a wait runs now
+    bool active(const Vehicle &v, uint16_t wait_s) const { return waits(v, wait_s); }
+
 private:
     // the vehicle waits for the choice of the pilot
     bool waits(const Vehicle &v, uint16_t wait_s) const
@@ -261,8 +290,13 @@ private:
     // the vehicle is on the return of this rule
     static bool returns(const Vehicle &v, uint16_t wait_s)
     {
-        return wait_s != 0 && v.flies && v.fence_reason &&
-               (v.flight == Flight::SMART_RTL || v.flight == Flight::RTL || v.flight == Flight::LAND);
+        return wait_s != 0 && v.flies && v.fence_reason && goes_down(v);
+    }
+
+    // a return or a landing: each one ends on the ground
+    static bool goes_down(const Vehicle &v)
+    {
+        return v.flight == Flight::SMART_RTL || v.flight == Flight::RTL || v.flight == Flight::LAND;
     }
 
     // no wait and no stop: there is energy for the straight line only
@@ -278,6 +312,7 @@ private:
     }
 
     bool waiting = false;
+    bool after_wait = false;    // the present return follows a wait
     bool stopped = false;       // the fence stopped the vehicle, and no choice came after it
     uint8_t reminders = 0;      // how many reminders came
     uint32_t start_ms = 0;

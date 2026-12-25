@@ -41,7 +41,9 @@ The companion flies the aircraft only while all these conditions are true:
 - the RC cut-off switch is off;
 - a fence that limits the distance is on (refer to
   [The fence that the companion needs](#the-fence-that-the-companion-needs));
-- the companion is not lost (refer to [The watchdog](#the-watchdog)).
+- the companion is not lost (refer to [The watchdog](#the-watchdog));
+- no target of the ground station flies the aircraft (refer to
+  [The operator wins](#the-operator-wins)).
 
 In each other mode, the companion does not fly the aircraft. It also does
 not fly it in a GUIDED that a failsafe or the fence selected, or in a mission
@@ -101,6 +103,39 @@ CAUTION: If you remove a polygon in flight and then load a new one, the
 companion has no control between the two steps. Load the new polygon without
 a removal.
 
+### The operator wins
+
+Owner ruling of 2026-12-25. State: in this tree, gate pending.
+
+When you send the aircraft to a place with the ground station, the companion
+loses the control. The aircraft flies to your target and stays there. The
+companion cannot take it back, and it cannot select a mode.
+
+These commands take the aircraft from the companion in GUIDED or in a companion
+segment:
+
+- a "go to" or a different target of the ground station;
+- a take-off of the ground station;
+- a pause;
+- on a Plane an altitude or a heading command.
+
+A speed, a yaw, a region of interest and a gimbal command do not take it.
+
+To give the control back, select GUIDED again. The aircraft continues to your
+target until the companion sends its next target.
+
+CAUTION: After your target the loss action and `DDS_LOSS_WAIT` do not act, because
+the companion does not fly. The aircraft holds at your target until you act, or
+until a failsafe acts.
+
+CAUTION: If you take off with the ground station, the companion has no control
+after the take-off. Wait until the climb ends. Then select GUIDED again. If you
+select it in the climb, the next target of the companion replaces the climb.
+
+In a companion segment, the companion stays out until the segment ends. The limits
+of the segment continue. To end the segment before that, select a mission item or a
+different mode. If you select a companion segment, the companion has control again.
+
 ### "Companion selected GUIDED"
 
 When the companion selects GUIDED on the ground, an arm gives the aircraft
@@ -127,6 +162,8 @@ To get control from the companion, do one of these steps:
 - Set the RC cut-off switch. On SENTINEL, this is the G20 button B1 on the
   back (`DDS_RC_CUT_CH` 9).
 - Select a different mode on the ground station.
+- Send a target or a pause with the ground station (refer to
+  [The operator wins](#the-operator-wins)).
 
 The cut-off switch is on at once when the channel is at 1700 or more. It
 goes off after 0.5 s with the channel at 1500 or less with valid RC input.
@@ -164,8 +201,9 @@ The DDS topic `/ap/control_status` gives the reason in the field `reason`:
 | Segment end | 9 | The companion segment of the mission ended |
 | Other mode change | 10 | The autopilot or a script selected a different mode |
 | Fence off | 11 | No fence that limits the distance is on |
+| Other target | 12 | The ground station or a script gave a target. The aircraft flies it (in this tree, gate pending) |
 
-Control does not come back by itself after a mode change. A person selects
+Control does not come back by itself after a mode change or after "Other target". A person selects
 GUIDED again. After "Cut-off" and "Fence off" it comes back when the cause
 ends and the aircraft is still in GUIDED.
 
@@ -179,6 +217,7 @@ The companion selects a mode under one rule, over DDS and over MAVLink:
 | On the ground, disarmed | GUIDED and the safety modes |
 | In flight, the companion has control | A safety mode |
 | In flight, in a safety mode that the companion selected, with no failsafe | A safety mode |
+| In flight, after a target of the ground station | No mode |
 | In flight, each other state | No mode |
 
 Thus the companion never replaces a mode that the pilot, the ground station
@@ -206,9 +245,8 @@ aircraft stops and holds its position. The companion stays in control.
 When setpoints come again, the aircraft obeys them. A position target is
 not a stream: the aircraft flies to it.
 
-When the ground station gives a new target after the last setpoint of the
-companion, the aircraft keeps that target. It does not replace it with a
-hold.
+When the ground station gives a new target, the aircraft keeps that target. It
+does not replace it with a hold.
 
 **Late setpoints.** After a short loss of the link (less than 2 s), old
 messages of the companion can arrive. The aircraft refuses a setpoint that is
@@ -264,6 +302,108 @@ by itself. It holds at its target until you act.
   ([chapter 7](07-safety-and-operating-rules.md)).
 - In a mission, a time limit of the segment can end the segment first. The
   mission then continues.
+- A selection of a mission item by the ground station ends the wait.
+
+The wait also starts in these two cases. State: in this tree, gate pending.
+
+1. The fence goes off while the companion flies the aircraft in GUIDED. The ground
+   station shows `ExtCtrl: fence off, holding, home in <n> s`. If you sent the last
+   target, no wait starts.
+2. The companion selected BRAKE or LOITER itself (Plane: LOITER or QLOITER; Rover:
+   HOLD), and then it stops. The ground station shows
+   `ExtCtrl: companion lost, holding, home in <n> s`. If its heartbeat comes back,
+   the wait ends, and the aircraft stays in this mode.
+
+- To keep the aircraft in the second case, select a mode. You can select the same
+  mode again. You can also move a stick for more than 0.5 seconds.
+
+If the position is lost in the wait, the aircraft changes to ALT_HOLD. When the
+position is good again, the aircraft waits again and then returns
+([chapter 7](07-safety-and-operating-rules.md#a-lost-position-in-the-wait)). A
+companion that comes back in this time does not get the control. To give it the
+control, select GUIDED.
+
+CAUTION: Before you set the fence to off, take the aircraft from the companion:
+select LOITER. Else the aircraft returns at the end of the wait.
+
+### The throttle stick after the companion selected LOITER
+
+State: in this tree, gate pending.
+
+If the companion selected LOITER (QuadPlane: QLOITER), the aircraft holds its
+height. Your throttle stick has no effect until it was in the middle one time. The
+roll, pitch and yaw sticks act at once.
+
+CAUTION: After you select a mode, the stick acts at once. With a low stick the
+aircraft goes down.
+
+1. If the ground station shows `Throttle ignored: move the stick to the middle`,
+   move the throttle stick to the middle.
+2. Then use the stick as usual.
+3. To get the stick at once, select a mode. You can select the same mode again.
+
+- A throttle stick with no spring stays at its last place, usually low. Move it to
+  the middle before you select a mode.
+- With no RC input the aircraft holds its height in this mode.
+- The rule also applies if the autopilot selects a mode with a throttle stick, for
+  example ALT_HOLD after a loss of the position.
+
+### A silent companion that does not fly the aircraft
+
+State: in this tree, gate pending.
+
+If the companion does not fly the aircraft and its heartbeat stops for
+`DDS_HB_TIMEOUT`, the ground station shows
+`ExtCtrl: no heartbeat from the companion`. The aircraft takes no action: your
+mode and your flight continue. This text does not come in a mode that the
+companion selected itself if `DDS_LOSS_WAIT` is not 0. The wait of the section
+above then starts, with its text.
+
+1. Continue the flight in your mode, or land.
+2. Do not give control to the companion. Do not start a mission with a companion
+   segment.
+3. Wait for `ExtCtrl: companion heartbeat is back`. The companion can then get
+   control again.
+4. If this message does not come, examine the companion after the landing.
+
+- The message comes only while the aircraft is armed. If it comes directly after
+  the arm, the companion does not operate: disarm, and examine the companion
+  before the flight.
+- With a bad link, 30 s or more are between two of these warnings.
+
+### A position from the companion (VIO)
+
+State: in this tree, gate pending. This function is off. No aircraft has a companion
+program that calculates its position from a camera (VIO).
+
+WARNING: Do not set bit 3 of `DDS_OPTIONS`, `VISO_TYPE` or an `EK3_SRC2_` parameter on
+an aircraft without the approval of the owner.
+
+WARNING: The aircraft does not change from the GPS to this position by itself. After
+a GPS loss the pilot has about 8 s to select it. Later the EKF failsafe selects
+ALT_HOLD, and the aircraft moves with the wind.
+
+If an aircraft has this function, one RC switch selects the source: the low position is
+the GPS, and the middle position is the companion.
+
+If the GPS is lost in flight:
+
+1. Set the switch to the middle position.
+2. Examine the message `Using EKF Source Set 2`.
+3. Monitor the aircraft. It can move slowly with the error of this position.
+4. Land when it is possible. The home position can be wrong by the same error.
+
+If the aircraft moves in a wrong direction, or if the companion stops:
+
+1. Select ALT_HOLD.
+2. If the GPS is good, set the switch to the low position.
+3. Land.
+
+- The cut-off switch does not stop this position. It stops only the commands of the
+  companion.
+- When the GPS is good again, set the switch to the low position. In LOITER the
+  aircraft stays where it is. In AUTO and with a position target in GUIDED it flies to
+  the correct path.
 
 ### Watchdog messages
 
@@ -277,6 +417,8 @@ by itself. It holds at its target until you act.
 | `ExtCtrl: companion lost, landing` | Heartbeat or link loss. The aircraft lands | Monitor the landing. Take control if necessary |
 | `ExtCtrl: companion lost, hold failed` | No action started | Take control immediately |
 | `ExtCtrl: hold failed` | The cut-off switch ended the control and the hold did not start | Take control immediately |
+| `ExtCtrl: no heartbeat from the companion` | The heartbeat stopped while no loss action guards the companion. The aircraft takes no action | Continue in your mode. Do not give control to the companion |
+| `ExtCtrl: companion heartbeat is back` | The heartbeat came back after that warning | None |
 
 ## What the companion can do
 
@@ -291,7 +433,7 @@ While it flies the aircraft, the companion can:
 While the cut-off switch is off, the companion can also:
 
 - select a safety mode, under the rule above;
-- disarm, only on the ground;
+- disarm, only on the ground, or a Rover that stands;
 - drive a servo output in `DDS_SERVO_MASK`. It cannot drive a motor, a
   control surface or the steering;
 - start the update lock `DDS_UPD_LOCK`, only while the aircraft is disarmed.
@@ -348,14 +490,16 @@ the list is refused. With this list the companion can:
 
 - read each parameter, and write `DDS_UPD_LOCK` while disarmed;
 - upload and clear missions and rally points, and select a mission item,
-  under the mission rule;
+  under the mission rule. After a target of the station in a companion segment
+  it cannot change the mission until the segment ends;
 - download logs;
 - read the logs, the scripts folder and public files. Copy a script into the
   scripts folder while disarmed. The station approves it
   ([chapter 3](03-from-build-to-aircraft.md#the-script-checksum-pin));
 - operate the camera and the gimbal, and the gripper;
 - send the position of a landing pad, with the time of the autopilot;
-- disarm with no force, under the upstream checks;
+- disarm with no force, under the upstream checks, only on the ground or a
+  Rover that stands;
 - select a mode under the rule above;
 - reboot the autopilot while it is disarmed. It can start the bootloader for
   a firmware update only while the update lock is active (U-5, S-150).
@@ -363,7 +507,13 @@ the list is refused. With this list the companion can:
 It cannot arm, take off, send a setpoint or give RC input. It cannot use the
 parachute, a motor test, a switch function, a servo or a relay over MAVLink.
 While the cut-off switch is on, it cannot change a mission, operate the
-gripper or turn the aircraft with a region of interest (S-101).
+gripper or turn the aircraft with a region of interest (S-101). With
+`DDS_ENABLE` 0 the switch stops the same items, but not the gripper (in this
+tree, gate pending).
+
+CAUTION: With `DDS_ENABLE` 0 no arming check examines the channel of the cut-off
+switch (`DDS_RC_CUT_CH`). If a companion has a MAVLink link, make sure before the
+flight that the switch operates.
 
 The autopilot does not send one text for each refused message. For each
 link it sends one text each 5 s at most:
@@ -380,7 +530,7 @@ The companion writes one parameter, and only while the aircraft is disarmed
 
 | Parameter | What it sets |
 |---|---|
-| `DDS_UPD_LOCK` | The update lock. While armed, only the value 0 |
+| `DDS_UPD_LOCK` | The update lock. While armed, only the value 0. When the value is 30000, only 0 and 30000 |
 
 The companion writes no tuning parameter (owner ruling of 2026-12-24). Thus:
 
@@ -473,9 +623,18 @@ values:
 | VX_MODE | Why the aircraft is in its mode, the mode before and the mode now |
 | VX_FSAFE | Each failsafe that is active now |
 | VX_FWAIT | After a fence stop, the seconds to the return |
+| VX_POS | If the position is only an estimate, if it moved in one step, and if the backup estimator is active |
+| VX_FSUM | A checksum of the fence that is on. 0 tells that no fence is on, that an upload runs, or that the aircraft has no position yet |
+| VX_GRIP | The last change of the gripper, and who gave the command |
 
 [Chapter 8](08-logs-and-troubleshooting.md#why-the-aircraft-is-in-its-mode)
-has the list of the reasons.
+has the list of the reasons. VX_POS, VX_FSUM and VX_GRIP are in this tree, gate
+pending. The developer guide has their numbers
+([section 3.9](../developer-guide/03-9-companion-events.md#vx_pos)).
+
+The ground station can compare VX_FSUM with the checksum of its own fence. If the
+two numbers are different, the aircraft has a different fence. Do not fly. Upload
+the fence again.
 
 ## What the pilot sees
 
@@ -495,8 +654,10 @@ The watchdog messages are in [The watchdog](#the-watchdog).
 
 ## DDS topic rates
 
-The IMU, time and clock topics run at 10 Hz (owner decision D-50).
-Upstream ArduPilot uses 200, 100 and 100 Hz. At the upstream rates, DDS
+The IMU, time and clock topics have the rates of ArduPilot by default: 200, 100
+and 100 Hz. The setup of a model with a serial link must set 10 Hz (owner
+decision D-50): `DDS_IMU_MS`, `DDS_TIME_MS` and `DDS_CLK_MS` 100. State of the
+defaults: in this tree, gate pending. At the upstream rates, DDS
 alone used 59 of the 92 KB/s of a 921600 baud PPP link. At 10 Hz, the full
 link ran at 21 %. `DDS_IMU_MS`, `DDS_TIME_MS` and `DDS_CLK_MS` set the
 periods. The autopilot never uses a period shorter than the upstream one.

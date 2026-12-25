@@ -275,6 +275,11 @@ __bin_names = {
     "CopterTests1h": "arducopter",
     "CopterTests1i": "arducopter",
     "CopterTests1j": "arducopter",
+    "CopterTests1k": "arducopter",
+    "CopterTests1l": "arducopter",
+    "CopterTests1m": "arducopter",
+    "CopterTests1n": "arducopter",
+    "CopterTests1o": "arducopter",
 
     "CopterTests2a": "arducopter",
     "CopterTests2b": "arducopter",
@@ -284,8 +289,11 @@ __bin_names = {
     "PlaneTests1a": "arduplane",
     "PlaneTests1b": "arduplane",
     "PlaneTests1c": "arduplane",
+    "PlaneTests1m": "arduplane",
 
     "Rover": "ardurover",
+    "RoverTests1a": "ardurover",
+    "RoverTests1m": "ardurover",
     "Tracker": "antennatracker",
     "Helicopter": "arducopter-heli",
     "QuadPlane": "arduplane",
@@ -359,8 +367,13 @@ tester_class_map = {
     "test.CopterTests1f": arducopter.AutoTestCopterTests1f, # Vortex tests of candidate 5, about 14 minutes
     "test.CopterTests1g": arducopter.AutoTestCopterTests1g, # Vortex tests of the landing pad, first half
     "test.CopterTests1h": arducopter.AutoTestCopterTests1h, # Vortex tests of the stop at obstacles
-    "test.CopterTests1i": arducopter.AutoTestCopterTests1i, # Vortex tests of the Return around obstacles, second half
+    "test.CopterTests1i": arducopter.AutoTestCopterTests1i, # Vortex tests of the Return around obstacles, second part
     "test.CopterTests1j": arducopter.AutoTestCopterTests1j, # Vortex tests of the landing pad, second half
+    "test.CopterTests1k": arducopter.AutoTestCopterTests1k, # Vortex tests of the Return around obstacles, third part
+    "test.CopterTests1l": arducopter.AutoTestCopterTests1l, # Vortex tests of the landing, not timed yet
+    "test.CopterTests1m": arducopter.AutoTestCopterTests1m, # Vortex: rules with a weak test, an external position
+    "test.CopterTests1n": arducopter.AutoTestCopterTests1n, # Vortex: a pause of the mission
+    "test.CopterTests1o": arducopter.AutoTestCopterTests1o, # Vortex: a lost position, the gripper values
     "test.CopterTests2a": arducopter.AutoTestCopterTests2a, # 8m23s
     "test.CopterTests2b": arducopter.AutoTestCopterTests2b, # 8m18s
     "test.CopterTests3a": arducopter.AutoTestCopterTests3a, # Vortex fault tests (F-24), not timed yet
@@ -368,8 +381,11 @@ tester_class_map = {
     "test.PlaneTests1a": arduplane.AutoTestPlaneTests1a,
     "test.PlaneTests1b": arduplane.AutoTestPlaneTests1b,
     "test.PlaneTests1c": arduplane.AutoTestPlaneTests1c,
+    "test.PlaneTests1m": arduplane.AutoTestPlaneTests1m, # Vortex tests on Plane
     "test.QuadPlane": quadplane.AutoTestQuadPlane,
     "test.Rover": rover.AutoTestRover,
+    "test.RoverTests1a": rover.AutoTestRoverTests1a,
+    "test.RoverTests1m": rover.AutoTestRoverTests1m, # Vortex tests on Rover
     "test.BalanceBot": balancebot.AutoTestBalanceBot,
     "test.Sailboat": sailboat.AutoTestSailboat,
     "test.Helicopter": helicopter.AutoTestHelicopter,
@@ -1148,6 +1164,11 @@ if __name__ == "__main__":
         'test.CopterTests1h',
         'test.CopterTests1i',
         'test.CopterTests1j',
+        'test.CopterTests1k',
+        'test.CopterTests1l',
+        'test.CopterTests1m',
+        'test.CopterTests1n',
+        'test.CopterTests1o',
 
         'test.CopterTests2a',
         'test.CopterTests2b',
@@ -1156,6 +1177,10 @@ if __name__ == "__main__":
         'test.PlaneTests1a',
         'test.PlaneTests1b',
         'test.PlaneTests1c',
+        'test.PlaneTests1m',
+
+        'test.RoverTests1a',
+        'test.RoverTests1m',
 
         'clang-scan-build',
     ]
@@ -1189,6 +1214,11 @@ if __name__ == "__main__":
         "fly.ArduCopterTests1h": "test.CopterTests1h",
         "fly.ArduCopterTests1i": "test.CopterTests1i",
         "fly.ArduCopterTests1j": "test.CopterTests1j",
+        "fly.ArduCopterTests1k": "test.CopterTests1k",
+        "fly.ArduCopterTests1l": "test.CopterTests1l",
+        "fly.ArduCopterTests1m": "test.CopterTests1m",
+        "fly.ArduCopterTests1n": "test.CopterTests1n",
+        "fly.ArduCopterTests1o": "test.CopterTests1o",
 
         "fly.ArduCopterTests2a": "test.CopterTests2a",
         "fly.ArduCopterTests2b": "test.CopterTests2b",

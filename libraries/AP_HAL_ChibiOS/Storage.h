@@ -63,6 +63,7 @@ public:
 
     void _timer_tick(void) override;
     bool healthy(void) override;
+    bool write_pending(void) override;
     bool get_storage_ptr(void *&ptr, size_t &size) override;
 
 private:

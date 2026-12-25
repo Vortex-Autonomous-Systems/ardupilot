@@ -45,15 +45,14 @@ bool AP_Mission::start_command_do_gripper(const AP_Mission::Mission_Command& cmd
     // support one gripper
     switch (cmd.content.gripper.action) {
     case GRIPPER_ACTION_RELEASE:
-        gripper.release();
-        // Log_Write_Event(DATA_GRIPPER_RELEASE);
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Gripper Released");
+    case GRIPPER_ACTION_GRAB: {
+        // Vortex: the text says only what is true (AP_Gripper_Mission). The mission continues also after a failure
+        const bool release = cmd.content.gripper.action == GRIPPER_ACTION_RELEASE;
+        const AP_Gripper_Mission::Start start = gripper.mission_command(release);
+        GCS_SEND_TEXT(start == AP_Gripper_Mission::Start::NOT_SENT ? MAV_SEVERITY_WARNING : MAV_SEVERITY_INFO,
+                      "%s", AP_Gripper_Mission::start_text(release, start));
         return true;
-    case GRIPPER_ACTION_GRAB:
-        gripper.grab();
-        // Log_Write_Event(DATA_GRIPPER_GRAB);
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Gripper Grabbed");
-        return true;
+    }
     default:
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
         AP_HAL::panic("Unhandled gripper case");

@@ -31,6 +31,10 @@
 #include <AP_Follow/AP_Follow.h>
 #include <AP_Vehicle/ModeReason.h>
 #include <AP_Vehicle/AP_Vehicle_ModeStatus.h>
+#include <AP_Vehicle/AP_Vehicle_config.h>
+#include <AC_Fence/AC_Fence_config.h>
+#include <AP_Gripper/AP_Gripper_config.h>
+#include <AP_Gripper/AP_Gripper_Record.h>
 
 #include "ap_message.h"
 
@@ -196,6 +200,9 @@ public:
     bool        init(uint8_t instance);
     void        send_message(enum ap_message id);
     void        send_text(MAV_SEVERITY severity, const char *fmt, ...) const FMT_PRINTF(3, 4);
+    // Vortex F-18: the source of msg changed the stored items of this type.
+    // For a mission of the companion, each link gets one text
+    void mission_items_changed(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type) const;
     void        queued_param_send();
     void        queued_mission_request_send();
 
@@ -484,6 +491,9 @@ public:
 #if AP_MAVLINK_SIGNING_ENABLED
     // update signing timestamp on GPS lock
     static void update_signing_timestamp(uint64_t timestamp_usec);
+    // Vortex: true if a link with a signing key accepts this message with
+    // no signature
+    static bool accepts_unsigned(uint32_t msgid);
 #endif  // AP_MAVLINK_SIGNING_ENABLED
 
     // return current packet overhead for a channel
@@ -690,9 +700,11 @@ protected:
     struct CompanionState {
         bool armed;                     // the vehicle is armed
         bool cut_off;                   // the RC cut-off of the pilot is on
+        bool gripper_locked;            // the same, and the DDS client runs (S-101)
         bool bootloader_permitted;      // an update lease is active, or the build has no update lock
         bool safety_mode_permitted;     // the mode rule permits a safety mode now
-        bool mission_permitted;         // no failsafe flies the mission now
+        bool mission_permitted;         // the mission rule permits a change now
+        bool disarm_permitted;          // the vehicle is on the ground, and a Rover stands
         bool (*mode_permitted)(uint32_t mode);  // the mode rule for a mode number, nullptr permits none
         bool landing_target_limited;    // the vehicle limits the use of the landing target
         uint64_t boot_us;               // the time since the boot
@@ -716,10 +728,20 @@ protected:
     // Vortex F-18: an upload of the companion stops if the station starts an
     // upload or a clear. upload_gives_way() is the rule
     void station_takes_upload(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type);
+
+    // Vortex: tell the companion control that a person selected an item of
+    // the mission. A jump of the companion is not an act of a person
+    void note_mission_jump(const mavlink_message_t &msg) const;
     static bool upload_gives_way(SourceClass active, SourceClass source);
+    // Vortex F-18: true if each link must get a text about this change
+    static bool change_text_due(SourceClass source, MAV_MISSION_TYPE mission_type);
     // Vortex: true if the vehicle does this command only while it is
     // disarmed. This is for the commands that have no armed check of their own
     static bool command_needs_disarm(const mavlink_command_int_t &packet);
+    // Vortex: true if value is this number. A value that is no number is not
+    static bool is_number(float value, uint8_t number);
+    // Vortex: x or y of COMMAND_INT from param5 or param6 of COMMAND_LONG
+    static int32_t convert_COMMAND_LONG_loc_param(float param, bool stores_location);
 #if AP_MAVLINK_MSG_SERIAL_CONTROL_ENABLED
     // Vortex: true if the main loop can wait for this message
     static bool serial_control_waits(const mavlink_serial_control_t &packet);
@@ -741,6 +763,14 @@ protected:
     static SourceClass class_from_inputs(bool channel_0, uint8_t inputs, bool no_signature);
     // true if a link with these values checks no signature
     static bool link_checks_no_signature(bool option_unsigned, bool key_stored, bool key_loaded);
+    // Vortex: true if a link accepts only signed messages, apart from the
+    // messages of accepts_unsigned()
+    static bool link_needs_signature(bool channel_0, bool key_loaded);
+    // Vortex: give one received byte to the MAVLink reader. On a link that
+    // needs signatures, the reader leaves a start sign that is not the
+    // start of a message (GCS_Signing.cpp)
+    static uint8_t frame_char(mavlink_message_t &rxmsg, mavlink_status_t &rxstatus, bool needs_signature,
+                              uint8_t c, mavlink_message_t &msg, mavlink_status_t &status);
 #if AP_MAVLINK_SIGNING_ENABLED
     // Vortex F-18: true if the vehicle must send the text that no signing
     // key is stored
@@ -751,8 +781,11 @@ protected:
 public:
     // Vortex F-18, F-19 (R1): true if the companion can write this value to
     // the parameter now, over MAVLink or DDS. name can have 16 characters
-    // and no zero
-    static bool companion_parameter_permitted(const char *name, float value, bool armed);
+    // and no zero. present is the value of the parameter before the write
+    static bool companion_parameter_permitted(const char *name, float value, bool armed, float present);
+    // Vortex S-150: true if name is the update lock and no source can write
+    // this value now. name can have 16 characters and no zero
+    static bool update_lock_write_refused(const char *name, float value, bool armed);
     // the length of the data field of an FTP request
     static constexpr uint8_t FTP_DATA_LEN = 239;
     // Vortex F-18 (R1, R5): true for an FTP request that the companion can
@@ -983,23 +1016,36 @@ private:
     uint16_t restricted_refused_count;
     uint32_t restricted_refused_text_ms;
 
-    // Vortex (F-13, CR-0022): send VX_FENCE, VX_MODE, VX_FSAFE, VX_FWAIT and VX_RETURN
-    // (NAMED_VALUE_INT) on the companion's link and on a signed link of the
+#if AP_MAVLINK_VORTEX_EVENTS_ENABLED
+    // Vortex (F-13, CR-0022): send VX_FENCE, VX_MODE, VX_FSAFE, VX_FWAIT, VX_RETURN,
+    // VX_POS, VX_FSUM and VX_GRIP (NAMED_VALUE_INT) on the companion's link and on a signed link of the
     // station, and VX_CRASH on the companion's link. See GCS_Companion.cpp.
-    void send_vortex_events();
+    void send_vortex_events() NOINLINE;
     void send_vortex_named_int(const char *name, uint32_t time_boot_ms, int32_t value);
     void send_vortex_state(AP_Vehicle_ModeStatus::Repeat &repeat, const char *name, uint32_t now_ms,
                            uint32_t time_boot_ms, int32_t value, uint32_t stamp_ms);
     struct {
         AP_Vehicle_ModeStatus::Repeat fence;        // the last VX_FENCE
+#if AP_VEHICLE_MODE_STATUS_ENABLED
         AP_Vehicle_ModeStatus::Repeat mode;         // the last VX_MODE
         AP_Vehicle_ModeStatus::Repeat failsafes;    // the last VX_FSAFE
         AP_Vehicle_ModeStatus::Repeat fence_wait;   // the last VX_FWAIT
         AP_Vehicle_ModeStatus::Repeat return_state; // the last VX_RETURN
+#endif
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+        AP_Vehicle_ModeStatus::Repeat position;     // the last VX_POS
+#endif
+#if AP_FENCE_SUM_ENABLED
+        uint32_t fence_sum_ms;          // time of the last VX_FSUM
+#endif
+#if AP_GRIPPER_RECORD_ENABLED
+        AP_Gripper_Record::Repeat gripper;  // the last VX_GRIP
+#endif
         uint32_t crash_count;           // count of the VX_CRASH event in progress
         uint32_t crash_last_ms;         // time of the last VX_CRASH
         uint8_t crash_sends_left;       // sends of that event still to do
     } vortex_events;
+#endif  // AP_MAVLINK_VORTEX_EVENTS_ENABLED
 
     // last time we got a non-zero RSSI from RADIO_STATUS
     static struct LastRadioStatus {
@@ -1406,6 +1452,11 @@ public:
                               ap_var_type param_type,
                               float param_value);
 
+    // Vortex: tell the stations that the parameter storage has no room for a
+    // new name. At most one text each 10 s. Main thread only
+    void send_param_not_saved_text(const char *param_name);
+    uint32_t param_not_saved_text_ms = 0;
+
     // an array of objects used to handle each of the different
     // protocol types we support.  This is indexed by the enumeration
     // MAV_MISSION_TYPE, taking advantage of the fact that fence,
@@ -1520,6 +1571,9 @@ public:
     int8_t adsb_port() const { return boot_ports.adsb_port; }
     int8_t adsb_port_live() const;
 
+    // Vortex F-18: true if a link has the class of the companion
+    bool have_companion_link() const;
+
     // Vortex F-18: false, with "MAVn: port settings changed, reboot" in
     // failure_msg, if a link parameter now has a value that gives a link
     // a different class at the next boot
@@ -1535,10 +1589,19 @@ public:
     // Vortex (F-13): record a crash event. The companion's link sends it
     // as VX_CRASH, three times at 1 Hz, then every 10 s until the next boot.
     // Any thread may call this.
+#if AP_MAVLINK_VORTEX_EVENTS_ENABLED
     void vortex_crash_event(VortexCrashCause cause);
+#else
+    void vortex_crash_event(VortexCrashCause cause) {}
+#endif
+#if AP_MAVLINK_VORTEX_EVENTS_ENABLED
     // Vortex (F-13): the last crash event; false if there was none since
     // boot. count is 1 for the first event.
     bool vortex_crash_last(uint32_t &count, uint8_t &cause, uint32_t &time_boot_ms);
+#endif
+
+    // Vortex: true while a station uploads a fence
+    bool fence_upload_runs() const;
 
 #if AP_SCRIPTING_ENABLED
     // lua access to command_int
@@ -1594,11 +1657,13 @@ private:
     bool signing_key_checked;
 #endif
 
+#if AP_MAVLINK_VORTEX_EVENTS_ENABLED
     // Vortex (F-13): the last crash event, see vortex_crash_event()
     HAL_Semaphore vortex_crash_sem;
     uint32_t vortex_crash_count;
     uint32_t vortex_crash_ms;
     uint8_t vortex_crash_cause;
+#endif
 
     static GCS *_singleton;
 

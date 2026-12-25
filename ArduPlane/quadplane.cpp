@@ -1271,6 +1271,17 @@ bool QuadPlane::is_flying_vtol(void) const
     return false;
 }
 
+bool QuadPlane::lift_motors_idle_in_vtol(void) const
+{
+    if (!available()) {
+        return false;
+    }
+    const AP_Motors::SpoolState spool = motors->get_spool_state();
+    return AP_ExternalControl_VtolGround::waits_in_mission(in_vtol_mode(),
+                                                           spool == AP_Motors::SpoolState::SHUT_DOWN,
+                                                           spool == AP_Motors::SpoolState::GROUND_IDLE);
+}
+
 /*
   smooth out descent rate for landing to prevent a jerk as we get to
   land_final_alt_m. 
@@ -1390,17 +1401,26 @@ float QuadPlane::get_desired_yaw_rate_cds(bool should_weathervane)
 }
 
 // get pilot desired climb rate in cm/s
-float QuadPlane::get_pilot_desired_climb_rate_cms(void) const
+float QuadPlane::get_pilot_desired_climb_rate_cms(void)
 {
+    // Vortex: in a mode that the companion selected, the stick acts after it was in the middle. With no valid input the
+    // vehicle holds its height there
+    const bool armed = plane.arming.is_armed();
+    const uint32_t now_ms = AP_HAL::millis();
     if (!rc().has_valid_input()) {
         // no valid input means no sensible pilot desired climb rate.
         // descend at 0.5m/s for now
-        return -50;
+        return plane.climb_stick.climb_rate(armed, false, -50, now_ms);
     }
     uint16_t dead_zone = plane.channel_throttle->get_dead_zone();
     uint16_t trim = (plane.channel_throttle->get_radio_max() + plane.channel_throttle->get_radio_min()) / 2;
     const float throttle_request = plane.channel_throttle->pwm_to_angle_dz_trim(dead_zone, trim) * 0.01f;
-    return throttle_request * (throttle_request > 0.0f ? pilot_speed_z_max_up_ms : get_pilot_velocity_z_max_dn_m()) * 100;
+    const float stick_rate_cms = throttle_request * (throttle_request > 0.0f ? pilot_speed_z_max_up_ms : get_pilot_velocity_z_max_dn_m()) * 100;
+    const float climb_rate_cms = plane.climb_stick.climb_rate(armed, true, stick_rate_cms, now_ms);
+    if (plane.climb_stick.text_due(now_ms)) {
+        gcs().send_text(MAV_SEVERITY_WARNING, "%s", AP_ExternalControl_ClimbStick::text());
+    }
+    return climb_rate_cms;
 }
 
 
@@ -4063,6 +4083,10 @@ bool QuadPlane::do_user_takeoff(float takeoff_altitude)
     if (!option_is_set(QuadPlane::Option::DISABLE_GROUND_EFFECT_COMP)) {
         ahrs.set_takeoff_expected(true);
     }
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: a takeoff is a guided target
+    plane.external_control.note_guided_target();
+#endif
     return true;
 }
 

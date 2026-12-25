@@ -12,6 +12,12 @@
 #define AP_FENCE_ENABLED 2
 #endif
 
+// Vortex: the checksum of the active fence for a program (VX_FSUM, see
+// AC_Fence_Sum.h). It changes no flight, so a small flash does not have it
+#ifndef AP_FENCE_SUM_ENABLED
+#define AP_FENCE_SUM_ENABLED (AP_FENCE_ENABLED && HAL_PROGRAM_SIZE_LIMIT_KB > 1024)
+#endif
+
 // CODE_REMOVAL
 // ArduPilot 4.6 sends deprecation warnings for FENCE_POINT/FENCE_FETCH_POINT
 // ArduPilot 4.7 stops compiling them in

@@ -40,11 +40,13 @@ size_t AP_DDS_Client::udp_transport_write(uxrCustomTransport *t, const uint8_t* 
     AP_DDS_Client *dds = (AP_DDS_Client *)t->args;
     if (dds->udp.socket == nullptr) {
         *error = EINVAL;
+        dds->link_count.send_failed();
         return 0;
     }
     const ssize_t ret = dds->udp.socket->send(buf, len);
     if (ret <= 0) {
         *error = errno;
+        dds->link_count.send_failed();
         return 0;
     }
     return ret;

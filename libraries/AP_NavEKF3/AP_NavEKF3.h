@@ -24,6 +24,7 @@
 #include <AP_Param/AP_Param.h>
 #include <AP_NavEKF/AP_Nav_Common.h>
 #include <AP_NavEKF/AP_NavEKF_Source.h>
+#include <AP_Vehicle/AP_Vehicle_config.h>       // Vortex: AP_VEHICLE_POSITION_WATCH_ENABLED
 
 class NavEKF3_core;
 class EKFGSF_yaw;
@@ -309,6 +310,17 @@ public:
     // returns the time of the last reset or 0 if no reset has ever occurred
     uint32_t getLastPosNorthEastReset(Vector2f &posDelta);
 
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: the sum of the changes of the NE position (m) by the resets and the lane switches of the primary
+    // core since the start, and their number. Each reader can use it at each time: it takes nothing from the
+    // controllers, which read getLastPosNorthEastReset()
+    void getPosNorthEastResetSum(Vector2f &sum, uint16_t &count) const;
+#endif
+
+    // Vortex: true while the primary core uses measurements of the horizontal position. It is false from
+    // deadReckonDeclare_ms after the last one that the core accepted. The position is then only an estimate
+    bool isHorizPosMeasured(void) const;
+
     // return the amount of NE velocity change due to the last velocity reset in metres/sec
     // returns the time of the last reset or 0 if no reset has ever occurred
     uint32_t getLastVelNorthEastReset(Vector2f &vel) const;
@@ -539,6 +551,19 @@ private:
         uint32_t last_primary_change; // last time a primary has changed
         Vector2f core_delta;          // the amount of NE position change between cores when a change happened
     } pos_reset_data;
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: see getPosNorthEastResetSum()
+    struct {
+        Vector2f sum;                 // m
+        uint16_t count;
+        uint8_t core_index;           // the primary core of the last look
+        uint32_t seen_ms;             // the time of the last reset of this core that is in the sum
+    } pos_reset_sum;
+
+    // Vortex: add a new reset of the primary core to pos_reset_sum
+    void update_pos_reset_sum(void);
+#endif
 
     struct {
         uint32_t last_function_call;  // last time getLastPosDownReset was called

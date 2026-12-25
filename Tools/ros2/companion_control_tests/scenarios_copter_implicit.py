@@ -2,10 +2,11 @@
 # AP_FLAKE8_CLEAN
 """Copter flight with a simple client (owner rulings S-122, S-123).
 
-A simple client never calls the control request service and sends no
-heartbeat. The operator sets DDS_HB_TIMEOUT 0: the heartbeat watchdog is
-off. The station selects GUIDED and arms, and the client flies. The setpoint
-watchdog and the priority of the pilot and the station still apply.
+A simple client never calls the control request service. It sends only its
+heartbeat and its setpoints. The station selects GUIDED and arms, and the
+client flies. The two watchdogs and the priority of the pilot and the station
+apply. The heartbeat watchdog is never off: a client that sends no heartbeat
+is lost, also when the station writes 0 to DDS_HB_TIMEOUT in flight.
 
 The flight keeps its name from the time of the implicit authority
 (DDS_OPTIONS bit 0). The bit stays set here: it has no effect now (S-122).
@@ -36,11 +37,13 @@ PWM_LOITER = 1650
 # RC channel of the pilot's cut-off switch
 CUTOFF_CHANNEL = 10
 
+# the default of DDS_HB_TIMEOUT (ms). It also operates while the parameter has a wrong value
+HB_TIMEOUT_DEFAULT = 5000
+
 PARAMS = {
     # bit 0 was the implicit authority. It has no effect now (S-122)
     "DDS_OPTIONS": 1,
-    # the simple client sends no heartbeat: the operator turns the heartbeat watchdog off
-    "DDS_HB_TIMEOUT": 0,
+    "DDS_HB_TIMEOUT": HB_TIMEOUT_DEFAULT,
     # Vortex F-19 (S-90): companion control needs the cut-off channel, or the vehicle does not arm
     "DDS_RC_CUT_CH": CUTOFF_CHANNEL,
     "FS_THR_ENABLE": 0,
@@ -60,14 +63,22 @@ def setup_pilot(flight):
     flight.pilot.set(CUTOFF_CHANNEL, 1100)
 
 
+def _arm(flight, timeout):
+    """The station arms in GUIDED. The client sends its heartbeat, and it is in control with no request."""
+    flight.companion.heartbeat_enabled = True
+    flight.gcs.arm(timeout)
+    flight.companion.wait_control(True, 3)
+
+
 def _client_in_control(flight):
     """The precondition of a scenario in flight. The station selects GUIDED if the client is not in control.
-    ensure_control() of the helpers is not for this flight: it starts the heartbeats of the client."""
+    ensure_control() of the helpers is not for this flight: it asks for the control."""
+    flight.companion.heartbeat_enabled = True
     if status(flight).in_control and flight.gcs.mode() == GUIDED:
         return
     check(flight.gcs.armed(), "scenario expects an armed vehicle: only the station arms (S-125)")
     if flight.gcs.mode() == GUIDED:
-        # the client is lost: only a new entry into GUIDED ends that state with no heartbeat
+        # a new entry into GUIDED gives the control
         flight.gcs.set_mode(LOITER)
         wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode from the station")
     flight.gcs.set_mode(GUIDED)
@@ -87,7 +98,7 @@ def _on_the_ground(flight):
 
 @critical
 def takeoff_without_a_request(flight):
-    """The station selects GUIDED and arms. The client takes off with no request and no heartbeat."""
+    """The station selects GUIDED and arms. The client takes off with no request."""
     companion = flight.companion
     check(not status(flight).in_control, f"the client is in control at the start; {companion.describe()}")
     # the client does not take the control with a command (bit 0 has no effect)
@@ -97,25 +108,47 @@ def takeoff_without_a_request(flight):
     )
     flight.gcs.set_mode(GUIDED)
     wait_until(lambda: flight.gcs.mode() == GUIDED, 5, "guided mode from the station")
-    flight.gcs.arm(120)
-    companion.wait_control(True, 3)
+    _arm(flight, 120)
     check(companion.takeoff(10), f"take-off was refused; {companion.describe()}")
     wait_until(lambda: flight.gcs.local() is not None and flight.gcs.local().z < -9, 60, "take-off altitude")
     flight.pilot.set(3, 1500)
     wait_stopped(flight)
 
 
-def no_heartbeat_is_needed_with_the_watchdog_off(flight):
-    """With DDS_HB_TIMEOUT 0 a client that never sends a heartbeat stays in control."""
+def a_wrong_time_limit_does_not_switch_the_watchdog_off(flight):
+    """The station writes DDS_HB_TIMEOUT 0 in flight: the default of 5 s operates, and the control status has it. The
+    client flies on with its heartbeat. With no heartbeat it is lost after 5 s, and the vehicle holds. The next
+    heartbeat gives the control back.
+
+    Inverted by design: before this rule the value 0 was a flight with no heartbeat watchdog."""
     companion = flight.companion
-    companion.stream(companion.pub_cmd_vel, companion.twist("map", (2, 0, 0)))
-    wait_until(lambda: east(flight) > 1.5, 10, "2 m/s east from cmd_vel")
-    check(abs(north(flight)) < 0.7, "vehicle is also moving north/south")
-    # longer than the default heartbeat time limit of 5 s
-    stays_true(lambda: status(flight).in_control, 7, "the client stays in control with no heartbeat")
-    message = status(flight)
-    check(not message.heartbeat_seen, "a heartbeat was reported although none was sent")
-    check(message.heartbeat_timeout_ms == 0, f"the heartbeat timeout is {message.heartbeat_timeout_ms}, expected 0")
+    # a good value that is not the default: the change to the default is visible
+    flight.gcs.param_set("DDS_HB_TIMEOUT", 9000)
+    wait_until(lambda: status(flight).heartbeat_timeout_ms == 9000, 3, "the time limit of 9 s")
+    try:
+        flight.gcs.param_set("DDS_HB_TIMEOUT", 0)
+        wait_until(lambda: status(flight).heartbeat_timeout_ms == HB_TIMEOUT_DEFAULT, 3, "the default time limit")
+        companion.stream(companion.pub_cmd_vel, companion.twist("map", (2, 0, 0)))
+        wait_until(lambda: east(flight) > 1.5, 10, "2 m/s east from cmd_vel")
+        check(abs(north(flight)) < 0.7, "vehicle is also moving north/south")
+        since = time.monotonic()
+        companion.heartbeat_enabled = False
+        companion.wait_control(False, 7, ControlStatus.REASON_HEARTBEAT_LOST)
+        lost = time.monotonic() - since
+        # the heartbeat has 10 Hz, and the status comes 5 times in a second. 9 s is the value from before
+        check(4.5 < lost < 6.5, f"the client was lost {lost:.2f}s after its last heartbeat, expected about 5s")
+        flight.gcs.wait_text("companion lost, holding", since, "operator was not told the client was lost")
+        companion.stop_stream()
+        wait_stopped(flight)
+        companion.heartbeat_enabled = True
+        companion.wait_control(True, 2)
+        # a stream, for the next scenario
+        companion.stream(companion.pub_cmd_vel, companion.twist("map", (2, 0, 0)))
+        wait_until(lambda: east(flight) > 1.5, 10, "2 m/s east after the heartbeat came back")
+    finally:
+        companion.heartbeat_enabled = True
+        flight.gcs.param_set("DDS_HB_TIMEOUT", HB_TIMEOUT_DEFAULT)
+    return f"lost {lost:.2f}s after the last heartbeat with DDS_HB_TIMEOUT 0"
 
 
 def setpoint_watchdog_still_applies(flight):
@@ -163,11 +196,11 @@ def a_stream_does_not_take_the_vehicle_back(flight):
 
 def the_client_only_ends_the_update_lease_in_flight(flight):
     """Owner ruling R1: while the vehicle is armed the client writes no parameter. The one exception is the value 0
-    of the update lease DDS_UPD_LOCK, which ends the lease. The vehicle refuses each other lease in flight: it would
+    of the update lease DDS_UPD_LOCK, which ends the lease. The vehicle refuses each other value in flight: it would
     be active after a restart in flight. A tuning parameter is refused as on the ground (owner ruling 2026-12-24)."""
     companion = flight.companion
     check(flight.gcs.armed(), "scenario expects an armed vehicle")
-    for name, value in (("FS_THR_ENABLE", 1), (copter.TUNING_PARAMETER, 25), ("DDS_UPD_LOCK", 60)):
+    for name, value in (("FS_THR_ENABLE", 1), (copter.TUNING_PARAMETER, 25), ("DDS_UPD_LOCK", 60), ("DDS_UPD_LOCK", 30000)):
         before = flight.gcs.param_get(name)
         check(before != value, f"scenario expects {name} different from {value}")
         result = companion.set_param(name, value)
@@ -209,18 +242,25 @@ def pilot_still_outranks_the_client(flight):
 def heartbeat_watchdog_set_by_the_operator(flight):
     """Owner ruling S-122: the heartbeat watchdog counts from the first setpoint or the last heartbeat.
 
-    The operator sets DDS_HB_TIMEOUT 2000. The client sent nothing since
+    The operator sets DDS_HB_TIMEOUT 2000. The heartbeat of the client stops,
+    and the station selects GUIDED later. The client sent nothing since
     the choice of GUIDED: no loss action. Then the client flies with no
     heartbeat: it is lost 2 s after its first setpoint, and the vehicle
     holds. The first
     heartbeat of the client gives the control back. When the heartbeat
-    stops, the client is lost again after 2 s. With the watchdog off again,
-    a new choice of GUIDED by the station ends the state "companion lost"."""
+    stops, the client is lost again after 2 s. A new choice of GUIDED by
+    the station ends the state "companion lost"."""
     companion = flight.companion
     _client_in_control(flight)
-    since = time.monotonic()
     flight.gcs.param_set("DDS_HB_TIMEOUT", 2000)
     try:
+        flight.gcs.set_mode(LOITER)
+        wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode from the station")
+        companion.heartbeat_enabled = False
+        wait_until(lambda: status(flight).heartbeat_age_ms > 2500, 5, "an old heartbeat")
+        since = time.monotonic()
+        flight.gcs.set_mode(GUIDED)
+        companion.wait_control(True, 3)
         stays_true(lambda: status(flight).in_control, 3, "no loss action before the client sends a setpoint")
         check(not flight.gcs.saw_text("companion lost", since), "a loss action occurred with no client")
         since = time.monotonic()
@@ -254,14 +294,15 @@ def heartbeat_watchdog_set_by_the_operator(flight):
     finally:
         companion.stop_stream()
         companion.heartbeat_enabled = False
-        flight.gcs.param_set("DDS_HB_TIMEOUT", 0)
+        flight.gcs.param_set("DDS_HB_TIMEOUT", HB_TIMEOUT_DEFAULT)
 
     # a new choice of GUIDED by the station ends the state "companion lost"
     flight.gcs.set_mode(LOITER)
     wait_until(lambda: flight.gcs.mode() == LOITER, 3, "loiter mode from the station")
     flight.gcs.set_mode(GUIDED)
     companion.wait_control(True, 3)
-    stays_true(lambda: status(flight).in_control, 3, "the client stays in control with the watchdog off")
+    companion.heartbeat_enabled = True
+    stays_true(lambda: status(flight).in_control, 7, "the client stays in control with its heartbeat")
     return f"lost {lost:.2f}s after the last heartbeat; control again with a heartbeat and with GUIDED"
 
 
@@ -274,6 +315,80 @@ def land(flight):
     wait_until(lambda: flight.gcs.mode() == LAND, 3, "land mode")
     companion.wait_control(False, 2, ControlStatus.REASON_COMPANION_MODE_CHANGE)
     wait_until(lambda: not flight.gcs.armed(), 90, "vehicle to land and disarm")
+
+
+def a_restart_of_the_autopilot_forgets_the_target(flight):
+    """The autopilot restarts while the client streams a position target. No old target acts after the restart.
+
+    The heartbeat of the client does not stop, so the heartbeat watchdog does
+    not end its control: only the mode and the arm state stop it. The target is 60 m north, and the
+    vehicle flies to it (positive control). The autopilot then starts again
+    on the ground, and the stream does not stop.
+
+    1. On the ground for 5 s: the vehicle is disarmed, it is not in GUIDED,
+       and each setpoint gets NOT_READY.
+    2. The stream stops. The station selects GUIDED and arms, and the client
+       takes off. For 10 s the vehicle stays within 2 m of its place. The
+       old target would move it 10 m or more in this time.
+    3. A new target moves the vehicle (positive control).
+
+    A restart in flight is a crash of a real aircraft. This scenario proves
+    only what the client can do after the restart."""
+    companion = flight.companion
+    altitude, distance = 10.0, 60.0
+
+    def station_selects_guided():
+        # GUIDED needs a position, and after a restart the estimator needs some time for it
+        if flight.gcs.mode() != GUIDED:
+            flight.gcs.set_mode(GUIDED)
+        return flight.gcs.mode() == GUIDED
+
+    def take_off():
+        flight.pilot.set(3, 1000)
+        wait_until(station_selects_guided, 120, "guided mode from the station", period=1.0)
+        _arm(flight, 120)
+        ground = flight.gcs.local().z
+        check(companion.takeoff(altitude), f"take-off was refused; {companion.describe()}")
+        wait_until(lambda: ground - flight.gcs.local().z > altitude - 1, 60, "take-off altitude")
+        flight.pilot.set(3, 1500)
+        wait_stopped(flight)
+        return flight.gcs.local()
+
+    def target(place, north_m):
+        return companion.trajectory(NED, position=(place.x + north_m, place.y, place.z))
+
+    _on_the_ground(flight)
+    start = take_off()
+    companion.stream(companion.pub_traj, target(start, distance))
+    wait_until(lambda: flight.gcs.local().x > start.x + 5, 20, "the vehicle on its way to the target")
+
+    took = flight.restart_autopilot()
+    before = rejected(flight)
+    stays_true(
+        lambda: not flight.gcs.armed() and flight.gcs.mode() != GUIDED and not status(flight).in_control,
+        5,
+        "the vehicle is disarmed, and the client has no control after the restart",
+    )
+    count = rejected(flight) - before
+    # 20 Hz for 5 s are 100 setpoints. The half is sufficient for the proof that the stream arrived
+    check(count > 50, f"only {count} setpoints were refused after the restart: the stream did not arrive")
+    result = status(flight).last_result
+    check(result == ControlStatus.RESULT_NOT_READY, f"the stream gave the result {result}, expected NOT_READY")
+    companion.stop_stream()
+
+    start = take_off()
+    check(status(flight).in_control, f"the client is not in control; {companion.describe()}")
+    stays_true(
+        lambda: abs(flight.gcs.local().x - start.x) < 2 and abs(flight.gcs.local().y - start.y) < 2,
+        10,
+        "the vehicle stays at its place, and no old target moves it",
+    )
+    for _ in range(3):
+        companion.pub_traj.publish(target(start, -10))
+        time.sleep(0.05)
+    wait_until(lambda: flight.gcs.local().x < start.x - 8, 20, "a new target of the client moves the vehicle")
+    _on_the_ground(flight)
+    return f"control status {took:.1f}s after the restart, {count} old setpoints refused"
 
 
 def takeoff_with_a_rangefinder_stays_below_the_ceiling(flight):
@@ -319,8 +434,7 @@ def takeoff_with_a_rangefinder_stays_below_the_ceiling(flight):
         flight.pilot.set(3, 1000)
         flight.gcs.set_mode(GUIDED)
         wait_until(lambda: flight.gcs.mode() == GUIDED, 5, "guided mode from the station")
-        flight.gcs.arm(60)
-        companion.wait_control(True, 3)
+        _arm(flight, 60)
         # the arm must not move home
         check(abs(above_home() - ground_above_home) < 0.5, f"the vehicle is {above_home():.1f} m above home after the arm")
 
@@ -350,12 +464,13 @@ def takeoff_with_a_rangefinder_stays_below_the_ceiling(flight):
 
 SCENARIOS = [
     takeoff_without_a_request,
-    no_heartbeat_is_needed_with_the_watchdog_off,
+    a_wrong_time_limit_does_not_switch_the_watchdog_off,
     setpoint_watchdog_still_applies,
     a_stream_does_not_take_the_vehicle_back,
     the_client_only_ends_the_update_lease_in_flight,
     pilot_still_outranks_the_client,
     heartbeat_watchdog_set_by_the_operator,
     land,
+    a_restart_of_the_autopilot_forgets_the_target,
     takeoff_with_a_rangefinder_stays_below_the_ceiling,
 ]

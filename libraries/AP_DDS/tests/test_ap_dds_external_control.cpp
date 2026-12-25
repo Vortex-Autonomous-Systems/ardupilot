@@ -29,6 +29,7 @@ GCS_Dummy _gcs;
 #include <AP_Scheduler/AP_Scheduler.h>
 #include <AP_ServoRelayEvents/AP_ServoRelayEvents_config.h>
 #include <SRV_Channel/SRV_Channel_config.h>
+#include "ardupilot_msgs/msg/ControlStatus.h"
 
 using Result = AP_ExternalControl::Result;
 
@@ -1140,6 +1141,16 @@ TEST_F(Converters, ArmIsDenied)
     EXPECT_FALSE(AP_DDS_External_Control::arm());
     EXPECT_EQ(vehicle.status().last_result, Result::DENIED);
     EXPECT_EQ(vehicle.status().rejected_count, 1U);
+}
+
+// The control status of the companion interface 6: 4 bytes of the stamp and 4
+// more, 5 bytes of the empty frame, then the fields with their alignment. A
+// different size is a different format, and it needs a new DDS_IF_VER
+TEST(ControlStatusMessage, SizeOfTheFormat)
+{
+    ardupilot_msgs_msg_ControlStatus msg {};
+    EXPECT_EQ(ardupilot_msgs_msg_ControlStatus_size_of_topic(&msg, 0), 56U);
+    EXPECT_EQ(AP_DDS_COMPANION_INTERFACE_VERSION, 6);
 }
 
 #endif // AP_DDS_ENABLED && AP_DDS_COMPANION_CONTROL_ENABLED

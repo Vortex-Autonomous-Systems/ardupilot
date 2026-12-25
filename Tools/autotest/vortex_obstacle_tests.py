@@ -129,6 +129,8 @@ class VortexObstacleTests:
             "AVOID_ENABLE": 3,
             # the default is 0, the behaviour of ArduPilot
             "AVOID_OBS_STOP": 1,
+            # the time of this test vehicle. The default is "not measured"
+            "AVOID_OBS_DELAY": 1,
             "FENCE_ENABLE": 0,
             "RC%u_OPTION" % self.VX_OBST_SWITCH: 40,
             "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V,

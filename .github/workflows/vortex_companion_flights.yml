@@ -243,7 +243,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+      # Only this download has a second try: a transfer can stand still. A flight
+      # has one try, and the report needs the result of each flight
       - name: Get the results of the flight jobs
+        id: results
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: companion-flights-*
+          path: results
+      - name: Get the results of the flight jobs (second try)
+        if: ${{ steps.results.outcome != 'success' }}
+        timeout-minutes: 3
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           pattern: companion-flights-*

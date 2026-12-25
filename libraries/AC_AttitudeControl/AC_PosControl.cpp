@@ -873,7 +873,8 @@ void AC_PosControl::D_set_correction_speed_accel_cm(float decent_speed_max_cms, 
 void AC_PosControl::D_set_correction_speed_accel_m(float decent_speed_max_ms, float climb_speed_max_ms, float accel_max_d_mss)
 {
     // define maximum position error and maximum first and second differential limits
-    _p_pos_d_m.set_limits(-fabsf(decent_speed_max_ms), fabsf(climb_speed_max_ms), fabsf(accel_max_d_mss), 0.0f);
+    // Vortex: down is positive on this axis, so the climb is the lowest output (AC_VerticalLimits)
+    AC_VerticalLimits::set(_p_pos_d_m, decent_speed_max_ms, climb_speed_max_ms, accel_max_d_mss);
 }
 
 // Initializes U-axis controller to current position, velocity, and acceleration, disallowing descent.
@@ -1141,6 +1142,12 @@ void AC_PosControl::D_update_controller()
     // add feed forward component
     _vel_target_ned_ms.z += _vel_desired_ned_ms.z + _vel_offset_ned_ms.z + _vel_terrain_d_ms;
 
+    // Vortex: down is positive. See D_set_ground_descent_ms()
+    const bool ground_descent = is_positive(_d_ground_descent_ms);
+    if (ground_descent) {
+        _vel_target_ned_ms.z = MAX(_vel_target_ned_ms.z, _d_ground_descent_ms);
+    }
+
     // Velocity Controller
 
     // PID controller: convert velocity error to acceleration
@@ -1148,7 +1155,9 @@ void AC_PosControl::D_update_controller()
     _accel_target_ned_mss.z *= AP::ahrs().getControlScaleZ();
 
     // add feed forward component
-    _accel_target_ned_mss.z += _accel_desired_ned_mss.z + _accel_offset_ned_mss.z + _accel_terrain_d_mss;
+    const float accel_feed_forward_d_mss = _accel_desired_ned_mss.z + _accel_offset_ned_mss.z + _accel_terrain_d_mss;
+    // Vortex: no acceleration up of a flight mode in the descent on the ground
+    _accel_target_ned_mss.z += ground_descent ? MAX(accel_feed_forward_d_mss, 0.0f) : accel_feed_forward_d_mss;
 
     // Acceleration Controller
 

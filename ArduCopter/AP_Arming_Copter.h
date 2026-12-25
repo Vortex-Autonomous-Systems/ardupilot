@@ -36,6 +36,7 @@ protected:
     bool mandatory_checks(bool display_failure) override;
 
     // NOTE! the following check functions *DO* call into AP_Arming:
+    bool setup_checks(bool display_failure) override;   // Vortex
     bool ins_checks(bool display_failure) override;
     bool gps_checks(bool display_failure) override;
     bool barometer_checks(bool display_failure) override;

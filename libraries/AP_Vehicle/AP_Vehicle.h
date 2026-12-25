@@ -25,6 +25,7 @@
 
 #include "ModeReason.h" // reasons can't be defined in this header due to circular loops
 #include "AP_Vehicle_ModeStatus.h"
+#include "AP_Vehicle_PositionWatch.h"
 
 #include <AP_AHRS/AP_AHRS.h>
 #include <AP_AccelCal/AP_AccelCal.h>
@@ -134,9 +135,20 @@ public:
     // takes the present mode and its reason: GCS::update_send() calls it, and
     // each set_mode() at its start. mode_status_note() is for a source that
     // selects the present mode when the vehicle keeps the older reason
+#if AP_VEHICLE_MODE_STATUS_ENABLED
     void mode_status_update();
     void mode_status_note(ModeReason reason);
     const AP_Vehicle_ModeStatus &get_mode_status() const { return mode_status; }
+#else
+    void mode_status_update() {}
+    void mode_status_note(ModeReason reason) {}
+#endif
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: the steps and the loss of the position, for the station and the
+    // companion (VX_POS). mode_status_update() updates it at 10 Hz
+    const AP_Vehicle_PositionWatch &get_position_watch() const { return position_watch; }
+#endif
 
     virtual bool current_mode_requires_mission() const { return false; }
 
@@ -498,7 +510,11 @@ protected:
     struct {
         bool have_updates;      // true if new breache statuses have been captured but not actioned
         uint8_t new_breaches;   // the new breaches that are available
+        uint8_t kept_breaches;  // Vortex: the part of new_breaches that waited for the end of the manual recovery
         uint32_t last_check_ms; // last time the fence check was run
+
+        // Vortex: true if there is a new breach, and each one waited for the end of the manual recovery
+        bool only_kept() const { return new_breaches != 0 && (new_breaches & ~kept_breaches) == 0; }
     } fence_breaches;
 
     void fence_init();
@@ -550,11 +566,13 @@ protected:
 
     ModeReason control_mode_reason = ModeReason::UNKNOWN;
 
+#if AP_VEHICLE_MODE_STATUS_ENABLED
     // Vortex CR-0022: the active failsafes of the links, the navigation and
     // the terrain data, and the time to the return after a fence stop.
     // AP_Vehicle adds the battery and the fence. False for a vehicle that
     // has no such status: it sends nothing
     virtual bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &) const { return false; }
+#endif
 
 #if AP_SIM_ENABLED
     SITL::SIM sitl;
@@ -610,9 +628,18 @@ private:
     void update_external_control();
 #endif
 
+#if AP_VEHICLE_MODE_STATUS_ENABLED
     // Vortex CR-0022
     bool get_mode_status_input(AP_Vehicle_ModeStatus::Vehicle &v) const;
     AP_Vehicle_ModeStatus mode_status;
+#endif
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: the position of the vehicle, with its texts
+    void position_watch_update(uint32_t now_ms) NOINLINE;
+    AP_Vehicle_PositionWatch position_watch;
+    uint32_t position_watch_ms;     // the time of the last update
+#endif
 
     bool likely_flying;         // true if vehicle is probably flying
     uint32_t _last_flying_ms;   // time when likely_flying last went true

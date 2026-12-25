@@ -23,7 +23,8 @@ bool Copter::landing_continues_in_failsafe() const
         return true;
     }
 #endif
-    return failsafe_sees_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING);
+    return battery_landing_continues() ||
+           (failsafe_sees_landing() && failsafe_option(FailsafeOption::CONTINUE_IF_LANDING));
 }
 
 // Vortex: true if a landing is in progress. A vehicle that lost its landing target climbs or holds, and this is a flight
@@ -35,6 +36,24 @@ bool Copter::failsafe_sees_landing() const
     }
 #endif
     return flightmode->is_landing();
+}
+
+// Vortex: true if a battery is at its critical level, and this level has an action
+bool Copter::battery_is_critical() const
+{
+    for (uint8_t i = 0; i < battery.num_instances(); i++) {
+        if (battery.critical_failsafe_active(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Vortex: true if the vehicle does the landing of a critical battery (AP_Vehicle_BatteryLand). No failsafe changes it, with
+// each value of BATT_FS_CRT_ACT and FS_OPTIONS
+bool Copter::battery_landing_continues() const
+{
+    return battery_land.is_active() && failsafe_sees_landing();
 }
 
 void Copter::failsafe_radio_on_event()
@@ -77,7 +96,8 @@ void Copter::failsafe_radio_on_event()
         arming.disarm(AP_Arming::Method::RADIOFAILSAFE);
         desired_action = FailsafeAction::NONE;
 
-    } else if (failsafe_sees_landing() && ((battery.has_failsafed() && battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY))) {
+    } else if (battery_landing_continues() ||
+               (failsafe_sees_landing() && ((battery.has_failsafed() && battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY)))) {
         // Allow landing to continue when battery failsafe requires it (not a user option)
         announce_failsafe("Radio + Battery", "Continuing Landing");
         desired_action = FailsafeAction::LAND;
@@ -140,6 +160,13 @@ void Copter::handle_battery_failsafe(const char *type_str, const int8_t action)
         // Allow landing to continue when FS_OPTIONS is set to continue when landing
         desired_action = FailsafeAction::LAND;
         announce_failsafe("Battery", "Continuing Landing");
+
+    } else if (failsafe_sees_landing() &&
+               battery_land.replaces_battery_action(desired_action != FailsafeAction::NONE, desired_action == FailsafeAction::TERMINATE)) {
+        // Vortex: a second battery does not change the landing of a critical battery
+        desired_action = FailsafeAction::LAND;
+        announce_failsafe("Battery", "Continuing Landing");
+
     } else {
         announce_failsafe("Battery");
     }
@@ -232,7 +259,8 @@ void Copter::failsafe_gcs_on_event(void)
         desired_action = FailsafeAction::NONE;
         announce_failsafe("GCS", "Disarming");
 
-    } else if (failsafe_sees_landing() && ((battery.has_failsafed() && battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY))) {
+    } else if (battery_landing_continues() ||
+               (failsafe_sees_landing() && ((battery.has_failsafed() && battery.get_highest_failsafe_priority() <= FAILSAFE_LAND_PRIORITY)))) {
         // Allow landing to continue when battery failsafe requires it (not a user option)
         announce_failsafe("GCS + Battery", "Continuing Landing");
         desired_action = FailsafeAction::LAND;
@@ -328,13 +356,21 @@ void Copter::failsafe_terrain_on_event()
         // Vortex: this is before the RTL case, because a restart of RTL starts with the climb
         announce_failsafe("Terrain", "Continuing Landing");
         set_mode_land_with_pause(ModeReason::TERRAIN_FAILSAFE);
-#if MODE_RTL_ENABLED
-    } else if (flightmode->mode_number() == Mode::Number::RTL) {
-        mode_rtl.restart_without_terrain();
-#endif
-    } else {
-        set_mode_RTL_or_land_with_pause(ModeReason::TERRAIN_FAILSAFE);
+    } else if (!failsafe_waits_for_landing(AC_LandingFailsafe::Source::TERRAIN, FailsafeAction::RTL)) {
+        failsafe_terrain_action();
     }
+}
+
+// a return with no terrain data
+void Copter::failsafe_terrain_action()
+{
+#if MODE_RTL_ENABLED
+    if (flightmode->mode_number() == Mode::Number::RTL) {
+        mode_rtl.restart_without_terrain();
+        return;
+    }
+#endif
+    set_mode_RTL_or_land_with_pause(ModeReason::TERRAIN_FAILSAFE);
 }
 
 // check for gps glitch failsafe
@@ -519,6 +555,7 @@ bool Copter::should_disarm_on_failsafe() {
 }
 
 
+#if AP_VEHICLE_MODE_STATUS_ENABLED
 // Vortex CR-0022: the active failsafes, for the station and the companion.
 // AP_Vehicle adds the battery and the fence
 bool Copter::get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const
@@ -537,6 +574,139 @@ bool Copter::get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const
     mode_rtl.obstacles_status(v.return_value, v.return_start_ms);
 #endif
     return true;
+}
+#endif  // AP_VEHICLE_MODE_STATUS_ENABLED
+
+/*
+  Vortex (owner ruling of 2026-12-25): a failsafe finishes a landing.
+  AC_LandingFailsafe has the rules. The functions below give it the state of
+  the vehicle, and they do its steps.
+ */
+
+// the mode reason of each failure
+static ModeReason landing_failsafe_reason(AC_LandingFailsafe::Source source)
+{
+    switch (source) {
+    case AC_LandingFailsafe::Source::BATTERY:
+        return ModeReason::BATTERY_FAILSAFE;
+    case AC_LandingFailsafe::Source::RADIO:
+        return ModeReason::RADIO_FAILSAFE;
+    case AC_LandingFailsafe::Source::STATION:
+        return ModeReason::GCS_FAILSAFE;
+    case AC_LandingFailsafe::Source::DEAD_RECKONING:
+        return ModeReason::DEADRECKON_FAILSAFE;
+    case AC_LandingFailsafe::Source::TERRAIN:
+        return ModeReason::TERRAIN_FAILSAFE;
+    case AC_LandingFailsafe::Source::FENCE:
+        break;
+    }
+    return ModeReason::FENCE_BREACHED;
+}
+
+// True if the action must not come now, because the vehicle finishes a landing. Only a return waits: it starts with a
+// climb. LAND, BRAKE and the termination do not climb. A critical battery with a return waits too: on the ground the
+// motors are at their lower limit and use almost no energy
+bool Copter::failsafe_waits_for_landing(AC_LandingFailsafe::Source source, FailsafeAction action)
+{
+    switch (action) {
+    case FailsafeAction::RTL:
+    case FailsafeAction::SMARTRTL:
+    case FailsafeAction::SMARTRTL_LAND:
+    case FailsafeAction::AUTO_DO_LAND_START:
+        break;
+    case FailsafeAction::NONE:
+    case FailsafeAction::LAND:
+    case FailsafeAction::TERMINATE:
+    case FailsafeAction::BRAKE_LAND:
+        return false;
+    }
+    const bool waited = landing_failsafe.waits();
+    if (!landing_failsafe.request(source, AP_HAL::millis())) {
+        return false;
+    }
+    landing_failsafe_actions[uint8_t(source)] = action;
+    if (!waited) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Failsafe: landing first");
+    }
+    return true;
+}
+
+// The land detector calls this in each loop. signs, first_signs, descent_stated: refer to AC_LandingFailsafe::Input
+void Copter::landing_failsafe_update(bool signs, bool first_signs, bool descent_stated)
+{
+    // a failure that ended needs no return
+    if (!failsafe.radio) {
+        landing_failsafe.clear(AC_LandingFailsafe::Source::RADIO);
+    }
+    if (!failsafe.gcs) {
+        landing_failsafe.clear(AC_LandingFailsafe::Source::STATION);
+    }
+    if (!failsafe.deadreckon) {
+        landing_failsafe.clear(AC_LandingFailsafe::Source::DEAD_RECKONING);
+    }
+    if (!failsafe.terrain) {
+        landing_failsafe.clear(AC_LandingFailsafe::Source::TERRAIN);
+    }
+#if AP_FENCE_ENABLED
+    if (fence.get_breaches() == 0) {
+        landing_failsafe.clear(AC_LandingFailsafe::Source::FENCE);
+    }
+#endif
+
+    AC_LandingFailsafe::Input in {};
+    in.now_ms = AP_HAL::millis();
+    in.armed = motors->armed();
+    in.landed = ap.land_complete;
+    in.signs = signs;
+    in.first_signs = first_signs;
+    in.descent_stated = descent_stated;
+    // with no position data the speed is only a calculation from the accelerometers
+    in.speed_known = !dead_reckoning.active && position_ok();
+    in.speed_ne_ms = pos_control->get_vel_estimate_NED_ms().xy().length();
+    // not get_pilot_desired_climb_rate_ms(): it states a landing
+    in.pilot_climbs = !flightmode->is_autopilot() && rc().has_valid_input() &&
+                      channel_throttle->get_control_in() > get_throttle_mid() + g.throttle_deadzone;
+    landing_failsafe_ends(landing_failsafe.update(in));
+
+    pos_control->D_set_ground_descent_ms(landing_failsafe.waits() ? mode_land.get_land_speed_ms() : 0.0f);
+}
+
+void Copter::landing_failsafe_ends(AC_LandingFailsafe::Step step)
+{
+    if (step == AC_LandingFailsafe::Step::NOTHING) {
+        return;
+    }
+    const AC_LandingFailsafe::Source source = landing_failsafe.take();
+    const ModeReason reason = landing_failsafe_reason(source);
+    if (step == AC_LandingFailsafe::Step::LANDED) {
+        // LAND does not take off, and it disarms a vehicle that landed. A return from the ground can take off again
+        set_mode(Mode::Number::LAND, reason);
+        return;
+    }
+    switch (source) {
+    case AC_LandingFailsafe::Source::FENCE:
+#if AP_FENCE_ENABLED
+        fence_breach_action();
+#endif
+        break;
+    case AC_LandingFailsafe::Source::TERRAIN:
+        failsafe_terrain_action();
+        break;
+    case AC_LandingFailsafe::Source::BATTERY:
+    case AC_LandingFailsafe::Source::RADIO:
+    case AC_LandingFailsafe::Source::STATION:
+    case AC_LandingFailsafe::Source::DEAD_RECKONING:
+        do_failsafe_action(landing_failsafe_actions[uint8_t(source)], reason);
+        break;
+    }
+}
+
+// set_mode() calls this after each selection of a mode, also of the same mode. The companion cannot stop a failsafe
+void Copter::landing_failsafe_mode_selected(ModeReason reason)
+{
+    if (!mode_reason_is_companion(reason)) {
+        landing_failsafe.cancel();
+    }
 }
 
 void Copter::do_failsafe_action(FailsafeAction action, ModeReason reason){
@@ -569,6 +739,19 @@ void Copter::do_failsafe_action(FailsafeAction action, ModeReason reason){
         }
     }
 #endif
+
+    // Vortex: a return waits while the vehicle finishes its landing
+    AC_LandingFailsafe::Source source = AC_LandingFailsafe::Source::BATTERY;
+    if (reason == ModeReason::RADIO_FAILSAFE) {
+        source = AC_LandingFailsafe::Source::RADIO;
+    } else if (reason == ModeReason::GCS_FAILSAFE) {
+        source = AC_LandingFailsafe::Source::STATION;
+    } else if (reason == ModeReason::DEADRECKON_FAILSAFE) {
+        source = AC_LandingFailsafe::Source::DEAD_RECKONING;
+    }
+    if (failsafe_waits_for_landing(source, action)) {
+        return;
+    }
 
     // Execute the specified desired_action
     switch (action) {
@@ -604,7 +787,7 @@ void Copter::do_failsafe_action(FailsafeAction action, ModeReason reason){
 
 #if AP_GRIPPER_ENABLED
     if (failsafe_option(FailsafeOption::RELEASE_GRIPPER)) {
-        gripper.release();
+        gripper.release(AP_Gripper::Source::AUTOPILOT);
     }
 #endif
 }

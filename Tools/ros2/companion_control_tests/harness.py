@@ -70,6 +70,7 @@ REASON = {
     9: "SEGMENT_END",
     10: "OTHER_MODE_CHANGE",
     11: "FENCE_OFF",
+    12: "OTHER_TARGET",
 }
 RESULT = {0: "ACCEPTED", 1: "CUT_OFF", 2: "NOT_READY", 3: "INVALID", 4: "UNSUPPORTED", 5: "DENIED"}
 # the results of the control request (ControlAuthority.srv, owner ruling S-126)
@@ -80,6 +81,8 @@ REQUEST_TEXT = "Companion requests control"
 FENCE_TEXT = "Companion: switch the fence on"
 # the text to the stations when the vehicle skips a companion segment of a mission because of the fence
 SKIP_TEXT = "Guided segment: fence off, skipped"
+# the warning to the stations about a companion that is silent while no loss action guards it
+SILENT_TEXT = "ExtCtrl: no heartbeat from the companion"
 
 
 # Vortex F-23: the name of the result that each flight gets from its stall
@@ -471,17 +474,36 @@ class GroundStation(threading.Thread):
         self.texts = []
         self.lock = threading.Lock()
         self.running = True
+        self.paused = False
         self.record_path = record_path
         self.record_rows = []
         self.annotation = ""
 
     def connect(self, timeout=60):
+        self._open(timeout)
+        self.start()
+
+    def disconnect(self):
+        """Close the link before the autopilot stops. The thread reads nothing until reconnect()."""
+        self.paused = True
+        # the thread reads the link for 0.5 s at most
+        time.sleep(1)
+        self.mav.close()
+        with self.lock:
+            self.latest.clear()
+
+    def reconnect(self, timeout=60):
+        """Open the link again after a restart of the autopilot."""
+        self._open(timeout)
+        self.paused = False
+
+    def _open(self, timeout):
         start = time.monotonic()
         last_error = None
         while time.monotonic() - start < timeout:
             try:
                 self.mav = mavutil.mavlink_connection(self.url, source_system=255, source_component=190)
-                self.mav.wait_heartbeat(timeout=20)
+                check(self.mav.wait_heartbeat(timeout=20) is not None, "no heartbeat from the vehicle")
                 break
             except Exception as error:  # the simulator is still starting
                 last_error = error
@@ -491,11 +513,13 @@ class GroundStation(threading.Thread):
         self.mav.mav.request_data_stream_send(
             self.mav.target_system, self.mav.target_component, mavutil.mavlink.MAV_DATA_STREAM_ALL, 10, 1
         )
-        self.start()
 
     def run(self):
         last_request = time.monotonic()
         while self.running:
+            if self.paused:
+                time.sleep(0.05)
+                continue
             try:
                 msg = self.mav.recv_match(blocking=True, timeout=0.5)
             except Exception:
@@ -857,6 +881,56 @@ class GroundStation(threading.Thread):
             position.relative_alt / 1000.0,
         )
 
+    def send_takeoff(self, alt):
+        """Operator commands a take-off in guided mode."""
+        self.mav.mav.command_long_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            alt,
+        )
+
+    def send_pause(self):
+        """Operator pauses the flight in guided mode (DO_PAUSE_CONTINUE)."""
+        self.mav.mav.command_long_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_CMD_DO_PAUSE_CONTINUE,
+            0,
+            0,  # pause
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+
+    def send_change_heading(self, heading_deg):
+        """Operator gives an aircraft a course over ground in guided mode (GUIDED_CHANGE_HEADING)."""
+        self.mav.mav.command_int_send(
+            self.mav.target_system,
+            self.mav.target_component,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+            mavutil.mavlink.MAV_CMD_GUIDED_CHANGE_HEADING,
+            0,
+            0,
+            mavutil.mavlink.HEADING_TYPE_COURSE_OVER_GROUND,
+            heading_deg,
+            10,  # the largest acceleration in the turn, m/s/s
+            0,
+            0,
+            0,
+            0,
+        )
+
     def send_condition_yaw(self, heading_deg):
         """Operator turns the vehicle to a heading in guided mode."""
         self.mav.mav.command_long_send(
@@ -1097,7 +1171,8 @@ class Companion(Node):
             f"in_control={status.in_control} rc_cutoff={status.rc_cutoff} mode={status.mode} "
             f"segment={status.segment} reason={REASON.get(status.reason, status.reason)} "
             f"last_result={RESULT.get(status.last_result, status.last_result)} accepted={status.accepted_count} "
-            f"rejected={status.rejected_count} heartbeat_seen={status.heartbeat_seen} "
+            f"rejected={status.rejected_count} change_count={status.change_count} target_owner={status.target_owner} "
+            f"heartbeat_seen={status.heartbeat_seen} "
             f"heartbeat_age_ms={status.heartbeat_age_ms} setpoint_age_ms={status.setpoint_age_ms}"
         )
 
@@ -1287,6 +1362,11 @@ class Flight:
             "FENCE_TYPE": 2,
             "FENCE_ACTION": 1,
             "FENCE_RADIUS": 2000,
+            # The rates of a model with a serial link to the companion: 10 Hz. The setup file of the model has these
+            # values. The defaults of the image are the rates of ArduPilot
+            "DDS_IMU_MS": 100,
+            "DDS_TIME_MS": 100,
+            "DDS_CLK_MS": 100,
         }
         sitl_args = []
         self.cable = None
@@ -1368,6 +1448,25 @@ class Flight:
         wait_until(lambda: getattr(self.gcs.get("RC_CHANNELS"), "chancount", 0) >= 8, 60, "RC input on the vehicle")
         time.sleep(3)
         self.check_ekf()
+
+    def restart_autopilot(self):
+        """The autopilot restarts, and the vehicle is at its start place again. It keeps its parameters. The companion
+        and its DDS agent continue: a stream of setpoints does not stop. Returns the time to the first control status."""
+        check(self.link == "udp", "a restart of the autopilot is possible only with DDS over UDP")
+        self.gcs.disconnect()
+        self.sitl.stop()
+        # the first start cleared the storage. This one must not
+        self.sitl.cmd = [word for word in self.sitl.cmd if word != "--wipe"]
+        count = self.companion.status_count
+        since = time.monotonic()
+        self.sitl.start()
+        self.gcs.reconnect()
+        wait_until(lambda: self.companion.status_count > count + 3, 90, "control status after the restart")
+        took = time.monotonic() - since
+        # as in start(): the vehicle reads the switches of the pilot for the first time
+        wait_until(lambda: getattr(self.gcs.get("RC_CHANNELS"), "chancount", 0) >= 8, 60, "RC input after the restart")
+        time.sleep(3)
+        return took
 
     def check_ekf(self):
         """The record shows the EKF of the run. A wrong value stops the flight: run.py then gives an ERROR result."""

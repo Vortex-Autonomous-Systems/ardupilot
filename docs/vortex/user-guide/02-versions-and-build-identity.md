@@ -169,6 +169,8 @@ object:
 | `version` | `major.minor.patch`, for example `4.7.3` |
 | `fw_string` | The firmware string, as in `AUTOPILOT_VERSION` and in the log |
 | `vendor_line` | `"vortex"` |
+| `boot_count` | The number of the boots, as `STAT_BOOTCNT` (in this tree, gate pending) |
+| `time_since_boot_ms` | The time since the boot in ms (in this tree, gate pending) |
 
 If the state is `pending`, read the file again after some seconds. A
 firmware without the Vortex build identity has no `build.json`. Then the FTP

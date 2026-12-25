@@ -176,7 +176,7 @@ void Copter::thrust_loss_check()
 
 #if AP_GRIPPER_ENABLED
         if (copter.option_is_enabled(FlightOption::RELEASE_GRIPPER_ON_THRUST_LOSS)) {
-            gripper.release();
+            gripper.release(AP_Gripper::Source::AUTOPILOT);
         }
 #endif
     }

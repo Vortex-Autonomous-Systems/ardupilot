@@ -84,7 +84,10 @@ passed. Keep this in mind when you change any thread that runs in SITL.
 ## Outputs
 
 The fields of `@SYS/build.json`, the VBLD fields and the STATUSTEXT format
-are in the library README. Two rules for code that reads them:
+are in the library README. The file also has `boot_count` and
+`time_since_boot_ms` (in this tree, gate pending). They show a restart of the
+autopilot. They are not a part of the identity. Two rules for code that reads the
+outputs:
 
 - Never match on the STATUSTEXT "Build ... img ...". It is for people.
 - Read `@SYS/build.json` or the VBLD message. VBLD `HSt` is 0 (pending),
@@ -107,5 +110,6 @@ the released `.bin`. Release signing is not in place yet.
 |---|---|---|
 | `test_sha256.cpp` | `libraries/AP_BuildIdentity/tests` | FIPS 180-2 vectors and every split of the input |
 | `test_sha256_differential.cpp` | `libraries/AP_BuildIdentity/tests` | The fast SHA-256 against a plain reference: every length from 0 to 1024 at eight alignments, random splits, inputs of several MB |
+| `test_build_identity_state.cpp` | `libraries/AP_BuildIdentity/tests` | While the calculation runs, the file and VBLD have no sum |
 | BuildIdentity | `Tools/autotest/arducopter.py` | `@SYS/build.json` from SITL against the binary SHA-256 and size, `git rev-parse HEAD` and VBLD |
 | Image bounds | `Tools/ardupilotwaf/chibios.py` | The image bounds against the `.bin`, in every ChibiOS build |

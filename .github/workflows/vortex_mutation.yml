@@ -13,8 +13,8 @@ name: vortex mutation check
 # The time, measured in the runs of 2026-12-22 with no ccache: 7 to 9 min
 # before the first mutant, then 7 to 10 s for a rule of AP_ExternalControl and
 # 13 to 16 s for a rule of GCS_MAVLink (its test examines each message and
-# each command). The full list has about 1550 mutants. With 60 for each shard
-# that is 26 shards of 16 to 25 min, 6 at the same time: about 110 min. The
+# each command). The full list has about 2400 mutants. With 60 for each shard
+# that is 40 shards of 16 to 25 min, 6 at the same time: about 170 min. The
 # summary of each shard has the measured time. If a shard reaches its time
 # limit, the mutants that did not run are errors: decrease PER_SHARD.
 

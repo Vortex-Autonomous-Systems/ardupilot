@@ -41,13 +41,17 @@
 #include <AP_AHRS/AP_AHRS.h>                                    // AHRS (Attitude Heading Reference System) interface library for ArduPilot
 #include <AP_Mission/AP_Mission.h>                              // Mission command library
 #include <AP_Mission/AP_Mission_ChangeDetector.h>               // Mission command change detection library
+#include <AP_Mission/AP_Mission_Speeds.h>                       // the speeds of a mission that stopped
 #include <AC_AttitudeControl/AC_AttitudeControl_Multi.h>        // Attitude control library
 #include <AC_AttitudeControl/AC_AttitudeControl_Multi_6DoF.h>   // 6DoF Attitude control library
 #include <AC_AttitudeControl/AC_AttitudeControl_Heli.h>         // Attitude control library for traditional helicopter
 #include <AC_AttitudeControl/AC_PosControl.h>                   // Position control library
 #include <AC_AttitudeControl/AC_CommandModel.h>                 // Command model library
 #include <AC_AttitudeControl/AC_LandingDemand.h>                // Vortex: the descent demand of the land detector
+#include <AC_AttitudeControl/AC_LandingSigns.h>                 // Vortex: the signs and the statement of the land detector
+#include <AC_AttitudeControl/AC_LandingFailsafe.h>              // Vortex: a failsafe finishes a landing
 #include <AC_AttitudeControl/AC_GroundReading.h>                // Vortex: the rangefinders and the ground, for the land detector
+#include <AC_AttitudeControl/AC_WindDrift.h>                    // Vortex: the text when the wind is too strong for the lean limit
 #include <AP_Motors/AP_Motors.h>            // AP Motors library
 #include <Filter/Filter.h>                  // Filter library
 #include <AP_Vehicle/AP_Vehicle.h>          // needed for AHRS build
@@ -97,6 +101,7 @@
 #include "AP_Arming_Copter.h"
 
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
+#include <AP_ExternalControl/AP_ExternalControl_ClimbStick.h>   // Vortex: the throttle stick in a mode of the companion
 #if AP_EXTERNAL_CONTROL_ENABLED
 #include "AP_ExternalControl_Copter.h"
 #endif
@@ -105,6 +110,9 @@
 #if AP_BEACON_ENABLED
  #include <AP_Beacon/AP_Beacon.h>
 #endif
+
+#include <AP_Vehicle/AP_Vehicle_BatteryLand.h>
+#include <AP_Vehicle/AP_Vehicle_WaitAgain.h>
 
 #if AP_AVOIDANCE_ENABLED
  #include <AC_Avoidance/AC_Avoid.h>
@@ -407,16 +415,22 @@ private:
     // See update_land_detector()
     AC_LandingDemand landing_demand;
 
+    // Vortex: the throttle stick in a mode that no person selected. See
+    // get_pilot_desired_climb_rate_ms()
+    AP_ExternalControl_ClimbStick climb_stick;
+
     // Vortex: the statement of the flight mode in this loop, see descends_to_land()
-    struct {
-        bool stated;
-        bool has_target;
-        float target_d_m;
-    } landing_descent;
+    AC_LandingStatement landing_descent;
+
+    // Vortex: a failsafe that starts a return waits while a landing completes
+    AC_LandingFailsafe landing_failsafe;
 
     // Vortex: do the downward rangefinders show the ground? See
     // update_ground_reading()
     AC_GroundReading ground_reading;
+
+    // Vortex: the text when the wind is too strong for the lean limit. See wind_drift_check()
+    AC_WindDrift wind_drift;
 
     // Vortex F-20: armed ground hold after a landing in GUIDED. See
     // GUID_LAND_HOLD and guided_ground_hold_update()
@@ -424,6 +438,12 @@ private:
         bool active;
         uint32_t start_ms;
     } guided_ground_hold;
+
+    // Vortex: the landing that the failsafe of a critical battery selected
+    AP_Vehicle_BatteryLand battery_land;
+
+    // Vortex: a wait for a person that a lost position stopped
+    AP_Vehicle_WaitAgain wait_again;
 
 #if AP_FENCE_ENABLED
     // Vortex: the wait in BRAKE after a fence breach, and the return after it.
@@ -665,6 +685,9 @@ private:
         BRAKE_LAND         = 7
     };
 
+    // Vortex: the action of each failure that waits in landing_failsafe
+    FailsafeAction landing_failsafe_actions[AC_LandingFailsafe::SOURCES];
+
     enum class FailsafeOption {
         RC_CONTINUE_IF_AUTO             = (1<<0),   // 1
         GCS_CONTINUE_IF_AUTO            = (1<<1),   // 2
@@ -887,9 +910,29 @@ private:
     void do_failsafe_action(FailsafeAction action, ModeReason reason);
     bool landing_continues_in_failsafe() const;
     bool landing_continues_in_breach() const;
+    bool landing_obeys_fence() const;
     bool failsafe_sees_landing() const;
+    bool battery_is_critical() const;
+    bool battery_landing_continues() const;
+    bool failsafe_waits_for_landing(AC_LandingFailsafe::Source source, FailsafeAction action);
+    void landing_failsafe_update(bool signs, bool first_signs, bool descent_stated);
+    void landing_failsafe_ends(AC_LandingFailsafe::Step step);
+    void landing_failsafe_mode_selected(ModeReason reason);
+    void failsafe_terrain_action();
+
+    // wait_again.cpp
+    AP_Vehicle_WaitAgain::Wait wait_present(bool &returning) const;
+    void wait_again_note(AP_Vehicle_WaitAgain::Wait wait, bool returning);
+    void wait_again_update();
+    bool wait_again_continues_landing();
+    void wait_again_start();
+    void wait_again_return();
+    uint16_t wait_again_place_s() const;
+    static const char *wait_again_name(AP_Vehicle_WaitAgain::Wait wait);
     void announce_failsafe(const char *type, const char *action_undertaken=nullptr);
+#if AP_VEHICLE_MODE_STATUS_ENABLED
     bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const override;
+#endif
 
     // failsafe.cpp
     void failsafe_enable();
@@ -910,6 +953,8 @@ private:
     void fence_wait_step(AC_Fence_BrakeWait::Step step);
     bool fence_wait_holds(FailsafeAction action, ModeReason reason);
     bool fence_set_mode(Mode::Number mode);
+    FailsafeAction fence_return_action() const;
+    void fence_breach_action();
 #endif
 
     // heli.cpp
@@ -954,6 +999,7 @@ private:
         LANDING_PERMITTED    = 1U << 12,  // Vortex: the descent demand permits a landing
         SLOW_LANDING         = 1U << 13,  // Vortex: the time of the landing with no demand runs
         GROUND_READING       = 1U << 14,  // Vortex: the downward rangefinders show the ground
+        PLACE_STANDS         = 1U << 15,  // Vortex: a payload place waits on the ground, with no horizontal demand
     };
     struct {
         uint32_t last_logged_ms;
@@ -1001,6 +1047,7 @@ private:
 #endif  // HAL_LOGGING_ENABLED
 
     // mode.cpp
+    static bool throttle_stick_flies(Mode::Number mode);
     bool set_mode(Mode::Number mode, ModeReason reason);
     bool set_mode(const uint8_t new_mode, const ModeReason reason) override;
     ModeReason _last_reason;
@@ -1081,6 +1128,9 @@ private:
 
     // takeoff_check.cpp
     void takeoff_check();
+
+    // wind_drift_check.cpp
+    void wind_drift_check();
 
     // system.cpp
     void init_ardupilot() override;

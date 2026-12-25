@@ -1181,6 +1181,15 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
     AP_GROUPINFO("GUID_LAND_HOLD", 60, ParametersG2, guided_land_hold_s, 0),
 #endif
 
+    // @Param: FS_EKF_HOLD_S
+    // @DisplayName: EKF failsafe hold time before a landing
+    // @Description: With FS_EKF_ACTION 2 (AltHold), the time that the vehicle holds its height with no position before it lands. The time starts when the EKF failsafe selects AltHold, and it starts again after the position was good for 5 s. The rule applies if the vehicle flew by itself before, or if no pilot moved a stick in the last 10 s and each stick is in its middle. A person who selects a mode or moves a stick stops it. When the position is good in this time, the vehicle holds in Brake for FENCE_BRK_WAIT and then returns. In the last part of a landing that the vehicle flies by itself it does not hold: it continues the landing at once, with each value. The value 0 sets only the landing after the hold to off: the vehicle then moves with the wind until a person acts. Values from 1 to 9 give 10 s.
+    // @Units: s
+    // @Range: 0 600
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO("FS_EKF_HOLD_S", 59, ParametersG2, failsafe_ekf_hold_s, AP_Vehicle_WaitAgain::HEIGHT_S_DEFAULT),
+
     // ID 62 is reserved for the AP_SUBGROUPEXTENSION
 
     AP_GROUPEND

@@ -155,7 +155,9 @@ Release signing is deferred and will be added to this process later.
 - The gripper lock-out (F-18, owner ruling S-101): the vehicle refuses
   `MAV_CMD_DO_GRIPPER` from the companion while
   `AP_ExternalControl::companion_locked_out()` is true (the RC cut-off is
-  on).
+  on and the DDS client runs). `companion_cut_off()` stops the modes, the
+  mission, the disarm and the landing target of the companion, also with no DDS
+  client.
 - Payload boards (F-9, owner decision D-135): a port in `MAV_PAY_PORTS` is
   a payload board's. Its frames must carry this vehicle's system id and a
   component id from 25 to 99, or they are dropped before a route is
@@ -205,12 +207,12 @@ Release signing is deferred and will be added to this process later.
   tests. The `test dds` CI `cube` build and the "vortex release image"
   workflow check the image carries none of their code
   (`Tools/scripts/vortex_check_cube_image.sh`).
-- DDS IMU, time and clock topics at 10 Hz, not upstream's 200/100/100 Hz
-  (owner decision D-50). This deliberately departs from upstream and applies
-  to every airframe and to SITL. At upstream's rates DDS alone used 59 of the
-  92 KB/s a 921600 baud PPP link carries; at 10 Hz the whole link ran at
-  21 %. `DDS_IMU_MS`, `DDS_TIME_MS` and `DDS_CLK_MS` change the periods per
-  airframe without a separate build, never faster than upstream. These
+- The periods of the DDS IMU, time and clock topics are parameters:
+  `DDS_IMU_MS`, `DDS_TIME_MS` and `DDS_CLK_MS`. The defaults are the rates of
+  ArduPilot, 200/100/100 Hz. The setup of a model with a serial link sets
+  100 ms (10 Hz, owner decision D-50). At upstream's rates DDS alone used 59
+  of the 92 KB/s a 921600 baud PPP link carries; at 10 Hz the whole link ran
+  at 21 %. The rate is never faster than upstream. These
   parameters are not on the permitted list of the companion (R1). The other
   topics keep upstream's rates.
   The Cube Orange+ Copter image with DDS, as flown, is built by the CI

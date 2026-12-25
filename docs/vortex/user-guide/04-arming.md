@@ -24,8 +24,13 @@ tables show the text with the `PreArm:` prefix.
 |---|---|---|---|
 | Signing exemption on an undeclared port | `PreArm: MAV<n> unsigned, SERIAL<p> not exempt port` or `PreArm: MAV<n> unsigned, NET_P<p> not exempt port` | No | [The signing exemption check](#the-signing-exemption-check) |
 | Companion cut-off channel not set | `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)` | No | [The companion cut-off check](#the-companion-cut-off-check) |
+| The number of the cut-off channel is above 16 | `PreArm: DDS_RC_CUT_CH is not a channel (1 to 16)` | No | [The companion cut-off check](#the-companion-cut-off-check) |
+| A time limit of the companion watchdog is wrong | `PreArm: DDS_SP_TIMEOUT is not 1 to 1000 ms` or `PreArm: DDS_HB_TIMEOUT is not 1 to 10000 ms` | No | [The companion cut-off check](#the-companion-cut-off-check) |
+| A function is on, and its model value is not set | `PreArm: FENCE_BRK_WAIT is not set`, `PreArm: GRIP_MAV_COMPID is not 25 to 99` or `PreArm: AVOID_OBS_DELAY is not set` | No | [The values of the model setup](09-parameter-reference.md#values-that-the-setup-of-each-model-must-have) |
 | Update install in progress (S-150) | `PreArm: Update in progress (<n> s)` | No. The RC arm is also refused | [Chapter 7](07-safety-and-operating-rules.md#priority-of-control) |
+| The update is not complete (S-150; in this tree, gate pending) | `PreArm: Update not complete (DDS_UPD_LOCK)` | No. The RC arm is also refused | [Chapter 8](08-logs-and-troubleshooting.md#the-update-is-not-complete) |
 | Script checksum pin | `PreArm: Scripting: loaded CRC incorrect want: 0x<value>` | Yes, but not from a restricted link | [The script checksum pin](#the-script-checksum-pin) |
+| No script pin on an aircraft with a companion link (in this tree, gate pending) | `PreArm: Script pin not set (SCR_LD_CHECKSUM)` | No | [The script checksum pin](#the-script-checksum-pin) |
 | Barometer without data at boot | `PreArm: Baro: not healthy` | Yes, but not from a restricted link | [Barometer late calibration](#barometer-late-calibration) |
 | A mode button is high (S-93) | `PreArm: RC<n>: mode button is high` | Yes, but not from a restricted link | [The mode button check](#the-mode-button-check) |
 | The companion selected GUIDED | `Arm: Companion selected GUIDED` | No. The sticks and switches cannot arm. The ground station can | [Arming from the companion](#arming-from-the-companion) |
@@ -126,11 +131,18 @@ The check fails when all these conditions are true:
 - `DDS_RC_CUT_CH` is 0: no RC channel is set for the cut-off switch;
 - bit 2 of `DDS_OPTIONS` is clear.
 
-The message is `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)`.
+The message is `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)`. For a number
+above 16 it is `PreArm: DDS_RC_CUT_CH is not a channel (1 to 16)`.
 
 The check is a mandatory check, as the signing exemption check. It applies
 to each arm method: the sticks, the ground station and the companion. A
 forced arm does not skip it. No `ARMING_SKIPCHK` value removes it.
+
+The same check examines the two time limits of the companion watchdog. It
+fails while `DDS_SP_TIMEOUT` is not 1 to 1000 ms, or `DDS_HB_TIMEOUT` is not 1 to
+10000 ms, also with bit 2 of `DDS_OPTIONS`. Set the parameter to its default
+(500 ms or 5000 ms). If you write a wrong value in flight, the default operates.
+State: in this tree, gate pending.
 
 ### What to do when the check fails
 

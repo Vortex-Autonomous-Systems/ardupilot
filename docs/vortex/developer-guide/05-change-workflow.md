@@ -220,7 +220,7 @@ reason, each warning, and the verdict of each part.
 
 `Tools/scripts/vortex_gate_workflows.json` has two lists.
 
-The list "expected" has the 23 gate workflows. Each one must have one run
+The list "expected" has the 27 gate workflows. Each one must have one run
 or more on the gated commit, and attempt 1 of each run must have the
 conclusion "success":
 
@@ -229,11 +229,19 @@ conclusion "success":
   scripting, test scripts;
 - test blimp, test copter, test ap_periph, test plane, test rover, test
   sub, test tracker, test unit tests and sitl building;
-- vortex docs check, vortex release image, vortex sim-only check.
+- vortex companion flights, vortex docs check, vortex gtest sanitizers, vortex
+  mutation check, vortex release image, vortex sim-only check, vortex static
+  analysis.
 
 Only "QURT Build" has `may_skip`: the conclusion "skipped" is also
 permitted for it, because its one job starts only in the upstream
 repository.
+
+The workflows test copter, test plane, test rover and test dds also have a list
+"jobs". Attempt 1 of each run must have each of these jobs with the conclusion
+"success". A job that is absent or skipped makes the gate RED. The self test
+compares the list with the matrix of the workflow file. When you add or remove a
+test group, change the two files together.
 
 The list "not_expected" has the seven other workflow files, each with a
 reason. A run of one of them on the gated commit counts all the same: an
@@ -298,12 +306,12 @@ the values (`release_image_sha256`). The record always has
 
 #### The self test
 
-`--self-test` runs the rules on 35 fixture cases and examines the workflow
+`--self-test` runs the rules on 37 fixture cases and examines the workflow
 lists against the workflow files of the checkout. It ends with this line
 when all cases agree:
 
 ```text
-self test: 35 cases, 0 difference(s)
+self test: 37 cases, 0 difference(s)
 ```
 
 The workflow "vortex docs check" runs the self test on each push

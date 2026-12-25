@@ -7,7 +7,8 @@ separate module sends the radio signal. The autopilot gives the data to the
 module and checks its state. The code is the ArduPilot library
 `libraries/AP_OpenDroneID`, with the Vortex rules of this section.
 
-State: built, gate pending. No aircraft has a module.
+State: in the fleet since `ede993e815` (gate GREEN, 2026-12-25). No aircraft has
+a module.
 
 Owner ruling of 2026-12-24 (O6): "seperate module for remote ID, configurable".
 The model or variant decides if a missing signal refuses an arm. A failure in

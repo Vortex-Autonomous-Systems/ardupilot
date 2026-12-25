@@ -15,6 +15,7 @@
 
 #include <AP_Logger/LogStructure.h>
 #include "AC_GroundContactRelax.h"
+#include "AC_VerticalLimits.h"
 
 // position controller default definitions
 #define POSCONTROL_ACCEL_NE_MSS                 1.0f    // default horizontal acceleration in m/s². This is overwritten by waypoint and loiter controllers
@@ -155,6 +156,15 @@ public:
         _ne_ground_contact = contact;
         _ne_ground_vel_ms = ground_vel_ne_ms;
     }
+
+    // Vortex: the vehicle is possibly on the ground, and it finishes its
+    // landing (AC_LandingFailsafe). While descent_ms is above zero,
+    // D_update_controller() demands this descent speed or more, for each
+    // caller and each type of target. The desired position and velocity do not
+    // change, so for the land detector this is no descent of the flight mode.
+    // The vehicle sets this in each loop. The default is 0: then the
+    // controller is the upstream controller.
+    void D_set_ground_descent_ms(float descent_ms) { _d_ground_descent_ms = descent_ms; }
 
     // Fully initializes the NE controller with current position, velocity, acceleration, and attitude.
     // Intended for normal startup when the full state is known.
@@ -446,6 +456,10 @@ public:
 
     // Returns target NED acceleration in m/s².
     const Vector3f& get_accel_target_NED_mss() const { return _accel_target_ned_mss; }
+
+    // Vortex: true if the last horizontal demand was above the lean limit. The demand after the limit is
+    // get_accel_target_NED_mss(). Not valid while the land detector has a ground contact
+    bool NE_is_lean_limited() const { return !_limit_vector_ned.xy().is_zero(); }
 
 
     /// Terrain
@@ -787,6 +801,7 @@ protected:
     bool        _ne_ground_contact = false;         // true while the vehicle is possibly on the ground
     Vector2f    _ne_ground_vel_ms;                  // the velocity of the ground below the vehicle, 0 for the earth
     AC_GroundContactRelax _ne_ground_relax;         // the scale of the NE acceleration demand
+    float       _d_ground_descent_ms = 0.0f;        // the smallest descent demand, see D_set_ground_descent_ms()
 
     // terrain handling variables
     float    _pos_terrain_target_d_m;   // position terrain target in m relative to the EKF origin in NED frame

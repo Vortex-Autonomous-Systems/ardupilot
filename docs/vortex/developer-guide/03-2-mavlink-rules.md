@@ -74,15 +74,17 @@ Notes:
 2. The arm of a cloud flight is the normal arm of the station. The cloud
    arming lock was replaced on 2026-12-24 ([section 3.4](03-4-arming.md)).
 3. A disarm that is not forced, with the upstream disarm checks, and not
-   with the cut-off on.
-4. Only on the ground, never forced, and not while the RC cut-off is on.
+   with the cut-off on. Only on the ground, or while a Rover stands
+   ([The disarm of a Rover](#commands-of-the-companion-that-depend-on-the-vehicle)).
+4. Only on the ground or while a Rover stands, never forced, and not while
+   the RC cut-off is on.
 5. The mode rule (R2), below. MISSION_START, DO_LAND_START and
    DO_RETURN_PATH_START are always refused.
 6. Setpoints, take-off, hold, land, return and the servos of
    `DDS_SERVO_MASK`. A setpoint needs control ([section 3.1](03-1-companion-control.md)).
 7. The mission rule (R3), below. Only the permitted mission items.
 8. Only `DDS_UPD_LOCK`, and only while disarmed. While armed, only its
-   value 0. No tuning parameter. Each parameter is readable.
+   value 0. A time does not replace its value 30000. No tuning parameter. Each parameter is readable.
 9. Read: the file paths of the table. Write: the scripts folder, only while
    disarmed.
 10. Copy a file into the scripts folder only while disarmed. The companion
@@ -91,8 +93,8 @@ Notes:
 11. Reboot only while disarmed, with param1 1 or 3 and each other field
     zero. Param1 3 (bootloader) only while the update lock is active, on a
     build with the lock.
-12. Not while the RC cut-off is on (S-101). The answer is then
-    MAV_RESULT_TEMPORARILY_REJECTED.
+12. Not while the RC cut-off is on and the DDS client runs (S-101). The
+    answer is then MAV_RESULT_TEMPORARILY_REJECTED.
 
 A script runs inside the firmware. The tables do not apply to it. The pin of
 the script set is the control ([Scripts](#scripts-r5)).
@@ -121,7 +123,8 @@ WARNING: A new row gives the companion a new right. Get an owner ruling
 before you add it.
 
 1. Add one row on one line, with its reason, between the lines
-   VORTEX-TABLE-BEGIN and VORTEX-TABLE-END of the table.
+   VORTEX-TABLE-BEGIN and VORTEX-TABLE-END of the table. The row of a command
+   also has the fields that must be a number (`CommandNumbers`).
 2. Make the same change in `libraries/GCS_MAVLink/tests/test_access_model.cpp`.
    The test has its own copy of each table.
 3. Add a positive case and a negative case (R7).
@@ -177,6 +180,34 @@ The check compares the port, not the channel number: the channel numbers
 change when MAVLink is enabled on another port. To clear a failure,
 connect over USB and correct the port parameter or bit 0, or remove the
 key.
+
+### The header check on a link with signatures
+
+State: in this tree, gate pending. `GCS_MAVLINK::frame_char()` gives each
+received byte to the reader of the MAVLink library. On a link that needs
+signatures it also examines the length and the message id of each header. The
+function `GCS_MAVLINK::link_needs_signature()` selects these links: a key is
+loaded, and the channel is not channel 0 (USB).
+
+| The header | The reader continues if |
+|---|---|
+| MAVLink 1 | the length is 9 and the message is RADIO_STATUS or RADIO |
+| MAVLink 2, an id that the firmware knows | the message has a signature, or it is RADIO_STATUS or RADIO |
+| MAVLink 2, an id that the firmware does not know | the id is 65535 or less: a script or the forward option can use it |
+
+If not, the reader looks for the next message at once. The check needs no memory
+and adds no delay to a message.
+
+- The check removes no message that such a link accepted. A telemetry radio can
+  send its link state with MAVLink 1 or MAVLink 2, with no signature.
+- A message with no signature and an unknown id above 65535 does not go to a
+  script on such a link.
+- There is no change on USB, on a link with no key, and on a link with bit 0 of
+  `MAVn_OPTIONS`: the companion, an ADS-B receiver and a payload board.
+
+The calculation for regular traffic with 3 % lost pieces: the longest time with no
+accepted message is 0.6 s at 11 messages each second, and 4 s with one heartbeat
+each second.
 
 ## The boundary for restricted sources (F-18)
 
@@ -251,7 +282,7 @@ to each onboard-computer component id (191 to 194).
   point ([section 3.7](03-7-other-changes.md#a-way-of-the-companion));
 - CAMERA_INFORMATION and the GIMBAL_* messages. GIMBAL_MANAGER_INFORMATION,
   GIMBAL_MANAGER_STATUS and TUNNEL are forward only;
-- LANDING_TARGET, with its own rule (O4, built, gate pending). The vehicle
+- LANDING_TARGET, with its own rule (O4, in the fleet since `ede993e815`). The vehicle
   limits its use (only Copter: `GCS::landing_target_limited()`). The cut-off is
   off, the frame is MAV_FRAME_BODY_FRD or MAV_FRAME_LOCAL_FRD, the values are
   correct, and `time_usec` is the time of the vehicle, at most 0.5 s old
@@ -269,14 +300,20 @@ OPEN_DRONE_ID_* messages) are refused too. A mission item with
 with no row gets MAV_RESULT_DENIED. DO_AUX_FUNCTION has no row: the companion
 cannot select "straight home".
 
+Each field that a permitted command uses must be a number. NaN or infinity
+there gives MAV_RESULT_DENIED (`command_values_usable()`). The row of the
+command has these fields. NaN is permitted in
+a field that the command does not use, in the angles and rates of
+DO_GIMBAL_MANAGER_PITCHYAW, and in param2 of REQUEST_MESSAGE.
+
 | Commands | Rule |
 |---|---|
 | SET_MESSAGE_INTERVAL, GET_MESSAGE_INTERVAL, REQUEST_MESSAGE, REQUEST_AUTOPILOT_CAPABILITIES, GET_HOME_POSITION, RUN_PREARM_CHECKS, DO_SEND_BANNER | Always |
 | Camera commands, mount configure, gimbal manager commands, DO_SET_ROI_SYSID | Always |
 | DO_MOUNT_CONTROL, DO_SET_ROI, DO_SET_ROI_LOCATION, DO_SET_ROI_NONE | Not with the RC cut-off on: they can turn the heading |
-| DO_GRIPPER | Not with the RC cut-off on (S-101) |
+| DO_GRIPPER | Not with the RC cut-off on while the DDS client runs (S-101) |
 | DO_SET_MODE, NAV_RETURN_TO_LAUNCH, NAV_LAND, NAV_VTOL_LAND | The mode rule (R2) |
-| COMPONENT_ARM_DISARM | Only a disarm that is not forced, and not with the cut-off on (S-125) |
+| COMPONENT_ARM_DISARM | Only a disarm that is not forced, not with the cut-off on, and only on the ground or while a Rover stands (S-125) |
 | DO_SET_MISSION_CURRENT, DO_JUMP_TAG | The mission rule (R3) |
 | PREFLIGHT_REBOOT_SHUTDOWN | Note 11 of the access model |
 
@@ -335,10 +372,22 @@ cases:
    mission, and a failsafe is active or a restored mode continues it.
 4. The vehicle is armed, in the mission after a restored mode, and a
    failsafe is active.
+5. The vehicle is armed, flies the mission and is on the ground (owner
+   decision of 2026-12-23: "Stay on the ground"). State: in this tree, gate pending.
+6. The vehicle is armed and flies a target of the operator in the present companion
+   segment (owner decision: "In a mission segment, the companion stays out until the
+   segment ends."). State: in this tree, gate pending.
 
 In each other case the change is permitted. Rally points are stopped only by
 the cut-off. "Flies the mission" means: Copter AUTO and AUTO RTL, Rover
 AUTO, Plane AUTO and an RTL that can go to AUTO (`RTL_AUTOLAND` 1, 2 or 4).
+
+"On the ground" (`mission_on_ground()`) means: Copter, the land detector. Plane,
+no flight (`is_flying()`). QuadPlane, also the lift motors in a VTOL state at
+ground idle or stopped, because the landing detector does not show this. A
+Rover has no landing, so the case 5 does not apply to it. The station and the
+pilot start and change the mission as before. An upload that is open at the
+touchdown stops: its next item gets "denied".
 
 **A mission upload is all or nothing (R4).** This rule applies to each
 source, the station also. The vehicle holds the new items in memory
@@ -349,20 +398,62 @@ text that ends with "mission not changed". With no memory the answer is
 NO_SPACE. A mission file over FTP has the same rule. The MAVLink protocol
 did not change.
 
+A jump must go to an item of the new mission. For DO_JUMP_TAG the new mission
+needs a JUMP_TAG with the same tag. Else the answer is MAV_MISSION_ERROR, with
+the text "Mission item <n>: no JUMP_TAG <tag>". State: in this tree, gate pending.
+
+The rally points have the same rule (`AP_Rally_PointList.h`,
+`AP_Rally::replace_points()`). The texts end with "rally points not changed". An
+upload of 0 points clears them. State: in this tree, gate pending.
+
+After a fence upload the vehicle counts the stored items at once, on each
+board. It uses the old fence until it has loaded the new one, 0.1 s later at
+most. `FENCE_TOTAL` is the number of the points + 2. State: in this tree, gate pending.
+
 A companion source cannot restart or clear an upload that a different link
 runs (M-19). The station has the higher rank: its upload or clear stops an
 upload that the companion did not complete. The companion then gets
-MISSION_ACK "operation cancelled" (`station_takes_upload()`).
+MISSION_ACK "operation cancelled" (`station_takes_upload()`). A download of the
+station does the same (state: in this tree, gate pending). Thus the companion
+must be ready to start its upload again.
+
+**The text about a change of the companion.** When the companion changes the
+mission, each link gets one text: "Companion changed the mission, <n> items" or
+"Companion cleared the mission" (`mission_items_changed()`). Home is not in the
+number. The station must then read the mission again. State: in this tree, gate pending.
 
 MAV_CMD_DO_SET_MISSION_CURRENT with the restart value starts the item only in
 a mode that flies the mission. In each other mode the mission waits at the
 item. An upload of the same mission does not restart the present item.
 
+**The RC cut-off with no DDS client.** The cut-off
+(`AP_ExternalControl::companion_cut_off()`) stops the MAVLink link of the
+companion also with `DDS_ENABLE` 0: no mode, no mission change, no disarm, no
+landing target and no obstacle data. It needs a build with DDS and a channel in
+`DDS_RC_CUT_CH`. With `DDS_ENABLE` 0 no arming check examines this channel.
+State: in this tree, gate pending.
+
 **The gripper (S-101).** MAV_CMD_DO_GRIPPER gets
-MAV_RESULT_TEMPORARILY_REJECTED while the RC cut-off is on
-(`AP_ExternalControl::companion_locked_out()`). Else the upstream rule
+MAV_RESULT_TEMPORARILY_REJECTED while the RC cut-off is on and the DDS client
+runs (`AP_ExternalControl::companion_locked_out()`). Else the upstream rule
 applies. The pilot's RC switch and the station can always release. While
-the DDS client does not run, `companion_locked_out()` is false.
+the DDS client does not run, `companion_locked_out()` is false: the gripper is
+the one exception.
+
+### Commands of the companion that depend on the vehicle
+
+**The disarm of a Rover (S-125).** A disarm of a Rover that moves stops its
+motors and its steering. Thus the companion disarms a Rover only while it
+stands, in each mode, over DDS and MAVLink. The answer is else DENIED. The rule
+is `AP_ExternalControl_RoverStop`:
+
+- The horizontal speed is at most `ATC_STOP_SPEED`, or 0.1 m/s if this is
+  larger. Below `ATC_STOP_SPEED` the speed controller also says "stopped". The
+  noise of the speed estimate of a vehicle that stands is up to 0.1 m/s.
+- With no speed estimate, the motors are not active.
+
+A boat that moves with the water above this speed gets no disarm from the
+companion. The station disarms each vehicle, as before. State: in this tree, gate pending.
 
 **The reboot (U-5).** MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN of the companion is
 permitted only while disarmed, with param1 1 or 3, and with each other field
@@ -386,7 +477,10 @@ case, as `AP_Param::find()` does.
 
 | Name | What it is |
 |---|---|
-| `DDS_UPD_LOCK` | The update lock (S-150). While armed, only the value 0 |
+| `DDS_UPD_LOCK` | The update lock (S-150). While armed, only the value 0. When the value is 30000, only 0 and 30000 |
+
+While the vehicle is armed, the station also writes only 0 to `DDS_UPD_LOCK`
+([section 3.1](03-1-companion-control.md#the-update-lock)).
 
 Owner ruling of 2026-12-24: no tuning by the companion. Only the station and
 USB write tuning values. The rows of the first list of R1 for the attitude,
@@ -422,6 +516,10 @@ parameter file. A path with an empty part, a "." or ".." part, a tilde, a
 backslash, a colon, or a part that ends with a dot or a space is refused.
 The test ignores the letter case.
 
+The companion can read the saved values of the parameters with an option of
+`@PARAM`
+([section 3.7](03-7-other-changes.md#the-saved-values-of-the-parameters)).
+
 ### Scripts (R5)
 
 The companion can copy a file into the scripts folder while disarmed. The
@@ -440,7 +538,11 @@ station approves the script set with `SCR_LD_CHECKSUM`
   text "Scripting: SD scripts refused, restart".
 - With a pin, a script loads modules only from ROMFS. The Cube Orange+ image
   has no module there. Thus a pinned script cannot use `require`.
-- With `SCR_LD_CHECKSUM` -1 there is no check.
+- With `SCR_LD_CHECKSUM` -1 there is no check of the scripts. A vehicle with a
+  link of the companion and with `SCR_ENABLE` 1 does not arm then: "Script pin
+  not set (SCR_LD_CHECKSUM)". The value 0 is the pin of a set with no script.
+  The check is mandatory: a forced arm does not pass it. State: in this tree,
+  gate pending.
 
 CAUTION: The pin has 23 bits of a CRC32. It finds faults. It is not a
 signature. A signed script list is a
@@ -662,6 +764,7 @@ The unit tests prove each table and each rule with no vehicle:
 | Test file | What it proves |
 |---|---|
 | `libraries/GCS_MAVLink/tests/test_access_model.cpp` | Each table and each row, each source class, the near misses of names and paths, the link class, the forward rules, the route limits, random inputs |
+| `libraries/GCS_MAVLink/tests/test_signed_link_reader.cpp` | The header check: regular traffic with lost pieces, the link state of a radio, each signed message, and no change on the other links |
 | `libraries/AP_ExternalControl/tests/test_authority.cpp` | The mode rule, the mission rule, the arm rule, the cut-off filter |
 | `libraries/AP_Mission/tests/test_mission_upload.cpp` | An upload is all or nothing |
 | `libraries/AP_Scripting/tests/test_script_checksum.cpp` | The script pin |
@@ -689,7 +792,7 @@ gate record of a commit gives their result. The rules are in the fleet since
 | `VortexRouteTableLimit` | A restricted link cannot fill the route table |
 | `VortexCompanionForward` | The forward list, the identity rule and the target rule |
 | `VortexCompanionGripper` | S-101: the companion's link operates the gripper. An unsigned link does not, also not with the ids 1/191 |
-| `VortexSignedOverRadioBridge` | Signed MAVLink through a simulated radio at 57600 baud, with lost chunks |
+| `VortexSignedOverRadioBridge` | Signed MAVLink through a simulated radio at 57600 baud, with lost chunks, and regular reads |
 | `VortexPayloadPortSigning` | F-9 with signing |
 
 The cut-off belongs to DDS. Only the DDS build of `test dds` runs

@@ -16,8 +16,8 @@ bool ModeAuto::_enter()
     // other initialisation
     auto_triggered = false;
 
-    // clear guided limits. Vortex: a companion segment that the mission resumes keeps them
-    rover.mode_guided.limit_interrupt();
+    // clear guided limits. Vortex: a companion segment reads its limits at its start
+    rover.mode_guided.limit_clear();
 
     // initialise submode to stop or loiter
     if (rover.is_boat()) {
@@ -72,6 +72,12 @@ void ModeAuto::update()
                 } else {
                     // failed to restart mission for some reason
                     GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "Auto mission changed but failed to restart command");
+                    // Vortex (R4): the new mission has no item with this number. Stop at the present destination, with
+                    // no leg after it
+                    const Location dest = g2.wp_nav.get_destination();
+                    if (!g2.wp_nav.set_desired_location(dest)) {
+                        start_stop();
+                    }
                 }
             }
         }
@@ -465,7 +471,10 @@ void ModeAuto::start_guided(const Location& loc, bool continues)
         _submode = SubMode::Guided;
 
         // initialise guided start time and position as reference for limit checking
-        rover.mode_guided.limit_start(continues);
+        // Vortex: a segment that continues keeps them
+        if (!continues) {
+            rover.mode_guided.limit_init_time_and_location();
+        }
 
         // sanity check target location
         if ((loc.lat != 0) || (loc.lng != 0)) {
@@ -595,7 +604,7 @@ bool ModeAuto::start_command(const AP_Mission::Mission_Command& cmd)
         break;
 
     case MAV_CMD_DO_GUIDED_LIMITS:
-        do_guided_limits(cmd);
+        // Vortex: do_nav_guided_enable() reads this item from the mission. It can start later than its segment
         break;
 
     default:
@@ -793,6 +802,34 @@ void ModeAuto::do_nav_delay(const AP_Mission::Mission_Command& cmd)
     GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Delaying %u sec", (unsigned)(nav_delay_time_max_ms/1000));
 }
 
+// Vortex: read the limits of the companion segment at this mission index (DO_GUIDED_LIMITS). All limits are zero if it
+// has none. A Rover has no height limit. false if the mission storage does not give them
+bool ModeAuto::read_guided_limits(uint16_t segment_index, AP_ExternalControl_SegmentRun::Limits &limits) const
+{
+    limits = {};
+    AP_Mission::Mission_Command cmd;
+    switch (mission.find_guided_limits(segment_index, cmd)) {
+    case AP_Mission::GuidedLimits::NONE:
+        return true;
+    case AP_Mission::GuidedLimits::FAILED:
+        return false;
+    case AP_Mission::GuidedLimits::FOUND:
+        break;
+    }
+    limits.timeout_ms = uint32_t(cmd.p1) * 1000U;
+    limits.horiz_max_m = cmd.content.guided_limits.horiz_max;
+    return AP_ExternalControl_SegmentRun::valid(limits);
+}
+
+// Vortex: true if an upload changed the limits of the companion segment that runs. If the mission does not have the
+// segment at its index any more, the present item continues to its end with its limits
+bool ModeAuto::guided_limits_changed(const AP_Mission::Mission_Command& cmd)
+{
+    AP_ExternalControl_SegmentRun::Limits limits;
+    return nav_guided_segment.mission_changed(mission.last_change_time_ms()) &&
+           read_guided_limits(cmd.index, limits) && nav_guided_segment.differs(limits);
+}
+
 // start guided within auto to allow external navigation system to control vehicle
 void ModeAuto::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
 {
@@ -813,10 +850,25 @@ void ModeAuto::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
     }
 #endif
 
-    // Vortex: the start of the same item continues its segment
-    const AP_ExternalControl_SegmentRun::Item item { cmd.index, cmd.p1, hal.util->get_last_armed_change() };
+    // Vortex: the limits belong to the segment. With limits that are not known the companion gets no control
+    AP_ExternalControl_SegmentRun::Limits limits;
+    if (!read_guided_limits(cmd.index, limits)) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Guided segment: limits not read, skipped");
+        nav_guided_segment.end();
+        return;
+    }
+
+    // Vortex: the start of the same item with the same limits continues its segment
+    const AP_ExternalControl_SegmentRun::Item item { cmd.index, cmd.p1, hal.util->get_last_armed_change(), limits };
     const bool continues = nav_guided_segment.continues(item, rover.arming.is_armed());
-    nav_guided_segment.start(item);
+    if (nav_guided_segment.new_limits(item, rover.arming.is_armed())) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Guided segment: new limits");
+    }
+    if (!continues && AP_ExternalControl_SegmentRun::none(limits)) {
+        GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Guided segment: no limits");
+    }
+    nav_guided_segment.start(item, mission.last_change_time_ms());
+    rover.mode_guided.limit_set(limits.timeout_ms, limits.horiz_max_m);
     start_guided(cmd.content.location, continues);
 }
 
@@ -913,6 +965,11 @@ bool ModeAuto::verify_loiter_time(const AP_Mission::Mission_Command& cmd)
 // check if guided has completed
 bool ModeAuto::verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
 {
+    // Vortex: with new limits it is a new segment
+    if (guided_limits_changed(cmd)) {
+        do_nav_guided_enable(cmd);
+    }
+
     // if we failed to enter guided or this command disables guided
     // return true so we move to next command
     // Vortex: also for a segment that do_nav_guided_enable() skipped
@@ -1050,14 +1107,6 @@ void ModeAuto::do_set_home(const AP_Mission::Mission_Command& cmd)
 void ModeAuto::do_set_reverse(const AP_Mission::Mission_Command& cmd)
 {
     set_reversed(cmd.p1 == 1);
-}
-
-// set timeout and position limits for guided within auto
-void ModeAuto::do_guided_limits(const AP_Mission::Mission_Command& cmd)
-{
-    rover.mode_guided.limit_set(
-        cmd.p1 * 1000, // convert seconds to ms
-        cmd.content.guided_limits.horiz_max);
 }
 
 #if AP_SCRIPTING_ENABLED

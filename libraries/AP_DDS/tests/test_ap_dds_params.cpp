@@ -1,13 +1,20 @@
 /*
   Tests for the value of a parameter write over DDS (Vortex F-19), for the
   limit of the texts of a service (M-5), for the messages from before a
-  loss of the link, for an output stream with no acknowledge, and for the
-  stamp of a setpoint. They do not need DDS, so this test runs on every
-  board.
+  loss of the link, for an output stream with no acknowledge, for the
+  counters of the log record DDSL, for the stamp of a setpoint, for the number
+  of the boot, and for the estimates that the companion gets. They do not need
+  DDS, so this test runs on every board.
  */
 #include <AP_gtest.h>
 
+#include <math.h>
+#include <float.h>
+
+#include <AP_DDS/AP_DDS_Boot_Id.h>
 #include <AP_DDS/AP_DDS_Entity_Gate.h>
+#include <AP_DDS/AP_DDS_Estimate.h>
+#include <AP_DDS/AP_DDS_Link_Count.h>
 #include <AP_DDS/AP_DDS_Param_Value.h>
 #include <AP_DDS/AP_DDS_Stamp_Check.h>
 #include <AP_DDS/AP_DDS_Stream_Watch.h>
@@ -397,6 +404,242 @@ TEST(AP_DDS_STAMP_CHECK, the_wrap_of_the_seconds)
     EXPECT_EQ(StampCheck::check(-1, 0, BOOT_US, UTC_US), Verdict::WRONG);
     EXPECT_EQ(StampCheck::check(INT32_MIN, 0, BOOT_US, UTC_US), Verdict::WRONG);
     EXPECT_EQ(StampCheck::check(INT32_MAX, 0, BOOT_US, UTC_US), Verdict::WRONG);
+}
+
+// the time since the boot for a stamp with this time in microseconds, -1 if there is none
+static int64_t boot_time_ms(const uint64_t stamp_us, const uint64_t boot_us, const uint64_t utc_us)
+{
+    uint32_t time_ms = 0;
+    if (!StampCheck::boot_time_ms(int32_t(uint32_t(stamp_us / 1000000ULL)), uint32_t(stamp_us % 1000000ULL) * 1000U,
+                                  boot_us, utc_us, time_ms)) {
+        return -1;
+    }
+    return time_ms;
+}
+
+// a measurement has its time since the boot, on each clock of the stamp. A stamp that is not fresh gives no time
+TEST(AP_DDS_STAMP_CHECK, the_boot_time_on_each_clock)
+{
+    for (const auto &row : STAMP_TABLE) {
+        const int64_t age_us = row.age_us > 0 ? row.age_us : 0;
+        const int64_t wanted = row.verdict == Verdict::FRESH ? (int64_t(BOOT_US) - age_us) / 1000 : -1;
+        EXPECT_EQ(boot_time_ms(BOOT_US - row.age_us, BOOT_US, 0), wanted) << row.age_us;
+        EXPECT_EQ(boot_time_ms(UTC_US - row.age_us, BOOT_US, UTC_US), wanted) << row.age_us;
+        EXPECT_EQ(boot_time_ms(BOOT_US - row.age_us, BOOT_US, UTC_US), wanted) << row.age_us;
+        EXPECT_EQ(boot_time_ms(UTC_US - row.age_us, BOOT_US, 0), -1) << row.age_us;
+    }
+}
+
+// /ap/time steps to the UTC time in flight. The measurements come at 50 Hz and are 30 ms old, and the companion sees the
+// step 200 ms later. The time since the boot continues with steps of 20 ms
+TEST(AP_DDS_STAMP_CHECK, the_boot_time_through_a_step_of_the_clock)
+{
+    int64_t last_ms = -1;
+    for (int32_t i = -50; i < 50; i++) {
+        const uint64_t boot_us = BOOT_US + int64_t(i) * 20000;
+        const uint64_t utc_us = i >= 0 ? UTC_US + int64_t(i) * 20000 : 0;
+        const uint64_t companion_us = i >= 10 ? utc_us : boot_us;
+        const int64_t time_ms = boot_time_ms(companion_us - 30000, boot_us, utc_us);
+        ASSERT_EQ(time_ms, int64_t(boot_us) / 1000 - 30) << i;
+        if (last_ms >= 0) {
+            ASSERT_EQ(time_ms - last_ms, 20) << i;
+        }
+        last_ms = time_ms;
+    }
+}
+
+// no stamp, a wrong stamp, a time before the boot, and the wrap of the milliseconds after 49.7 days
+TEST(AP_DDS_STAMP_CHECK, the_limits_of_the_boot_time)
+{
+    uint32_t time_ms = 12345;
+    EXPECT_FALSE(StampCheck::boot_time_ms(0, 0, BOOT_US, UTC_US, time_ms));
+    EXPECT_FALSE(StampCheck::boot_time_ms(999, 1000000000U, BOOT_US, UTC_US, time_ms));
+    // a refused stamp does not change the value
+    EXPECT_EQ(time_ms, 12345U);
+    // 300 ms after the boot, a UTC stamp that is 400 ms old
+    EXPECT_EQ(boot_time_ms(UTC_US - 400000, 300000, UTC_US), -1);
+    EXPECT_EQ(boot_time_ms(UTC_US - 300000, 300000, UTC_US), 0);
+    const uint64_t wrap_us = 4294967296ULL * 1000ULL;
+    EXPECT_EQ(boot_time_ms(wrap_us + 5000, wrap_us + 5000, 0), 5);
+    EXPECT_EQ(boot_time_ms(wrap_us - 1000, wrap_us + 5000, 0), int64_t(UINT32_MAX));
+}
+
+// DDS does not run: no record. Only a loop of the thread starts the record
+TEST(AP_DDS_LINK_COUNT, no_record_before_the_first_loop)
+{
+    AP_DDS_Link_Count count;
+    AP_DDS_Link_Count::Values values;
+    EXPECT_FALSE(count.get(values));
+    count.prepared(false);
+    count.send_failed();
+    count.stream(3, 2);
+    EXPECT_FALSE(count.get(values));
+    count.loop();
+    EXPECT_TRUE(count.get(values));
+    EXPECT_EQ(values.loops, 1U);
+}
+
+// each value has its own number, so a wrong place shows
+TEST(AP_DDS_LINK_COUNT, each_counter)
+{
+    AP_DDS_Link_Count count;
+    for (uint8_t i = 0; i < 5; i++) {
+        count.loop();
+    }
+    for (uint8_t i = 0; i < 3; i++) {
+        count.prepared(false);
+        count.prepared(true);
+        count.prepared(true);
+    }
+    for (uint8_t i = 0; i < 2; i++) {
+        count.send_failed();
+    }
+    count.stream(1234, 1230);
+    AP_DDS_Link_Count::Values values;
+    ASSERT_TRUE(count.get(values));
+    EXPECT_EQ(values.loops, 5U);
+    EXPECT_EQ(values.failed_prepares, 3U);
+    EXPECT_EQ(values.failed_sends, 2U);
+    EXPECT_EQ(values.sent, 1234);
+    EXPECT_EQ(values.acknowledged, 1230);
+}
+
+TEST(AP_DDS_LINK_COUNT, a_good_link_has_no_failure)
+{
+    AP_DDS_Link_Count count;
+    count.loop();
+    count.prepared(true);
+    AP_DDS_Link_Count::Values values;
+    ASSERT_TRUE(count.get(values));
+    EXPECT_EQ(values.failed_prepares, 0U);
+    EXPECT_EQ(values.failed_sends, 0U);
+}
+
+// a session starts with 65535, and the numbers wrap. The pair keeps all bits
+TEST(AP_DDS_LINK_COUNT, the_limits_of_the_sequence)
+{
+    const struct {
+        uint16_t sent;
+        uint16_t acknowledged;
+    } rows[] = { { 65535, 65535 }, { 0, 65535 }, { 65535, 0 }, { 32768, 32767 }, { 0, 0 } };
+    for (const auto &row : rows) {
+        AP_DDS_Link_Count count;
+        count.loop();
+        count.stream(row.sent, row.acknowledged);
+        AP_DDS_Link_Count::Values values;
+        ASSERT_TRUE(count.get(values));
+        EXPECT_EQ(values.sent, row.sent);
+        EXPECT_EQ(values.acknowledged, row.acknowledged);
+    }
+}
+
+// two boots with a count that increases never have the same number, also when
+// the random generator and the time give the same values. The count wraps
+TEST(AP_DDS_BOOT_ID, the_count_makes_the_difference)
+{
+    for (const uint32_t random : { 0U, 1U, 0x00FFFFFFU, UINT32_MAX }) {
+        for (uint32_t count = 0; count < 600; count++) {
+            EXPECT_NE(AP_DDS_Boot_Id::make(random, 0, count), AP_DDS_Boot_Id::make(random, 0, count + 1)) << random << " " << count;
+        }
+    }
+}
+
+// the count starts again: the random value, or the time, makes the difference
+TEST(AP_DDS_BOOT_ID, the_same_count)
+{
+    for (uint8_t bit = 0; bit < 24; bit++) {
+        EXPECT_NE(AP_DDS_Boot_Id::make(1U << bit, 0, 1), AP_DDS_Boot_Id::make(0, 0, 1)) << unsigned(bit);
+        EXPECT_NE(AP_DDS_Boot_Id::make(77, 1U << bit, 1), AP_DDS_Boot_Id::make(77, 0, 1)) << unsigned(bit);
+    }
+}
+
+TEST(AP_DDS_BOOT_ID, never_zero)
+{
+    EXPECT_EQ(AP_DDS_Boot_Id::make(0, 0, 0), UINT32_MAX);
+    EXPECT_EQ(AP_DDS_Boot_Id::make(0, 0, 256), UINT32_MAX);
+    // only the low 24 bits of the random value have an effect
+    EXPECT_EQ(AP_DDS_Boot_Id::make(0xFF000000U, 0, 0), UINT32_MAX);
+    EXPECT_EQ(AP_DDS_Boot_Id::make(5, 5, 0), UINT32_MAX);
+    EXPECT_EQ(AP_DDS_Boot_Id::make(0, 0, 1), 1U);
+}
+
+// ---- the estimates that the companion gets ----
+
+using Estimate = AP_DDS_Estimate;
+
+static constexpr uint32_t bit(const NavFilterStatusBit flag)
+{
+    return uint32_t(flag);
+}
+
+static constexpr uint32_t POSITION_BITS =
+    bit(NavFilterStatusBit::ATTITUDE_VALID) | bit(NavFilterStatusBit::HORIZ_POS_ABS) | bit(NavFilterStatusBit::VERT_POS);
+static constexpr uint32_t VELOCITY_BITS =
+    bit(NavFilterStatusBit::HORIZ_VEL) | bit(NavFilterStatusBit::VERT_VEL);
+static constexpr uint32_t NO_DATA_BIT = bit(NavFilterStatusBit::CONST_POS_MODE);
+static constexpr uint8_t NUM_FLAGS = 19;
+
+static Estimate::Input estimate(const uint32_t bits, const bool inertial_nav = true, const bool ekf_bad = false)
+{
+    Estimate::Input in {};
+    in.filter.value = bits;
+    in.inertial_nav = inertial_nav;
+    in.ekf_bad = ekf_bad;
+    return in;
+}
+
+// each set of flags: only the necessary flags, and the constant position
+// mode, change the answer
+TEST(AP_DDS_ESTIMATE, each_set_of_flags)
+{
+    for (uint32_t bits = 0; bits < (1U << NUM_FLAGS); bits++) {
+        const bool data = (bits & NO_DATA_BIT) == 0;
+        ASSERT_EQ(Estimate::position_known(estimate(bits)), data && (bits & POSITION_BITS) == POSITION_BITS) << bits;
+        ASSERT_EQ(Estimate::velocity_known(estimate(bits)), data && (bits & VELOCITY_BITS) == VELOCITY_BITS) << bits;
+    }
+}
+
+// good flags are not sufficient: the values must be from this filter, and the
+// vehicle must accept it
+TEST(AP_DDS_ESTIMATE, the_vehicle_uses_the_filter)
+{
+    const uint32_t good = POSITION_BITS | VELOCITY_BITS;
+    EXPECT_TRUE(Estimate::position_known(estimate(good, true, false)));
+    EXPECT_TRUE(Estimate::velocity_known(estimate(good, true, false)));
+    // DCM gives the values: the raw position of the GPS
+    EXPECT_FALSE(Estimate::position_known(estimate(good, false, false)));
+    EXPECT_FALSE(Estimate::velocity_known(estimate(good, false, false)));
+    // the EKF check of the vehicle does not accept the estimate
+    EXPECT_FALSE(Estimate::position_known(estimate(good, true, true)));
+    EXPECT_FALSE(Estimate::velocity_known(estimate(good, true, true)));
+}
+
+// the states of EKF3 (NavEKF3_core::updateFilterStatus())
+TEST(AP_DDS_ESTIMATE, the_states_of_the_filter)
+{
+    const uint32_t height = bit(NavFilterStatusBit::ATTITUDE_VALID) | bit(NavFilterStatusBit::VERT_VEL) |
+                            bit(NavFilterStatusBit::VERT_POS);
+    const uint32_t relative = bit(NavFilterStatusBit::HORIZ_VEL) | bit(NavFilterStatusBit::HORIZ_POS_REL);
+    const struct {
+        const char *name;
+        uint32_t bits;
+        bool position;
+        bool velocity;
+    } rows[] {
+        { "before the start", 0, false, false },
+        { "no position data yet", height | NO_DATA_BIT, false, false },
+        { "with the GPS", height | relative | bit(NavFilterStatusBit::HORIZ_POS_ABS) | bit(NavFilterStatusBit::USING_GPS), true, true },
+        { "less than 7 s after the GPS stopped", height | relative | bit(NavFilterStatusBit::HORIZ_POS_ABS), true, true },
+        { "the position time limit is over", height, false, false },
+        { "no data for 15 s", height | NO_DATA_BIT, false, false },
+        { "optical flow", height | relative, false, true },
+        { "dead reckoning with the airspeed or the drag", height | relative | bit(NavFilterStatusBit::DEAD_RECKONING), false, true },
+        { "no height", bit(NavFilterStatusBit::ATTITUDE_VALID) | relative | bit(NavFilterStatusBit::HORIZ_POS_ABS), false, false },
+    };
+    for (const auto &row : rows) {
+        EXPECT_EQ(Estimate::position_known(estimate(row.bits)), row.position) << row.name;
+        EXPECT_EQ(Estimate::velocity_known(estimate(row.bits)), row.velocity) << row.name;
+    }
 }
 
 AP_GTEST_MAIN()

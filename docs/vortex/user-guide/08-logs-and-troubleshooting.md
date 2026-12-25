@@ -30,7 +30,8 @@ this build, the log list starts at the oldest log that exists.
 | Message | Contents | More information |
 |---|---|---|
 | `VBLD` | The build identity: dirty flag, hash state, image size, full commit, image SHA-256 | [Chapter 2](02-versions-and-build-identity.md#the-vbld-log-message) |
-| `LDET` | The upstream land detector message. This build adds the flag GROUND_CONTACT_MAYBE, bit 11 (2048) of the field `Flags`. It is set while the autopilot relaxes the horizontal controller after a ground contact. Bit 12 (4096): the descent demand permits a landing. Bit 13 (8192): the 10 s of a landing with no demand run. Bit 14 (16384): the downward rangefinders show the ground. `HChg`: the change of height (m) in the landing time | [Chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16) |
+| `LDET` | The upstream land detector message. This build adds the flag GROUND_CONTACT_MAYBE, bit 11 (2048) of the field `Flags`. It is set while the autopilot relaxes the horizontal controller after a ground contact. Bit 12 (4096): the descent demand permits a landing. Bit 13 (8192): the 10 s of a landing with no demand run. Bit 14 (16384): the downward rangefinders show the ground. Bit 15 (32768): a payload place stands on the ground (in this tree, gate pending). `HChg`: the change of height (m) in the landing time | [Chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16) |
+| `DDSL` | The DDS link to the companion, each second while DDS runs (in this tree, gate pending). `Con`: the session is open. `Loop`: the loops of the DDS thread. `PrF`: lost topic messages. `SnF`: failed writes. `Snt` and `Ack`: the last sent and the last acknowledged message. `HbA`: the age of the heartbeat in ms (4294967295: none came). `Ctl`: the companion is in control | [COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md#the-log-record-of-the-link) |
 
 In upstream 4.7, bit 8 of `LDET` `Flags` has two uses: a large angle error
 or a large lean demand. This build does not change bit 8.
@@ -96,6 +97,7 @@ If a station reports these answers, it still has the steps of the old lock:
 |---|---|---|
 | `Fence Failsafe - Continuing Landing` | A fence breach came in a landing, and `FS_OPTIONS` bit 3 is set. The aircraft continues to land | Examine the landing place. Take control if it is not safe |
 | `Dead Reckoning Failsafe - Continuing Landing` | The aircraft has no GPS position in a landing. It continues to land in LAND | Take control. The aircraft can drift with the wind |
+| `Failsafe: landing first` | A failsafe came while the aircraft had the first signs of the ground. The aircraft finishes its landing, 13 s at most, and it does not climb in this time (in this tree, gate pending) | Stay away from the aircraft until it is disarmed |
 | `Terrain Failsafe - Continuing Landing` | Terrain data is missing in a landing. The aircraft continues to land in LAND | Monitor the landing |
 
 ### The landing pad
@@ -123,6 +125,7 @@ the text of the cut-off switch stays the same.
 | `PrecLand: no deck below, take control` | Only for a pad that moves. In the last part of the descent, the rangefinder shows 2 m more than `PLND_LIM_ALT` for 0.5 s. The aircraft continues to go down | Select a different mode at once and climb |
 | `PrecLand: no touchdown, take control` | Only for a pad that moves. The last part takes too long: 1.5 times its usual time plus 5 s, 20 s or more. The aircraft misses the deck, or it is on a deck that moves too much | On the deck: disarm. In flight: select a different mode |
 | `PayloadPlace: release failed, point not reached` | After a refused pad the aircraft did not reach its start height (20 s to 300 s) or the planned drop point (20 s to 60 s) in its time. It did not release the load | Examine the wind. Land with the load, or start the mission item again |
+| `PayloadPlace: release failed, landed, not released` | The aircraft landed before the payload place started its release. The load is still on the aircraft. The mission stopped (in this tree, gate pending) | Disarm. Then examine the load and the gripper |
 
 If the companion sends pad data and no text comes, but the aircraft does not
 use the pad, look for `MAV<n>: restricted source, <count> refused`. The
@@ -139,6 +142,21 @@ gives the rule.
 | `Fence: select a mode, else return in <n> s` | The aircraft stopped at a fence and waits in BRAKE | Select a mode. The sticks do nothing in BRAKE |
 | `Fence: select a mode, return in <n> s` | 60 s or 10 s are left | Select a mode, or let the aircraft return |
 | `Fence: wait ended, stays in Brake, no return` | A person selected BRAKE again, or the rule was switched off in the wait | Select a mode before the battery is low |
+| `Fence: no position, the return waits for it` | The position was lost in the wait. The aircraft is in ALT_HOLD and moves with the wind (in this tree, gate pending) | Fly the aircraft. If you do nothing, it waits again and returns when the position is good |
+| `Fence: position good, home in <n> s, select mode` | The position is good again. The aircraft waits again in BRAKE | Select a mode, or let the aircraft return |
+| `Fence: wait ended, no return` | A person moved a stick or selected a mode after the lost position, or the rule was switched off | Fly the aircraft |
+| `No position: holds height, drifts. Take the stick` | The position was lost. The aircraft is in ALT_HOLD and moves with the wind (in this tree, gate pending) | Fly the aircraft |
+| `No position: lands in <n> s. Take the stick` | The aircraft lands at the end of this time if no person acts | Fly the aircraft, or let it land |
+| `No position for <n> s: lands here` | The landing starts, with no position | Keep persons away. A stick moves the aircraft in the landing |
+| `No position: the landing continues here` | The position was lost in the last descent of a landing. The aircraft lands and moves with the wind (in this tree, gate pending) | Keep persons away. Move the aircraft with the sticks, or select ALT_HOLD |
+| `Nav: position good, the landing continues` | The position is good again in the landing. The aircraft holds its place and lands | Let it land, or select a mode |
+| `Nav: position good, home in <n> s, select mode` | The position is good again. The aircraft waits in BRAKE | Select a mode, or let the aircraft return |
+| `Nav: position good, Brake. Select a mode` | The same, but `FENCE_BRK_WAIT` is 0: no return comes | Select a mode before the battery is low |
+| `Nav: select a mode, return in <n> s` | 60 s or 10 s are left | Select a mode, or let the aircraft return |
+| `Nav: return on the same way (SmartRTL)`, `Nav: straight return (RTL)` | The wait ended, and the aircraft returns | Look at the aircraft and the battery |
+| `Nav: no return, landing` | A return is not possible | Keep persons away |
+| `Nav: the pilot flies, no landing and no return` | A stick moved after the lost position | Fly the aircraft |
+| `Nav: wait ended, stays in Brake, no return` | A stick moved in the wait, or `FENCE_BRK_WAIT` got the value 0 | Select a mode |
 | `Fence: link lost, return in <n> s` | The RC link or the ground station was lost in the wait. The wait continues | Get the link back, or let the aircraft return |
 | `Fence: link lost, the return continues` | A link was lost on the way back. The way does not change | Monitor the return |
 | `Fence: return on the same way (SmartRTL)` | No person selected a mode in the wait | Monitor the return |
@@ -180,6 +198,23 @@ link, and it can show them. No text comes with them.
 - If the ground station shows no reason, make sure that its link has the
   signing key.
 
+### The position of the aircraft
+
+These texts come only while the aircraft is armed. They are in this tree, gate
+pending. The autopilot does not change the mode with these texts.
+
+| Message | Cause | Remedy |
+|---|---|---|
+| `Position only estimated` | The autopilot has no good measurement of the position. An example is a lost GPS or a GPS position that it does not accept. The error of the position increases with time | Get ready to take control. Fly in ALT_HOLD if you see the aircraft. Do not start a mission or a landing at a place |
+| `Position measured again` | The measurement is good for 2 s | Compare the position on the map with the place that you see. Then continue |
+| `Position moved <n> m` | The autopilot changed its position by `<n>` m in one step. The aircraft did not fly this distance | Do not trust the map, the fence and RTL until you know the true place. Compare the map with the place that you see. If they are different, fly in ALT_HOLD and land |
+| `Backup estimator active: <name>` | The usual estimator (EKF3) has a fault. The autopilot uses a simple one. Only Plane and Rover do this in a usual setup | End the mission. Return and land |
+| `EKF3 active again` | The usual estimator operates again | Monitor. Examine the log after the flight |
+
+A `Position moved` text can come a short time after `Position only estimated`:
+the autopilot then accepted a measurement at a different place. A jammed or false
+GPS signal can cause the two texts.
+
 ### Restricted links
 
 | Message | Cause | Remedy |
@@ -200,20 +235,33 @@ and again. Change the setup of that program.
 | `ExtCtrl: setpoint timeout, holding` | Setpoints stopped. The vehicle holds. The companion stays in control | Monitor. Take control if necessary |
 | `ExtCtrl: setpoint timeout, hold failed` | Setpoints stopped and the hold did not start | Take control at once |
 | `ExtCtrl: companion lost, holding` | The heartbeat or the DDS link stopped. The vehicle holds | Take control |
-| `ExtCtrl: companion lost, holding, home in <n> s` | The heartbeat or the DDS link stopped. The vehicle holds, and it returns after this time (`DDS_LOSS_WAIT`) | Select a mode, or let the vehicle return |
-| `ExtCtrl: fence off, holding, home in <n> s` | The same after the fence went off in a companion segment with no time limit | The same |
+| `ExtCtrl: companion lost, holding, home in <n> s` | The heartbeat or the DDS link stopped, also in a hold that the companion selected itself. The vehicle holds, and it returns after this time (`DDS_LOSS_WAIT`) | Select a mode, or let the vehicle return |
+| `ExtCtrl: fence off, holding, home in <n> s` | The same after the fence went off in a companion segment with no time limit, or in a flight of the companion in GUIDED | The same |
 | `ExtCtrl: home in <n> s, select a mode` | The wait continues, and nobody acted | The same |
+| `ExtCtrl: no position, the return waits for it` | The position was lost in the wait. The aircraft is in ALT_HOLD and moves with the wind (in this tree, gate pending) | Fly the aircraft. If you do nothing, it waits again and returns when the position is good |
+| `ExtCtrl: position good, home in <n> s, select mode` | The position is good again. The aircraft waits again in BRAKE | Select a mode, or let the aircraft return |
 | `ExtCtrl: wait ended, no return` | A person or the companion acted, `DDS_LOSS_WAIT` is 0 now, or the vehicle landed. No return comes | Monitor the vehicle |
 | `ExtCtrl: battery low, returning` or `ExtCtrl: battery low, landing` | The battery failsafe came in the wait. The vehicle does not wait | Monitor the return or the landing |
 | `ExtCtrl: companion lost, returning` | The heartbeat or the DDS link stopped. The vehicle returns | Monitor the return |
 | `ExtCtrl: companion lost, landing` | The heartbeat or the DDS link stopped. The vehicle lands | Monitor the landing |
 | `ExtCtrl: companion lost, hold failed` | The heartbeat or the DDS link stopped. No action started | Take control at once |
 | `Guided segment: fence off, skipped` | The fence was off at the start of a companion segment. The mission continues with the next item | Monitor the aircraft |
-| `ExtCtrl: fence off, returning` or `ExtCtrl: fence off, landing` | The fence went off in a companion segment with no time limit. The vehicle did `DDS_LOSS_ACT` | Monitor the return or the landing |
+| `ExtCtrl: fence off, returning` or `ExtCtrl: fence off, landing` | The fence went off in a companion segment with no time limit, or in GUIDED before the wait. The vehicle did `DDS_LOSS_ACT`, or the wait ended | Monitor the return or the landing |
 | `ExtCtrl: fence off, holding` or `ExtCtrl: fence off, hold failed` | The same, but the return and the landing were not possible | Take control at once |
 | `ExtCtrl: hold failed` | The cut-off switch or the fence ended the control and the vehicle could not hold | Take control at once |
+| `Throttle ignored: move the stick to the middle` | The companion or the autopilot selected a mode with a throttle stick, and the stick was not in the middle since then. The aircraft holds its height (in this tree, gate pending) | Move the throttle stick to the middle. Then it acts |
+| `ExtCtrl: no heartbeat from the companion` | The heartbeat stopped for `DDS_HB_TIMEOUT` while the companion did not fly the armed aircraft. The aircraft takes no action (in this tree, gate pending) | Continue in your mode. Do not give control to the companion. After the landing, examine the companion, its DDS agent and the log record `DDSL` |
+| `ExtCtrl: companion heartbeat is back` | A heartbeat came after that warning | None. If the pair comes again and again, examine the link |
 | `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)` | Companion control is on and no RC channel is the cut-off switch | Set `DDS_RC_CUT_CH` to the channel of the cut-off switch |
+| `PreArm: DDS_RC_CUT_CH is not a channel (1 to 16)` | The number of the cut-off channel is above 16 (in this tree, gate pending) | Set `DDS_RC_CUT_CH` to the channel of the cut-off switch |
+| `PreArm: DDS_SP_TIMEOUT is not 1 to 1000 ms` or `PreArm: DDS_HB_TIMEOUT is not 1 to 10000 ms` | Companion control is on and this time limit is wrong (in this tree, gate pending) | Set the parameter to its default: 500 ms or 5000 ms |
+| `PreArm: FENCE_BRK_WAIT is not set` | `FENCE_ACTION` is 4 and `FENCE_BRK_WAIT` is negative (in this tree, gate pending) | Load the setup file of the model |
+| `PreArm: GRIP_MAV_COMPID is not 25 to 99` | `GRIP_TYPE` is 3 and the payload board has no correct id (in this tree, gate pending) | Load the setup file of the model |
+| `PreArm: AVOID_OBS_DELAY is not set` | `AVOID_OBS_STOP` or `RTL_OBS_ENABLE` is 1 and the reaction time is not measured (in this tree, gate pending) | Switch the function off. Measure the time at the factory setup |
+| `PreArm: Script pin not set (SCR_LD_CHECKSUM)` | The aircraft has a companion link, `SCR_ENABLE` is 1 and `SCR_LD_CHECKSUM` is -1 | Write the pin of the script set ([chapter 3](03-from-build-to-aircraft.md#the-script-checksum-pin)). With no script on the card, the value is 0 |
 | `PreArm: Update in progress (<n> s)` | The companion installs an update (S-150). `DDS_UPD_LOCK` is above 0 | Wait for the end of the install. If no install runs, set `DDS_UPD_LOCK` to 0 |
+| `PreArm: Update not complete (DDS_UPD_LOCK)` | An update started and is not complete. `DDS_UPD_LOCK` is 30000 (in this tree, gate pending) | Refer to [The update is not complete](#the-update-is-not-complete) |
+| `Update lock refused: armed` | A link, a script or a file wrote `DDS_UPD_LOCK` while the aircraft was armed. The lock did not start (in this tree, gate pending) | Start an update only on the ground, with the aircraft disarmed |
 | `Update lock expired` | The time of the update lock ended. The aircraft can arm | Make sure that the install is complete before the flight |
 | `Update lock cleared` | A link wrote 0 to `DDS_UPD_LOCK`, or the autopilot cleared the lock after a watchdog reset in flight. The aircraft can arm | Nothing, but examine the log after a reset |
 | `Guided segment: ended, failsafe` | A failsafe or the fence flies the mission. The companion segment ended, and the mission continues | Monitor the aircraft |
@@ -246,6 +294,16 @@ control ended ([chapter 5](05-companion-control.md#what-ends-the-control)).
 | `No memory for upload, mission not changed` | No memory for the new items | Upload a shorter mission |
 | `Mission file refused, mission not changed` | A mission file over FTP was not complete or not correct | Upload again |
 | `Auto mission changed, no item <n>, stop at target` | The new mission has no item with the present number | Select an item, or change the mode |
+| `Failed to resume` | A Continue command came, but nothing is paused. The command is DENIED (in this tree, gate pending) | Examine the mode and the speed. To start the mission, select AUTO |
+
+### Wind (Copter)
+
+These texts are in this tree, gate pending.
+
+| Message | Cause | Remedy |
+|---|---|---|
+| `Wind too strong, drifting at the lean limit` | For 5 s or more the aircraft needs more lean than its limit, and it is not at its place. The text comes at most one time in 30 s | Refer to [chapter 7](07-safety-and-operating-rules.md#a-wind-that-is-too-strong-copter) |
+| `Drift ended, lean below its limit` | For 5 s the lean limit had no effect | Nothing. Monitor the wind |
 
 ### Gripper
 
@@ -257,6 +315,12 @@ control ended ([chapter 5](05-companion-control.md#what-ends-the-control)).
 | `Gripper: no answer from payload board <n>` | No answer to the command in 3 seconds, or an earlier answer was lost. Refer to [chapter 6](06-payload-and-plane-guided.md#how-the-autopilot-pairs-the-answers-f-9b) | Examine the board and its link. Do not assume a release |
 | `Gripper: no link to payload board <n>` | No heartbeat from the board since boot | Examine the wiring, `MAV_PAY_PORTS`, `GRIP_MAV_COMPID` and the board's system ID |
 | `Gripper: payload board <n> link busy` | No space on the link | Send the command again |
+| `Gripper release sent` or `Gripper grab sent` | The mission sent the command to the board. In this tree, gate pending | Wait for the answer of the board |
+| `Mission: load NOT released` or `Mission: load NOT grabbed` | The board refused the command of the mission, or no command was sent. The mission continues. In this tree, gate pending | Do not assume a delivery ([chapter 6](06-payload-and-plane-guided.md#the-mission-item-gripper)) |
+| `Mission: load release not confirmed` or `Mission: load grab not confirmed` | The board did not answer the command of the mission, or a new command replaced it. The mission continues. In this tree, gate pending | The state of the load is not known. Do not assume a delivery |
+| `PayloadPlace: not released, load on board` | The place ended in the air: the largest descent, or `PLDP_RNG_MAX` with no rangefinder. The mission continues. In this tree, gate pending | Examine param1 of the item and the rangefinder ([chapter 6](06-payload-and-plane-guided.md#a-payload-place-that-ends-in-the-air)) |
+| `PayloadPlace: no climb, mission stopped, holding` | After a failed release the aircraft did not come 0.5 m higher in 60 s. The load can hang on something. In this tree, gate pending | Do not select RTL or a climb ([chapter 6](06-payload-and-plane-guided.md#a-payload-place-that-does-not-release-f-21)) |
+| `PayloadPlace: not released, gripper is open` | The place item started with an open gripper. It delivered nothing, and the mission continues. In this tree, gate pending | Do not assume a delivery. Close the gripper before the next flight ([chapter 6](06-payload-and-plane-guided.md#close-the-gripper-before-each-payload-place)) |
 
 ### Plane and QuadPlane segments
 
@@ -289,6 +353,8 @@ again after 30 seconds. The rules of the country tell the pilot what to do then.
 | `Disarm to allow the ESC test` | A person set `SERVO_BLH_TEST` while the aircraft is armed. The test does not start | Land and disarm. Then set the parameter again |
 | `VectorNav: invalid position rejected` | A VectorNav external AHRS sent a bad position. The autopilot ignored it. The message comes at most one time in 5 seconds | Examine the VectorNav unit and its wiring |
 | `Aeron: invalid data rejected` | An Aeron external AHRS sent a frame with a correct checksum and a value that is not finite or is out of range. The autopilot dropped the full frame. The message comes at most one time in 5 seconds | Examine the Aeron unit and its wiring |
+| `Param <name> not saved: storage full` | The parameter storage has no room for a new name (in this tree, gate pending). The new value operates until the next restart. The text comes at most one time in 10 seconds | Refer to [A parameter is not saved](#a-parameter-is-not-saved) |
+| `RTL: rally point outside fence, flies home` or `RTL: rally point outside fence, flies to next` | The best rally point for this return is outside the fence. The aircraft uses home or the next rally point in the fence. In this tree, gate pending | After the flight, correct the rally points or the fence |
 | `Min Alt fence enabled (auto enable)` | A fence floor is set. The aircraft climbed above it | Do not descend below the floor by hand. Land with LAND or RTL. Then remove the floor. Refer to [chapter 7](07-safety-and-operating-rules.md#the-fence-floor-rule) |
 
 ## Common problems
@@ -305,6 +371,67 @@ again after 30 seconds. The rules of the country tell the pilot what to do then.
 Refer to [chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16).
 Give the log to the firmware team. In the `LDET` messages, look at bit 11
 (the ground contact) and at bit 1 (a possible landing).
+
+### A parameter is not saved
+
+State: in this tree, gate pending.
+
+1. Read the text. If it is `Param <name> not saved: storage full`, the storage has
+   no room for a new name.
+2. Do not fly with a value that you need after a restart. The aircraft has its
+   default after the restart.
+3. Tell the workshop. The workshop saves the parameters in a file, resets all
+   parameters, and loads the file again.
+
+The storage always has room for a new value of a name that it has.
+
+A ground station shows the value that operates now. A script can set a value that
+is not saved. To see the saved values, get the file
+`@PARAM/param.pck?stored=1` with MAVLink FTP and read it with
+`Tools/scripts/param_unpack.py`. This file also has the saved parameters of a
+function that is off.
+
+### The update is not complete
+
+State: in this tree, gate pending.
+
+The message is `PreArm: Update not complete (DDS_UPD_LOCK)`. No source can arm the
+aircraft. The lock stays after a restart and a power loss.
+
+1. Let the companion complete or cancel the update. The companion then writes 0,
+   and the aircraft can arm.
+2. If the companion cannot do that, tell the workshop.
+
+CAUTION: Do not remove the lock to fly. Parts of the update can be absent. Examine
+the firmware, the scripts and the parameters first.
+
+The workshop does these steps:
+
+1. Read `@SYS/build.json`. Compare it with the admitted build.
+2. If the firmware is not the admitted build, load the complete image over USB.
+   Refer to [chapter 3](03-from-build-to-aircraft.md#load-the-firmware).
+3. Compare the scripts and the parameters with the files of the aircraft.
+4. Write 0 to `DDS_UPD_LOCK` with the signed ground station or over USB.
+5. Make sure that the text `Update lock cleared` comes and that the aircraft arms.
+
+A load of the firmware does not change the parameters, so the lock stays.
+
+If the autopilot gives no MAVLink on each link, also over USB:
+
+1. Load the complete image over USB with the boot loader. If the boot loader does not
+   answer, remove the Cube from the aircraft and connect it on the bench.
+2. Connect the ground station over USB. Do the steps 3 to 5 above.
+3. If the aircraft still gives no MAVLink, load the firmware of a different vehicle
+   type, for example Rover. Then load the correct image again. This resets each
+   parameter.
+
+CAUTION: A reset of the parameters also removes the lock, because its default is 0.
+The aircraft then has no setup. Before the first arm, load the setup files of the
+aircraft and examine the calibrations. Do not use a reset only to remove the lock.
+
+CAUTION: Do not install the boot loader of CubeOrangePlus-ODID on a CubeOrangePlus:
+it has the board id 11063 and refuses our image. The boot loader of our board has
+the board id 1063.
 
 ### The build identity is not the admitted build
 

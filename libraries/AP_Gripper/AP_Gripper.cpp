@@ -83,10 +83,10 @@ const AP_Param::GroupInfo AP_Gripper::var_info[] = {
 #if AP_GRIPPER_MAVLINK_ENABLED
     // @Param: MAV_COMPID
     // @DisplayName: MAVLink gripper component id
-    // @Description: With GRIP_TYPE MAVLink, the component id of the payload board that releases and grabs. The vehicle sends MAV_CMD_DO_GRIPPER to this component of its own system id, once for each grab or release command, on the link where it last received a frame from that component; it sends nothing at boot and never repeats a command. Declare the board's port in MAV_PAY_PORTS.
+    // @Description: With GRIP_TYPE MAVLink, the component id of the payload board that releases and grabs. The vehicle sends MAV_CMD_DO_GRIPPER to this component of its own system id, once for each grab or release command, on the link where it last received a frame from that component; it sends nothing at boot and never repeats a command. Declare the board's port in MAV_PAY_PORTS. The default 0 says that the id is not set. The setup of the model must set it: with GRIP_TYPE 3 and an id that is not 25 to 99 the vehicle does not arm.
     // @Range: 25 99
     // @User: Advanced
-    AP_GROUPINFO("MAV_COMPID", 8, AP_Gripper, config.mav_compid, 26),
+    AP_GROUPINFO("MAV_COMPID", 8, AP_Gripper, config.mav_compid, 0),
 #endif
 
     AP_GROUPEND
@@ -147,24 +147,75 @@ void AP_Gripper::init()
     }
 }
 
-// update - should be called at at least 10hz
-#define PASS_TO_BACKEND(function_name) \
-    void AP_Gripper::function_name()   \
-    {                                  \
-        if (!enabled()) {              \
-            return;                    \
-        }                              \
-        if (backend != nullptr) {      \
-            backend->function_name();  \
-        }                              \
+#if AP_GRIPPER_RECORD_ENABLED
+// Vortex: the state as VX_GRIP has it
+static AP_Gripper_Record::State record_state(AP_Gripper::gripper_state state)
+{
+    switch (state) {
+    case AP_Gripper::STATE_GRABBING:
+        return AP_Gripper_Record::State::GRABBING;
+    case AP_Gripper::STATE_GRABBED:
+        return AP_Gripper_Record::State::GRABBED;
+    case AP_Gripper::STATE_RELEASING:
+        return AP_Gripper_Record::State::RELEASING;
+    case AP_Gripper::STATE_RELEASED:
+        return AP_Gripper_Record::State::RELEASED;
+    case AP_Gripper::STATE_NEUTRAL:
+        break;
     }
+    return AP_Gripper_Record::State::NOT_KNOWN;
+}
 
-PASS_TO_BACKEND(grab)
-PASS_TO_BACKEND(release)
-PASS_TO_BACKEND(update)
+void AP_Gripper::note_command(gripper_state before, Source source)
+{
+    if (config.state != before) {
+        record.change(AP_HAL::millis(), record_state(config.state), source);
+    }
+}
 
-#undef PASS_TO_BACKEND
+void AP_Gripper::note_progress(gripper_state before)
+{
+    if (config.state != before) {
+        record.follow(AP_HAL::millis(), record_state(config.state));
+    }
+}
+#endif  // AP_GRIPPER_RECORD_ENABLED
 
+void AP_Gripper::grab(Source source)
+{
+    if (!enabled() || backend == nullptr) {
+        return;
+    }
+    const gripper_state before = config.state;
+    backend->grab();
+    note_command(before, source);
+}
+
+void AP_Gripper::release(Source source)
+{
+    if (!enabled() || backend == nullptr) {
+        return;
+    }
+    const gripper_state before = config.state;
+    backend->release();
+    note_command(before, source);
+}
+
+// update - should be called at at least 10hz
+void AP_Gripper::update()
+{
+    if (!enabled() || backend == nullptr) {
+        return;
+    }
+    const gripper_state before = config.state;
+    backend->update();
+    if (config.state == STATE_GRABBING) {
+        // the backend itself grabs again after a time (GRIP_AUTOCLOSE, GRIP_REGRAB)
+        note_command(before, Source::AUTOPILOT);
+    } else {
+        note_progress(before);
+    }
+}
 
 #define PASS_TO_BACKEND(function_name)        \
     bool AP_Gripper::function_name() const    \
@@ -192,22 +243,39 @@ bool AP_Gripper::release_needs_confirmation() const
     return backend->release_needs_confirmation();
 }
 
+AP_Gripper_Mission::Start AP_Gripper::mission_command(bool do_release)
+{
+    // a board with no link gives its own text in mission_command()
+    if (!enabled() || backend == nullptr || (!backend->valid() && !backend->release_needs_confirmation())) {
+        return AP_Gripper_Mission::Start::NOT_SENT;
+    }
+    const gripper_state before = config.state;
+    const AP_Gripper_Mission::Start start = backend->mission_command(do_release);
+    note_command(before, Source::MISSION);
+    return start;
+}
+
 #if AP_GRIPPER_MAVLINK_ENABLED
 void AP_Gripper::handle_command_ack(uint16_t command, uint8_t result, uint8_t sysid, uint8_t compid, uint8_t channel)
 {
     if (!enabled() || backend == nullptr) {
         return;
     }
+    const gripper_state before = config.state;
     backend->handle_command_ack(command, result, sysid, compid, channel);
+    note_progress(before);
 }
 
-uint8_t AP_Gripper::command_from(uint8_t action, uint8_t channel, uint8_t sysid, uint8_t compid, uint8_t &result_param2)
+uint8_t AP_Gripper::command_from(uint8_t action, uint8_t channel, uint8_t sysid, uint8_t compid, uint8_t &result_param2, Source source)
 {
     result_param2 = 0;
     if (!enabled() || backend == nullptr) {
         return MAV_RESULT_FAILED;
     }
-    return backend->command_from(action, channel, sysid, compid, result_param2);
+    const gripper_state before = config.state;
+    const uint8_t result = backend->command_from(action, channel, sysid, compid, result_param2);
+    note_command(before, source);
+    return result;
 }
 #endif
 

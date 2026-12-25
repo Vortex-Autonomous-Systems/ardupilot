@@ -33,7 +33,7 @@ exact definitions are in
 
 A companion with the old definitions cannot read a changed message: the
 two sides must change together. Raise `DDS_IF_VER` with each contract
-change. This tree has DDS control 0.5.x (`DDS_IF_VER` 5).
+change. This tree has DDS control 0.6.x (`DDS_IF_VER` 6).
 
 ## `ardupilot_dds_tests`
 

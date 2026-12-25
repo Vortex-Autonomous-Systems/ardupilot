@@ -10,6 +10,9 @@
 
 #include "AP_ExternalControl_FenceRule.h"
 #include "AP_ExternalControl_LossWait.h"
+#include "AP_ExternalControl_Silence.h"
+#include "AP_ExternalControl_TimeLimit.h"
+#include "AP_ExternalControl_UpdateLock.h"
 
 #include <AP_Arming/AP_Arming.h>
 #include <AP_Common/Location.h>
@@ -175,7 +178,13 @@ public:
     // pilot's RC cut-off is off, and a fence limits the distance
     // (AP_ExternalControl_FenceRule). The station or the pilot gives control
     // with a choice of GUIDED, and takes it back with a choice of a
-    // different mode. There is no request, grant, session or latch.
+    // different mode or with a guided target. There is no request, grant or
+    // session.
+    //
+    // Vortex (owner ruling of 2026-12-25): the operator wins. A guided target
+    // of the station or of a script ends the control of the companion. A
+    // person gives it back with a new selection of GUIDED. A mode change, the
+    // end of the segment and a disarm also end this state.
     //
     // A watchdog acts while the companion is in control:
     //   - a streaming setpoint goes stale -> hold position
@@ -198,6 +207,7 @@ public:
         SEGMENT_END           = 9,  // the companion segment of the mission ended
         OTHER_MODE_CHANGE     = 10, // the autopilot or a script selected a different mode
         FENCE_OFF             = 11, // no fence that limits the distance is on
+        OTHER_TARGET          = 12, // the station or a script gave a guided target, or the operator paused the flight
     };
 
     // action taken when the companion is lost while it flies the vehicle
@@ -219,11 +229,18 @@ public:
         AIRSPEED        = 8,
     };
 
+    // Vortex: who gave the target that the vehicle has now
+    enum class TargetOwner : uint8_t {
+        NONE      = 0,  // no target of a source: the vehicle holds by itself, or it has a different mode
+        COMPANION = 1,
+        OTHER     = 2,  // the station or a script. The vehicle keeps this target when a person gives the control back
+    };
+
     // result of a command or setpoint
     enum class Result : uint8_t {
         ACCEPTED     = 0,
         CUT_OFF      = 1,   // the pilot's RC cut-off switch is on
-        NOT_READY    = 2,   // not in control: not armed, not in GUIDED or its segment, a script item, no fence, or the companion was lost
+        NOT_READY    = 2,   // not in control: not armed, not in GUIDED or its segment, a target of the operator, a script item, no fence, or the companion was lost
         INVALID      = 3,   // non-finite, out of range or malformed
         UNSUPPORTED  = 4,   // not supported by this vehicle
         DENIED       = 5,   // the vehicle refused the command
@@ -257,8 +274,8 @@ public:
     };
 
     struct Config {
-        uint16_t setpoint_timeout_ms;   // the setpoint watchdog, 0 disables
-        uint16_t heartbeat_timeout_ms;  // the heartbeat watchdog, 0 disables
+        int16_t setpoint_timeout_ms;    // the setpoint watchdog, the value of the parameter (AP_ExternalControl_TimeLimit)
+        int16_t heartbeat_timeout_ms;   // the heartbeat watchdog, the value of the parameter
         LossAction loss_action;
         int16_t loss_wait_s;            // Vortex: the wait before the return with LossAction::HOLD, 0 for no return
         uint8_t rc_cutoff_channel;      // RC channel which locks the companion out when high, 0 disables
@@ -282,6 +299,8 @@ public:
         uint32_t accepted_count;
         uint32_t rejected_count;
         uint16_t change_count;          // increments at each change of in_control, rc_cutoff, mode, segment or reason
+        TargetOwner target_owner;
+        uint32_t segment_limit_ms;      // the time limit of the segment that runs, 0 if it has none. Valid only while segment is true
     };
 
     // set the watchdog configuration.  May be called from any thread.
@@ -300,7 +319,8 @@ public:
 
     // true if the companion flies the vehicle now: armed, in GUIDED or in
     // its segment, no safety reason selected that mode, the RC cut-off is
-    // off, a fence limits the distance, and the companion was not lost.
+    // off, a fence limits the distance, the operator gave no target, and
+    // the companion was not lost.
     // The value of the last watchdog run. May be called from any thread.
     bool in_control() const WARN_IF_UNUSED;
 
@@ -309,17 +329,29 @@ public:
     // attitude, rates) and false for "go to" targets.
     void note_setpoint(SetpointType type, bool streaming);
 
-    // Vortex F-19: the vehicle calls this for each new guided target, from
-    // each source: the station, a script, the fence or the companion. The
-    // vehicle then does not follow the last setpoint of the companion any
-    // more, and the end of that stream must not stop the new target. For a
-    // target of the companion, note_setpoint() comes after it. May be
-    // called from any thread.
-    void note_guided_target();
+    // Vortex F-19: the vehicle calls this for each new guided target that a
+    // source outside of the vehicle gives: the station, a script or the
+    // companion. The vehicle then does not follow the last setpoint of the
+    // companion any more, and the end of that stream must not stop the new
+    // target. For a target of the companion, note_setpoint() comes after it.
+    // Vortex (owner ruling of 2026-12-25): a target of the station or of a
+    // script ends the control of the companion (OTHER_TARGET). A pause is
+    // such a target. A call of this class (OwnCall) is not. A target outside
+    // of GUIDED and of a segment, or of a disarmed vehicle, has no effect on
+    // the control. Returns true if the target comes from this class. Main
+    // thread, or with the scheduler semaphore held
+    bool note_guided_target();
+
+    // Vortex: the vehicle itself sets a guided target: the entry into
+    // GUIDED, the start of a segment, the return of the fence. The stream of
+    // the companion ends as in note_guided_target(), but it is no act of a
+    // person and the control does not end. May be called from any thread.
+    void note_vehicle_target();
 
     // Vortex: a person acts on the vehicle in its present mode with no new
-    // target: a pause. The vehicle does not return by itself then
-    // (AP_ExternalControl_LossWait). May be called from any thread.
+    // target: the end of a pause, a new speed, or a jump in the mission. The
+    // vehicle does not return by itself then (AP_ExternalControl_LossWait). May
+    // be called from any thread.
     void note_person();
 
     // Vortex: the vehicle calls this for each entry into a flight mode, in
@@ -328,8 +360,26 @@ public:
     void note_mode_entry();
 
     // Vortex: a source selected the present mode again. If it is the pilot or
-    // the station, it is an act of a person
+    // the station, it is an act of a person. In GUIDED it gives the control
+    // back that a target of the operator took: at the next run, so that a
+    // target in the same command (MAV_CMD_DO_REPOSITION) keeps the control
     void note_same_mode(ModeReason reason);
+
+    // Vortex: the wait before the return (DDS_LOSS_WAIT) and a lost position.
+    // The vehicle calls these functions from the main thread:
+    // - true if the wait is active in the present mode, and no person acted
+    bool loss_wait_active() const WARN_IF_UNUSED;
+    // - true if the parameters permit a wait
+    bool loss_wait_on() const WARN_IF_UNUSED;
+    // - the vehicle holds now in a mode with ModeReason::FAILSAFE: start the
+    //   wait with its full time. Returns this time in s for the text, or 0
+    //   with a low battery: the return then comes at once
+    uint16_t start_loss_wait_again() WARN_IF_UNUSED;
+    // - true if the present mode is the action at the end of this wait, and
+    //   no other source selected it again
+    bool loss_wait_returns() const WARN_IF_UNUSED;
+    // - a lost position stopped this return: start it again, with no new wait
+    void start_loss_return_again();
 
     // record a refused command or setpoint. May be called from any thread.
     void note_rejected(Result why);
@@ -341,11 +391,19 @@ public:
     void get_status(Status &status) const;
 
     // Vortex F-18, F-19 (owner rulings S-80, S-101): true while the RC
-    // cut-off is on. The companion then does not act on the vehicle
-    // through any link, DDS or MAVLink.
-    // Vortex F-19 (lock-out fault, S-101): it is always false while
-    // companion control over DDS is off (Config::companion_running false:
-    // DDS is not enabled or the DDS client did not start).
+    // cut-off is on. The companion then selects no mode, changes no
+    // mission, does not disarm and moves no landing target, through any
+    // link, DDS or MAVLink. The DDS client can be off.
+    // May be called from any thread.
+    bool companion_cut_off() const WARN_IF_UNUSED
+    {
+        return rc_cutoff_active();
+    }
+
+    // Vortex F-19 (S-101): the rule for the gripper only: the RC cut-off is
+    // on, and the DDS client runs. While the client does not run
+    // (Config::companion_running false), the gripper stays open to the
+    // MAVLink link of the companion.
     // May be called from any thread.
     bool companion_locked_out() const WARN_IF_UNUSED;
 
@@ -380,7 +438,10 @@ public:
     // Vortex F-18 (owner rulings R2 and R3 of 2026-12-23): the companion
     // changes missions, also in flight. It does not change a mission that a
     // failsafe flies: that would change the path of the failsafe action.
-    // The RC cut-off refuses each change.
+    // The RC cut-off refuses each change. An armed vehicle that waits on the
+    // ground in its mission stays there: only a person starts it again.
+    // After a target of the operator in a companion segment the companion
+    // stays out until the segment ends: a new item is also a new segment.
     struct MissionRule {
         bool cut_off;           // the RC cut-off is on
         bool armed;
@@ -389,11 +450,22 @@ public:
         bool landing_sequence;  // in the landing sequence or on the return path of the mission
         bool failsafe;          // a failsafe is active now
         bool restored;          // the autopilot selected the mode of before again: its owner is not known
+        bool on_ground;         // the vehicle waits on the ground
+        bool operator_segment;  // the vehicle flies a target of the operator in the present companion segment
     };
     static bool companion_mission_rule(const MissionRule &rule) WARN_IF_UNUSED;
     // the rule now, for a mission write, a clear, an item selection and a
     // jump tag. Main thread, or with the scheduler semaphore held
     bool companion_mission_change_allowed() const WARN_IF_UNUSED;
+
+    // Vortex F-19 (S-125): true if the vehicle is in a state in which the
+    // companion can disarm it: on the ground, and a Rover stands. The cut-off
+    // and the disarm checks are not a part of it. Main thread, or with the
+    // scheduler semaphore held
+    bool companion_disarm_allowed() const WARN_IF_UNUSED
+    {
+        return landed();
+    }
 
     // Vortex F-19 (owner ruling R2): true if the companion segment that
     // runs belongs to a mission that a safety reason flies. The companion
@@ -512,27 +584,31 @@ public:
 
     // ------------------------------------------------------------------
     // Vortex S-150: the update lock. The companion installs an update (OTA)
-    // only with a lease: the parameter DDS_UPD_LOCK, in seconds. While the
-    // lease is above 0, no source can arm the vehicle, the RC included.
-    // - update() counts the lease down in RAM, 1 s at a time. It does not
-    //   save each step.
+    // only with a lock: the parameter DDS_UPD_LOCK. While the value is
+    // above 0, no source can arm the vehicle, the RC included. The values
+    // are in AP_ExternalControl_UpdateLock.
+    // - 1 to 1800 is a lease in seconds. update() counts it down in RAM, 1 s
+    //   at a time. It does not save each step.
+    // - HOLD (30000) has no count and no end by time, also after a restart.
+    //   Only a write of 0 ends it.
     // - A write (each value, from each link) starts the count again from
     //   the value, and saves the value. After a reboot, the saved value
     //   thus stops the arm from the boot.
     // - At 0 by time, the vehicle saves 0 and sends "Update lock expired".
     //   A write of 0 sends "Update lock cleared".
-    // - A watchdog reset in flight clears the lease at the boot. The
+    // - While the vehicle is armed there is no lock: a write above 0 becomes
+    //   0 in RAM and in storage, with the text "Update lock refused: armed".
+    // - A watchdog reset in flight clears the lock at the boot. The
     //   station must be able to arm the vehicle again in the air.
     // ------------------------------------------------------------------
 
-    // the longest lease, s
-    static constexpr int16_t UPDATE_LOCK_MAX_S = 1800;
+    using UpdateLock = AP_ExternalControl_UpdateLock;
 
-    // the parameter of the lease. The DDS client gives it when it loads
-    // its parameters. A build with no DDS has no lease. Main thread only
+    // the parameter of the lock. The DDS client gives it when it loads
+    // its parameters. A build with no DDS has no lock. Main thread only
     void set_update_lock_param(AP_Int16 *param);
 
-    // true while the lease is above 0. May be called from any thread
+    // true while the lock is above 0. May be called from any thread
     bool update_lock_active() const WARN_IF_UNUSED;
 
     // Vortex: true while a fence limits the distance of the vehicle
@@ -570,7 +646,7 @@ protected:
     // Returns false if the vehicle has none
     virtual bool companion_mode(uint8_t &mode) const WARN_IF_UNUSED;
 
-    // true if the vehicle is on the ground
+    // true if the vehicle is on the ground. A Rover: true if it stands
     virtual bool landed() const WARN_IF_UNUSED;
 
     // Vortex: a value that changes with each arm and each disarm
@@ -583,8 +659,21 @@ protected:
         return !landed();
     }
 
-    // Vortex: true while the pilot moves the vehicle with a stick in the
-    // present guided mode
+    // Vortex: true if the vehicle, armed in its mission, waits on the ground
+    virtual bool mission_on_ground() const WARN_IF_UNUSED
+    {
+        return !flies();
+    }
+
+    // Vortex: true if the mission can lift the vehicle from the ground when the
+    // present companion segment ends
+    virtual bool segment_end_can_lift() const WARN_IF_UNUSED
+    {
+        return true;
+    }
+
+    // Vortex: true while the pilot moves a stick that has an effect in the
+    // present guided mode, or a stick in a mode of companion_hold_mode()
     virtual bool pilot_moves_vehicle() const
     {
         return false;
@@ -599,6 +688,14 @@ protected:
     // Vortex F-18, F-19 (S-124): true for a safety mode of the vehicle,
     // which the companion can select in flight: a land, a return, a hold
     virtual bool companion_safety_mode(uint8_t mode) const WARN_IF_UNUSED
+    {
+        return false;
+    }
+
+    // Vortex: true for a safety mode that holds the vehicle at its place. If
+    // the companion selected it and then stops, the wait before the return
+    // starts (AP_ExternalControl_LossWait)
+    virtual bool companion_hold_mode(uint8_t mode) const WARN_IF_UNUSED
     {
         return false;
     }
@@ -660,6 +757,10 @@ protected:
     // control. request_control() sends it at most one time in 10 s
     virtual void send_control_request_text();
 
+    // Vortex: tell the stations that the heartbeat of the companion stopped
+    // (back false), or that it came back after that text
+    virtual void send_silence_text(bool back);
+
     // Vortex F-19 (owner ruling S-116 with S-106): true while a companion
     // segment of a mission runs: a NAV_GUIDED_ENABLE item in AUTO
     virtual bool in_companion_segment() const WARN_IF_UNUSED
@@ -676,11 +777,11 @@ protected:
         return 0;
     }
 
-    // Vortex: true if the companion segment that runs now ends at a time
-    // limit
-    virtual bool segment_has_time_limit() const WARN_IF_UNUSED
+    // Vortex: the time limit of the companion segment that runs now, from
+    // its start. 0 if it has none
+    virtual uint32_t segment_time_limit_ms() const WARN_IF_UNUSED
     {
-        return false;
+        return 0;
     }
 
     // Vortex F-19 (script item fault): true in a NAV_SCRIPT_TIME item of a
@@ -705,9 +806,13 @@ protected:
     // Vortex S-150: the lease at the boot, before an arm is possible
     void update_lock_boot();
 
-    // Vortex S-150: tell the stations that the lease ended: "Update lock
-    // expired" (by time) or "Update lock cleared" (a write of 0)
-    virtual void send_update_lock_text(bool expired);
+    // Vortex S-150: tell the stations what occurred to the lock
+    enum class UpdateLockText : uint8_t {
+        EXPIRED,        // the lease ended by time
+        CLEARED,        // a write of 0, or a watchdog reset in flight
+        REFUSED_ARMED,  // a write of a lock while the vehicle is armed
+    };
+    virtual void send_update_lock_text(UpdateLockText text);
 
 private:
     static AP_ExternalControl *singleton;
@@ -758,18 +863,40 @@ private:
 
     // carry out the configured loss action
     // smart: the return can use the way of before
-    void do_loss_action(LossAction action, const char *cause, bool smart = true);
+    // holds: the present mode holds the vehicle, with no call of hold()
+    void do_loss_action(LossAction action, const char *cause, bool smart = true, bool holds = false);
+
+    // Vortex: what starts the loss action. With the last two the vehicle holds
+    // already
+    enum class LossCause : uint8_t {
+        COMPANION,          // the companion was in control and stopped
+        FENCE,              // the fence went off
+        OWN_HOLD,           // the companion stopped in the hold that it selected itself
+    };
 
     // Vortex: the loss action, or the start of the wait before the return
-    void start_loss_action(LossAction action, bool fence);
+    void start_loss_action(LossAction action, LossCause loss_cause);
+
+    // Vortex: true if a loss starts the wait before the return. Must be called
+    // with the semaphore held
+    bool loss_waits_locked() const WARN_IF_UNUSED;
+
+    // Vortex: a stick in the hold that the companion selected itself is an act
+    // of a person. Main thread
+    void watch_own_hold();
 
     // Vortex: must be called with the semaphore held
     bool wait_mode_agrees_locked() const WARN_IF_UNUSED;
+    void note_person_locked(bool takes_flight);
 
     // Vortex: one step of the wait before the return. Main thread
     void update_loss_wait();
 
-    // Vortex: a call of the vehicle by this class is not an act of a person.
+    // Vortex: the return at the end of the wait. Main thread
+    void do_wait_return(bool battery_low, bool holds);
+
+    // Vortex: a call of the vehicle by this class gives no target of a person
+    // (note_guided_target()), and it does not end the control of the companion.
     // The target of a station cannot come between: the caller is the main
     // thread, or it holds the scheduler semaphore
     class OwnCall
@@ -778,18 +905,39 @@ private:
         explicit OwnCall(AP_ExternalControl &_ext) : ext(_ext)
         {
             WITH_SEMAPHORE(ext.sem);
-            person = ext.ctrl.person;
+            own_call = ext.ctrl.own_call;
+            ext.ctrl.own_call = true;
         }
         ~OwnCall()
         {
             WITH_SEMAPHORE(ext.sem);
-            ext.ctrl.person = person;
+            ext.ctrl.own_call = own_call;
         }
         CLASS_NO_COPY(OwnCall);
     private:
         AP_ExternalControl &ext;
-        bool person;
+        bool own_call;
     };
+
+    // Vortex: the place in the flight where a target of the operator came. The
+    // target is valid only there: not after a mode change, a new arm or a
+    // different segment
+    struct TargetPlace {
+        uint32_t mode_entries;
+        uint32_t armed_ms;
+        uint32_t segment_id;    // 0 outside of a segment
+    };
+
+    // Vortex: read the vehicle now. The caller has no semaphore
+    TargetPlace target_place() const WARN_IF_UNUSED;
+
+    // Vortex: true while a target of the operator refuses the control of the
+    // companion. place is the place now. Must be called with the semaphore held
+    bool operator_refuses_locked(const TargetPlace &place) const WARN_IF_UNUSED;
+
+    // Vortex: true if the last target of the operator came at this place. Must
+    // be called with the semaphore held
+    bool at_operator_place_locked(const TargetPlace &place) const WARN_IF_UNUSED;
 
     // true if no valid heartbeat came in the heartbeat time limit since
     // the start of control. Must be called with the semaphore held
@@ -838,11 +986,22 @@ private:
     // the limits of the vehicle, or no limits
     Limits vehicle_limits() const;
 
+    // Vortex: the time limits that operate. Must be called with the
+    // semaphore held
+    uint32_t setpoint_limit_ms() const
+    {
+        return AP_ExternalControl_TimeLimit::setpoint_ms(config.setpoint_timeout_ms);
+    }
+    uint32_t heartbeat_limit_ms() const
+    {
+        return AP_ExternalControl_TimeLimit::heartbeat_ms(config.heartbeat_timeout_ms);
+    }
+
     mutable HAL_Semaphore sem;
 
     Config config {
-        .setpoint_timeout_ms = 500,
-        .heartbeat_timeout_ms = 5000,
+        .setpoint_timeout_ms = AP_ExternalControl_TimeLimit::SETPOINT_DEFAULT_MS,
+        .heartbeat_timeout_ms = AP_ExternalControl_TimeLimit::HEARTBEAT_DEFAULT_MS,
         .loss_action = LossAction::HOLD,
         .loss_wait_s = 0,
         .rc_cutoff_channel = 0,
@@ -854,6 +1013,9 @@ private:
 
     // Vortex: the wait before the return after a loss, guarded by sem
     AP_ExternalControl_LossWait loss_wait;
+
+    // Vortex: the texts about a companion that is silent, guarded by sem
+    AP_ExternalControl_Silence silence;
 
     // an arming request from another thread, guarded by sem
     struct {
@@ -867,11 +1029,12 @@ private:
 
     struct {
         bool in_control;            // the companion was in control at the last refresh
-        bool lost;                  // the loss action ran. It ends at the next heartbeat, at a disarm, or when the vehicle enters GUIDED or a segment again
+        bool lost;                  // the loss action ran. It ends at the next heartbeat, at a disarm, or when a person selects GUIDED or a segment again
         bool reported_cutoff;       // the RC cut-off at the last refresh
         bool was_in_mode;           // the last refresh saw a mode where the companion can have control
         bool segment;               // a companion segment ran at the last refresh
         uint32_t segment_id;        // companion_segment_id() at the last refresh
+        uint32_t segment_limit_ms;  // Vortex: segment_time_limit_ms() at the last refresh, 0 outside of a segment
         uint8_t mode;               // the flight mode at the last refresh
         ModeReason mode_reason;     // the reason of that flight mode
         uint32_t mode_entries;      // Vortex: the entries into a flight mode since the boot
@@ -885,6 +1048,11 @@ private:
         bool streaming;             // the last accepted setpoint must be refreshed
         bool have_setpoint;         // a setpoint has been accepted since boot
         bool following;             // the vehicle is acting on something the companion commanded
+        bool own_call;              // Vortex: this class calls the vehicle now (OwnCall)
+        bool operator_target;       // Vortex: a target of the station or of a script refuses the control
+        bool operator_flies;        // Vortex: the vehicle has a target of the station or of a script. A person who selects GUIDED does not end it
+        TargetPlace operator_place; // Vortex: where that target came
+        bool guided_again;          // Vortex: a person selected GUIDED after that target. The next run gives the control back
         bool heartbeat_seen;
         bool present;               // the companion showed itself in this control: a heartbeat, or an accepted setpoint or command
         uint32_t last_setpoint_ms;
@@ -906,8 +1074,20 @@ private:
         bool skip_text_sent;        // Vortex: the time below is valid
         uint32_t skip_text_ms;      // Vortex: the last text about a skipped segment
         bool person;                // Vortex: a person acted. Each run in a wait clears it
+        bool person_since_loss;     // Vortex: a person acted since the companion was lost
+        bool person_flies;          // Vortex: a person acted after the last mode entry and after the last accepted setpoint or command
+        bool fence_wait_due;        // Vortex: the fence ended a flight of the companion in GUIDED. update() starts the wait
+        bool own_hold;              // Vortex: the companion selected the present mode itself, and the mode holds
+        bool own_hold_lost;         // Vortex: the silence in it was examined. The next heartbeat clears it
+        bool wait_own_hold;         // Vortex: the wait belongs to that hold
+        bool wait_again;            // Vortex: the wait belongs to the hold after a lost position (start_loss_wait_again())
+        bool stick;                 // Vortex: a stick is out of its centre in that hold, since stick_ms
+        uint32_t stick_ms;
+        bool segment_loss_due;      // Vortex: a segment started with a lost companion. It did not get its loss action
         bool companion_acted;       // Vortex: the vehicle accepted a setpoint or a command of the companion. Each run in a wait clears it
         uint32_t wait_entry;        // Vortex: mode_entries at the start of the wait
+        bool wait_returns;          // Vortex: the wait gave a return
+        uint32_t return_entry;      // Vortex: mode_entries after the start of this return
         bool wait_segment;          // Vortex: the segment in which the wait started
         uint32_t wait_segment_id;
     } ctrl {};

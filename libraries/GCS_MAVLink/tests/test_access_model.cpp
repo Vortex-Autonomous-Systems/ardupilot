@@ -17,6 +17,7 @@
 #include <AP_gtest.h>
 
 #include <ctype.h>
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
 #include <string.h>
@@ -32,9 +33,13 @@
 #include <AP_DDS/AP_DDS_config.h>
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Common/AP_Common.h>
+#include <AP_Math/AP_Math.h>
+#include <AP_Rally/AP_Rally.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
 #include <GCS_MAVLink/GCS_Companion_Tables.h>
 #include <GCS_MAVLink/GCS_Message_Time.h>
+#include <GCS_MAVLink/MissionItemProtocol_Rally.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
 
@@ -54,7 +59,9 @@ public:
     using GCS_MAVLINK::restricted_message_gate;
     using GCS_MAVLINK::restricted_command_refused;
     using GCS_MAVLINK::upload_gives_way;
+    using GCS_MAVLINK::change_text_due;
     using GCS_MAVLINK::command_needs_disarm;
+    using GCS_MAVLINK::convert_COMMAND_LONG_loc_param;
 #if AP_MAVLINK_MSG_SERIAL_CONTROL_ENABLED
     using GCS_MAVLINK::serial_control_waits;
 #endif
@@ -114,9 +121,11 @@ static State make_state(uint8_t index)
     state.boot_us = BOOT_US;
     state.armed = index >= 2;
     state.cut_off = (index % 2) == 1;
+    state.gripper_locked = state.cut_off;
     state.bootloader_permitted = true;
     state.safety_mode_permitted = !state.cut_off;
     state.mission_permitted = !state.cut_off;
+    state.disarm_permitted = true;
     if (state.cut_off) {
         state.mode_permitted = mode_none;
     } else {
@@ -1222,7 +1231,7 @@ TEST(AccessModel, CompanionCannotChangeTheReturn)
         for (const char *name : { "RTL_OBS_ENABLE", "RTL_OBS_WAIT", "RTL_OBS_CLIMB", "RTL_OBS_BACK", "RTL_OBS_STEP", "RTL_OBS_WAY", "AVOID_OBS_STOP", "AVOID_OBS_DELAY", "AVOID_ENABLE",
                                   "AVOID_MARGIN", "PRX1_TYPE", "BATT_FS_CRT_ACT" }) {
             for (const float value : { 0.0f, 1.0f, 100.0f }) {
-                EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(name, value, state.armed)) << name << " " << value;
+                EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(name, value, state.armed, 0.0f)) << name << " " << value;
             }
         }
     }
@@ -1337,6 +1346,193 @@ TEST(AccessModel, NoValueOpensARefusedCommand)
     }
 }
 
+/*
+  The fields of each command that must be a number, by hand: 1 to 4 for param1
+  to param4 and 7 for z. The second text has the fields where NaN has the
+  meaning "not set", so that only infinity is refused. A command that is not in
+  this list has no such field, or its handler has the check (DO_GRIPPER).
+ */
+struct NumberFields {
+    uint16_t command;
+    const char *numbers;
+    const char *nan_permitted;
+};
+static const NumberFields number_fields[] = {
+    { MAV_CMD_SET_MESSAGE_INTERVAL, "123", "" },
+    { MAV_CMD_GET_MESSAGE_INTERVAL, "1", "" },
+    { MAV_CMD_REQUEST_MESSAGE, "1", "2" },
+    { MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES, "1", "" },
+    { MAV_CMD_DO_SET_MODE, "12", "" },
+    { MAV_CMD_COMPONENT_ARM_DISARM, "12", "" },
+    { MAV_CMD_DO_SET_MISSION_CURRENT, "12", "" },
+    { MAV_CMD_DO_JUMP_TAG, "1", "" },
+    { MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, "12347", "" },
+    { MAV_CMD_DO_SET_CAM_TRIGG_DIST, "13", "" },
+    { MAV_CMD_SET_CAMERA_ZOOM, "12", "" },
+    { MAV_CMD_SET_CAMERA_FOCUS, "12", "" },
+    { MAV_CMD_SET_CAMERA_SOURCE, "123", "" },
+    { MAV_CMD_IMAGE_START_CAPTURE, "123", "" },
+    { MAV_CMD_IMAGE_STOP_CAPTURE, "1", "" },
+    { MAV_CMD_CAMERA_TRACK_POINT, "12", "" },
+    { MAV_CMD_CAMERA_TRACK_RECTANGLE, "1234", "" },
+    { MAV_CMD_VIDEO_START_CAPTURE, "1", "" },
+    { MAV_CMD_VIDEO_STOP_CAPTURE, "1", "" },
+    { MAV_CMD_DO_MOUNT_CONFIGURE, "1", "" },
+    { MAV_CMD_DO_MOUNT_CONTROL, "12347", "" },
+    { MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW, "7", "1234" },
+    { MAV_CMD_DO_GIMBAL_MANAGER_CONFIGURE, "127", "" },
+    { MAV_CMD_DO_SET_ROI, "7", "" },
+    { MAV_CMD_DO_SET_ROI_LOCATION, "7", "" },
+    { MAV_CMD_DO_SET_ROI_SYSID, "1", "" },
+};
+static const char number_field_names[] = "12347";
+
+static void set_field(mavlink_command_int_t &packet, char field, float value)
+{
+    switch (field) {
+    case '1':
+        packet.param1 = value;
+        break;
+    case '2':
+        packet.param2 = value;
+        break;
+    case '3':
+        packet.param3 = value;
+        break;
+    case '4':
+        packet.param4 = value;
+        break;
+    default:
+        packet.z = value;
+        break;
+    }
+}
+
+// true if the command can have this value in this field
+static bool value_usable(uint16_t command, char field, float value)
+{
+    if (isfinite(value)) {
+        return true;
+    }
+    for (const NumberFields &row : number_fields) {
+        if (row.command == command) {
+            return strchr(row.numbers, field) == nullptr &&
+                   (isnan(value) || strchr(row.nan_permitted, field) == nullptr);
+        }
+    }
+    return true;
+}
+
+static bool values_usable(const mavlink_command_int_t &packet)
+{
+    const float values[] = { packet.param1, packet.param2, packet.param3, packet.param4, packet.z };
+    for (uint8_t i = 0; i < ARRAY_SIZE(values); i++) {
+        if (!value_usable(packet.command, number_field_names[i], values[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Each command of the two lists, with a value that is no number in each field.
+// SITL stops at a floating point exception, so the gate must not cause one
+TEST(AccessModel, ValuesThatAreNoNumber)
+{
+    const State state = make_state(0);
+    uint32_t rows = 0;
+    for (const Source source : { Source::COMPANION, Source::UNSIGNED }) {
+        for (uint32_t command = 0; command <= UINT16_MAX; command++) {
+            const mavlink_command_int_t correct = correct_command(command);
+            if (command_cell(source, correct, state) != 'Y') {
+                continue;
+            }
+            rows++;
+            for (const char *field = number_field_names; *field != '\0'; field++) {
+                for (const float value : { NAN, -NAN, INFINITY, -INFINITY }) {
+                    mavlink_command_int_t packet = correct;
+                    set_field(packet, *field, value);
+                    feclearexcept(FE_ALL_EXCEPT);
+                    const char cell = command_cell(source, packet, state);
+                    const int exceptions = fetestexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);
+                    EXPECT_EQ(cell, value_usable(command, *field, value) ? 'Y' : '-')
+                        << source_name(source) << ", command " << command << ", param" << *field << " " << value;
+                    EXPECT_EQ(exceptions, 0) << "command " << command << ", param" << *field << " " << value;
+                }
+            }
+        }
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+    // positive control: the loop saw each command of the table
+    uint32_t want = 0;
+    for (const AccessRow &row : access_model) {
+        if (row.kind == Kind::COMMAND) {
+            want += (row.companion[0] == 'Y' ? 1 : 0) + (row.unsigned_link == 'Y' ? 1 : 0);
+        }
+    }
+    EXPECT_GT(want, 30U);
+    EXPECT_EQ(rows, want);
+}
+
+// param5 and param6 of COMMAND_LONG become integers, before the gate
+TEST(AccessModel, IntegersOfCommandLong)
+{
+    // volatile: the compiler must not calculate the result
+    volatile float value;
+    for (const bool location : { false, true }) {
+        for (const float large : { INFINITY, 3.0e9f, 1.0e30f }) {
+            feclearexcept(FE_ALL_EXCEPT);
+            value = large;
+            const int32_t highest = Access::convert_COMMAND_LONG_loc_param(value, location);
+            value = -large;
+            const int32_t lowest = Access::convert_COMMAND_LONG_loc_param(value, location);
+            EXPECT_EQ(fetestexcept(FE_INVALID), 0) << large;
+            // the limits: more than each latitude, longitude and height
+            EXPECT_GE(highest, 2147483000) << large;
+            EXPECT_EQ(lowest, -highest) << large;
+        }
+        // NaN is "not set"
+        feclearexcept(FE_ALL_EXCEPT);
+        value = NAN;
+        EXPECT_EQ(Access::convert_COMMAND_LONG_loc_param(value, location), 0);
+        EXPECT_EQ(fetestexcept(FE_INVALID), 0);
+        EXPECT_EQ(Access::convert_COMMAND_LONG_loc_param(0, location), 0);
+    }
+    EXPECT_EQ(Access::convert_COMMAND_LONG_loc_param(20190226, false), 20190226);
+    EXPECT_EQ(Access::convert_COMMAND_LONG_loc_param(-5, false), -5);
+    EXPECT_EQ(Access::convert_COMMAND_LONG_loc_param(-35.5f, true), -355000000);
+    EXPECT_EQ(Access::convert_COMMAND_LONG_loc_param(180, true), 1800000000);
+    EXPECT_EQ(Access::convert_COMMAND_LONG_loc_param(-180, true), -1800000000);
+    EXPECT_EQ(Access::convert_COMMAND_LONG_loc_param(2147483520.0f, false), 2147483520);
+    feclearexcept(FE_ALL_EXCEPT);
+}
+
+#if HAL_RALLY_ENABLED
+// the companion also writes the rally points
+TEST(AccessModel, RallyPointHeight)
+{
+    mavlink_mission_item_int_t item {};
+    item.command = MAV_CMD_NAV_RALLY_POINT;
+    item.frame = MAV_FRAME_GLOBAL_RELATIVE_ALT;
+    item.x = -353632600;
+    item.y = 1491652300;
+    RallyLocation point {};
+    for (const float height : { -32768.0f, 0.0f, 100.0f, 32767.0f }) {
+        item.z = height;
+        EXPECT_EQ(MissionItemProtocol_Rally::convert_MISSION_ITEM_INT_to_RallyLocation(item, point), MAV_MISSION_ACCEPTED);
+        const float stored = point.alt;
+        EXPECT_FLOAT_EQ(stored, height);
+    }
+    for (const float height : { NAN, INFINITY, -INFINITY, 32768.0f, -32769.0f }) {
+        item.z = height;
+        feclearexcept(FE_ALL_EXCEPT);
+        const MAV_MISSION_RESULT result = MissionItemProtocol_Rally::convert_MISSION_ITEM_INT_to_RallyLocation(item, point);
+        EXPECT_EQ(fetestexcept(FE_INVALID), 0) << height;
+        EXPECT_EQ(result, MAV_MISSION_INVALID_PARAM7) << height;
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+}
+#endif  // HAL_RALLY_ENABLED
+
 TEST(AccessModel, DoSetModeValues)
 {
     // the mode rule permits each number here: only the checks of the
@@ -1376,6 +1572,36 @@ TEST(AccessModel, DoSetModeValues)
     state.mode_permitted = nullptr;
     packet.param2 = 5;
     EXPECT_EQ(command_cell(Source::COMPANION, packet, state), '-');
+}
+
+// S-101: with no DDS client the cut-off does not stop the gripper. It stops
+// each other right
+TEST(AccessModel, TheGripperStaysOpenWithNoDdsClient)
+{
+    for (const uint8_t i : { 1, 3 }) {
+        State state = make_state(i);
+        ASSERT_TRUE(state.cut_off);
+        EXPECT_EQ(command_cell(Source::COMPANION, correct_command(MAV_CMD_DO_GRIPPER), state), 't') << state_names[i];
+        state.gripper_locked = false;
+        EXPECT_EQ(command_cell(Source::COMPANION, correct_command(MAV_CMD_DO_GRIPPER), state), 'Y') << state_names[i];
+        for (const uint16_t command : { MAV_CMD_DO_SET_MODE, MAV_CMD_COMPONENT_ARM_DISARM, MAV_CMD_DO_SET_MISSION_CURRENT }) {
+            EXPECT_EQ(command_cell(Source::COMPANION, correct_command(command), state), '-') << command;
+        }
+    }
+}
+
+// in flight, or a Rover that moves: in each state, also with no cut-off
+TEST(AccessModel, NoDisarmOfAVehicleThatMoves)
+{
+    for (uint8_t i = 0; i < NUM_STATES; i++) {
+        State state = make_state(i);
+        const mavlink_command_int_t packet = correct_command(MAV_CMD_COMPONENT_ARM_DISARM);
+        EXPECT_EQ(command_cell(Source::COMPANION, packet, state), state.cut_off ? '-' : 'Y') << state_names[i];
+        state.disarm_permitted = false;
+        EXPECT_EQ(command_cell(Source::COMPANION, packet, state), '-') << state_names[i];
+        // the station stops the vehicle in each state
+        EXPECT_EQ(command_cell(Source::UNRESTRICTED, packet, state), 'Y') << state_names[i];
+    }
 }
 
 TEST(AccessModel, OnlyADisarmThatIsNotForced)
@@ -1485,12 +1711,12 @@ TEST(AccessModel, LiveStateWithNoVehicle)
 
 static char parameter_cell(const std::string &name, bool armed)
 {
-    const bool zero = GCS_MAVLINK::companion_parameter_permitted(name.c_str(), 0.0f, armed);
+    const bool zero = GCS_MAVLINK::companion_parameter_permitted(name.c_str(), 0.0f, armed, 0.0f);
     // values that become 0, 1 or a limit in an integer parameter
     bool each = true;
     bool one_value = false;
     for (const float value : { 1.0f, 1800.0f, 0.4f, -1.0f, -1800.0f, 1.0e9f, FLT_MAX, NAN, INFINITY }) {
-        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(name.c_str(), value, armed);
+        const bool permitted = GCS_MAVLINK::companion_parameter_permitted(name.c_str(), value, armed, 0.0f);
         each &= permitted;
         one_value |= permitted;
     }
@@ -1578,16 +1804,52 @@ TEST(AccessModel, ParameterNameWithNoZero)
             ASSERT_EQ(strlen(name), size_t(AP_MAX_NAME_SIZE)) << name;
             memset(field, after, sizeof(field));
             memcpy(field, name, AP_MAX_NAME_SIZE);
-            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, false)) << name;
-            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 0.0f, true)) << name;
+            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, false, 0.0f)) << name;
+            EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 0.0f, true, 0.0f)) << name;
         }
         // positive control: the name ends at its first zero
         static const char lease[] = "DDS_UPD_LOCK";
         memset(field, after, sizeof(field));
         memcpy(field, lease, sizeof(lease));
-        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, false));
-        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(field, 0.0f, true));
-        EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, true));
+        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, false, 0.0f));
+        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(field, 0.0f, true, 0.0f));
+        EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(field, 1.0f, true, 0.0f));
+    }
+}
+
+// S-150: the lock with no end by time. The companion starts it and ends it,
+// and does not replace it by a time
+TEST(AccessModel, CompanionAndTheLockWithNoEnd)
+{
+    static const char *const lock = "DDS_UPD_LOCK";
+    for (const float value : { 1.0f, 600.0f, 1800.0f, 29999.0f, 30001.0f, 32767.0f, 0.4f, -1.0f, NAN, INFINITY }) {
+        EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(lock, value, false, 30000.0f)) << value;
+        EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(lock, value, true, 30000.0f)) << value;
+        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(lock, value, false, 1800.0f)) << value;
+    }
+    for (const float present : { 0.0f, 600.0f, 30000.0f }) {
+        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(lock, 30000.0f, false, present)) << present;
+        EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(lock, 30000.0f, true, present)) << present;
+        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(lock, 0.0f, false, present)) << present;
+        EXPECT_TRUE(GCS_MAVLINK::companion_parameter_permitted(lock, 0.0f, true, present)) << present;
+    }
+    // the value of a different parameter gives no permission
+    EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted("DDS_HB_TIMEOUT", 0.0f, false, 30000.0f));
+}
+
+// S-150: while the vehicle is armed no source starts a lock. The rule is only
+// for this name
+TEST(AccessModel, NoSourceStartsTheLockWhileArmed)
+{
+    for (const char *name : { "DDS_UPD_LOCK", "dds_upd_lock" }) {
+        for (const float value : { 1.0f, 600.0f, 30000.0f, -1.0f, NAN }) {
+            EXPECT_TRUE(GCS_MAVLINK::update_lock_write_refused(name, value, true)) << name << " " << value;
+            EXPECT_FALSE(GCS_MAVLINK::update_lock_write_refused(name, value, false)) << name << " " << value;
+        }
+        EXPECT_FALSE(GCS_MAVLINK::update_lock_write_refused(name, 0.0f, true)) << name;
+    }
+    for (const char *name : { "", "DDS_UPD_LOC", "DDS_UPD_LOCKX", "DDS_UPD_LOCK____", "DDS_ENABLE", "RTL_ALT_M" }) {
+        EXPECT_FALSE(GCS_MAVLINK::update_lock_write_refused(name, 600.0f, true)) << name;
     }
 }
 
@@ -1640,6 +1902,7 @@ static const char *const dangerous_parameters[] = {
     "FENCE_ENABLE", "FENCE_TYPE", "FENCE_ACTION", "FENCE_ALT_MAX", "FENCE_ALT_MIN", "FENCE_RADIUS",
     "FENCE_MARGIN", "FENCE_TOTAL", "FENCE_AUTOENABLE", "FENCE_OPTIONS", "FENCE_BRK_WAIT",
     "FS_THR_ENABLE", "FS_THR_VALUE", "FS_GCS_ENABLE", "FS_GCS_TIMEOUT", "FS_EKF_ACTION", "FS_EKF_THRESH",
+    "FS_EKF_HOLD_S",
     "FS_OPTIONS", "FS_CRASH_CHECK", "FS_VIBE_ENABLE", "FS_DR_ENABLE", "THR_FAILSAFE", "THR_FS_VALUE",
     "BATT_FS_LOW_ACT", "BATT_FS_CRT_ACT", "BATT2_FS_LOW_ACT", "BATT_LOW_VOLT", "BATT_CRT_VOLT",
     "BATT_LOW_MAH", "BATT_ARM_VOLT", "BATT_MONITOR", "BATT_CAPACITY", "BATT_VOLT_MULT",
@@ -2065,6 +2328,18 @@ TEST(AccessModel, OnlyTheStationTakesAnUploadOfTheCompanion)
     }
 }
 
+// the station gets a text when the companion changes the mission. The station
+// knows its own changes
+TEST(AccessModel, OnlyAMissionOfTheCompanionGivesAText)
+{
+    for (const Source source : { Source::UNRESTRICTED, Source::COMPANION, Source::PAYLOAD, Source::ADSB, Source::UNSIGNED }) {
+        for (const MAV_MISSION_TYPE type : { MAV_MISSION_TYPE_MISSION, MAV_MISSION_TYPE_FENCE, MAV_MISSION_TYPE_RALLY }) {
+            const bool expected = source == Source::COMPANION && type == MAV_MISSION_TYPE_MISSION;
+            EXPECT_EQ(Access::change_text_due(source, type), expected) << int(source) << " " << int(type);
+        }
+    }
+}
+
 // These commands are only for a disarmed vehicle. The numbers are the ones of
 // MAVLink. Each other command, and each other value, keeps its own checks
 TEST(CommandWhileArmed, OnlyTheCommandsOfTheRule)
@@ -2107,6 +2382,19 @@ TEST(CommandWhileArmed, OnlyTheCommandsOfTheRule)
     EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 0, 71, 99));
     EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, 0, 99));
     EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, 71, 98));
+
+    // a value that is no number, with no floating point exception: SITL stops there
+    for (const float bad : { NAN, INFINITY, -INFINITY }) {
+        feclearexcept(FE_ALL_EXCEPT);
+        const bool result = needs_disarm(PREFLIGHT_STORAGE, bad, 0, 0, 0) ||
+                            needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, bad, 24, 71, 99) ||
+                            needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, bad, 71, 99) ||
+                            needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, bad, 99) ||
+                            needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, 71, bad);
+        EXPECT_EQ(fetestexcept(FE_INVALID), 0) << bad;
+        EXPECT_FALSE(result) << bad;
+    }
+    feclearexcept(FE_ALL_EXCEPT);
 
     // no other command, for example an arm, a disarm, a mode or a landing
     for (uint32_t command = 0; command <= UINT16_MAX; command++) {
@@ -2624,6 +2912,7 @@ TEST(AccessModelFuzz, Commands)
         const uint8_t state_index = random.below(NUM_STATES);
         State state = make_state(state_index);
         state.bootloader_permitted = random.one_in(2);
+        state.disarm_permitted = random.one_in(2);
 
         char expected = expected_cell(find_row(Kind::COMMAND, packet.command), source, state_index);
         if (source == Source::COMPANION && expected == 'Y') {
@@ -2637,7 +2926,7 @@ TEST(AccessModelFuzz, Commands)
                           (int(p1) % 2) == 1 && state.mode_permitted(uint32_t(p2));
                 break;
             case MAV_CMD_COMPONENT_ARM_DISARM:
-                correct = is_zero(p1) && is_zero(p2);
+                correct = is_zero(p1) && is_zero(p2) && state.disarm_permitted;
                 break;
             case MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN:
                 correct = (is_equal(p1, 1.0f) || (is_equal(p1, 3.0f) && state.bootloader_permitted)) &&
@@ -2650,6 +2939,9 @@ TEST(AccessModelFuzz, Commands)
             if (!correct) {
                 expected = '-';
             }
+        }
+        if (expected == 'Y' && !values_usable(packet)) {
+            expected = '-';
         }
         ASSERT_EQ(command_cell(source, packet, state), expected)
             << "seed " << FUZZ_SEED << ", run " << run << ", " << source_name(source) << ", " << state_names[state_index]
@@ -2708,7 +3000,7 @@ TEST(AccessModelFuzz, ParameterNames)
         const float value = random.one_in(2) ? 0.0f : 30.0f;
         const char cell = row != nullptr ? row->companion[armed ? 2 : 0] : '-';
         const bool expected = cell == 'Y' || (cell == 'Z' && is_zero(value));
-        ASSERT_EQ(GCS_MAVLINK::companion_parameter_permitted(field, value, armed), expected)
+        ASSERT_EQ(GCS_MAVLINK::companion_parameter_permitted(field, value, armed, 0.0f), expected)
             << "seed " << FUZZ_SEED << ", run " << run << ", armed " << armed << ", value " << value << ", name " << hex(field, AP_MAX_NAME_SIZE);
     }
 }

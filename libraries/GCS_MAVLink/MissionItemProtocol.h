@@ -54,8 +54,7 @@ public:
 
     // Vortex (R4): stop the active upload because the caller refuses an
     // item of it. This sends a MISSION_ACK with the result to the source.
-    // The stored mission and the stored fence stay as before the upload
-    // (a rally point goes into the storage when it arrives).
+    // The stored mission, fence and rally points stay as before the upload.
     // Returns false and does nothing if this message (link, system id and
     // component id) is not from the source of the active upload. The
     // caller must then send its own answer

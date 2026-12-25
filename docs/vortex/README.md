@@ -9,11 +9,8 @@ since `0ecdbdd169`. On 2026-12-24 the owner removed the cloud arming lock: one
 normal arm ([section 3.4](developer-guide/03-4-arming.md)). This is in the
 fleet since `67859ab324` (gate GREEN, 2026-12-24).
 
-The books describe the next version after fleet `f22d5ac267`. The new points
-of this version are built, gate pending
-([chapter 8](developer-guide/08-open-work.md#new-in-this-tree)). The fleet
-branch takes it only after its gate record is GREEN and the owner approves.
-Its gate record is not in this book.
+The books describe fleet `ede993e815` (gate GREEN, 2026-12-25). Its new points
+are in [chapter 8](developer-guide/08-open-work.md#new-in-this-tree).
 
 Steps 2 and 3 are in the fleet since `0ecdbdd169`. Step 2 has the items F-18,
 F-19 and F-22, with the owner rulings S-113 to S-129. Step 3 has F-20, F-21,

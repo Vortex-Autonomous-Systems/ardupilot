@@ -408,6 +408,10 @@ public:
     // returns the time of the last reset or 0 if no reset has ever occurred
     uint32_t getLastPosNorthEastReset(Vector2f &pos) const;
 
+    // Vortex: true while the filter uses measurements of the horizontal position (GPS, external navigation or
+    // range beacons). See NavEKF3::isHorizPosMeasured()
+    bool isHorizPosMeasured(void) const;
+
     // return the amount of D position change due to the last position reset in metres
     // returns the time of the last reset or 0 if no reset has ever occurred
     uint32_t getLastPosDownReset(float &posD) const;

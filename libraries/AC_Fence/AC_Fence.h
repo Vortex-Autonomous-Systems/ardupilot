@@ -139,6 +139,10 @@ public:
     /// get_breaches - returns bit mask of the fence types that have been breached
     uint8_t get_breaches() const { return _breached_fences; }
 
+    /// Vortex: the part of the last result of check() that came in the manual recovery time, and that check() returned at
+    /// the end of this time. Call it in the thread that calls check()
+    uint8_t get_kept_breaches() const { return _kept_breaches; }
+
     /// get_breach_time - returns time the fence was breached
     uint32_t get_breach_time() const { return _breach_time; }
 
@@ -162,6 +166,9 @@ public:
 
     /// get_action - getter for user requested action on limit breach
     Action get_action() const { return _action; }
+
+    /// get_brake_wait_parameter - Vortex: FENCE_BRK_WAIT with no limits, negative if it is not set
+    int16_t get_brake_wait_parameter() const { return _brake_wait_s.get(); }
 
     /// get_brake_wait_s - Vortex: the time in seconds that a Copter waits in BRAKE after a breach, 0 if no return follows
     uint16_t get_brake_wait_s() const { return AC_Fence_BrakeWait::limit_wait_s(_brake_wait_s.get()); }
@@ -211,6 +218,7 @@ public:
     /// manual_recovery_start - caller indicates that pilot is re-taking manual control so fence should be disabled for 10 seconds
     ///     should be called whenever the pilot changes the flight mode
     ///     has no effect if no breaches have occurred
+    ///     Vortex: check() returns a breach that is new in this time at the end of the time, if it is still there
     void manual_recovery_start();
 
     // methods for mavlink SYS_STATUS message (send_sys_status)
@@ -220,6 +228,12 @@ public:
 
     AC_PolyFence_loader &polyfence();
     const AC_PolyFence_loader &polyfence() const;
+
+#if AP_FENCE_SUM_ENABLED
+    /// Vortex: the checksum of the active fence (AC_Fence_Sum.h). 0 while no type is on, and while the vehicle
+    /// does not use the stored fence. It is ready at the next update() after a change
+    int32_t get_content_sum() const { return _poly_loader.load_waits() ? 0 : _content_sum; }
+#endif
 
     enum class OPTIONS {
         DISABLE_MODE_CHANGE = 1U << 0,
@@ -268,6 +282,11 @@ private:
     /// apply a change of FENCE_TYPE
     void update_type();
 
+#if AP_FENCE_SUM_ENABLED
+    /// Vortex: calculate the checksum again if the fence changed
+    void update_content_sum();
+#endif
+
     /// change the enabled fences. The caller must hold _state_sem
     uint8_t set_enabled(bool value, uint8_t fence_types, bool update_auto_enable);
 
@@ -283,7 +302,7 @@ private:
     /// record_breach - update breach bitmask, time and count
     void record_breach(uint8_t fence_type);
 
-    /// clear_breach - update breach bitmask
+    /// clear_breach - update breach bitmask, and remove the backup fences
     void clear_breach(uint8_t fence_type);
 
     /// record_margin_breach - update margin breach bitmask
@@ -336,6 +355,13 @@ private:
 
     AC_Fence_TypeChange _type_change;   // rules for a change of _configured_fences
 
+#if AP_FENCE_SUM_ENABLED
+    // Vortex: see get_content_sum(). The two others are the input of the last calculation
+    int32_t         _content_sum;
+    uint32_t        _sum_settings;
+    uint8_t         _sum_load_count;
+#endif
+
     // backup fences
     float           _alt_max_backup_m;          // backup altitude upper limit in meters used to refire the breach if the vehicle continues to move further away
     float           _alt_min_backup_m;          // backup altitude lower limit in meters used to refire the breach if the vehicle continues to move further away
@@ -367,6 +393,8 @@ private:
     uint32_t _last_margin_breach_notify_sent_ms;  // last time we sent a message about newly-breaching the fences
 
     uint32_t        _manual_recovery_start_ms;  // system time in milliseconds that pilot re-took manual control
+    uint8_t         _recovery_breaches;     // Vortex: the breaches that are new in the manual recovery time
+    uint8_t         _kept_breaches;         // Vortex: see get_kept_breaches()
 
     enum class MinAltState
     {

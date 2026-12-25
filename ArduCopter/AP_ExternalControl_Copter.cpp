@@ -148,6 +148,12 @@ bool AP_ExternalControl_Copter::companion_safety_mode(uint8_t mode) const
     return false;
 }
 
+// Vortex: the modes that hold the vehicle at its place
+bool AP_ExternalControl_Copter::companion_hold_mode(uint8_t mode) const
+{
+    return Mode::Number(mode) == Mode::Number::BRAKE || Mode::Number(mode) == Mode::Number::LOITER;
+}
+
 /*
   Vortex F-19 (EC-02): the takeoff of the companion has the checks of a
   takeoff command from the station: armed, landed, not downwards, motor
@@ -252,11 +258,27 @@ uint32_t AP_ExternalControl_Copter::companion_segment_id() const
 #endif
 }
 
-// Vortex: the other sticks have no effect in a guided mode. The function gives
-// 0 in the dead zone and with no valid RC input
+/*
+  Vortex: the other sticks have no effect in a guided mode. The function of the
+  yaw rate gives 0 in the dead zone and with no valid RC input.
+  In BRAKE and LOITER also the roll, the pitch and the throttle count. BRAKE does
+  not use the throttle, and a stick with no spring stays at each place: there it
+  does not count. In LOITER it counts after it was in the middle (climb_stick).
+ */
 bool AP_ExternalControl_Copter::pilot_moves_vehicle() const
 {
-    return copter.flightmode->use_pilot_yaw() && !is_zero(copter.flightmode->get_pilot_desired_yaw_rate_rads());
+    if (copter.flightmode->use_pilot_yaw() && !is_zero(copter.flightmode->get_pilot_desired_yaw_rate_rads())) {
+        return true;
+    }
+    const Mode::Number mode = copter.flightmode->mode_number();
+    if (!companion_hold_mode(uint8_t(mode)) || !rc().has_valid_input()) {
+        return false;
+    }
+    if (!is_zero(copter.channel_roll->norm_input_dz()) || !is_zero(copter.channel_pitch->norm_input_dz())) {
+        return true;
+    }
+    return mode == Mode::Number::LOITER && !copter.climb_stick.ignored() &&
+           abs(copter.channel_throttle->get_control_in() - copter.get_throttle_mid()) > copter.g.throttle_deadzone;
 }
 
 AP_ExternalControl_LossWait::Battery AP_ExternalControl_Copter::loss_wait_battery() const
@@ -271,12 +293,12 @@ AP_ExternalControl_LossWait::Battery AP_ExternalControl_Copter::loss_wait_batter
 /*
   Vortex: a segment of Copter has a time limit only if the mission gives it
  */
-bool AP_ExternalControl_Copter::segment_has_time_limit() const
+uint32_t AP_ExternalControl_Copter::segment_time_limit_ms() const
 {
 #if MODE_AUTO_ENABLED
-    return copter.mode_guided.limit_has_timeout();
+    return copter.mode_guided.limit_timeout_ms();
 #else
-    return false;
+    return 0;
 #endif
 }
 

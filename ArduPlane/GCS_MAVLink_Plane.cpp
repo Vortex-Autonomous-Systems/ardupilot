@@ -509,6 +509,11 @@ void GCS_MAVLINK_Plane::handle_change_alt_request(Location &location)
         }
     }
     plane.reset_offset_altitude();
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: a new height is a guided target. Outside of GUIDED and of a
+    // companion segment it is only an act of a person
+    plane.external_control.note_guided_target();
+#endif
 }
 
 
@@ -661,10 +666,6 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_command_int_DO_CHANGE_ALTITUDE(const mavlin
         alt_frame,
     };
     handle_change_alt_request(loc);
-#if AP_EXTERNAL_CONTROL_ENABLED
-    // Vortex: a person is there (AP_ExternalControl_LossWait)
-    plane.external_control.note_person();
-#endif
     return MAV_RESULT_ACCEPTED;
 }
 
@@ -789,8 +790,17 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_command_int_packet(const mavlink_command_in
         const MAV_RESULT slew_result = handle_command_int_guided_slew_commands(packet);
 #if AP_EXTERNAL_CONTROL_ENABLED
         if (slew_result == MAV_RESULT_ACCEPTED) {
-            // Vortex: a person is there (AP_ExternalControl_LossWait)
-            plane.external_control.note_person();
+            // Vortex: a new height, and a heading that the aircraft flies
+            // instead of its position target, are guided targets. A speed and
+            // the end of a heading are only an act of a person
+            // (AP_ExternalControl_LossWait)
+            if (packet.command == MAV_CMD_GUIDED_CHANGE_ALTITUDE ||
+                (packet.command == MAV_CMD_GUIDED_CHANGE_HEADING &&
+                 HEADING_TYPE(packet.param1) != HEADING_TYPE_DEFAULT)) {
+                plane.external_control.note_guided_target();
+            } else {
+                plane.external_control.note_person();
+            }
         }
 #endif
         return slew_result;
@@ -874,7 +884,10 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_command_int_packet(const mavlink_command_in
         return MAV_RESULT_ACCEPTED;
 
     case MAV_CMD_NAV_RETURN_TO_LAUNCH:
-        plane.set_mode(plane.mode_rtl, mode_reason(msg));
+        // Vortex: as Copter and Rover
+        if (!plane.set_mode(plane.mode_rtl, mode_reason(msg))) {
+            return MAV_RESULT_FAILED;
+        }
         return MAV_RESULT_ACCEPTED;
 
 #if AP_MAVLINK_MAV_CMD_SET_HAGL_ENABLED
@@ -955,10 +968,6 @@ MAV_RESULT GCS_MAVLINK_Plane::handle_command_MAV_CMD_NAV_TAKEOFF(const mavlink_c
     if (!plane.quadplane.do_user_takeoff(takeoff_alt)) {
         return MAV_RESULT_FAILED;
     }
-#if AP_EXTERNAL_CONTROL_ENABLED
-    // Vortex: a person is there (AP_ExternalControl_LossWait)
-    plane.external_control.note_person();
-#endif
     return MAV_RESULT_ACCEPTED;
 }
 #endif
@@ -1134,6 +1143,12 @@ void GCS_MAVLINK_Plane::handle_set_attitude_target(const mavlink_message_t &msg)
             // Update timer for external throttle
             plane.guided_state.last_forced_throttle_ms = now;
         }
+#if AP_EXTERNAL_CONTROL_ENABLED
+        // Vortex: an attitude or a throttle of this message is a guided target
+        if ((att_target.type_mask & 0b11000111) != 0) {
+            plane.external_control.note_guided_target();
+        }
+#endif
     }
 
 void GCS_MAVLINK_Plane::handle_set_position_target_local_ned(const mavlink_message_t &msg)
@@ -1154,6 +1169,9 @@ void GCS_MAVLINK_Plane::handle_set_position_target_local_ned(const mavlink_messa
 
         // just do altitude for now
         plane.next_WP_loc.alt += -packet.z*100.0;
+#if AP_EXTERNAL_CONTROL_ENABLED
+        plane.external_control.note_guided_target();
+#endif
         gcs().send_text(MAV_SEVERITY_INFO, "Change alt to %.1f",
                         (double)((plane.next_WP_loc.alt - plane.home.alt)*0.01));
     }

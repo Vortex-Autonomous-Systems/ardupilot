@@ -22,6 +22,7 @@ from helpers import (
     check_loss_wait_returns,
     check_mode_block,
     check_mode_rule_in_flight,
+    check_station_target_takes_control,
     companion_selects_guided_on_the_ground,
     east,
     ensure_control,
@@ -294,6 +295,17 @@ def segment_with_no_fence_always_ends(flight):
     return f"segment skipped at its start; return {took:.1f}s after the fence went off in the segment"
 
 
+def station_target_takes_control(flight):
+    """Owner ruling 2026-12-25: a "go to" of the station ends the control of the companion, and the rover drives to it
+    against a stream of 20 Hz. A choice of GUIDED by the station gives the control back."""
+    # the rover stops 2 m from its target (WP_RADIUS) at 1.2 m/s or more
+    took = check_station_target_takes_control(
+        flight, GUIDED, SAFETY_MODES, flight.companion.trajectory(NED, velocity=(0, 2, 0)), 20, 4, 60
+    )
+    wait_stopped(flight, limit=0.3, horizontal=True, timeout=20)
+    return f"20 m to the target of the station in {took:.1f}s"
+
+
 def mode_service_accepts_only_safety_modes(flight):
     """Owner ruling R2: while the rover is armed the mode service refuses each mode that is not a safety
     mode, GUIDED and AUTO included. A safety mode that the operator stops with FLTMODE_GCSBLOCK is refused also."""
@@ -386,8 +398,8 @@ def heartbeat_loss_returns_home(flight):
 def stop_and_disarm(flight):
     """The companion that comes back cannot take the rover from the return of the loss action, with GUIDED or
     with a safety mode (R2). The station gives the control back with GUIDED (S-123). In control, the companion
-    selects HOLD. It drives again, stops the rover by command, and disarms it (S-125: a disarm on the ground is
-    accepted).
+    selects HOLD. It drives again: a disarm of the rover that drives gets DENIED. Then it stops the rover by command,
+    and disarms it (S-125).
 
     Inverted by design: before S-122 the companion was locked out until the
     station disarmed the rover (S-81)."""
@@ -405,6 +417,8 @@ def stop_and_disarm(flight):
     station_gives_control(flight, GUIDED)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
     wait_until(lambda: flight.gcs.ground_speed() > 1.2, 25, "rover under companion control again")
+    check(not companion.arm(False), "the companion disarmed a rover that drives")
+    stays_true(lambda: flight.gcs.armed() and flight.gcs.ground_speed() > 1.0, 1, "the rover drives on after the refusal")
     companion.stop_stream()
     response = companion.command(VehicleCommand.Request.CMD_HOLD)
     check(response.accepted, f"hold refused with result {response.result}")
@@ -428,6 +442,7 @@ SCENARIOS = [
     position_target_outside_the_fence_is_refused,
     fence_off_ends_control,
     segment_with_no_fence_always_ends,
+    station_target_takes_control,
     mode_service_accepts_only_safety_modes,
     pilot_mode_switch_takes_control,
     heartbeat_loss_holds,

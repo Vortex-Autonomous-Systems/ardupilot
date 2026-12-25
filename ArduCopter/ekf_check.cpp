@@ -199,12 +199,22 @@ void Copter::failsafe_ekf_event()
         case FS_EKF_ACTION_REPORT_ONLY:
             // Should have early returned above
             break;
-        case FS_EKF_ACTION_ALTHOLD:
+        case FS_EKF_ACTION_ALTHOLD: {
+            // Vortex: the last part of a landing goes on to the ground
+            if (wait_again_continues_landing()) {
+                break;
+            }
+            // Vortex: if no person acts, the vehicle does not stay in ALT_HOLD (AP_Vehicle_WaitAgain)
+            bool returning = false;
+            const AP_Vehicle_WaitAgain::Wait wait = wait_present(returning);
             // AltHold
             if (failsafe.radio || !set_mode(Mode::Number::ALT_HOLD, ModeReason::EKF_FAILSAFE)) {
                 set_mode_land_with_pause(ModeReason::EKF_FAILSAFE);
+            } else {
+                wait_again_note(wait, returning);
             }
             break;
+        }
         case FS_EKF_ACTION_LAND:
         case FS_EKF_ACTION_LAND_EVEN_STABILIZE:
         default:

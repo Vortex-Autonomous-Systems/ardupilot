@@ -1,5 +1,6 @@
 /*
-  The limits of a companion segment of Plane (F-10, F-22).
+  The limits of a companion segment of Plane (F-10, F-22), and the rule for a
+  segment that continues (Copter, Plane and Rover).
  */
 #include <AP_gtest.h>
 
@@ -161,26 +162,36 @@ TEST(SegmentLimits, ANewSegmentStartsAgain)
 
 using SegmentRun = AP_ExternalControl_SegmentRun;
 
+// the item 4 of a mission that changed at 500 ms, in a flight from 1000 ms on
+static const SegmentRun::Item segment { 4, 1, 1000, { 120000, 5.0f, 40.0f, 60.0f } };
+static const uint32_t MISSION_MS = 500;
+
+static SegmentRun running_segment()
+{
+    SegmentRun run;
+    run.start(segment, MISSION_MS);
+    return run;
+}
+
 TEST(SegmentRun, SameItemContinuesUntilTheEnd)
 {
-    const SegmentRun::Item item { 4, 1, 1000 };
     SegmentRun run;
     // no segment started
-    EXPECT_FALSE(run.continues(item, true));
+    EXPECT_FALSE(run.continues(segment, true));
     EXPECT_FALSE(run.continues(SegmentRun::Item {}, true));
 
-    run.start(item);
-    EXPECT_TRUE(run.continues(item, true));
+    run.start(segment, MISSION_MS);
+    EXPECT_TRUE(run.continues(segment, true));
     // a second resume
-    run.start(item);
-    EXPECT_TRUE(run.continues(item, true));
+    run.start(segment, MISSION_MS);
+    EXPECT_TRUE(run.continues(segment, true));
 
     // a limit tripped, or a different item started: the next start of the
     // same item is a new segment (a DO_JUMP)
     run.end();
-    EXPECT_FALSE(run.continues(item, true));
-    run.start(item);
-    EXPECT_TRUE(run.continues(item, true));
+    EXPECT_FALSE(run.continues(segment, true));
+    run.start(segment, MISSION_MS);
+    EXPECT_TRUE(run.continues(segment, true));
 }
 
 // an item that the vehicle skips is not active: its verify function ends it
@@ -188,7 +199,7 @@ TEST(SegmentRun, ActiveFromTheStartToTheEnd)
 {
     SegmentRun run;
     EXPECT_FALSE(run.active());
-    run.start(SegmentRun::Item { 4, 1, 1000 });
+    run.start(segment, MISSION_MS);
     EXPECT_TRUE(run.active());
     run.end();
     EXPECT_FALSE(run.active());
@@ -196,14 +207,118 @@ TEST(SegmentRun, ActiveFromTheStartToTheEnd)
 
 TEST(SegmentRun, DifferentItemOrFlightIsANewSegment)
 {
-    const SegmentRun::Item item { 4, 1, 1000 };
+    const struct {
+        const char *what;
+        void (*change)(SegmentRun::Item &item);
+    } rows[] = {
+        { "index", [](SegmentRun::Item &item) { item.index = 5; } },
+        { "parameter", [](SegmentRun::Item &item) { item.p1 = 2; } },
+        { "arm", [](SegmentRun::Item &item) { item.arm_ms = 1001; } },
+    };
+    for (const auto &row : rows) {
+        const SegmentRun run = running_segment();
+        SegmentRun::Item item = segment;
+        row.change(item);
+        EXPECT_FALSE(run.continues(item, true)) << row.what;
+        EXPECT_FALSE(run.new_limits(item, true)) << row.what;
+        // also with different limits this is not the same item
+        item.limits.timeout_ms = 8000;
+        EXPECT_FALSE(run.continues(item, true)) << row.what;
+        EXPECT_FALSE(run.new_limits(item, true)) << row.what;
+    }
+    const SegmentRun run = running_segment();
+    EXPECT_FALSE(run.continues(segment, false));
+    EXPECT_FALSE(run.new_limits(segment, false));
+    EXPECT_TRUE(run.continues(segment, true));
+}
+
+// one changed limit makes a new segment. The new value can be smaller, larger
+// or no limit
+TEST(SegmentRun, DifferentLimitIsANewSegment)
+{
+    const struct {
+        const char *what;
+        SegmentRun::Limits limits;
+    } rows[] = {
+        { "shorter time", { 8000, 5.0f, 40.0f, 60.0f } },
+        { "longer time", { 240000, 5.0f, 40.0f, 60.0f } },
+        { "no time", { 0, 5.0f, 40.0f, 60.0f } },
+        { "lowest height", { 120000, 6.0f, 40.0f, 60.0f } },
+        { "highest height", { 120000, 5.0f, 39.0f, 60.0f } },
+        { "distance", { 120000, 5.0f, 40.0f, 59.5f } },
+        { "no item", {} },
+    };
+    for (const auto &row : rows) {
+        SegmentRun run = running_segment();
+        SegmentRun::Item item = segment;
+        item.limits = row.limits;
+        EXPECT_TRUE(run.differs(item.limits)) << row.what;
+        EXPECT_FALSE(run.continues(item, true)) << row.what;
+        EXPECT_TRUE(run.new_limits(item, true)) << row.what;
+        EXPECT_FALSE(run.new_limits(item, false)) << row.what;
+        // the new segment has the new limits
+        run.start(item, MISSION_MS);
+        EXPECT_FALSE(run.differs(item.limits)) << row.what;
+        EXPECT_TRUE(run.continues(item, true)) << row.what;
+        EXPECT_FALSE(run.continues(segment, true)) << row.what;
+    }
+    const SegmentRun run = running_segment();
+    EXPECT_FALSE(run.differs(segment.limits));
+    EXPECT_FALSE(run.new_limits(segment, true));
+}
+
+// a segment with no limits also continues. A segment that ended has no new
+// limits: its next start is a usual start
+TEST(SegmentRun, NoLimitsAndNoSegment)
+{
+    SegmentRun::Item item = segment;
+    item.limits = {};
     SegmentRun run;
-    run.start(item);
-    EXPECT_FALSE(run.continues(SegmentRun::Item { 5, 1, 1000 }, true));
-    EXPECT_FALSE(run.continues(SegmentRun::Item { 4, 2, 1000 }, true));
-    EXPECT_FALSE(run.continues(SegmentRun::Item { 4, 1, 1001 }, true));
-    EXPECT_FALSE(run.continues(item, false));
+    EXPECT_FALSE(run.new_limits(segment, true));
+    run.start(item, MISSION_MS);
     EXPECT_TRUE(run.continues(item, true));
+    run.end();
+    EXPECT_FALSE(run.new_limits(segment, true));
+}
+
+// the vehicle reads the limits one time after each change of the mission
+TEST(SegmentRun, MissionChange)
+{
+    SegmentRun run = running_segment();
+    EXPECT_FALSE(run.mission_changed(MISSION_MS));
+    EXPECT_TRUE(run.mission_changed(MISSION_MS + 1));
+    EXPECT_FALSE(run.mission_changed(MISSION_MS + 1));
+    // the clock starts again at 0 after 49 days
+    EXPECT_TRUE(run.mission_changed(3));
+
+    // a start reads the limits
+    SegmentRun restarted = running_segment();
+    restarted.start(segment, 700);
+    EXPECT_FALSE(restarted.mission_changed(700));
+    EXPECT_TRUE(restarted.mission_changed(800));
+
+    SegmentRun ended = running_segment();
+    ended.end();
+    EXPECT_FALSE(ended.mission_changed(700));
+    SegmentRun never;
+    EXPECT_FALSE(never.mission_changed(700));
+}
+
+TEST(SegmentRun, ValuesOfTheLimits)
+{
+    EXPECT_TRUE(SegmentRun::none(SegmentRun::Limits {}));
+    EXPECT_FALSE(SegmentRun::none(SegmentRun::Limits { 1000, 0.0f, 0.0f, 0.0f }));
+    EXPECT_FALSE(SegmentRun::none(SegmentRun::Limits { 0, -5.0f, 0.0f, 0.0f }));
+    EXPECT_FALSE(SegmentRun::none(SegmentRun::Limits { 0, 0.0f, 5.0f, 0.0f }));
+    EXPECT_FALSE(SegmentRun::none(SegmentRun::Limits { 0, 0.0f, 0.0f, 5.0f }));
+
+    EXPECT_TRUE(SegmentRun::valid(SegmentRun::Limits {}));
+    EXPECT_TRUE(SegmentRun::valid(segment.limits));
+    for (const float value : { float(NAN), float(INFINITY), -float(INFINITY) }) {
+        EXPECT_FALSE(SegmentRun::valid(SegmentRun::Limits { 1000, value, 0.0f, 0.0f }));
+        EXPECT_FALSE(SegmentRun::valid(SegmentRun::Limits { 1000, 0.0f, value, 0.0f }));
+        EXPECT_FALSE(SegmentRun::valid(SegmentRun::Limits { 1000, 0.0f, 0.0f, value }));
+    }
 }
 
 AP_GTEST_MAIN()

@@ -99,7 +99,7 @@ const AP_ToneAlarm::Tone AP_ToneAlarm::_tones[] {
 #define AP_NOTIFY_TONE_EKF_ALERT 31
     { "MBNT255>A#8A#8A#8A#8P8A#8A#8A#8A#8P8A#8A#8A#8A#8P8A#8A#8A#8A#8", true },
 // Vortex Autonomous Systems boot tune: a spiral up three octaves at ~25 %
-// volume, ending on a held G6 (NTF_BOOT_TUNE 1, the default).
+// volume, ending on a held G6 (NTF_BOOT_TUNE 1).
 #define AP_NOTIFY_TONE_STARTUP_VORTEX 32
     { "MFMLT200L32V60O4CEG>CEG>CEG8", false },
 };
@@ -146,15 +146,15 @@ bool AP_ToneAlarm::init()
 }
 
 // play the boot tune selected by NTF_BOOT_TUNE:
-//  -1 silent, 0 ArduPilot startup tune, 1 Vortex tune (default),
-//   2 the first line of APM/boot_tune.txt (falls back to the Vortex tune)
+//  -1 silent, 0 ArduPilot startup tune (default), 1 Vortex tune,
+//   2 the first line of APM/boot_tune.txt (falls back to the ArduPilot tune)
 void AP_ToneAlarm::play_boot_tune()
 {
     switch (pNotify->get_boot_tune()) {
     case -1:
         return;
-    case 0:
-        play_tone(AP_NOTIFY_TONE_STARTUP);
+    case 1:
+        play_tone(AP_NOTIFY_TONE_STARTUP_VORTEX);
         return;
     case 2:
         if (play_boot_tune_file()) {
@@ -164,7 +164,7 @@ void AP_ToneAlarm::play_boot_tune()
     default:
         break;
     }
-    play_tone(AP_NOTIFY_TONE_STARTUP_VORTEX);
+    play_tone(AP_NOTIFY_TONE_STARTUP);
 }
 
 bool AP_ToneAlarm::play_boot_tune_file()

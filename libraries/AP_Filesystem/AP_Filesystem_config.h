@@ -28,6 +28,18 @@
 #define AP_FILESYSTEM_PARAM_ENABLED 1
 #endif
 
+// Vortex: the upload of a parameter file (a write of @PARAM/param.pck). A small
+// flash does not have it: a station then writes each parameter with PARAM_SET
+#ifndef AP_FILESYSTEM_PARAM_UPLOAD_ENABLED
+#define AP_FILESYSTEM_PARAM_UPLOAD_ENABLED (AP_FILESYSTEM_PARAM_ENABLED && HAL_PROGRAM_SIZE_LIMIT_KB > 1024)
+#endif
+
+// Vortex: the saved values of the parameters (@PARAM/param.pck?stored=1).
+// It also needs AP_PARAM_DEFAULTS_ENABLED
+#ifndef AP_FILESYSTEM_PARAM_STORED_ENABLED
+#define AP_FILESYSTEM_PARAM_STORED_ENABLED (AP_FILESYSTEM_PARAM_ENABLED && HAL_PROGRAM_SIZE_LIMIT_KB > 1024)
+#endif
+
 #ifndef AP_FILESYSTEM_POSIX_ENABLED
 #define AP_FILESYSTEM_POSIX_ENABLED (CONFIG_HAL_BOARD == HAL_BOARD_SITL || CONFIG_HAL_BOARD == HAL_BOARD_LINUX || CONFIG_HAL_BOARD == HAL_BOARD_QURT)
 #endif
@@ -71,7 +83,9 @@
 
 #ifndef AP_FILESYSTEM_MISSION_ENABLED
 #include <AP_Mission/AP_Mission_config.h>
-#define AP_FILESYSTEM_MISSION_ENABLED AP_MISSION_ENABLED
+// Vortex: a small flash does not have @MISSION. A station then uses the mission
+// protocol for the mission, the fence and the rally points
+#define AP_FILESYSTEM_MISSION_ENABLED (AP_MISSION_ENABLED && HAL_PROGRAM_SIZE_LIMIT_KB > 1024)
 #endif
 
 #ifndef AP_FATFS_MAX_IO_SIZE

@@ -21,6 +21,8 @@ extern const AP_HAL::HAL& hal;
 static constexpr uint16_t RC_CUTOFF_PWM_HIGH = 1700;
 static constexpr uint16_t RC_CUTOFF_PWM_LOW = 1500;
 static constexpr uint16_t RC_CUTOFF_PWM_MIN = 800;
+// the largest number of the cut-off channel: NUM_RC_CHANNELS
+static constexpr uint8_t RC_CUTOFF_CHANNEL_MAX = 16;
 
 // Vortex F-19: the cut-off goes off only after this time of low values
 // with no break. Some receivers give preset values for a short time at a
@@ -411,12 +413,10 @@ bool AP_ExternalControl::rc_cutoff_active() const
 }
 
 /*
-  Vortex F-18, F-19 (S-80, S-101): true while the RC cut-off is on: the
-  companion must not act on the vehicle through any link.
-  Vortex F-19 (lock-out fault, S-101): while the DDS client does not run
-  (DDS is not enabled, or the client did not start) there is no companion
-  control to lock out. The gripper of such an airframe stays open to the
-  companion's MAVLink link.
+  Vortex F-19 (S-101): the RC cut-off for the gripper. While the DDS client
+  does not run (DDS is not enabled, or the client did not start), the gripper
+  stays open to the MAVLink link of the companion. Each other right of the
+  companion uses companion_cut_off().
  */
 bool AP_ExternalControl::companion_locked_out() const
 {
@@ -452,7 +452,7 @@ AP_ExternalControl::ModeRule AP_ExternalControl::mode_rule_state(uint8_t mode, M
 {
     ModeRule rule {};
     rule.armed = hal.util->get_soft_armed();
-    rule.cut_off = companion_locked_out();
+    rule.cut_off = companion_cut_off();
     if (!rule.armed) {
         return rule;
     }
@@ -462,9 +462,11 @@ AP_ExternalControl::ModeRule AP_ExternalControl::mode_rule_state(uint8_t mode, M
     const bool own_mode = mode_reason_is_companion(reason) && companion_safety_mode(mode) && !failsafe_active();
     const bool guided_control = in_external_control_mode() && mode_permits_control(reason);
     const uint32_t armed_ms = armed_change_ms();
+    const TargetPlace place = target_place();
 
     WITH_SEMAPHORE(sem);
-    rule.in_control = guided_control && !ctrl.lost;
+    // a flight of the operator does not end by a mode of the companion
+    rule.in_control = guided_control && !ctrl.lost && !operator_refuses_locked(place);
     // a mode from before the arm belongs to the pilot or the station that
     // armed in it. The last refresh can be older than the last mode change
     const bool changed = reason != ctrl.mode_reason || ctrl.mode_entries != ctrl.seen_entries;
@@ -515,6 +517,16 @@ bool AP_ExternalControl::companion_mission_rule(const MissionRule &rule)
     if (rule.safety_reason) {
         return false;
     }
+    // A person can be near a vehicle that waits on the ground. A new item can
+    // be a take-off
+    if (rule.on_ground) {
+        return false;
+    }
+    // A new item, or a new start of this one, is a new segment. It would give
+    // the control back to the companion
+    if (rule.operator_segment) {
+        return false;
+    }
     // A failsafe can continue a landing sequence with no new reason, and a
     // restored mode can be the mode of a failsafe. One of these signs alone
     // is a mission of the pilot or the station. Two of them are not
@@ -527,12 +539,18 @@ bool AP_ExternalControl::companion_mission_rule(const MissionRule &rule)
 AP_ExternalControl::MissionRule AP_ExternalControl::mission_rule_state(ModeReason reason) const
 {
     MissionRule rule {};
-    rule.cut_off = companion_locked_out();
+    rule.cut_off = companion_cut_off();
     rule.armed = hal.util->get_soft_armed();
     rule.flies_mission = flies_mission(rule.landing_sequence);
     rule.safety_reason = is_safety_reason(reason);
     rule.failsafe = failsafe_active();
     rule.restored = is_restored_reason(reason);
+    rule.on_ground = mission_on_ground();
+    const bool segment = in_companion_segment();
+    const TargetPlace place = target_place();
+
+    WITH_SEMAPHORE(sem);
+    rule.operator_segment = segment && operator_refuses_locked(place);
     return rule;
 }
 
@@ -546,6 +564,10 @@ bool AP_ExternalControl::mode_permits_control(ModeReason reason) const
     MissionRule rule = mission_rule_state(reason);
     // the callers have the cut-off as a different input
     rule.cut_off = false;
+    // a segment on the ground is a segment of the companion
+    rule.on_ground = false;
+    // the control has this as a different input: the reason OTHER_TARGET
+    rule.operator_segment = false;
     return !rule.safety_reason && companion_mission_rule(rule);
 }
 
@@ -709,31 +731,45 @@ bool AP_ExternalControl::landed() const
     return true;
 }
 
+// Vortex: only the functions for AP_DDS use the next functions. With no watchdogs in
+// the build there is no AP_DDS, and they do nothing
 bool AP_ExternalControl::set_vehicle_mode(uint8_t mode)
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     AP_Vehicle *vehicle = AP::vehicle();
     if (vehicle == nullptr) {
         return false;
     }
     return vehicle->set_mode(mode, ModeReason::DDS_COMMAND);
+#else
+    return false;
+#endif
 }
 
 bool AP_ExternalControl::start_takeoff(float alt_m)
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     AP_Vehicle *vehicle = AP::vehicle();
     if (vehicle == nullptr) {
         return false;
     }
     return vehicle->start_takeoff(alt_m);
+#else
+    return false;
+#endif
 }
 
 bool AP_ExternalControl::takeoff_target(float alt_m, Location &loc) const
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     if (!get_current_location(loc)) {
         return false;
     }
     loc.set_alt_m(alt_m, Location::AltFrame::ABOVE_HOME);
     return true;
+#else
+    return false;
+#endif
 }
 
 bool AP_ExternalControl::get_yaw_rad(float &yaw_rad) const
@@ -749,6 +785,7 @@ bool AP_ExternalControl::get_current_location(Location &loc) const
 
 bool AP_ExternalControl::local_position_to_location(const Vector3p &position_ned_m, Location &loc) const
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     // without an origin the offset would be taken from latitude and longitude zero
     Location origin;
     if (!AP::ahrs().get_origin(origin)) {
@@ -756,6 +793,9 @@ bool AP_ExternalControl::local_position_to_location(const Vector3p &position_ned
     }
     loc = Location::from_ekf_offset_NED_m(position_ned_m, Location::AltFrame::ABOVE_ORIGIN);
     return true;
+#else
+    return false;
+#endif
 }
 
 bool AP_ExternalControl::height_above_home_m(const Location &loc, float &height_m) const
@@ -816,6 +856,17 @@ void AP_ExternalControl::send_control_request_text()
     GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Companion requests control");
 }
 
+void AP_ExternalControl::send_silence_text(bool back)
+{
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
+    if (back) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "ExtCtrl: companion heartbeat is back");
+    } else {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ExtCtrl: no heartbeat from the companion");
+    }
+#endif
+}
+
 // set the reason of the status. Must be called with the semaphore held
 void AP_ExternalControl::set_reason_locked(ControlReason reason)
 {
@@ -857,7 +908,8 @@ AP_ExternalControl::ControlReason AP_ExternalControl::end_reason(bool armed, boo
   Vortex F-19 (owner ruling S-122): the mode is the authority. The
   companion is in control while the vehicle is armed, in GUIDED or in a
   companion segment that no safety reason selected (R2), the RC cut-off is
-  off, a fence limits the distance and the companion was not lost.
+  off, a fence limits the distance, the operator gave no target and the
+  companion was not lost.
   This function sees the start and the end of control:
   - at the start (also at the start of a new segment) the watchdogs start
     from now and forget the stream of an earlier control;
@@ -866,8 +918,11 @@ AP_ExternalControl::ControlReason AP_ExternalControl::end_reason(bool armed, boo
   - when only the fence refuses the control, the status gets the reason
     also if there was no control before. A companion that is present gives
     one text.
-  The state "companion lost" ends at a disarm and when the vehicle enters
-  GUIDED or a segment again (a new choice of the station or the pilot).
+  - a target of the station or of a script ends the control (owner ruling of
+    2026-12-25), and it takes the place of the reasons "fence off" and
+    "companion lost". The vehicle does not hold: it flies to that target.
+  The state "companion lost" ends at a disarm and when a person selects GUIDED
+  or a segment again (AP_ExternalControl_LossWait::loss_ends()).
  */
 bool AP_ExternalControl::refresh_control()
 {
@@ -883,7 +938,10 @@ bool AP_ExternalControl::refresh_control()
     const bool safety_mode = guided && !in_mode;
     const bool segment = in_mode && in_companion_segment();
     const uint32_t segment_id = segment ? companion_segment_id() : 0;
+    const uint32_t segment_limit_ms = segment ? segment_time_limit_ms() : 0;
+    const bool hold_mode = have_vehicle && companion_hold_mode(mode);
     const uint32_t time_ms = now_ms();
+    const TargetPlace place = target_place();
 
     bool hold_now = false;
     bool fence_text = false;
@@ -898,12 +956,44 @@ bool AP_ExternalControl::refresh_control()
         const bool new_entry = new_arm || ctrl.mode_entries != ctrl.seen_entries;
         if (new_arm) {
             loss_wait.stop();
+            ctrl.wait_returns = false;
         }
-        if (ctrl.lost && (!armed || (in_mode && (new_entry || !ctrl.was_in_mode)) || new_segment)) {
+        if (new_entry && is_pilot_or_gcs_reason(mode_reason)) {
+            // also a selection of AUTO before the mission reaches its segment
+            ctrl.person_since_loss = true;
+        }
+        const AP_ExternalControl_LossWait::LossState loss_state {
+            .armed = armed,
+            .in_mode = in_mode,
+            .was_in_mode = ctrl.was_in_mode,
+            .new_entry = new_entry,
+            .segment = segment,
+            .new_segment = new_segment,
+            .person = ctrl.person_since_loss,
+        };
+        if (ctrl.lost && AP_ExternalControl_LossWait::loss_ends(loss_state)) {
             ctrl.lost = false;
             ctrl.change_count++;
         }
-        const bool permitted = armed && in_mode && !cutoff && !ctrl.lost;
+        if (!ctrl.lost || !segment) {
+            ctrl.segment_loss_due = false;
+        } else if (new_segment) {
+            // Vortex: the mission, or the lost companion, started this
+            // segment. A wait of the segment before it continues. Else the
+            // segment gets its own loss action, after the time limit of the
+            // heartbeat
+            if (loss_wait.active() && ctrl.segment) {
+                ctrl.wait_segment_id = segment_id;
+            } else {
+                ctrl.segment_loss_due = true;
+                ctrl.watch_ms = time_ms;
+            }
+        }
+        ctrl.operator_target = armed && operator_refuses_locked(place);
+        ctrl.operator_flies = ctrl.operator_flies && armed && at_operator_place_locked(place);
+        ctrl.guided_again = false;
+        const bool operator_refuses = in_mode && !cutoff && ctrl.operator_target;
+        const bool permitted = armed && in_mode && !cutoff && !ctrl.lost && !ctrl.operator_target;
         const bool fence_refuses = permitted && !fence;
         now = permitted && fence;
         const bool was = ctrl.in_control;
@@ -916,6 +1006,27 @@ bool AP_ExternalControl::refresh_control()
             ctrl.fence_end_done = false;
         }
         ctrl.fence_refuses = fence_refuses;
+        if (operator_refuses) {
+            if (was) {
+                // the end of control counts below
+                ctrl.reason = ControlReason::OTHER_TARGET;
+            } else {
+                set_reason_locked(ControlReason::OTHER_TARGET);
+            }
+        }
+        const AP_ExternalControl_LossWait::FenceEnd fence_end {
+            .was_in_control = was,
+            .fence_refuses = fence_refuses,
+            .segment = segment,
+            .new_entry = new_entry,
+            .present = ctrl.present,
+            .person = ctrl.person_flies,
+        };
+        if (AP_ExternalControl_LossWait::fence_ends_flight(fence_end)) {
+            ctrl.fence_wait_due = true;
+        } else if (!fence_refuses || new_entry) {
+            ctrl.fence_wait_due = false;
+        }
         if (fence_refuses && ctrl.fence_text_due &&
             ((was && ctrl.present) ||
              (ctrl.heartbeat_seen && now_ms() - ctrl.last_heartbeat_ms <= FENCE_TEXT_HEARTBEAT_MS))) {
@@ -923,8 +1034,9 @@ bool AP_ExternalControl::refresh_control()
             fence_text = true;
         }
         if (was && !now) {
-            // the loss action gave its own reason, and so did the fence
-            if (!ctrl.lost && !fence_refuses) {
+            // the loss action gave its own reason, and so did the fence and
+            // the target of the operator
+            if (!ctrl.lost && !fence_refuses && !operator_refuses) {
                 const bool segment_ended = ctrl.segment && !segment && !safety_mode && mode == ctrl.mode;
                 set_reason_locked(end_reason(armed, cutoff, segment_ended, safety_mode, mode_reason));
             }
@@ -942,7 +1054,7 @@ bool AP_ExternalControl::refresh_control()
             // companion is present if its last heartbeat is not too old.
             // Sample the time here: a different thread writes that heartbeat
             ctrl.watch_ms = time_ms;
-            ctrl.present = ctrl.heartbeat_seen && now_ms() - ctrl.last_heartbeat_ms <= config.heartbeat_timeout_ms;
+            ctrl.present = ctrl.heartbeat_seen && now_ms() - ctrl.last_heartbeat_ms <= heartbeat_limit_ms();
             ctrl.streaming = false;
             ctrl.following = false;
             ctrl.setpoint_type = SetpointType::NONE;
@@ -957,6 +1069,23 @@ bool AP_ExternalControl::refresh_control()
         } else if (ctrl.mode_reason != mode_reason || new_entry) {
             ctrl.mode_since_arm = true;
         }
+        const AP_ExternalControl_LossWait::ModeState mode_state {
+            .armed = armed,
+            .holds = hold_mode,
+            .by_companion = mode_reason_is_companion(mode_reason),
+            .since_arm = ctrl.mode_since_arm,
+        };
+        const bool own_hold = AP_ExternalControl_LossWait::own_hold(mode_state);
+        if (own_hold && new_entry) {
+            // the heartbeat has its full time from the start of the hold
+            ctrl.watch_ms = time_ms;
+            ctrl.own_hold_lost = false;
+        }
+        if (own_hold && cutoff) {
+            // the RC cut-off switch is an act of a person
+            ctrl.person_flies = true;
+        }
+        ctrl.own_hold = own_hold;
         ctrl.was_armed = armed;
         ctrl.armed_ms = armed_ms;
         ctrl.seen_entries = ctrl.mode_entries;
@@ -965,6 +1094,7 @@ bool AP_ExternalControl::refresh_control()
         ctrl.was_in_mode = in_mode;
         ctrl.segment = segment;
         ctrl.segment_id = segment_id;
+        ctrl.segment_limit_ms = segment_limit_ms;
         ctrl.mode = mode;
         ctrl.reported_cutoff = cutoff;
     }
@@ -998,6 +1128,7 @@ void AP_ExternalControl::heartbeat(uint32_t counter)
     ctrl.last_heartbeat_ms = time_ms;
     ctrl.watch_ms = time_ms;
     ctrl.present = true;
+    ctrl.own_hold_lost = false;
     if (ctrl.lost) {
         ctrl.lost = false;
         ctrl.change_count++;
@@ -1043,8 +1174,7 @@ void AP_ExternalControl::note_link_lost()
  */
 bool AP_ExternalControl::heartbeat_expired_locked(uint32_t time_ms) const
 {
-    return config.heartbeat_timeout_ms != 0 &&
-           time_ms - ctrl.watch_ms > config.heartbeat_timeout_ms;
+    return time_ms - ctrl.watch_ms > heartbeat_limit_ms();
 }
 
 void AP_ExternalControl::note_setpoint(SetpointType type, bool streaming)
@@ -1061,26 +1191,84 @@ void AP_ExternalControl::note_setpoint(SetpointType type, bool streaming)
     }
     ctrl.companion_acted = true;
     ctrl.have_setpoint = true;
-    ctrl.following = true;
     ctrl.setpoint_type = type;
-    ctrl.streaming = streaming;
+    if (type != SetpointType::AIRSPEED) {
+        // Vortex: an airspeed is no target. The vehicle continues to the
+        // target that it has, also when the station gave it
+        ctrl.following = true;
+        ctrl.streaming = streaming;
+        ctrl.person_flies = false;
+    }
     ctrl.last_result = Result::ACCEPTED;
     ctrl.accepted_count++;
 }
 
-void AP_ExternalControl::note_guided_target()
+bool AP_ExternalControl::note_guided_target()
+{
+    const bool guided = hal.util->get_soft_armed() && in_external_control_mode();
+    const TargetPlace place = target_place();
+    {
+        WITH_SEMAPHORE(sem);
+        ctrl.streaming = false;
+        ctrl.following = false;
+        ctrl.operator_flies = false;
+        if (ctrl.own_call) {
+            return true;
+        }
+        note_person_locked(true);
+        if (!guided) {
+            return false;
+        }
+        ctrl.operator_target = true;
+        ctrl.operator_flies = true;
+        ctrl.operator_place = place;
+        // a selection of GUIDED before this target does not count any more
+        ctrl.guided_again = false;
+        // a heartbeat must not give the control back
+        ctrl.lost = false;
+    }
+    // the end of control counts now: a person can give the control back
+    // before the next run
+    UNUSED_RESULT(refresh_control());
+    return false;
+}
+
+void AP_ExternalControl::note_vehicle_target()
 {
     WITH_SEMAPHORE(sem);
     ctrl.streaming = false;
     ctrl.following = false;
-    // Vortex: a call of the companion takes this back (OwnCall)
-    ctrl.person = true;
+    ctrl.operator_flies = false;
+}
+
+AP_ExternalControl::TargetPlace AP_ExternalControl::target_place() const
+{
+    TargetPlace place {};
+    place.armed_ms = armed_change_ms();
+    place.segment_id = in_companion_segment() ? companion_segment_id() : 0;
+
+    WITH_SEMAPHORE(sem);
+    place.mode_entries = ctrl.mode_entries;
+    return place;
+}
+
+bool AP_ExternalControl::operator_refuses_locked(const TargetPlace &place) const
+{
+    return ctrl.operator_target && !ctrl.guided_again && at_operator_place_locked(place);
+}
+
+bool AP_ExternalControl::at_operator_place_locked(const TargetPlace &place) const
+{
+    return place.mode_entries == ctrl.operator_place.mode_entries &&
+           place.armed_ms == ctrl.operator_place.armed_ms &&
+           place.segment_id == ctrl.operator_place.segment_id;
 }
 
 void AP_ExternalControl::note_mode_entry()
 {
     WITH_SEMAPHORE(sem);
     ctrl.mode_entries++;
+    ctrl.person_flies = false;
 }
 
 // Vortex: the time of the last arm or disarm
@@ -1092,13 +1280,31 @@ uint32_t AP_ExternalControl::armed_change_ms() const
 void AP_ExternalControl::note_person()
 {
     WITH_SEMAPHORE(sem);
+    note_person_locked(true);
+}
+
+// takes_flight: false for an act that gives the vehicle no target
+void AP_ExternalControl::note_person_locked(bool takes_flight)
+{
     ctrl.person = true;
+    ctrl.person_since_loss = true;
+    ctrl.person_flies = ctrl.person_flies || takes_flight;
 }
 
 void AP_ExternalControl::note_same_mode(ModeReason reason)
 {
     if (is_pilot_or_gcs_reason(reason)) {
-        note_person();
+        // a selection of AUTO in a segment does not count: the companion
+        // stays out until the segment ends
+        uint8_t mode;
+        uint8_t guided_mode;
+        ModeReason mode_reason;
+        const bool guided = get_vehicle_mode(mode, mode_reason) && companion_mode(guided_mode) && mode == guided_mode;
+        // GUIDED again: the vehicle continues to its last target. In a hold of
+        // the companion the new reason of the mode is sufficient
+        WITH_SEMAPHORE(sem);
+        note_person_locked(false);
+        ctrl.guided_again = guided;
     }
 }
 
@@ -1110,7 +1316,7 @@ void AP_ExternalControl::note_rejected(Result why)
 }
 
 // carry out the configured loss action
-void AP_ExternalControl::do_loss_action(LossAction action, const char *cause, bool smart)
+void AP_ExternalControl::do_loss_action(LossAction action, const char *cause, bool smart, bool holds)
 {
     const OwnCall own(*this);
     switch (action) {
@@ -1129,7 +1335,7 @@ void AP_ExternalControl::do_loss_action(LossAction action, const char *cause, bo
     case LossAction::HOLD:
         break;
     }
-    if (hold()) {
+    if (holds || hold()) {
         GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "ExtCtrl: %s, holding", cause);
     } else {
         GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "ExtCtrl: %s, hold failed", cause);
@@ -1148,13 +1354,20 @@ AP_ExternalControl_LossWait::Battery AP_ExternalControl::loss_wait_battery() con
     return AP_ExternalControl_LossWait::Battery::GOOD;
 }
 
+bool AP_ExternalControl::loss_waits_locked() const
+{
+    return config.companion_enabled && config.loss_action == LossAction::HOLD &&
+           AP_ExternalControl_LossWait::limit_wait_s(config.loss_wait_s) != 0;
+}
+
 /*
   Vortex: carry out the loss action. The action "hold" starts the wait before
   the return if DDS_LOSS_WAIT is set. A wait that runs continues with its time.
-  fence: the fence went off in a segment. The vehicle holds already
  */
-void AP_ExternalControl::start_loss_action(LossAction action, bool fence)
+void AP_ExternalControl::start_loss_action(LossAction action, LossCause loss_cause)
 {
+    const bool fence = loss_cause == LossCause::FENCE;
+    const bool holds = loss_cause != LossCause::COMPANION;
     const char *cause = fence ? "fence off" : "companion lost";
     uint16_t left_s = 0;
     if (action == LossAction::HOLD) {
@@ -1170,6 +1383,8 @@ void AP_ExternalControl::start_loss_action(LossAction action, bool fence)
             ctrl.wait_entry = ctrl.seen_entries;
             ctrl.wait_segment = ctrl.segment;
             ctrl.wait_segment_id = ctrl.segment_id;
+            ctrl.wait_own_hold = loss_cause == LossCause::OWN_HOLD;
+            ctrl.wait_again = false;
             // an act from before the loss does not count
             ctrl.person = false;
             ctrl.companion_acted = false;
@@ -1177,7 +1392,7 @@ void AP_ExternalControl::start_loss_action(LossAction action, bool fence)
     }
     if (left_s == 0 || !flies()) {
         // no wait, or no return from the ground
-        if (action != LossAction::HOLD || !fence) {
+        if (action != LossAction::HOLD || !holds) {
             do_loss_action(action, cause);
         }
         return;
@@ -1186,7 +1401,7 @@ void AP_ExternalControl::start_loss_action(LossAction action, bool fence)
         // the next run gives the return
         return;
     }
-    if (!fence) {
+    if (!holds) {
         const OwnCall own(*this);
         if (!hold()) {
             GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "ExtCtrl: %s, hold failed", cause);
@@ -1197,11 +1412,95 @@ void AP_ExternalControl::start_loss_action(LossAction action, bool fence)
 }
 
 // Vortex: true if the vehicle is in the mode, and in the segment item, in
-// which the wait started, and no safety reason selected the mode
+// which the wait started, and no safety reason selected the mode. A person who
+// selects the hold of the companion again is the new owner of that mode:
+// ctrl.person then ends the wait with its text
 bool AP_ExternalControl::wait_mode_agrees_locked() const
 {
-    return ctrl.was_in_mode && ctrl.seen_entries == ctrl.wait_entry &&
+    bool in_mode = ctrl.was_in_mode;
+    if (ctrl.wait_again) {
+        // a different failsafe can take the same mode, for example the fence
+        in_mode = ctrl.mode_reason == ModeReason::FAILSAFE || ctrl.person;
+    } else if (ctrl.wait_own_hold) {
+        in_mode = ctrl.own_hold || ctrl.person;
+    }
+    return in_mode && ctrl.seen_entries == ctrl.wait_entry &&
            ctrl.segment == ctrl.wait_segment && ctrl.segment_id == ctrl.wait_segment_id;
+}
+
+bool AP_ExternalControl::loss_wait_active() const
+{
+    WITH_SEMAPHORE(sem);
+    return loss_wait.active() && ctrl.mode_entries == ctrl.wait_entry && !ctrl.person && wait_mode_agrees_locked();
+}
+
+bool AP_ExternalControl::loss_wait_on() const
+{
+    WITH_SEMAPHORE(sem);
+    return loss_waits_locked();
+}
+
+/*
+  Vortex: the wait after a lost position. The mode has a safety reason, so the
+  companion does not get the control in it, and it cannot select a mode. Its
+  heartbeat thus does not end this wait.
+ */
+uint16_t AP_ExternalControl::start_loss_wait_again()
+{
+    const bool good = loss_wait_battery() == AP_ExternalControl_LossWait::Battery::GOOD;
+    WITH_SEMAPHORE(sem);
+    if (!loss_waits_locked()) {
+        return 0;
+    }
+    const uint32_t time_ms = now_ms();
+    loss_wait.stop();
+    loss_wait.start(time_ms, loss_wait.fence());
+    // the next run of refresh_control() sees this mode
+    ctrl.wait_entry = ctrl.mode_entries;
+    ctrl.wait_segment = false;
+    ctrl.wait_segment_id = 0;
+    ctrl.wait_own_hold = false;
+    ctrl.wait_again = true;
+    ctrl.person = false;
+    ctrl.companion_acted = false;
+    const uint16_t left_s = loss_wait.first_text(time_ms, AP_ExternalControl_LossWait::limit_wait_s(config.loss_wait_s));
+    return good ? left_s : 0;
+}
+
+// Vortex: the return at the end of the wait: on the same way, or on the
+// straight line with a low battery
+void AP_ExternalControl::do_wait_return(bool battery_low, bool holds)
+{
+    const char *cause = "battery low";
+    if (!battery_low) {
+        WITH_SEMAPHORE(sem);
+        cause = loss_wait.fence() ? "fence off" : "companion lost";
+    }
+    do_loss_action(LossAction::RTL, cause, !battery_low, holds);
+    WITH_SEMAPHORE(sem);
+    ctrl.wait_returns = true;
+    ctrl.return_entry = ctrl.mode_entries;
+}
+
+bool AP_ExternalControl::loss_wait_returns() const
+{
+    uint8_t mode;
+    ModeReason reason;
+    if (!get_vehicle_mode(mode, reason)) {
+        return false;
+    }
+    WITH_SEMAPHORE(sem);
+    return ctrl.wait_returns && ctrl.mode_entries == ctrl.return_entry && reason == ModeReason::FAILSAFE;
+}
+
+void AP_ExternalControl::start_loss_return_again()
+{
+    const AP_ExternalControl_LossWait::Battery battery = loss_wait_battery();
+    if (battery == AP_ExternalControl_LossWait::Battery::LAND) {
+        do_loss_action(LossAction::LAND, "battery low");
+        return;
+    }
+    do_wait_return(battery != AP_ExternalControl_LossWait::Battery::GOOD, false);
 }
 
 /*
@@ -1225,19 +1524,23 @@ void AP_ExternalControl::update_loss_wait()
 
     LossWait::Step step;
     uint16_t left_s = 0;
-    const char *cause;
+    bool holds;
     {
         WITH_SEMAPHORE(sem);
         in.same_mode = wait_mode_agrees_locked();
         in.person = ctrl.person;
-        in.in_control = ctrl.in_control;
+        // in GUIDED a companion that is silent does not end the wait when
+        // the fence is on again
+        in.in_control = ctrl.in_control && (ctrl.segment || ctrl.present);
         in.accepted = ctrl.companion_acted;
         ctrl.person = false;
         ctrl.companion_acted = false;
         // a new value of the parameter applies to this wait, from its start
         const uint16_t wait_s = LossWait::limit_wait_s(config.loss_wait_s);
         const uint32_t time_ms = now_ms();
-        cause = loss_wait.fence() ? "fence off" : "companion lost";
+        // the mode holds the vehicle. hold() is only for GUIDED and a segment
+        holds = ctrl.wait_own_hold || ctrl.wait_again;
+        in.back = ctrl.wait_own_hold && !heartbeat_expired_locked(time_ms);
         step = loss_wait.update(time_ms, in, wait_s);
         if (step == LossWait::Step::NOTHING && !in.landed) {
             left_s = loss_wait.reminder(time_ms, wait_s);
@@ -1254,14 +1557,30 @@ void AP_ExternalControl::update_loss_wait()
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "ExtCtrl: wait ended, no return");
         break;
     case LossWait::Step::RETURN:
-        do_loss_action(LossAction::RTL, cause);
+        do_wait_return(false, holds);
         break;
     case LossWait::Step::BATTERY_RETURN:
-        do_loss_action(LossAction::RTL, "battery low", false);
+        do_wait_return(true, holds);
         break;
     case LossWait::Step::BATTERY_LAND:
-        do_loss_action(LossAction::LAND, "battery low");
+        do_loss_action(LossAction::LAND, "battery low", true, holds);
         break;
+    }
+}
+
+void AP_ExternalControl::watch_own_hold()
+{
+    {
+        WITH_SEMAPHORE(sem);
+        if (!ctrl.own_hold) {
+            ctrl.stick = false;
+            return;
+        }
+    }
+    const bool moves = pilot_moves_vehicle();
+    WITH_SEMAPHORE(sem);
+    if (AP_ExternalControl_LossWait::lasts(moves, ctrl.stick, ctrl.stick_ms, now_ms(), AP_ExternalControl_LossWait::STICK_MS)) {
+        note_person_locked(true);
     }
 }
 
@@ -1274,16 +1593,29 @@ void AP_ExternalControl::update_loss_wait()
   - a streaming setpoint goes stale: the vehicle holds. The companion
     stays in control and can send setpoints again. The vehicle does not
     hold when a newer target of a different source replaced the stream
+  A target of the station or of a script ends the control before. Thus no
+  hold and no loss action stops that target.
   In GUIDED a companion that did not show itself in this control cannot be
   lost: the station or the pilot flies the vehicle there, and the loss
   action must not stop its target. In a segment only the companion flies,
   so the loss action also acts when the companion never came.
+  Vortex: a companion that is lost stays lost at the start of a segment that no
+  person ordered. The loss action then acts one time for that segment, or the
+  wait of the segment before it continues.
 
   Vortex: one more case has the loss action. The fence went off in a segment
   that has no time limit: after the time limit of the heartbeat the loss
   action ends the segment. With the action "hold" the vehicle holds already:
-  only the wait before the return starts. In GUIDED the vehicle holds until a
-  person acts.
+  only the wait before the return starts. In GUIDED the wait starts at once, and
+  only if the companion flew. The other loss actions do not act there.
+
+  Vortex: the wait also starts when the companion stops in a hold that it
+  selected itself (BRAKE, LOITER, HOLD). The companion is not in control there,
+  so the other loss actions do not act, and a loss of the link gives no event.
+
+  Vortex: when the loss action does not guard the companion, a silent companion
+  gives only a text (AP_ExternalControl_Silence). The heartbeat stops also with
+  the DDS link, so the text needs no event of the link.
  */
 void AP_ExternalControl::update()
 {
@@ -1293,12 +1625,15 @@ void AP_ExternalControl::update()
     update_lock_update();
 
     const bool now = refresh_control();
-    const bool time_limit = segment_has_time_limit();
+    const bool in_flight = flies();
+    watch_own_hold();
 
     bool lost = false;
+    bool own_lost = false;
     bool fence_end = false;
     bool stale = false;
     LossAction loss_action = LossAction::HOLD;
+    AP_ExternalControl_Silence::Text silence_text;
     {
         WITH_SEMAPHORE(sem);
         const bool link_lost = ctrl.link_lost_event;
@@ -1311,36 +1646,76 @@ void AP_ExternalControl::update()
             // A stream only has to be kept up while it flies the vehicle
             ctrl.streaming = false;
             if (ctrl.fence_refuses && !ctrl.fence_end_done && config.companion_enabled &&
-                AP_ExternalControl_FenceRule::segment_must_end(ctrl.segment, time_limit, time_ms - ctrl.fence_refuse_ms,
-                        config.heartbeat_timeout_ms)) {
+                AP_ExternalControl_FenceRule::segment_must_end(ctrl.segment, ctrl.segment_limit_ms != 0, time_ms - ctrl.fence_refuse_ms,
+                        heartbeat_limit_ms())) {
                 fence_end = true;
                 ctrl.fence_end_done = true;
+                loss_action = config.loss_action;
+            }
+            if (ctrl.fence_wait_due) {
+                fence_end = loss_waits_locked();
+                ctrl.fence_wait_due = false;
+            }
+            if (ctrl.lost && ctrl.segment_loss_due && !ctrl.reported_cutoff && config.companion_enabled &&
+                heartbeat_expired_locked(time_ms)) {
+                lost = true;
+                ctrl.segment_loss_due = false;
                 loss_action = config.loss_action;
             }
         } else if (can_be_lost && (link_lost || heartbeat_expired_locked(time_ms))) {
             lost = true;
             ctrl.lost = true;
+            ctrl.person_since_loss = false;
             set_reason_locked(link_lost ? ControlReason::LINK_LOST : ControlReason::HEARTBEAT_LOST);
             ctrl.streaming = false;
             ctrl.following = false;
             loss_action = config.loss_action;
-        } else if (config.setpoint_timeout_ms != 0 && ctrl.streaming &&
-                   time_ms - ctrl.last_setpoint_ms > config.setpoint_timeout_ms) {
+        } else if (ctrl.streaming && time_ms - ctrl.last_setpoint_ms > setpoint_limit_ms()) {
             stale = true;
             ctrl.streaming = false;
             // the vehicle is told to hold below, which ends the companion's last command
             ctrl.following = false;
             set_reason_locked(ControlReason::SETPOINT_TIMEOUT);
         }
+        const AP_ExternalControl_LossWait::OwnHold own {
+            .active = ctrl.own_hold,
+            .in_flight = in_flight,
+            .heard = ctrl.heartbeat_seen,
+            .person = ctrl.person_flies,
+            .done = ctrl.own_hold_lost,
+        };
+        const bool own_guarded = AP_ExternalControl_LossWait::guards_own_hold(own);
+        if (own_guarded && heartbeat_expired_locked(time_ms)) {
+            // a later change of the parameters starts no wait for this silence
+            ctrl.own_hold_lost = true;
+            own_lost = loss_waits_locked();
+        }
+        const AP_ExternalControl_Silence::Input in {
+            .heard = ctrl.heartbeat_seen,
+            .beat_ms = ctrl.last_heartbeat_ms,
+            .armed = ctrl.was_armed,
+            .guarded = (now && can_be_lost) || (own_guarded && loss_waits_locked()),
+            .loss = lost || own_lost,
+        };
+        silence_text = silence.update(time_ms, in, heartbeat_limit_ms());
+    }
+
+    if (silence_text != AP_ExternalControl_Silence::Text::NONE) {
+        send_silence_text(silence_text == AP_ExternalControl_Silence::Text::BACK);
     }
 
     if (fence_end) {
-        start_loss_action(loss_action, true);
+        start_loss_action(loss_action, LossCause::FENCE);
+        return;
+    }
+
+    if (own_lost) {
+        start_loss_action(LossAction::HOLD, LossCause::OWN_HOLD);
         return;
     }
 
     if (lost) {
-        start_loss_action(loss_action, false);
+        start_loss_action(loss_action, LossCause::COMPANION);
         // the companion is not in control now
         UNUSED_RESULT(refresh_control());
         return;
@@ -1381,6 +1756,9 @@ void AP_ExternalControl::get_status(Status &status) const
     status.accepted_count = ctrl.accepted_count;
     status.rejected_count = ctrl.rejected_count;
     status.change_count = ctrl.change_count;
+    status.target_owner = ctrl.following ? TargetOwner::COMPANION :
+                          ctrl.operator_flies ? TargetOwner::OTHER : TargetOwner::NONE;
+    status.segment_limit_ms = ctrl.segment_limit_ms;
 }
 
 /*
@@ -1390,26 +1768,53 @@ void AP_ExternalControl::get_status(Status &status) const
   Vortex F-19 (pre-arm fault): the receiver must also give the channel. A
   channel that the receiver does not have, or a value below the lowest
   value, is no input.
-  Vortex S-150: the update lease is the first check. It applies also with
+  Vortex S-150: the update lock is the first check. It applies also with
   companion control off, and with no RC by design.
+  Vortex: the two time limits of the watchdog must have a good value at the
+  arm, also with no RC by design. If DDS_SP_TIMEOUT is too long, the vehicle
+  continues a velocity target with no stream. If DDS_HB_TIMEOUT is too long,
+  it does not see soon that the companion is lost.
  */
 bool AP_ExternalControl::prearm_check(char *failure_msg, uint8_t failure_msg_len) const
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     int16_t lock_s;
     if (update_lock_get(lock_s) && lock_s > 0) {
-        hal.util->snprintf(failure_msg, failure_msg_len, "Update in progress (%d s)",
-                           int(constrain_int16(lock_s, 0, UPDATE_LOCK_MAX_S)));
+        if (lock_s == UpdateLock::HOLD) {
+            hal.util->snprintf(failure_msg, failure_msg_len, "Update not complete (DDS_UPD_LOCK)");
+        } else {
+            hal.util->snprintf(failure_msg, failure_msg_len, "Update in progress (%d s)",
+                               int(UpdateLock::used(lock_s, false)));
+        }
         return false;
     }
 
     uint8_t channel;
     {
         WITH_SEMAPHORE(sem);
-        if (!config.companion_enabled || config.no_rc_by_design) {
+        if (!config.companion_enabled) {
+            return true;
+        }
+        if (!AP_ExternalControl_TimeLimit::setpoint_good(config.setpoint_timeout_ms)) {
+            hal.util->snprintf(failure_msg, failure_msg_len, "DDS_SP_TIMEOUT is not 1 to %d ms",
+                               int(AP_ExternalControl_TimeLimit::SETPOINT_MAX_MS));
+            return false;
+        }
+        if (!AP_ExternalControl_TimeLimit::heartbeat_good(config.heartbeat_timeout_ms)) {
+            hal.util->snprintf(failure_msg, failure_msg_len, "DDS_HB_TIMEOUT is not 1 to %d ms",
+                               int(AP_ExternalControl_TimeLimit::HEARTBEAT_MAX_MS));
+            return false;
+        }
+        if (config.no_rc_by_design) {
             return true;
         }
         if (config.rc_cutoff_channel == 0) {
             hal.util->snprintf(failure_msg, failure_msg_len, "Companion cut-off not set (DDS_RC_CUT_CH)");
+            return false;
+        }
+        if (config.rc_cutoff_channel > RC_CUTOFF_CHANNEL_MAX) {
+            hal.util->snprintf(failure_msg, failure_msg_len, "DDS_RC_CUT_CH is not a channel (1 to %u)",
+                               unsigned(RC_CUTOFF_CHANNEL_MAX));
             return false;
         }
         channel = config.rc_cutoff_channel;
@@ -1419,6 +1824,9 @@ bool AP_ExternalControl::prearm_check(char *failure_msg, uint8_t failure_msg_len
         return false;
     }
     return true;
+#else
+    return true;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1446,17 +1854,21 @@ void AP_ExternalControl::update_lock_boot()
 {
     if (update_lock_active() && restart_in_flight()) {
         update_lock_set(0, true);
-        send_update_lock_text(false);
+        send_update_lock_text(UpdateLockText::CLEARED);
     }
 }
 
 bool AP_ExternalControl::update_lock_get(int16_t &value_s) const
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     if (update_lock_param == nullptr) {
         return false;
     }
     value_s = update_lock_param->get();
     return true;
+#else
+    return false;
+#endif
 }
 
 bool AP_ExternalControl::update_lock_active() const
@@ -1467,6 +1879,7 @@ bool AP_ExternalControl::update_lock_active() const
 
 void AP_ExternalControl::update_lock_set(int16_t value_s, bool save)
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     if (update_lock_param == nullptr) {
         return;
     }
@@ -1475,23 +1888,35 @@ void AP_ExternalControl::update_lock_set(int16_t value_s, bool save)
     } else {
         update_lock_param->set(value_s);
     }
+#endif
 }
 
-void AP_ExternalControl::send_update_lock_text(bool expired)
+void AP_ExternalControl::send_update_lock_text(UpdateLockText text)
 {
-    if (expired) {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
+    switch (text) {
+    case UpdateLockText::EXPIRED:
         GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Update lock expired");
-    } else {
+        break;
+    case UpdateLockText::CLEARED:
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Update lock cleared");
+        break;
+    case UpdateLockText::REFUSED_ARMED:
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Update lock refused: armed");
+        break;
     }
+#endif
 }
 
 /*
   Vortex S-150: count the update lease down, 1 s at a time, in RAM. A value
   that is not the value of the last count is a write: the count starts
   again from it, and the vehicle saves it. A write of the value that the
-  count has now is not seen. The count then continues from the same value,
-  and the saved value is that value: the lease is the same.
+  count has now is not seen. The count then continues from the same value:
+  the lease is the same. HOLD has no count.
+
+  While the vehicle is armed a value above 0 becomes 0, in RAM and in storage.
+  This is the rule for each source of a write: a link, a script or a file.
  */
 void AP_ExternalControl::update_lock_update()
 {
@@ -1500,16 +1925,19 @@ void AP_ExternalControl::update_lock_update()
         return;
     }
     const uint32_t time_ms = now_ms();
+    const bool refused = value > 0 && hal.util->get_soft_armed();
 
-    if (!update_lock.started || value != update_lock.seen) {
+    if (!update_lock.started || value != update_lock.seen || refused) {
         // the value of the boot, or a write
         const bool write = update_lock.started;
-        const int16_t lease_s = constrain_int16(value, 0, UPDATE_LOCK_MAX_S);
+        const int16_t lease_s = UpdateLock::used(value, refused);
         if (write || lease_s != value) {
             update_lock_set(lease_s, true);
         }
-        if (write && lease_s == 0 && update_lock.seen > 0) {
-            send_update_lock_text(false);
+        if (refused) {
+            send_update_lock_text(UpdateLockText::REFUSED_ARMED);
+        } else if (write && lease_s == 0 && update_lock.seen > 0) {
+            send_update_lock_text(UpdateLockText::CLEARED);
         }
         update_lock.started = true;
         update_lock.seen = lease_s;
@@ -1517,7 +1945,7 @@ void AP_ExternalControl::update_lock_update()
         return;
     }
 
-    if (value <= 0) {
+    if (value <= 0 || value == UpdateLock::HOLD) {
         update_lock.step_ms = time_ms;
         return;
     }
@@ -1534,7 +1962,7 @@ void AP_ExternalControl::update_lock_update()
     }
     // the lease expired: the next boot has no lock
     update_lock_set(0, true);
-    send_update_lock_text(true);
+    send_update_lock_text(UpdateLockText::EXPIRED);
 }
 
 // ---------------------------------------------------------------------------
@@ -1570,8 +1998,8 @@ AP_ExternalControl::Limits AP_ExternalControl::vehicle_limits() const
   command. CUT_OFF while the RC cut-off is on. NOT_READY while the
   companion is not in control: not armed, not in GUIDED or its segment, a
   NAV_SCRIPT_TIME item (in_external_control_mode() is false there), no fence
-  that limits the distance, or the companion was lost. The caller records a
-  refusal.
+  that limits the distance, a target of the operator, or the companion was
+  lost. The caller records a refusal.
  */
 AP_ExternalControl::Result AP_ExternalControl::control_check()
 {
@@ -2035,7 +2463,7 @@ AP_ExternalControl::Result AP_ExternalControl::companion_command(Command command
     case Command::END_SEGMENT:
         break;
     case Command::TAKEOFF:
-        if (!is_positive(param) || param > SETPOINT_MAX_POSITION_M) {
+        if (!isfinite(param) || !is_positive(param) || param > SETPOINT_MAX_POSITION_M) {
             request = Result::INVALID;
         }
         break;
@@ -2087,8 +2515,13 @@ AP_ExternalControl::Result AP_ExternalControl::companion_command(Command command
             result = takeoff_command(param);
         } else if (command == Command::END_SEGMENT) {
             // Vortex F-19, F-22 (S-106): the vehicle ends the segment at
-            // its next mission update. No segment: a state
-            result = end_segment() ? Result::ACCEPTED : Result::NOT_READY;
+            // its next mission update. No segment: a state. On the ground the
+            // companion does not start an item that can lift the vehicle
+            if (in_companion_segment() && mission_on_ground() && segment_end_can_lift()) {
+                result = Result::DENIED;
+            } else {
+                result = end_segment() ? Result::ACCEPTED : Result::NOT_READY;
+            }
         } else {
             result = Result::UNSUPPORTED;
         }

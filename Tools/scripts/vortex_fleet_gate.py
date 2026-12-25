@@ -32,6 +32,10 @@ The GitHub rules (coordination rule of 2026-12-18)
     ("runs_count": false in the "not_expected" list), if their event is
     workflow_dispatch. A run of that workflow file with a different event
     counts as each other run.
+ g. A workflow with a "jobs" list must have each of these jobs in attempt 1
+    of each run, with the conclusion "success". A run with an absent job
+    has the conclusion "success" all the same. The self test compares the
+    list with the matrix of the workflow file.
 
 The AWS record (--aws-record)
 
@@ -267,6 +271,21 @@ class Api:
             return self._fixture("attempt1", run_id)
         return self._get(f"{API_URL}/repos/{self.repo}/actions/runs/{run_id}/attempts/1")[0]
 
+    def jobs(self, run_id):
+        """The jobs of attempt 1 of a run."""
+        if self.fixture_dir:
+            return self._fixture("jobs", run_id).get("jobs", [])
+        url = f"{API_URL}/repos/{self.repo}/actions/runs/{run_id}/attempts/1/jobs?per_page={self.per_page}"
+        jobs = []
+        total = None
+        while url:
+            data, url = self._get(url)
+            total = data.get("total_count")
+            jobs.extend(data.get("jobs", []))
+        if total is not None and total != len(jobs):
+            raise GateError(f"the API gave {len(jobs)} of {total} jobs for run {run_id}: run the tool again")
+        return jobs
+
     def artifacts(self, run_id):
         if self.fixture_dir:
             return self._fixture("artifacts", run_id).get("artifacts", [])
@@ -365,6 +384,9 @@ def load_workflow_lists(path):
     for entry in data["expected"]:
         if entry.get("may_skip") and not entry.get("skip_reason"):
             problems.append(f"{entry.get('path')}: may_skip needs a skip_reason")
+        jobs = entry.get("jobs")
+        if jobs is not None and not (isinstance(jobs, list) and jobs and all(isinstance(j, str) and j for j in jobs)):
+            problems.append(f"{entry.get('path')}: jobs must be a list of job names that is not empty")
     for entry in data["not_expected"]:
         if not entry.get("reason"):
             problems.append(f"{entry.get('path')}: a not_expected workflow needs a reason")
@@ -386,6 +408,67 @@ def check_lists_cover(lists, files, where):
             + ", ".join(unknown)
             + ". Add it to 'expected' or to 'not_expected' (with a reason)."
         )
+
+
+def matrix_jobs(text):
+    """The names that GitHub gives to the jobs of a workflow file, or None for a form that this function does not know.
+
+    It knows a job with no matrix, and a job with a matrix of one list. PyYAML is not in the image of the docs check.
+    """
+    names = []
+    lines = [re.sub(r"(^|\s)#.*$", "", line).rstrip() for line in text.splitlines()]
+    if "jobs:" not in lines:
+        return None
+    lines = lines[lines.index("jobs:") + 1:]
+    starts = [i for i, line in enumerate(lines) if re.match(r"^  [\w-]+:$", line)]
+    for start, end in zip(starts, starts[1:] + [len(lines)]):
+        name = lines[start].strip()[:-1]
+        body = "\n".join(lines[start + 1:end])
+        if re.search(r"^    name:", body, re.M):
+            return None
+        matrix = re.search(r"^      matrix:\n((?:(?: {8}.*)?\n)*)", body + "\n", re.M)
+        if matrix is None:
+            names.append(name)
+            continue
+        keys = re.findall(r"^        ([\w-]+):", matrix.group(1), re.M)
+        values = re.search(r"^        [\w-]+: *\[([^\]]*)\]", matrix.group(1), re.M)
+        if len(keys) != 1 or values is None:
+            return None
+        names += [f"{name} ({value.strip()})" for value in values.group(1).split(",") if value.strip()]
+    return names
+
+
+def check_jobs_agree(lists, root):
+    """Stop if a "jobs" list and the workflow file do not have the same jobs."""
+    for entry in lists["expected"]:
+        if "jobs" not in entry:
+            continue
+        with open(os.path.join(root, entry["path"]), encoding="utf-8") as fh:
+            names = matrix_jobs(fh.read())
+        if names is None:
+            raise GateError(f"{entry['path']}: the tool cannot read the job names of this file")
+        if sorted(names) != sorted(entry["jobs"]):
+            only_file = sorted(set(names) - set(entry["jobs"]))
+            only_list = sorted(set(entry["jobs"]) - set(names))
+            raise GateError(f"{entry['path']}: jobs only in the file: {only_file}, jobs only in the list: {only_list}")
+
+
+def judge_jobs(entry, wanted, api):
+    """Return a reason if a job of the list is absent or not green in attempt 1 of a green run."""
+    if not wanted or entry["result"] != GREEN:
+        return None
+    found = {}
+    for job in api.jobs(entry["run_id"]):
+        found.setdefault(job.get("name"), []).append(job.get("conclusion"))
+    bad = [f"{name} ({found[name][0]})" if name in found else f"{name} (absent)"
+           for name in wanted if found.get(name) != ["success"]]
+    entry["jobs_not_green"] = bad
+    if not bad:
+        return None
+    entry["result"] = RED
+    label = "{name} ({path}): run {run_id} ({event}, {head_branch})".format(**entry)
+    url = entry["html_url"] or ""
+    return f'{label}: a job of the list does not have the conclusion "success": {", ".join(bad)}. {url}'
 
 
 def run_entry(run, api):
@@ -454,6 +537,7 @@ def evaluate_github(sha, lists, files, runs, api):
             "may_skip": bool(entry.get("may_skip")),
             "skip_reason": entry.get("skip_reason"),
             "role": entry.get("role"),
+            "jobs": entry.get("jobs"),
             "file_in_commit": path in files,
             "runs": [],
         }
@@ -472,6 +556,7 @@ def evaluate_github(sha, lists, files, runs, api):
             continue
         workflow = workflows.get(path)
         reason, warning = judge_run(entry, workflow["may_skip"] if workflow else False)
+        reason = reason or judge_jobs(entry, workflow["jobs"] if workflow else None, api)
         if reason:
             reasons[entry["result"]].append(reason)
         if warning:
@@ -918,6 +1003,9 @@ def self_test():
             absent = [entry["path"] for entry in lists["expected"] + lists["not_expected"] if entry["path"] not in files]
             if absent:
                 raise GateError("the lists name a file that this checkout does not have: " + ", ".join(absent))
+            print(f"ok         {name}")
+            name = "the job lists agree with the workflow files of this checkout"
+            check_jobs_agree(lists, os.path.join(HERE, "..", ".."))
             print(f"ok         {name}")
         except GateError as error:
             differences += 1

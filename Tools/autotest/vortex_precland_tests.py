@@ -19,6 +19,7 @@ from pymavlink import mavutil
 
 from vehicle_test_suite import NotAchievedException
 from vehicle_test_suite import Test
+from vortex_landing_tests import UpdraftMissed
 from vortex_sensor_record import SENSOR_SPEEDUP
 from vortex_status_tests import FENCE
 from vortex_status_tests import OTHER
@@ -32,9 +33,10 @@ NAN = float("nan")
 def deck_model(amplitude_m, period_s, phase, descent_ms, height_m, longest_s):
     '''The calculation behind the table "A deck that moves" of section 3.10 of the developer guide: a vehicle with a simple
     vertical controller goes down to a deck that goes up and down as a sine. phase is the phase of the deck at the start, and
-    height_m the height above the deck. Returns the time of the first contact and the time of the landing (None: no landing
-    in longest_s). The numbers of the vehicle are a hover throttle of 0.4, a thrust of 6 % of the weight at zero throttle, a
-    motor lag of 0.05 s, and the default gains. Do not adjust them to a result of the simulator'''
+    height_m the height above the deck. Returns the time of the first contact, the time of the landing (None: no landing
+    in longest_s) and the end of the last time in the air (None: no contact). The numbers of the vehicle are a hover
+    throttle of 0.4, a thrust of 6 % of the weight at zero throttle, a motor lag of 0.05 s, and the default gains. Do not
+    adjust them to a result of the simulator'''
     STEP = 0.0025
     GRAVITY = 9.81
     HOVER = 0.4
@@ -52,6 +54,7 @@ def deck_model(amplitude_m, period_s, phase, descent_ms, height_m, longest_s):
     target = height
     (accel, integrator, motors, filtered, signs_s) = (0.0, 0.0, HOVER, 0.0, 0.0)
     contact = None
+    air_end = None
     t = 0.0
     while t < longest_s:
         target -= descent_ms * STEP
@@ -69,8 +72,10 @@ def deck_model(amplitude_m, period_s, phase, descent_ms, height_m, longest_s):
             speed = deck_speed(t + STEP)
             height = deck(t + STEP)
             if contact is None:
-                contact = t
+                contact = air_end = t
         else:
+            if contact is not None:
+                air_end = t
             accel = free
             speed += free * STEP
             height = height_new
@@ -79,9 +84,9 @@ def deck_model(amplitude_m, period_s, phase, descent_ms, height_m, longest_s):
         signs = at_lower_limit and abs(filtered) <= 1 and abs(speed) < 1
         signs_s = signs_s + STEP if signs else 0.0
         if signs_s >= 1:
-            return (contact, t)
+            return (contact, t, air_end)
         t += STEP
-    return (contact, None)
+    return (contact, None, air_end)
 
 
 class LandingPad:
@@ -552,12 +557,8 @@ class VortexPrecLandTests:
             mark = pad.mark()
             self.change_mode("LAND")
             self.vortex_fault_wait_text("PrecLand: pad time limit, straight down", 40)
-            after = pad.now()[0] - pad.track[mark][0]
+            wait_start = pad.track[mark][0]
             height = pad.height()
-            self.progress("the limit came after %.1f s, at %.1f m" % (after, height))
-            # a text needs less than 1 s of vehicle time to come to the test. 2 s more are for a slow computer
-            if not 19 <= after <= 23:
-                raise NotAchievedException("the limit came after %.1f s, want 20 s" % after)
             if height < self.VX_PAD_ALT - 1:
                 raise NotAchievedException("the vehicle did not wait for the pad: the height is %.1f m" % height)
             stop = pad.now()
@@ -588,6 +589,14 @@ class VortexPrecLandTests:
             self.vortex_fault_wait_text("PrecLand: pad time limit, straight down", 15)
             self.vortex_pad_landed(pad)
             self.vortex_pad_check("the climb", pad.climb(mark), 0.5)
+
+            # The time of the text in the log does not depend on the computer. The first hold is the 20 s of PLND_LIM_TIME. The
+            # mode change comes less than 1 s after the mark, and the speed goes from the descent to 0 in less than 1 s. 1 s
+            # more is for a wait that stops for some loops: only the loops with a wait count
+            after = self.vortex_log_text_time("PrecLand: pad time limit, straight down", wait_start) - wait_start
+            self.progress("the limit came after %.1f s" % after)
+            if not 19 <= after <= 23:
+                raise NotAchievedException("the limit came after %.1f s, want 20 s" % after)
         finally:
             self.vortex_pad_close(companion)
 
@@ -1233,6 +1242,10 @@ class VortexPrecLandTests:
 
         Each part has 30 s after the lift. The search has 60 s (PLND_LIM_TIME). The land detector does not accept a landing
         while a healthy rangefinder shows 2 m or more, so the vehicle is above the range of the sensor. Time: about 200 s"""
+        self.vortex_fly_updraft("the search and the hold", self.vortex_pad_moving_updraft)
+
+    def vortex_pad_moving_updraft(self):
+        '''one flight of VortexPrecLandMovingUpdraft'''
         RANGE = 10
         ALT = RANGE + 5
         UPDRAFT = {"seconds": 30, "lift_s": 12, "climb": 0.7}
@@ -1291,11 +1304,13 @@ class VortexPrecLandTests:
                 self.progress("%s: all signs of a landing were there for %.1f s, and the land detector accepted %u records. "
                               "In %.1f s: %s" % (name, longest[name], len(accepted[name]), end_s - start_s, texts[name]))
             for (name, _, _) in windows:
-                if longest[name] < 2:
-                    raise NotAchievedException("test error: %s: the signs of a landing were there for %.1f s of 2 s: %s" %
-                                               (name, longest[name], texts[name]))
                 if accepted[name]:
                     raise NotAchievedException("%s: the land detector accepted signs: %s" % (name, accepted[name][:3]))
+            # the last check, after each check of the vehicle
+            for (name, _, _) in windows:
+                if longest[name] < 2:
+                    raise UpdraftMissed("test error: %s: the signs of a landing were there for %.1f s of 2 s: %s" %
+                                        (name, longest[name], texts[name]))
         finally:
             self.vortex_pad_close(companion)
 
@@ -1470,12 +1485,20 @@ class VortexPrecLandTests:
             # The signs of a contact need 0.2 s, and the relax of the lean 1.5 s. The landing needs 1 s of its signs, and the
             # motors 1 s to stop
             self.vortex_pad_check("the time from the touchdown to the stop of the motors in s", stopped - contact[0], 6)
-            # A relax against the earth leans the vehicle by 10 degrees against 5 m/s. The speed can differ from the ship by
-            # 0.3 m/s (PLND_MOV_RSPD), and by 0.3 m/s more from the controller: 1.2 m/s^2, or 7 degrees
-            leans = [d for (t, d) in lean if contact[0] + 0.5 < t < stopped]
-            if len(leans) < 5:
+            # The mean lean from 0.5 s to 1.5 s after the contact. The landing comes later than this (1.6 s, section 3.10 of
+            # the developer guide). The relax starts 0.2 s after the contact, with a time constant of 0.5 s. So in this time
+            # the damping has 76 % of its value, and the demand of the controller from before the contact has 24 %.
+            # - A relax against the earth: the damping is 1.7 m/s^2, or 9.8 degrees, and the mean is 7.5 degrees.
+            # - A relax against the deck: on the deck the vehicle has the speed of the ship. The estimated speed of the ship
+            #   can have an error of 0.3 m/s (PLND_MOV_RSPD): 2 * 0.3 = 0.6 m/s^2, or 3.5 degrees. The demand from before has
+            #   0.3 m/s more: 1.2 m/s^2, or 7 degrees. The mean is 0.76 * 3.5 + 0.24 * 7 = 4.4 degrees at most.
+            # The limit is between the two. One value of a correct landing can be 7 degrees: the largest value is no proof
+            leans = [d for (t, d) in lean if contact[0] + 0.5 < t < contact[0] + 1.5]
+            if len(leans) < 10:
                 raise NotAchievedException("test error: only %u values of the lean after the touchdown" % len(leans))
-            self.vortex_pad_check("the lean against the movement after the touchdown in degrees", max(leans), 7)
+            self.progress("the largest lean against the movement is %.1f degrees" % max(leans))
+            self.vortex_pad_check("the mean lean against the movement after the touchdown in degrees",
+                                  sum(leans) / len(leans), 6)
 
             # a vehicle beside the deck has the speed 0
             pad.run(5)
@@ -1659,8 +1682,8 @@ class VortexPrecLandTests:
                 phase = math.atan2((found["height"] - deck_height) / amplitude, found["speed"] / (amplitude * w))
             runs = [deck_model(amplitude, period, phase, found["demand"] + descent, found["above"] + above, 30)
                     for descent in (0, -0.05, 0.05) for above in (0, -0.05, 0.05)]
-            contacts = [contact for (contact, _) in runs]
-            delays = [landing - contact for (contact, landing) in runs if landing is not None]
+            contacts = [contact for (contact, _, _) in runs]
+            delays = [landing - contact for (contact, landing, _) in runs if landing is not None]
             text = "never"
             if delays:
                 text = "%.1f s to %.1f s%s" % (min(delays), max(delays), "" if len(delays) == len(runs) else ", or never")
@@ -1684,9 +1707,15 @@ class VortexPrecLandTests:
                     problems.append("%s: test error: the model has a landing" % what)
                 if found["landing"] is not None:
                     problems.append("%s: a landing" % what)
-                # at the contact the motors still carry the vehicle, and the deck can go down below it. The model has this for
-                # less than 2 s
-                if found["stays"] > 3:
+                # At the contact the motors still carry the vehicle, and the deck can go down below it. Then the vehicle is
+                # in the air until the deck comes back. A small change of the phase starts or prevents this, so the limit is
+                # the longest time of the model for all phases of the row, with 0.2 s more as for the touchdown
+                starts = [deck_model(amplitude, period, math.radians(degrees), found["demand"], found["above"], 2 * period)
+                          for degrees in range(0, 360, 10)]
+                longest = max(air_end - contact for (contact, _, air_end) in starts if contact is not None)
+                self.progress("%s: in the air until %.1f s after the touchdown (model %.1f s at most)" %
+                              (what, found["stays"], longest))
+                if found["stays"] > longest + 0.2:
                     problems.append("%s: the vehicle was in the air %.1f s after the touchdown" % (what, found["stays"]))
                 if not told:
                     problems.append("%s: no text for the pilot" % what)
@@ -1818,9 +1847,10 @@ class VortexPrecLandTests:
         release = pad.at_text("Releasing the gripper")
         self.progress("%s: the release is at %.2f m north, %.2f m east of the planned point, %.2f m height" %
                       (what, release[1] - planned, release[2], release[3]))
-        # the load must be on the ground: its height is the height of the aircraft less the line. The barometer has an error of
-        # less than 0.1 m
-        self.vortex_pad_check("%s: the height of the load at the release" % what, release[3] - self.VX_LINE, 0.1)
+        # The load must be on the ground: its height is the height of the aircraft less the line. The height estimate has an
+        # error of less than 0.1 m at the start (the zero of the height) and at the release. One position message is 0.05 s
+        # old: with 0.5 m/s this is 0.03 m. So 0.23 m is possible with a load on the ground
+        self.vortex_pad_check("%s: the height of the load at the release" % what, release[3] - self.VX_LINE, 0.25)
         # the place must see the load, and not the landing of the aircraft on its load. The load is on the ground at 2 m, and
         # the aircraft needs 0.5 s to be sure (0.3 m). 0.5 m more are for the filter of the thrust and the barometer
         if release[3] < 1.2:
@@ -1948,10 +1978,6 @@ class VortexPrecLandTests:
             self.set_parameter("WP_SPD", 0.02)
             height = pad.height()
             self.vortex_fault_wait_text("release failed, point not reached", 30)
-            after = pad.now()[0] - tstart
-            # a text needs less than 1 s of vehicle time to come to the test. 2 s more are for a slow computer
-            if not 18 <= after <= 23:
-                raise NotAchievedException("the way back stopped after %.1f s, want 20 s" % after)
             self.vortex_pad_check("the descent in the 20 s", height - pad.height(), 0.6)
             if pad.distance(planned, 0) < 0.6:
                 raise NotAchievedException("test error: the aircraft was at the planned point")
@@ -1961,8 +1987,20 @@ class VortexPrecLandTests:
             self.set_parameter("WP_SPD", speed)
             self.change_mode("LAND")
             self.vortex_pad_landed(pad)
+            self.vortex_pad_check_way_time(tstart, 20)
         finally:
             self.vortex_pad_close(companion, mission=True)
+
+    def vortex_pad_check_way_time(self, start, want_s):
+        '''the way back of a payload place stopped after want_s. start: the vehicle time at which the test saw the end of the
+        climb. The end is the time of the text in the log, so it does not depend on the computer. The class starts its time
+        0.5 m below the start height (PLND_LIM_ERR), and the test sees 0.3 m below it: the climb slows there with 1 m/s/s, so
+        this is less than 1 s. One more s is for the period of the position messages and a height error of 0.1 m. After
+        want_s the class sends its text in the same loop: 3 s later is a different rule'''
+        after = self.vortex_log_text_time("release failed, point not reached", start) - start
+        self.progress("the way back stopped after %.1f s" % after)
+        if not want_s - 2 <= after <= want_s + 3:
+            raise NotAchievedException("the way back stopped after %.1f s, want %u s" % (after, want_s))
 
     def VortexPrecLandPlaceReturnUpdraft(self):
         """Vortex: the way back of a payload place to its planned point holds the start height. An updraft lifts the aircraft,
@@ -1970,6 +2008,10 @@ class VortexPrecLandTests:
         the lower limit. All signs of a landing are there, also the demanded descent. The aircraft stays in flight, because the
         way back does not go down to land (Copter::descends_to_land()). The log must show this state for 2 s or more: the land
         detector needs 1 s for a landing"""
+        self.vortex_fly_updraft("the way back", self.vortex_pad_place_return_updraft)
+
+    def vortex_pad_place_return_updraft(self):
+        '''one flight of VortexPrecLandPlaceReturnUpdraft'''
         what = "an updraft on the way back"
         # The land detector does not accept a landing while a healthy rangefinder shows 2 m or more. The start height is thus
         # above the range of the sensor. The descent goes into the range, where the aircraft uses the pad
@@ -2014,10 +2056,6 @@ class VortexPrecLandTests:
             if pad.at_text("release failed") is not None:
                 raise NotAchievedException("test error: the way back ended in the updraft")
             self.vortex_fault_wait_text("release failed, point not reached", 20)
-            after = pad.now()[0] - way_start
-            # refer to VortexPrecLandPlaceReturn
-            if not WAY_S - 2 <= after <= WAY_S + 3:
-                raise NotAchievedException("the way back stopped after %.1f s, want %u s" % (after, WAY_S))
             self.vortex_fault_wait_text("mission stopped, holding", 20)
             pad.wait("the start height after the updraft", 60, lambda: abs(pad.height() - ALT) < 1)
             self.vortex_assert_in_air_for(5, "%s, at the start height" % what)
@@ -2028,13 +2066,14 @@ class VortexPrecLandTests:
             self.change_mode("LAND")
             self.vortex_pad_landed(pad)
 
+            self.vortex_pad_check_way_time(way_start, WAY_S)
             (condition_s, landings) = self.vortex_landing_conditions(window)
             if landings:
                 raise NotAchievedException("FALSE LANDING above 2 m: %s" % landings[:5])
             # the land detector needs 1 s for a landing
             if condition_s < 2:
-                raise NotAchievedException("test error: all signs and the demanded descent were there for %.1f s, "
-                                           "want 2 s" % condition_s)
+                raise UpdraftMissed("test error: all signs and the demanded descent were there for %.1f s, "
+                                    "want 2 s" % condition_s)
         finally:
             self.vortex_pad_close(companion, mission=True)
 

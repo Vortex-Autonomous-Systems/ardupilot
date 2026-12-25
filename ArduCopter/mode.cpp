@@ -306,6 +306,31 @@ uint32_t Copter::get_available_mode_enabled_mask() const
     return mask;
 }
 
+// Vortex: the throttle stick gives the climb rate or the thrust in this mode
+bool Copter::throttle_stick_flies(Mode::Number mode)
+{
+    switch (mode) {
+    case Mode::Number::STABILIZE:
+    case Mode::Number::ACRO:
+    case Mode::Number::ALT_HOLD:
+    case Mode::Number::LOITER:
+    case Mode::Number::CIRCLE:
+    case Mode::Number::DRIFT:
+    case Mode::Number::SPORT:
+    case Mode::Number::FLIP:
+    case Mode::Number::AUTOTUNE:
+    case Mode::Number::POSHOLD:
+    case Mode::Number::FLOWHOLD:
+    case Mode::Number::ZIGZAG:
+    case Mode::Number::SYSTEMID:
+    case Mode::Number::AUTOROTATE:
+        return true;
+    default:
+        break;
+    }
+    return false;
+}
+
 // set_mode - change flight mode and perform any necessary initialisation
 // optional force parameter used to force the flight mode change (used only first time mode is set)
 // returns true if mode was successfully set
@@ -322,6 +347,9 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
     // return immediately if we are already in the desired mode
     if (mode == flightmode->mode_number()) {
         control_mode_reason = reason;
+        battery_land.mode_selected(mode == Mode::Number::LAND, true, reason, battery_is_critical());
+        landing_failsafe_mode_selected(reason);
+        climb_stick.same_mode(reason);
 #if AC_PRECLAND_ENABLED
         precland_mode_selected(mode, mode, reason);
 #endif
@@ -364,6 +392,7 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
         // Vortex F-18: from AUTO this is not a mode change, and the reason
         // of AUTO stays. The owner of the mode is now this reason
         control_mode_reason = reason;
+        landing_failsafe_mode_selected(reason);
         return true;
     }
 #endif
@@ -432,6 +461,7 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
         motors->armed() &&
         get_control_mode_reason() == ModeReason::FENCE_BREACHED &&
         !fence_wait_sets_mode &&    // Vortex: the return after the wait in BRAKE is not a choice of a person
+        !AP_Vehicle_BatteryLand::passes_fence_lock(mode == Mode::Number::LAND, reason) &&
         position_ok() &&            // Vortex: with a lost position the EKF failsafe and the pilot get their mode
         !ap.land_complete) {
         mode_change_failed(new_flightmode, "in fence recovery");
@@ -454,13 +484,18 @@ bool Copter::set_mode(Mode::Number mode, ModeReason reason)
     const Mode::Number mode_before = flightmode->mode_number();
 #endif
 
+    // Vortex: a mode that no person selected ignores a stick that did not fly the vehicle before
+    climb_stick.mode_entry(reason, motors->armed(), throttle_stick_flies(flightmode->mode_number()));
+
     // perform any cleanup required by previous flight mode
     exit_mode(flightmode, new_flightmode);
 
     // update flight mode
     flightmode = new_flightmode;
     control_mode_reason = reason;
+    battery_land.mode_selected(mode == Mode::Number::LAND, false, reason, battery_is_critical());
     landing_demand.mode_changed();
+    landing_failsafe_mode_selected(reason);
 #if AP_EXTERNAL_CONTROL_ENABLED
     external_control.note_mode_entry();
 #endif
@@ -804,7 +839,7 @@ bool Mode::landing_target_cut_off() const
 {
 #if AP_EXTERNAL_CONTROL_ENABLED
     const AP_ExternalControl *external_control = AP::externalcontrol();
-    return external_control != nullptr && external_control->companion_locked_out();
+    return external_control != nullptr && external_control->companion_cut_off();
 #else
     return false;
 #endif
@@ -1136,7 +1171,8 @@ void Mode::land_run_vertical_control(bool pause_descent)
 #endif
     }
 
-    if (is_negative(climb_rate_ms)) {
+    // land_run_horizontal_control() can change the mode: a high throttle stick ends the landing
+    if (AC_LandingStatement::lands(climb_rate_ms, copter.flightmode->is_landing())) {
         copter.descends_to_land();
     }
 

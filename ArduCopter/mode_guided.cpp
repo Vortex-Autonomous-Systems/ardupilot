@@ -31,10 +31,6 @@ struct Guided_Limit {
     Vector3p start_pos_ned_m;   // start position as an offset from home in m. used for checking horiz_max limit
 } static guided_limit;
 
-// Vortex: the limits of a companion segment that a mode change interrupted
-static Guided_Limit guided_limit_interrupted;
-static bool guided_limit_is_interrupted;
-
 bool ModeGuided::takeoff_complete;      // true once takeoff has completed (used to trigger retracting of landing gear)
 
 // init - initialise guided controller
@@ -57,7 +53,11 @@ bool ModeGuided::init(bool ignore_checks)
 void ModeGuided::note_new_target()
 {
 #if AP_EXTERNAL_CONTROL_ENABLED
-    copter.external_control.note_guided_target();
+    if (copter.external_control.note_guided_target()) {
+        // A pause of a person ends the control of the companion. Thus a person gave the control back
+        // after a pause that is still on: the vehicle flies the target of the companion
+        _paused = false;
+    }
 #endif
 }
 
@@ -1058,9 +1058,6 @@ void ModeGuided::angle_control_run()
     if (!guided_angle_state.use_thrust) {
         // constrain climb rate
         climb_rate_ms = constrain_float(guided_angle_state.climb_rate_ms, -wp_nav->get_default_speed_down_ms(), wp_nav->get_default_speed_up_ms());
-        if (is_negative(climb_rate_ms)) {
-            copter.descends_to_land();
-        }
 
         // get avoidance adjusted climb rate
         climb_rate_ms = get_avoidance_adjusted_climbrate_ms(climb_rate_ms);
@@ -1077,6 +1074,11 @@ void ModeGuided::angle_control_run()
             pos_control->D_init_controller();
             guided_angle_state.use_thrust = false;
         }
+    }
+
+    // Vortex: the target points down, and the controller gets a descent. With a thrust target the rate is zero
+    if (AC_LandingStatement::goes_down(guided_angle_state.climb_rate_ms, climb_rate_ms)) {
+        copter.descends_to_land();
     }
 
     // interpret positive climb rate or thrust as triggering take-off
@@ -1165,29 +1167,6 @@ void ModeGuided::limit_clear()
     guided_limit.horiz_max_m = 0.0f;
 }
 
-// Vortex: AUTO starts: keep the limits of the segment, then clear them. A second start of AUTO before
-// the mission runs keeps the first copy
-void ModeGuided::limit_interrupt()
-{
-    if (!guided_limit_is_interrupted) {
-        guided_limit_interrupted = guided_limit;
-        guided_limit_is_interrupted = true;
-    }
-    limit_clear();
-}
-
-// Vortex: a companion segment starts. A segment that continues keeps its limits, its start time and
-// its start position
-void ModeGuided::limit_start(bool continues)
-{
-    if (!continues) {
-        limit_init_time_and_pos();
-    } else if (guided_limit_is_interrupted) {
-        guided_limit = guided_limit_interrupted;
-    }
-    guided_limit_is_interrupted = false;
-}
-
 // limit_set - set guided timeout and movement limits
 void ModeGuided::limit_set(uint32_t timeout_ms, float alt_min_m, float alt_max_m, float horiz_max_m)
 {
@@ -1198,7 +1177,7 @@ void ModeGuided::limit_set(uint32_t timeout_ms, float alt_min_m, float alt_max_m
 }
 
 // limit_init_time_and_pos - initialise guided start time and position as reference for limit checking
-//  only called from limit_start()
+//  only called from ModeAuto::nav_guided_start(). Vortex: no other function changes them, so a segment can continue
 void ModeGuided::limit_init_time_and_pos()
 {
     // initialise start time
@@ -1208,10 +1187,10 @@ void ModeGuided::limit_init_time_and_pos()
     guided_limit.start_pos_ned_m = pos_control->get_pos_estimate_NED_m();
 }
 
-// Vortex: true if the limits have a time limit
-bool ModeGuided::limit_has_timeout() const
+// Vortex: the time limit, 0 if the limits have none
+uint32_t ModeGuided::limit_timeout_ms() const
 {
-    return guided_limit.timeout_ms > 0;
+    return guided_limit.timeout_ms;
 }
 
 // limit_check - returns true if guided mode has breached a limit
@@ -1327,8 +1306,8 @@ bool ModeGuided::pause()
 {
     _paused = true;
 #if AP_EXTERNAL_CONTROL_ENABLED
-    // Vortex: only a person gives a pause
-    copter.external_control.note_person();
+    // Vortex: only a person gives a pause. The vehicle stops for this person, so it is a target of a person
+    copter.external_control.note_guided_target();
 #endif
     return true;
 }
@@ -1336,6 +1315,10 @@ bool ModeGuided::pause()
 // resume guided mode
 bool ModeGuided::resume()
 {
+    // Vortex: with no pause, the vehicle only holds, and nothing continues
+    if (!_paused) {
+        return false;
+    }
     _paused = false;
 #if AP_EXTERNAL_CONTROL_ENABLED
     copter.external_control.note_person();

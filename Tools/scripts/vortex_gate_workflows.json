@@ -4,6 +4,7 @@
     "Tools/scripts/vortex_fleet_gate.py reads this file.",
     "expected: each workflow must have one run or more on the gated commit. The first attempt of each run must have the conclusion 'success'. With may_skip, the conclusion 'skipped' is also permitted, and skip_reason gives the cause.",
     "not_expected: the workflows of the repository that are not gate workflows, each with a reason. With runs_count true, a run of such a workflow on the gated commit counts all the same: a first attempt that is not green blocks. With runs_count false, the runs do not count.",
+    "jobs: the names of the jobs that attempt 1 of each run must have, with the conclusion 'success'. The self test of the tool compares them with the workflow file. Change the two together.",
     "A workflow file that is in neither list stops the gate tool. Add each new workflow file to one of the two lists.",
     "The expected list comes from the 22 workflows that ran on commit 26000a607193a42c9c3f118e2a12c7d359a821a2, and the workflow 'vortex release image' (ruling S-83).",
     "role 'release_image': the gate record names the green runs of this workflow and their artifacts. The artifacts have the SHA-256 values of the release image."
@@ -48,7 +49,17 @@
     {
       "name": "test dds",
       "path": ".github/workflows/test_dds.yml",
-      "may_skip": false
+      "may_skip": false,
+      "jobs": [
+        "build (sitl)",
+        "build (stm32h7)",
+        "build (cube)",
+        "build (sitltest-copter)",
+        "build (sitltest-copter-loss)",
+        "build (sitltest-copter-rules)",
+        "build (sitltest-plane)",
+        "build (sitltest-rover)"
+      ]
     },
     {
       "name": "test Linux SBC",
@@ -78,7 +89,31 @@
     {
       "name": "test copter",
       "path": ".github/workflows/test_sitl_copter.yml",
-      "may_skip": false
+      "may_skip": false,
+      "jobs": [
+        "build (base)",
+        "build (clang)",
+        "autotest (sitltest-copter-tests1a)",
+        "autotest (sitltest-copter-tests1b)",
+        "autotest (sitltest-copter-tests1c)",
+        "autotest (sitltest-copter-tests1d)",
+        "autotest (sitltest-copter-tests1e)",
+        "autotest (sitltest-copter-tests1f)",
+        "autotest (sitltest-copter-tests1g)",
+        "autotest (sitltest-copter-tests1h)",
+        "autotest (sitltest-copter-tests1i)",
+        "autotest (sitltest-copter-tests1j)",
+        "autotest (sitltest-copter-tests1k)",
+        "autotest (sitltest-copter-tests1l)",
+        "autotest (sitltest-copter-tests1m)",
+        "autotest (sitltest-copter-tests1n)",
+        "autotest (sitltest-copter-tests1o)",
+        "autotest (sitltest-copter-tests2a)",
+        "autotest (sitltest-copter-tests2b)",
+        "autotest (sitltest-copter-tests3a)",
+        "build-gcc-heli",
+        "autotest-heli (sitltest-heli)"
+      ]
     },
     {
       "name": "test ap_periph",
@@ -88,12 +123,29 @@
     {
       "name": "test plane",
       "path": ".github/workflows/test_sitl_plane.yml",
-      "may_skip": false
+      "may_skip": false,
+      "jobs": [
+        "build (base)",
+        "build (clang)",
+        "autotest (sitltest-plane-tests1a)",
+        "autotest (sitltest-plane-tests1b)",
+        "autotest (sitltest-plane-tests1c)",
+        "autotest (sitltest-plane-tests1m)",
+        "autotest (sitltest-quadplane)"
+      ]
     },
     {
       "name": "test rover",
       "path": ".github/workflows/test_sitl_rover.yml",
-      "may_skip": false
+      "may_skip": false,
+      "jobs": [
+        "build (base)",
+        "build (clang)",
+        "autotest (sitltest-rover)",
+        "autotest (sitltest-rover-tests1m)",
+        "autotest (sitltest-sailboat)",
+        "autotest (sitltest-balancebot)"
+      ]
     },
     {
       "name": "test sub",

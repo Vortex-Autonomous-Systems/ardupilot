@@ -399,9 +399,18 @@ public:
     ///
     /// @param  force_save     If true then force save even if default
     ///
-    /// @return                True if the variable was saved successfully.
+    /// @return                False if the variable is not saved, for example
+    ///                        because the parameter storage is full. True if
+    ///                        the storage has the value, or if the value is
+    ///                        the default and needs no save.
     ///
-    void save_sync(bool force_save, bool send_to_gcs);
+    bool save_sync(bool force_save, bool send_to_gcs);
+
+    // Vortex: true if save(force_save) of the present value can end well: the
+    // storage has the name, or it has room for a new name, or the value is the
+    // default and needs no save. It writes nothing. While the storage has
+    // room for each type, it does not read the storage
+    bool can_save(bool force_save) const WARN_IF_UNUSED;
 
     // Vortex F-19: the number of saves that the save queue can take
     // now. save() waits when the queue is full. A thread that must not wait
@@ -553,7 +562,39 @@ public:
 
     /// Returns the next scalar variable in _var_info, recursing into groups
     /// as needed
-    static AP_Param *       next_scalar(ParamToken *token, enum ap_var_type *ptype, float *default_val = nullptr);
+    ///
+    /// Vortex: with skip_disabled false, it also returns the variables of a
+    /// function that is off (its ENABLE is 0)
+    static AP_Param *       next_scalar(ParamToken *token, enum ap_var_type *ptype, float *default_val = nullptr, bool skip_disabled = true);
+
+    // Vortex: the names that the parameter storage has, for a reader of the
+    // saved values (@PARAM/param.pck?stored=1). init() reads the headers of
+    // the storage one time. A name that is new after that is not in the
+    // index. A value comes from the storage at the time of get(). This class
+    // writes nothing
+    class StoredIndex {
+    public:
+        StoredIndex() {}
+        ~StoredIndex();
+        CLASS_NO_COPY(StoredIndex);
+
+        // false if there is no memory for the index
+        bool init() WARN_IF_UNUSED;
+
+        // true if the storage has the scalar parameter of the token
+        bool contains(const ParamToken &token, enum ap_var_type ptype) const WARN_IF_UNUSED;
+
+        // copy the saved value of a scalar parameter: type_size(ptype) bytes.
+        // false if the storage does not have the parameter
+        bool get(const ParamToken &token, enum ap_var_type ptype, void *value) const WARN_IF_UNUSED;
+
+    private:
+        struct Entry;
+        const Entry *find(const ParamToken &token, enum ap_var_type ptype) const;
+
+        Entry *entries = nullptr;
+        uint16_t num_entries = 0;
+    };
 
     /// get the size of a type in bytes
     static uint8_t				type_size(enum ap_var_type type);
@@ -752,6 +793,15 @@ private:
     static uint16_t             get_key(const Param_header &phdr);
     static void                 set_key(Param_header &phdr, uint16_t key);
     static bool                 is_sentinel(const Param_header &phrd);
+
+    // Vortex: true if a new variable of this type fits at ofs, the end of
+    // the used storage, with its header and a new end mark
+    static bool                 room_at(uint16_t ofs, enum ap_var_type type);
+
+    // Vortex: true if the value of a scalar is the default, so that a save
+    // with no force needs no new name in the storage
+    bool                        is_default_for_save(enum ap_var_type type, const struct Info &info,
+                                                    const struct GroupInfo *ginfo, float &default_value) const;
     static bool                 scan(
                                     const struct Param_header *phdr,
                                     uint16_t *pofs);

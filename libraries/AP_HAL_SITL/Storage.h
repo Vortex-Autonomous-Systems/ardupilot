@@ -32,6 +32,7 @@ public:
 
     void _timer_tick(void) override;
     bool healthy(void) override;
+    bool write_pending(void) override;
 
 private:
     enum class StorageBackend: uint8_t {

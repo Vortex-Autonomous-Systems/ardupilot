@@ -25,6 +25,7 @@
 
 #include <AP_HAL/Semaphores.h>
 
+#include <AP_Vehicle/AP_Vehicle_config.h>       // Vortex: AP_VEHICLE_POSITION_WATCH_ENABLED
 #include "AP_AHRS_Backend.h"
 #include <AP_NavEKF2/AP_NavEKF2.h>
 #include <AP_NavEKF3/AP_NavEKF3.h>
@@ -365,6 +366,34 @@ public:
     // return the amount of NE position change in meters due to the last reset
     // returns the time of the last reset or 0 if no reset has ever occurred
     uint32_t getLastPosNorthEastReset(Vector2f &pos);
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: the sum of the steps of the NE position (m) since the start, and their number: the resets and the lane
+    // switches of EKF3 while it is active, and the step to a different estimator. Each reader can use it, because it
+    // takes nothing from the controllers
+    void get_position_step_sum(Vector2f &sum, uint16_t &count) const {
+        sum = position_steps.sum;
+        count = position_steps.count;
+    }
+
+    // Vortex: does the active estimator use measurements of the horizontal position? NOT_MEASURED starts about 1 s
+    // after the last one. The estimator then flies on with its estimate, or it has no position. EKF3 and DCM know it
+    enum class PositionSource : uint8_t {
+        UNKNOWN,
+        MEASURED,
+        NOT_MEASURED,
+    };
+    PositionSource get_position_source(void) const;
+
+    // Vortex: true if EKF3 is the active estimator
+    bool ekf3_is_active(void) const;
+
+    // Vortex: true if the active estimator is not the one of AHRS_EKF_TYPE: the vehicle uses its backup
+    bool backup_estimator_is_active(void) const { return active_EKF_type() != configured_ekf_type(); }
+#endif  // AP_VEHICLE_POSITION_WATCH_ENABLED
+
+    // Vortex: the name of the active estimator for a text
+    const char *active_estimator_name(void) const;
 
     // return the amount of NE velocity change in meters/sec due to the last reset
     // returns the time of the last reset or 0 if no reset has ever occurred
@@ -1045,6 +1074,17 @@ private:
         Vector3f velocity_NED;
         bool velocity_NED_ok;
     } state;
+
+#if AP_VEHICLE_POSITION_WATCH_ENABLED
+    // Vortex: see get_position_step_sum()
+    struct {
+        Vector2f sum;
+        uint16_t count;
+        Vector2f ekf3_sum;      // the values of EKF3 at the last look
+        uint16_t ekf3_count;
+    } position_steps;
+    void update_position_steps(EKFType old_type, bool old_location_ok, const Location &old_location);
+#endif
 
     /*
      *  backends (and their results)

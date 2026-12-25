@@ -5,7 +5,10 @@
  */
 #include <AP_gtest.h>
 
+#include <fenv.h>
+
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Math/AP_Math.h>
 #include <AC_Avoidance/AC_Avoid_ReturnView.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
@@ -133,6 +136,32 @@ TEST_F(ReturnView, VeryNearBlocks)
     }
 }
 
+// An angle that is not a number gives no direction: the message has no effect, and the data gets old
+TEST_F(ReturnView, AngleThatIsNotFinite)
+{
+    cm[0] = 1000;
+    send();
+    ASSERT_EQ(1U, view.messages());
+    fill(FREE_CM);
+    for (const float offset : { NAN, INFINITY, -INFINITY }) {
+        view.set(1400, cm, 5, offset, mount(false), 20, MAX_CM, 0, Vector2f(), 0);
+        EXPECT_EQ(1U, view.messages());
+        EXPECT_FALSE(view.good(1501));
+        EXPECT_EQ(Way::BLOCKED, view.way(0, 2, 100));
+        float angle = 0;
+        EXPECT_FALSE(view.turn(90, angle));
+        EXPECT_FLOAT_EQ(0, angle);
+    }
+    // the first message
+    View other;
+    other.set(1000, cm, 5, NAN, mount(false), 20, MAX_CM, 0, Vector2f(), 0);
+    EXPECT_FALSE(other.good(1000));
+    // the next correct message operates
+    view.set(1600, cm, 5, 0, mount(false), 20, MAX_CM, 0, Vector2f(), 0);
+    EXPECT_TRUE(view.good(1600));
+    EXPECT_EQ(Way::FREE, view.way(0, 2, 100));
+}
+
 TEST_F(ReturnView, HeadingAndOffset)
 {
     cm[0] = 1000;
@@ -154,7 +183,15 @@ TEST_F(ReturnView, HeadingAndOffset)
     const uint32_t before = view.messages();
     view.set(1000, cm, 0, 0, mount(false), 20, MAX_CM, 0, Vector2f(), 0);
     view.set(1000, cm, 46, 0, mount(false), 20, MAX_CM, 0, Vector2f(), 0);
-    view.set(1000, cm, NAN, 0, mount(false), 20, MAX_CM, 0, Vector2f(), 0);
+    // SITL stops at a floating point exception. volatile: the compiler must not calculate the result
+    volatile float width;
+    for (const float bad : { NAN, INFINITY, -INFINITY }) {
+        width = bad;
+        feclearexcept(FE_INVALID);
+        view.set(1000, cm, width, 0, mount(false), 20, MAX_CM, 0, Vector2f(), 0);
+        EXPECT_EQ(fetestexcept(FE_INVALID), 0) << bad;
+    }
+    feclearexcept(FE_INVALID);
     EXPECT_EQ(before, view.messages());
 }
 

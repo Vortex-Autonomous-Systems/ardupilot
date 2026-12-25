@@ -69,6 +69,14 @@ One JSON object:
 | `version` | string | `major.minor.patch` |
 | `fw_string` | string | the firmware string, as in `AUTOPILOT_VERSION` and the log |
 | `vendor_line` | string | `AP_BUILD_IDENTITY_VENDOR_LINE`, `"vortex"` in this fork |
+| `boot_count` | integer or null | the number of the boots (`STAT_BOOTCNT`); null in a build with no statistics |
+| `time_since_boot_ms` | integer | the time since the boot at the read, ms (32 bits) |
+
+The last two fields are not a part of the identity: they are different at each
+read or each boot. A reader compares them with the values of its last read. A
+different `boot_count` or a smaller `time_since_boot_ms` shows that the
+autopilot started again. `boot_count` starts again when the parameters are
+erased.
 
 A firmware without this library has no `build.json` (the FTP open fails
 with "file not found").
@@ -115,11 +123,15 @@ will be:
   plain textbook reference over every length 0..1024 at eight alignments,
   random splits, and multi-MB inputs (random content in random and 4 KB
   slices, and erased flash). Runs with the unit tests on every CI run.
+- `tests/test_build_identity_state.cpp`: while the calculation runs, the
+  file and `VBLD` have no sum.
 - Not yet measured on hardware: the CPU figures above are estimates until
   the first props-off bench run records `@SYS/threads.txt` and the
   boot-to-hash-done time from `VBLD` on a Cube.
 - `Tools/autotest/arducopter.py` `BuildIdentity`: reads `@SYS/build.json`
   over MAVLink FTP from SITL and compares it with the SHA-256 and size of the
-  binary under test, `git rev-parse HEAD`, and the `VBLD` log message.
+  binary under test, `git rev-parse HEAD`, and the `VBLD` log message. It
+  compares `boot_count` with `STAT_BOOTCNT` before and after a reboot, and
+  `time_since_boot_ms` with the time of the vehicle.
 - The ChibiOS build checks the image bounds against the `.bin`
   (`Tools/ardupilotwaf/chibios.py`).

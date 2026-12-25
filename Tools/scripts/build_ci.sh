@@ -120,7 +120,7 @@ function run_autotest() {
     if [ "$NAME" == "Plane" ]; then
         w="$w --num-aux-imus=2"
     fi
-    if [ "$NAME" == "CopterDDS" ]; then
+    if [[ "$NAME" == *DDS ]]; then
         # Vortex S-150, U-19: the Vortex autotests that need DDS
         w="$w --enable-DDS"
     fi
@@ -182,6 +182,26 @@ for t in $CI_BUILD_TARGET; do
         run_autotest "Copter" "build.Copter" "test.CopterTests1j"
         continue
     fi
+    if [ "$t" == "sitltest-copter-tests1k" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1k"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests1l" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1l"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests1m" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1m"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests1n" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1n"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests1o" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1o"
+        continue
+    fi
     if [ "$t" == "sitltest-copter-tests2a" ]; then
         run_autotest "Copter" "build.Copter" "test.CopterTests2a"
         continue
@@ -213,6 +233,10 @@ for t in $CI_BUILD_TARGET; do
        run_autotest "Plane" "build.Plane" "test.PlaneTests1c"
         continue
     fi
+    if [ "$t" == "sitltest-plane-tests1m" ]; then
+        run_autotest "Plane" "build.Plane" "test.PlaneTests1m"
+        continue
+    fi
     if [ "$t" == "sitltest-quadplane" ]; then
         run_autotest "QuadPlane" "build.Plane" "test.QuadPlane"
         continue
@@ -221,7 +245,11 @@ for t in $CI_BUILD_TARGET; do
         sudo apt-get update || /bin/true
         sudo apt-get install -y ppp || /bin/true
         pppd --help # fail with `command not found` if ppp install failed
-        run_autotest "Rover" "build.Rover" "test.Rover"
+        run_autotest "Rover" "build.Rover" "test.RoverTests1a"
+        continue
+    fi
+    if [ "$t" == "sitltest-rover-tests1m" ]; then
+        run_autotest "Rover" "build.Rover" "test.RoverTests1m"
         continue
     fi
     if [ "$t" == "sitltest-sailboat" ]; then
@@ -476,11 +504,31 @@ for t in $CI_BUILD_TARGET; do
         continue
     fi
 
-    if [ "$t" == "dds-sitltest" ]; then
-        # Vortex S-150, U-19: DDS_UPD_LOCK and the DDS controls exist only
-        # in a build with DDS. The copter suites skip these tests for that
-        # build reason; they run here, in the image with microxrceddsgen
-        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessLeaseInFlight,VortexAccessLeaseWatchdog,VortexAccessCutOff,VortexAccessFenceRule,VortexFaultCutOffInReturn,VortexFaultSegmentFailsafe,VortexFaultCompanionAndRCLoss,VortexFaultCompanionLossWait,VortexPrecLandCutOff,VortexObstacleCutOff"
+    # Vortex S-150, U-19: DDS_UPD_LOCK and the DDS controls exist only in a
+    # build with DDS. The usual suites skip these tests for that build
+    # reason; they run here, in the image with microxrceddsgen. Each part
+    # builds its vehicle with DDS. autotest.py stops each run after 90 minutes
+    if [ "$t" == "dds-sitltest-copter" ]; then
+        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessUpdateLockHold,VortexAccessLeaseInFlight,VortexAccessLeaseWatchdog,VortexAccessCutOff,VortexCutOffMAVLink,VortexAccessTimeLimits,VortexAccessSetupValues,VortexAccessFenceRule,VortexFaultCutOffInReturn,VortexFaultSegmentFailsafe,VortexFaultCompanionAndRCLoss,VortexPrecLandCutOff,VortexObstacleCutOff"
+        continue
+    fi
+    if [ "$t" == "dds-sitltest-copter-loss" ]; then
+        run_autotest "CopterLossDDS" "build.Copter" "test.Copter.VortexFaultCompanionLossWait,VortexFaultCompanionSilent,VortexFaultSilentCompanionMode,VortexFaultCompanionOwnHold,VortexFaultCompanionPositionBack,VortexCompanionWait"
+        continue
+    fi
+    if [ "$t" == "dds-sitltest-copter-rules" ]; then
+        run_autotest "CopterRulesDDS" "build.Copter" "test.Copter.VortexFaultDDSLinkLog,VortexFaultControlStatus,VortexFaultPositionTopics,VortexFaultHomeAndOrigin,VortexVisionDDS,VortexRuleCutOffRally,VortexRuleLossNoPosition,VortexRuleHoldEnds,VortexRuleLossWaitLimits"
+        continue
+    fi
+    if [ "$t" == "dds-sitltest-plane" ]; then
+        # the RC cut-off belongs to a build with DDS, and the wait before the
+        # return has different hold modes on each vehicle type
+        run_autotest "PlaneDDS" "build.Plane" "test.Plane.VortexAccessUpdateLockHold,VortexCompanionWait,VortexCutOffMAVLink,VortexRuleCutOffPlane,VortexRuleUpdateLockPlane,VortexRuleSegmentFailsafePlane"
+        run_autotest "QuadPlaneDDS" "build.Plane" "test.QuadPlane.VortexAccessUpdateLockHold,VortexCutOffMAVLink,VortexRuleCutOffQuadPlane,VortexRuleUpdateLockQuadPlane,VortexRuleSegmentFailsafeQuadPlane"
+        continue
+    fi
+    if [ "$t" == "dds-sitltest-rover" ]; then
+        run_autotest "RoverDDS" "build.Rover" "test.Rover.VortexAccessUpdateLockHold,VortexCompanionWait,VortexCutOffMAVLink,VortexRuleCutOffRover,VortexRuleUpdateLockRover,VortexRuleSegmentFailsafeRover"
         # R5: with a wrong script pin a script in ROMFS runs. This needs a
         # build with a script in ROMFS
         run_autotest "CopterRomfsScript" "build.Copter" "test.Copter.VortexAccessScriptPinRomfs"

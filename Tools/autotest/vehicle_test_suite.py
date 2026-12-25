@@ -15929,14 +15929,18 @@ switch value'''
     def vortex_set_dds_cutoff_channel(self):
         """a build with DDS: companion control with no RC cut-off channel
         stops the arm (S-90), so give it one. The cut-off is off at the
-        default 1500 of the channel (on at 1700). There is no companion on
-        DDS in the autotest, so the heartbeat watchdog is off. DDS starts
-        only at a boot: the caller does a reboot after this"""
+        default 1500 of the channel (on at 1700). Most of these tests have no
+        companion on DDS. The heartbeat watchdog is never off, so its limit is
+        the largest one. In GUIDED a companion that sent nothing over DDS is
+        never lost. In a companion segment it is lost after 10 s, and the
+        vehicle holds: a test that needs the control for a longer time needs
+        its own heartbeat. DDS starts only at a boot: the caller does a
+        reboot after this"""
         if self.vortex_parameter_exists("DDS_ENABLE"):
             self.set_parameters({
                 "DDS_ENABLE": 1,
                 "DDS_RC_CUT_CH": self.VORTEX_CUTOFF_CHANNEL,
-                "DDS_HB_TIMEOUT": 0,
+                "DDS_HB_TIMEOUT": 10000,
                 "DDS_UPD_LOCK": 0,
             })
 
@@ -16200,8 +16204,10 @@ switch value'''
                 second.close()
             self.context_pop()
 
-    # the longest update lease in s (AP_ExternalControl::UPDATE_LOCK_MAX_S)
+    # the longest update lease in s, and the lock with no end by time
+    # (AP_ExternalControl_UpdateLock)
     VORTEX_LEASE_MAX_S = 1800
+    VORTEX_LOCK_HOLD = 30000
 
     def vortex_write_update_lock(self, conn, value):
         """the companion's link conn writes the update lease DDS_UPD_LOCK
@@ -16210,11 +16216,12 @@ switch value'''
         save sends a PARAM_VALUE. So an answer to the write before this one
         can still be in the link: the wait is for the value of this write.
 
-        A larger value than 1800 becomes 1800 (contract, 4.7). The vehicle
+        A larger value than 1800 becomes 1800 (contract, 4.7). Only 30000
+        stays: the lock with no end by time. The vehicle
         limits it 20 times each second, and its answer has the value at the
         time of the save. So an answer with the larger value can come first,
         but only the one with 1800 always comes"""
-        used = max(0, min(value, self.VORTEX_LEASE_MAX_S))
+        used = value if value == self.VORTEX_LOCK_HOLD else max(0, min(value, self.VORTEX_LEASE_MAX_S))
         conn.mav.param_set_send(self.sysid_thismav(), 1, b"DDS_UPD_LOCK", value,
                                 mavutil.mavlink.MAV_PARAM_TYPE_INT16)
         seen = []
@@ -17271,7 +17278,12 @@ switch value'''
                 raise NotAchievedException("the companion disarmed the vehicle in flight")
             self.assert_mode("GUIDED")
 
-            self.progress("in flight: the companion selects LOITER, a safety mode")
+            self.progress("in flight: after a target of the station a person flies, and LOITER of the companion is refused")
+            assert_result((
+                ("mode change to LOITER", mav.MAV_CMD_DO_SET_MODE, (CUSTOM, LOITER), DENIED),
+            ), "after a target of the station")
+            self.progress("in flight: the station selects GUIDED again, and the companion selects LOITER, a safety mode")
+            self.run_cmd_do_set_mode("GUIDED")
             # LOITER holds the altitude with the throttle stick at the center
             self.set_rc(3, 1500)
             assert_result((
@@ -17829,10 +17841,107 @@ switch value'''
             self.context_pop()
             self.reboot_sitl()
 
+    # signing time stamps for VortexSignedOverRadioBridge, in units of 10 us
+    # since 2015. They are in the year 2037, so they are after each time stamp
+    # of the vehicle, and each run has the same bytes. The low bytes count the
+    # messages
+    VORTEX_STAMP_1 = 0x406355000000
+    VORTEX_STAMP_2 = 0x4063FE000000
+    VORTEX_STAMP_3 = 0x410155FD0000
+
+    @staticmethod
+    def vortex_library_reader(data, sent):
+        """the number of the frames in sent that a reader with no header check
+        finds in data"""
+        found = 0
+        i = 0
+        while i + 2 < len(data):
+            if data[i] == 0xFE:
+                end = i + data[i+1] + 8
+            elif data[i] == 0xFD and not data[i+2] & ~0x01:
+                end = i + data[i+1] + 12 + (13 if data[i+2] & 0x01 else 0)
+            else:
+                i += 3 if data[i] == 0xFD else 1
+                continue
+            if data[i:end] in sent:
+                found += 1
+            i = end
+        return found
+
+    def vortex_regular_reads(self, bridge, gcs, stamp):
+        """send 60 reads of one parameter at 4 Hz to the vehicle, signed with
+        the time stamps from stamp. The first read has a gap of 13 bytes, and
+        3 % of the other pieces are lost. No answer of the vehicle is lost.
+        The test counts the answers.
+
+        The calculation for these frames: 55 reads arrive complete, and a
+        reader with the header check gives 54 of them, with 2 reads in a row
+        with no answer at most. For 2000 other sequences of lost pieces the
+        lowest count is 46, and the longest row is 9 reads. The limits are 45
+        answers and 10 reads. The positive control examines the same bytes
+        with a reader that has no header check: it must find 10 reads at
+        most"""
+        reads = 60
+        interval = 0.25
+        target = self.sysid_thismav()
+        gcs.mav.signing.link_id = 0
+        seq = gcs.mav.seq
+        sent = []
+        for i in range(reads):
+            gcs.mav.seq = i
+            gcs.mav.signing.timestamp = stamp + i
+            sent.append(bytes(gcs.mav.param_request_read_encode(target, 1, b"FENCE_ENABLE", -1).pack(gcs.mav)))
+        gcs.mav.seq = seq
+        # the first sequence of lost pieces that passes the positive control
+        for seed in range(20):
+            rng = random.Random(seed)
+            arrive = []
+            for (i, frame) in enumerate(sent):
+                if i == 0:
+                    arrive.append(frame[:27] + frame[40:])
+                    continue
+                out = b""
+                while frame:
+                    n = rng.randint(1, 64)
+                    if rng.random() >= 0.03:
+                        out += frame[:n]
+                    frame = frame[n:]
+                arrive.append(out)
+            whole = sum(1 for (a, b) in zip(sent, arrive) if a == b)
+            control = self.vortex_library_reader(b"".join(arrive), set(sent))
+            if control <= 10 and whole >= 52:
+                break
+        else:
+            raise NotAchievedException("test error: no sequence of lost pieces passes the positive control")
+        self.progress("sequence %u: %u of %u reads arrive complete, a reader with no header check finds %u" %
+                      (seed, whole, reads, control))
+
+        while gcs.recv_match(blocking=False) is not None:
+            pass
+        answers = []
+        tstart = time.time()
+        for (i, data) in enumerate(arrive):
+            if data:
+                bridge.inject_to_vehicle(data)
+            while True:
+                left = tstart + (i + 1) * interval - time.time()
+                if left <= 0:
+                    break
+                m = gcs.recv_match(type="PARAM_VALUE", blocking=True, timeout=left)
+                if m is not None and m.param_id == "FENCE_ENABLE":
+                    answers.append(time.time() - tstart)
+        longest = max(b - a for (a, b) in zip([0] + answers, answers + [reads * interval]))
+        self.progress("%u answers, the longest time with no answer is %.1f s" % (len(answers), longest))
+        if len(answers) < 45:
+            raise NotAchievedException("time stamp 0x%012x: %u of %u complete reads have an answer, want 45 or more: %s" %
+                                       (stamp, len(answers), whole, self.vortex_signing_state(gcs)))
+        if longest > (10 + 1) * interval + 0.5:
+            raise NotAchievedException("time stamp 0x%012x: no answer for %.1f s" % (stamp, longest))
+
     def VortexSignedOverRadioBridge(self):
         """F-7: signed MAVLink through a transparent telemetry radio (as SIYI or Skydroid units carry it): in chunks,
         at 57600 baud, with chunks lost, every signed exchange still works, the largest frames included; the radio's
-        own unsigned messages are dropped, apart from its link status"""
+        own unsigned messages are dropped, apart from its link status. Regular reads continue after a lost chunk"""
         mav = mavutil.mavlink
         target = self.sysid_thismav()
         self.context_push()
@@ -17888,12 +17997,28 @@ switch value'''
             self.vortex_ftp(gcs, mav.MAV_FTP_OPCODE_REMOVEFILE, b"vortex_radio.bin", timeout=5)
 
             self.progress("with 3 % of the radio's chunks lost, signed reads still complete, with retries")
+            # the first time stamp. In the calculation one try fails with 17 %, and the longest row in 3300 reads is 5
+            # failures. A row of 20 failures has a probability of less than
+            # 1E-6
+            gcs.mav.signing.timestamp = self.VORTEX_STAMP_1
+            if read_param("MAV_SYSID") is None:
+                raise NotAchievedException("no answer after the change of the time stamp: %s" %
+                                           self.vortex_signing_state(gcs))
             bridge.loss = 0.03
             for name in names:
                 if read_param(name, tries=20) is None:
                     raise NotAchievedException("%s could not be read through a lossy radio: %s" %
                                                (name, self.vortex_signing_state(gcs)))
             bridge.loss = 0.0
+            # the last frame can be incomplete. These reads give the reader of
+            # the vehicle its place
+            if read_param("MAV_SYSID") is None:
+                raise NotAchievedException("no answer after the loss: %s" % self.vortex_signing_state(gcs))
+
+            self.progress("regular reads with the second time stamp")
+            self.vortex_regular_reads(bridge, gcs, self.VORTEX_STAMP_2)
+            self.progress("regular reads with the third time stamp")
+            self.vortex_regular_reads(bridge, gcs, self.VORTEX_STAMP_3)
 
             self.progress("the radio's own unsigned messages are dropped, apart from its link status")
             radio = mavutil.mavlink.MAVLink(None, srcSystem=51, srcComponent=68)
@@ -18251,6 +18376,8 @@ switch value'''
             # (TCP 5763, MAV3) the companion's
             self.set_parameters({
                 "SCR_ENABLE": 1,
+                # the pin of a set with no script: a companion needs a pin
+                "SCR_LD_CHECKSUM": 0,
                 "MAV_GCS_SYSID": 250,
                 "MAV_CC_PORT": 2,
                 "MAV3_OPTIONS": 16385,
@@ -18301,7 +18428,7 @@ switch value'''
                 "the signed station",
                 lambda: command(station, "the refused arm of the station", mav.MAV_RESULT_FAILED, ARM, 1),
                 "Scripting: loaded CRC incorrect")
-            self.set_parameter("SCR_LD_CHECKSUM", -1)
+            self.set_parameter("SCR_LD_CHECKSUM", 0)
             self.wait_ready_to_arm()
 
             self.start_subtest("the station's link gives no answer to an arm with no signature")
@@ -20828,11 +20955,12 @@ SERIAL5_BAUD 128
             p1=0, # 0: pause, 1: continue
         )
 
-    def send_resume_command(self):
+    def send_resume_command(self, want_result=mavutil.mavlink.MAV_RESULT_ACCEPTED):
         '''resume AUTO/GUIDED modes'''
         self.run_cmd(
             mavutil.mavlink.MAV_CMD_DO_PAUSE_CONTINUE,
             p1=1, # 0: pause, 1: continue
+            want_result=want_result,
         )
 
     def enum_state_name(self, enum_name, state, pretrim=None):

@@ -202,8 +202,12 @@ void AR_WPNav::set_nudge_speed_max(float nudge_speed_max)
 // next_destination should be provided if known to allow smooth cornering
 bool AR_WPNav::set_desired_location(const Location& destination, Location next_destination)
 {
+    // Vortex: the leg in memory is for a different destination. A mission upload or the selection of an item came after
+    // the vehicle reached its destination
+    const bool wrong_next_leg = _fast_waypoint && !destination.same_latlon_as(_next_leg_destination);
+
     // re-initialise if inactive, previous destination has been interrupted or different controller was used
-    if (!is_active() || !_reached_destination || (_nav_control_type != NavControllerType::NAV_SCURVE)) {
+    if (!is_active() || !_reached_destination || (_nav_control_type != NavControllerType::NAV_SCURVE) || wrong_next_leg) {
         if (!set_origin_and_destination_to_stopping_point()) {
             return false;
         }
@@ -290,6 +294,7 @@ bool AR_WPNav::set_desired_location(const Location& destination, Location next_d
 
             // next destination provided so fast waypoint
             _fast_waypoint = true;
+            _next_leg_destination = next_destination;
         }
     }
 

@@ -106,34 +106,79 @@ private:
 };
 
 /*
-  Vortex: the companion segment of Copter and Rover that did not end. When
-  the mission starts the same item again (AUTO after a different mode, or a
-  selection of the same item), the segment continues: it keeps its limits,
-  its start time and its start position. A resume must not give the
-  companion more time. Plane has the same rule in ModeAuto::_enter() and
-  Plane::do_nav_guided_enable().
+  Vortex: the companion segment that did not end, for Copter, Plane and
+  Rover.
+
+  The limits belong to the segment: at each start of the item the vehicle
+  reads its DO_GUIDED_LIMITS item from the mission
+  (AP_Mission::find_guided_limits()). When the mission starts the same item
+  again with the same limits (AUTO after a different mode, or a selection of
+  the same item), the segment continues: it keeps its start time and its
+  start position. A resume must not give the companion more time. With
+  different limits it is a new segment. This also applies to an upload while
+  the segment runs.
  */
 class AP_ExternalControl_SegmentRun
 {
 public:
+    using Limits = AP_ExternalControl_SegmentLimits::Limits;
+
     // the identity of a segment
     struct Item {
         uint16_t index;     // the mission index
         uint16_t p1;        // the parameter of the item. A mission change can change it
         uint32_t arm_ms;    // the time of the arm: a segment does not continue in the next flight
+        Limits limits;      // from the mission, at this start
     };
+
+    // A compare with a value that is not a number is always false: such a
+    // limit never trips. The vehicle must not start a segment with it
+    static bool valid(const Limits &limits)
+    {
+        return isfinite(limits.alt_min_m) && isfinite(limits.alt_max_m) && isfinite(limits.horiz_max_m);
+    }
+
+    // true if the mission gives no limit
+    static bool none(const Limits &limits)
+    {
+        return equal(limits, Limits {});
+    }
 
     // true if the start of this item continues the segment
     bool continues(const Item &item, bool armed) const
     {
-        return running && armed &&
-               item.index == last.index && item.p1 == last.p1 && item.arm_ms == last.arm_ms;
+        return same_item(item, armed) && equal(item.limits, last.limits);
     }
 
-    void start(const Item &item)
+    // true if this start is a new segment only because the limits changed
+    bool new_limits(const Item &item, bool armed) const
+    {
+        return same_item(item, armed) && !equal(item.limits, last.limits);
+    }
+
+    // mission_ms: the time of the last change of the mission
+    void start(const Item &item, uint32_t mission_ms)
     {
         last = item;
+        last_mission_ms = mission_ms;
         running = true;
+    }
+
+    // Call it regularly in the segment. True one time after each change of
+    // the mission: the vehicle then reads the limits again
+    bool mission_changed(uint32_t mission_ms)
+    {
+        if (!running || mission_ms == last_mission_ms) {
+            return false;
+        }
+        last_mission_ms = mission_ms;
+        return true;
+    }
+
+    // true if these limits are not those of the segment
+    bool differs(const Limits &limits) const
+    {
+        return !equal(limits, last.limits);
     }
 
     // a limit tripped, or a different navigation item started
@@ -149,6 +194,19 @@ public:
     }
 
 private:
+    static bool equal(const Limits &a, const Limits &b)
+    {
+        return a.timeout_ms == b.timeout_ms && is_equal(a.alt_min_m, b.alt_min_m) &&
+               is_equal(a.alt_max_m, b.alt_max_m) && is_equal(a.horiz_max_m, b.horiz_max_m);
+    }
+
+    bool same_item(const Item &item, bool armed) const
+    {
+        return running && armed &&
+               item.index == last.index && item.p1 == last.p1 && item.arm_ms == last.arm_ms;
+    }
+
     bool running = false;
     Item last {};
+    uint32_t last_mission_ms = 0;
 };

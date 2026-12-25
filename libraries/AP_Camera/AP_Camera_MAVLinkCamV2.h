@@ -20,6 +20,7 @@
 #pragma once
 
 #include "AP_Camera_Backend.h"
+#include <GCS_MAVLink/GCS_DeviceSearch.h>
 
 #if AP_CAMERA_MAVLINKCAMV2_ENABLED
 
@@ -60,6 +61,7 @@ private:
 
     // search for camera in GCS_MAVLink routing table
     void find_camera();
+    GCS_DeviceSearch _search;   // Vortex: the times of the search
 
     // request CAMERA_INFORMATION (holds vendor and model name)
     void request_camera_information() const;

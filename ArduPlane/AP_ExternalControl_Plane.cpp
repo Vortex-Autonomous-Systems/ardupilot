@@ -46,6 +46,7 @@ bool AP_ExternalControl_Plane::set_airspeed(const float airspeed)
 */
 bool AP_ExternalControl_Plane::set_trajectory(const TrajectorySetpoint &sp)
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     if (!sp.use_position || sp.use_velocity || sp.use_acceleration) {
         return false;
     }
@@ -58,6 +59,9 @@ bool AP_ExternalControl_Plane::set_trajectory(const TrajectorySetpoint &sp)
 
     // set_target_location checks that plane is in guided mode
     return plane.set_target_location(loc);
+#else
+    return false;
+#endif
 }
 
 /*
@@ -66,6 +70,11 @@ bool AP_ExternalControl_Plane::set_trajectory(const TrajectorySetpoint &sp)
 */
 bool AP_ExternalControl_Plane::hold()
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
+#if AP_PLANE_OFFBOARD_GUIDED_SLEW_ENABLED
+    // Vortex: a hold has the normal airspeed, not the last one of the companion
+    plane.guided_state.target_airspeed_cm = -1;
+#endif
     if (plane.nav_guided_active()) {
         // the segment keeps its flight type: a hovering segment hovers
         plane.nav_guided_set_target(plane.current_loc);
@@ -90,6 +99,9 @@ bool AP_ExternalControl_Plane::hold()
     }
 #endif
     return true;
+#else
+    return false;
+#endif
 }
 
 /*
@@ -98,12 +110,16 @@ bool AP_ExternalControl_Plane::hold()
 */
 bool AP_ExternalControl_Plane::land(ModeReason reason)
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
 #if HAL_QUADPLANE_ENABLED
     if (plane.quadplane.available()) {
         return plane.set_mode(plane.mode_qland, reason);
     }
 #endif
     return false;
+#else
+    return false;
+#endif
 }
 
 /*
@@ -111,12 +127,16 @@ bool AP_ExternalControl_Plane::land(ModeReason reason)
 */
 bool AP_ExternalControl_Plane::return_to_launch(bool smart, ModeReason reason)
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
 #if HAL_QUADPLANE_ENABLED
     if (plane.quadplane.available() && plane.quadplane.in_vtol_mode()) {
         return plane.set_mode(plane.mode_qrtl, reason);
     }
 #endif
     return plane.set_mode(plane.mode_rtl, reason);
+#else
+    return false;
+#endif
 }
 
 /*
@@ -157,6 +177,15 @@ bool AP_ExternalControl_Plane::in_companion_segment() const
 uint32_t AP_ExternalControl_Plane::companion_segment_id() const
 {
     return plane.nav_guided.starts;
+}
+
+/*
+  Vortex: the time limit that nav_guided_limit_tripped() uses. A segment with
+  no time limit in the mission has the default time limit
+ */
+uint32_t AP_ExternalControl_Plane::segment_time_limit_ms() const
+{
+    return AP_ExternalControl_SegmentLimits::time_limit_ms(plane.nav_guided.limits.timeout_ms);
 }
 
 /*
@@ -208,8 +237,68 @@ bool AP_ExternalControl_Plane::landed() const
     return !plane.is_flying();
 }
 
+bool AP_ExternalControl_Plane::mission_on_ground() const
+{
+#if HAL_QUADPLANE_ENABLED
+    if (plane.quadplane.lift_motors_idle_in_vtol()) {
+        return true;
+    }
+#endif
+    return landed();
+}
+
+/*
+  Vortex: true if a take-off or a script comes after the present item. The search
+  does not stop at a different item: an aircraft that stands inside the radius of
+  a waypoint completes it at once
+ */
+bool AP_ExternalControl_Plane::takeoff_follows() const
+{
+    const AP_Mission &mission = plane.mission;
+    uint16_t lowest = mission.get_current_nav_index() + 1;
+    for (uint16_t index = lowest; index < mission.num_commands(); index++) {
+        AP_Mission::Mission_Command cmd;
+        if (!mission.read_cmd_from_storage(index, cmd)) {
+            return true;
+        }
+        uint16_t target = lowest;
+        switch (cmd.id) {
+        case MAV_CMD_NAV_TAKEOFF:
+        case MAV_CMD_NAV_VTOL_TAKEOFF:
+        case MAV_CMD_NAV_SCRIPT_TIME:
+            return true;
+        case MAV_CMD_DO_JUMP:
+            target = cmd.content.jump.target;
+            break;
+        case MAV_CMD_DO_JUMP_TAG:
+            target = mission.get_index_of_jump_tag(cmd.content.jump.target);
+            break;
+        default:
+            break;
+        }
+        // a jump back: examine the items from its target. Target 0 is not valid
+        if (target > 0 && target < lowest) {
+            lowest = target;
+            index = target - 1;
+        }
+    }
+    // the mission ends: RTL keeps the throttle suppressed
+    return false;
+}
+
+bool AP_ExternalControl_Plane::segment_end_can_lift() const
+{
+#if HAL_QUADPLANE_ENABLED
+    const bool quadplane = plane.quadplane.available();
+#else
+    const bool quadplane = false;
+#endif
+    return AP_ExternalControl_VtolGround::segment_end_can_lift(quadplane, plane.throttle_suppressed, takeoff_follows());
+}
+
 // Vortex: roll and pitch with the stick mixing (STICK_MIXING), and the yaw of a
-// hovering QuadPlane. get_control_in() gives 0 in the dead zone
+// hovering QuadPlane. get_control_in() gives 0 in the dead zone. The climb rate of
+// QLOITER is 0 until the stick was in the middle (climb_stick)
 bool AP_ExternalControl_Plane::pilot_moves_vehicle() const
 {
     if (plane.stick_mixing_enabled() &&
@@ -217,16 +306,33 @@ bool AP_ExternalControl_Plane::pilot_moves_vehicle() const
         return true;
     }
 #if HAL_QUADPLANE_ENABLED
-    return rc().has_valid_input() && plane.quadplane.available() && plane.quadplane.in_vtol_mode() &&
-           plane.channel_rudder->get_control_in() != 0;
+    if (!rc().has_valid_input() || !plane.quadplane.available()) {
+        return false;
+    }
+    if (plane.quadplane.in_vtol_mode() && plane.channel_rudder->get_control_in() != 0) {
+        return true;
+    }
+    return plane.control_mode == &plane.mode_qloiter && !is_zero(plane.quadplane.get_pilot_desired_climb_rate_cms());
 #else
     return false;
 #endif
 }
 
+// Vortex: the modes that hold the aircraft at its place
+bool AP_ExternalControl_Plane::companion_hold_mode(uint8_t mode) const
+{
+#if HAL_QUADPLANE_ENABLED
+    if (Mode::Number(mode) == Mode::Number::QLOITER) {
+        return true;
+    }
+#endif
+    return Mode::Number(mode) == Mode::Number::LOITER;
+}
+
 // Vortex F-19 (EC-02): the end point of QuadPlane::do_user_takeoff()
 bool AP_ExternalControl_Plane::takeoff_target(float alt_m, Location &loc) const
 {
+#if AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
     // no takeoff with no position
     if (!get_current_location(loc)) {
         return false;
@@ -234,6 +340,9 @@ bool AP_ExternalControl_Plane::takeoff_target(float alt_m, Location &loc) const
     loc = plane.current_loc;
     loc.offset_up_m(alt_m);
     return true;
+#else
+    return false;
+#endif
 }
 
 // Vortex F-18, F-19 (owner ruling S-124): the modes that the companion can

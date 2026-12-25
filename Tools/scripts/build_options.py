@@ -61,6 +61,7 @@ BUILD_OPTIONS = [
 
     Feature('Safety', 'PARACHUTE', 'HAL_PARACHUTE_ENABLED', 'Enable Parachute', 0, None),
     Feature('Safety', 'FENCE', 'AP_FENCE_ENABLED', 'Enable Geofences', 2, None),
+    Feature('Safety', 'FENCE_SUM', 'AP_FENCE_SUM_ENABLED', 'Enable the fence checksum for the companion and the station', 0, 'FENCE'),  # noqa: E501
     Feature('Safety', 'RALLY', 'HAL_RALLY_ENABLED', 'Enable Rally points', 0, None),  # noqa
     Feature('Safety', 'AC_AVOID', 'AP_AVOIDANCE_ENABLED', 'Enable Object Avoidance', 0, 'FENCE'),
     Feature('Safety', 'AC_OAPATHPLANNER', 'AP_OAPATHPLANNER_ENABLED', 'Enable Object Avoidance Path Planner', 0, 'FENCE'),
@@ -256,6 +257,7 @@ BUILD_OPTIONS = [
 
     Feature('Payload', 'GRIPPER', 'AP_GRIPPER_ENABLED', 'Enable Gripper', 0, None),
     Feature('Payload', 'GRIPPER_MAVLINK', 'AP_GRIPPER_MAVLINK_ENABLED', 'Enable MAVLink payload board gripper', 0, 'GRIPPER'),
+    Feature('Payload', 'GRIPPER_RECORD', 'AP_GRIPPER_RECORD_ENABLED', 'Enable the gripper state for the companion and the station', 0, 'GRIPPER'),  # noqa: E501
     Feature('Payload', 'SPRAYER', 'HAL_SPRAYER_ENABLED', 'Enable Sprayer', 0, None),
     Feature('Payload', 'LANDING_GEAR', 'AP_LANDINGGEAR_ENABLED', 'Enable Landing Gear', 0, None),
     Feature('Payload', 'WINCH', 'AP_WINCH_ENABLED', 'Enable Winch', 0, None),
@@ -431,6 +433,9 @@ BUILD_OPTIONS = [
     Feature('Other', 'PID_FILTERING', 'AP_FILTER_ENABLED', 'Enable PID filtering', 0, None),
     Feature('Other', 'POLYFENCE_CIRCLE_INT_SUPPORT', 'AC_POLYFENCE_CIRCLE_INT_SUPPORT_ENABLED', 'Fence circle compatability', 0, None),  # NOQA:E501
     Feature('Other', 'AP_AVOIDANCE', 'AP_ADSB_AVOIDANCE_ENABLED', 'Enable "ADSB" Avoidance', 0, 'ADSB'),
+    Feature('Other', 'VORTEX_EVENTS', 'AP_MAVLINK_VORTEX_EVENTS_ENABLED', 'Enable the VX_ values for the companion and the station', 0, None),  # noqa: E501
+    Feature('Other', 'MODE_STATUS', 'AP_VEHICLE_MODE_STATUS_ENABLED', 'Enable the mode reason and the failsafes for the companion and the station', 0, None),  # noqa: E501
+    Feature('Other', 'POSITION_WATCH', 'AP_VEHICLE_POSITION_WATCH_ENABLED', 'Enable the texts for a position that is only estimated', 0, 'MODE_STATUS'),  # noqa: E501
     Feature('Other', 'CPU_IDLE_STATS', 'AP_CPU_IDLE_STATS_ENABLED', 'Enable CPU idle stats', 0, None), # NOQA:E501
 
     # MAVLink section for mavlink features and/or message handling,
@@ -502,6 +507,8 @@ BUILD_OPTIONS = [
     # Feature('Filesystem', 'FILESYSTEM_FATFS', 'AP_FILESYSTEM_FATFS_ENABLED', 'Enable FATFS Filesystem', 0, None),
     Feature('Filesystem', 'FILESYSTEM_MISSION', 'AP_FILESYSTEM_MISSION_ENABLED', 'Enable @MISSION/ filesystem', 0, None),
     Feature('Filesystem', 'FILESYSTEM_PARAM', 'AP_FILESYSTEM_PARAM_ENABLED', 'Enable @PARAM/ filesystem', 0, None),
+    Feature('Filesystem', 'FILESYSTEM_PARAM_UPLOAD', 'AP_FILESYSTEM_PARAM_UPLOAD_ENABLED', 'Enable the upload of a parameter file', 0, 'FILESYSTEM_PARAM'),  # noqa: E501
+    Feature('Filesystem', 'FILESYSTEM_PARAM_STORED', 'AP_FILESYSTEM_PARAM_STORED_ENABLED', 'Enable the saved values in @PARAM/param.pck', 0, 'FILESYSTEM_PARAM'),  # noqa: E501
     #    Feature('Filesystem', 'FILESYSTEM_POSIX', 'AP_FILESYSTEM_POSIX_ENABLED', 'Enable POSIX filesystem', 0, None),
     Feature('Filesystem', 'FILESYSTEM_ROMFS', 'AP_FILESYSTEM_ROMFS_ENABLED', 'Enable @ROMFS/ filesystem', 0, None),
     Feature('Filesystem', 'FILESYSTEM_SYS', 'AP_FILESYSTEM_SYS_ENABLED', 'Enable @SYS/ filesystem', 0, None),

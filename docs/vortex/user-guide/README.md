@@ -13,7 +13,7 @@ version. A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the
 date of this book, no release tag exists. Owner decisions S-74 and S-27a:
 the firmware is released only as a part of a signed system version with
 every gate green, and aircraft fly only a signed system version. The gate
-record of this build is not in this book. The HIL, bench and
+record of this build is GREEN. The HIL, bench and
 flight gates do not exist yet. Do not load this build on a real aircraft
 without the approval of the owner.
 
@@ -34,22 +34,20 @@ without the approval of the owner.
 
 ## Scope of this book
 
-- Firmware: the next version after fleet commit `f22d5ac267` of the branch
-  `vortex/fleet-4.7`. Its new points are built, gate pending
+- Firmware: fleet commit `ede993e815` of the branch
+  `vortex/fleet-4.7` (gate GREEN, 2026-12-25). It has new points
   ([chapter 10](10-limits-and-pending-changes.md#new-in-this-build)).
 - Fleet commit `0ecdbdd169` added steps 2 and 3: the items F-18 to F-22, F-26
-  and the fault tests of F-24. Fleet commit `f22d5ac267` (gate GREEN,
-  2026-12-24) is the present fleet head. `67859ab324` was the head before it.
+  and the fault tests of F-24. Fleet commit `ede993e815` is the present fleet
+  head. `f22d5ac267` was the head before it.
 - Step 1 (fleet commit abf4282edf) is fleet commit 810072ac39 plus F-17 (head
   9c6f2106b5), F-23 (head 296394c934), the test part of F-26 (head
   9a923eea1d), F-11 (head 26000a6071), F-29 and F-30.
 - Fleet commit 810072ac39 is ArduPilot `Copter-4.7.3` plus approximately
   180 Vortex commits. It contains the items F-8, F-9, F-9b, F-10, F-12,
   F-13, F-14 and F-16, test fixes and these books.
-- In this book, "this build" is the next version. The fleet branch takes it
-  only after its gate record is GREEN and the owner approves.
-- A book cannot name the commit that contains it. The gate record of the
-  candidate names that commit. Refer to
+- In this book, "this build" is fleet commit `ede993e815`.
+- The gate record of this build names that commit. Refer to
   [chapter 10](10-limits-and-pending-changes.md).
 - Of the step 1 items, only F-11 changes the flight code. The others change
   tests, tools, the SITL model and CI workflows.

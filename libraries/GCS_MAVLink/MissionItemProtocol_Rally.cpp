@@ -30,19 +30,54 @@
 
 MAV_MISSION_RESULT MissionItemProtocol_Rally::append_item(const mavlink_mission_item_int_t &cmd)
 {
-    RallyLocation rallyloc;
-    const MAV_MISSION_RESULT ret = convert_MISSION_ITEM_INT_to_RallyLocation(cmd, rallyloc);
-    if (ret != MAV_MISSION_ACCEPTED) {
-        return ret;
+    return replace_item(cmd);
+}
+
+MAV_MISSION_RESULT MissionItemProtocol_Rally::allocate_receive_resources(const uint16_t count)
+{
+    partial = false;
+    return allocate_points(0, count, count);
+}
+
+MAV_MISSION_RESULT MissionItemProtocol_Rally::allocate_update_resources(const uint16_t first, const uint16_t last)
+{
+    // the point after the last stored point makes the list longer
+    const uint16_t total = MAX(uint16_t(rally.get_rally_total()), uint16_t(last + 1));
+    if (total > max_items()) {
+        return MAV_MISSION_NO_SPACE;
     }
-    if (!rally.append(rallyloc)) {
-        return MAV_MISSION_ERROR;
+    partial = true;
+    partial_change_time_ms = rally.last_change_time_ms();
+    partial_total = rally.get_rally_total();
+    return allocate_points(first, last - first + 1, total);
+}
+
+MAV_MISSION_RESULT MissionItemProtocol_Rally::allocate_points(uint16_t first, uint16_t count, uint16_t total)
+{
+    if (!points.begin(first, count, total)) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "No memory for upload, rally points not changed");
+        return MAV_MISSION_NO_SPACE;
     }
     return MAV_MISSION_ACCEPTED;
 }
 
+void MissionItemProtocol_Rally::free_upload_resources()
+{
+    points.clear();
+}
+
 MAV_MISSION_RESULT MissionItemProtocol_Rally::complete(const GCS_MAVLINK &_link)
 {
+    if (partial && (rally.last_change_time_ms() != partial_change_time_ms || rally.get_rally_total() != partial_total)) {
+        // a different source changed the points in the meantime. The
+        // indexes of the partial list can be wrong now
+        _link.send_text(MAV_SEVERITY_WARNING, "Rally changed during update, update refused");
+        return MAV_MISSION_ERROR;
+    }
+    if (!rally.replace_points(points)) {
+        _link.send_text(MAV_SEVERITY_WARNING, "Rally upload failed, rally points not changed");
+        return MAV_MISSION_ERROR;
+    }
 #if HAL_LOGGING_ENABLED
     AP::logger().Write_Rally();
 #endif
@@ -66,7 +101,8 @@ MAV_MISSION_RESULT MissionItemProtocol_Rally::convert_MISSION_ITEM_INT_to_RallyL
     if (!check_lng(cmd.y)) {
         return MAV_MISSION_INVALID_PARAM6_Y;
     }
-    if (cmd.z < INT16_MIN || cmd.z > INT16_MAX) {
+    // Vortex: the height must be a number
+    if (!isfinite(cmd.z) || cmd.z < INT16_MIN || cmd.z > INT16_MAX) {
         return MAV_MISSION_INVALID_PARAM7;
     }
     ret = {};
@@ -163,6 +199,9 @@ MAV_MISSION_RESULT MissionItemProtocol_Rally::get_item(uint16_t seq, mavlink_mis
 }
 
 uint16_t MissionItemProtocol_Rally::item_count() const {
+    if (receiving) {
+        return points.total();
+    }
     return rally.get_rally_total();
 }
 
@@ -177,20 +216,20 @@ MAV_MISSION_RESULT MissionItemProtocol_Rally::replace_item(const mavlink_mission
     if (ret != MAV_MISSION_ACCEPTED) {
         return ret;
     }
-    if (!rally.set_rally_point_with_index(cmd.seq, rallyloc)) {
-        return MAV_MISSION_ERROR;
+    if (!points.append(cmd.seq, rallyloc)) {
+        return MAV_MISSION_INVALID_SEQUENCE;
     }
     return MAV_MISSION_ACCEPTED;
 }
 
 void MissionItemProtocol_Rally::timeout()
 {
-    link->send_text(MAV_SEVERITY_WARNING, "Rally upload timeout");
+    link->send_text(MAV_SEVERITY_WARNING, "Rally upload timeout, rally points not changed");
 }
 
-void MissionItemProtocol_Rally::truncate(const mavlink_mission_count_t &packet)
+void MissionItemProtocol_Rally::refused(const GCS_MAVLINK &_link, uint16_t seq)
 {
-    rally.truncate(packet.count);
+    _link.send_text(MAV_SEVERITY_WARNING, "Rally item %u refused, rally points not changed", (unsigned)seq);
 }
 
 #endif  // HAL_GCS_ENABLED && HAL_RALLY_ENABLED

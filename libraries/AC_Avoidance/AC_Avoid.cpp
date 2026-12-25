@@ -133,12 +133,12 @@ const AP_Param::GroupInfo AC_Avoid::var_info[] = {
 
     // @Param{Copter}: OBS_DELAY
     // @DisplayName: Avoidance reaction time at obstacles
-    // @Description: The time from an obstacle in the range of the sensor to the start of the deceleration: the age of the data, the change of the lean and the lag of the vehicle. The speed limit from the range of the sensor uses it (AVOID_OBS_STOP 1 and RTL_OBS_ENABLE 1). A heavy or slow vehicle needs a larger value: it then flies slower. A value that is too small is dangerous: the vehicle can hit the obstacle. Measure the time at the factory setup before AVOID_OBS_STOP is 1, and set at least 25 percent more. No rule corrects a value that is too small. The deceleration is AVOID_ACCEL_MAX, or the acceleration of the mode if that is less
+    // @Description: The time from an obstacle in the range of the sensor to the start of the deceleration: the age of the data, the change of the lean and the lag of the vehicle. The speed limit from the range of the sensor uses it (AVOID_OBS_STOP 1 and RTL_OBS_ENABLE 1). A heavy or slow vehicle needs a larger value: it then flies slower. A value that is too small is dangerous: the vehicle can hit the obstacle. Measure the time at the factory setup before AVOID_OBS_STOP is 1, and set at least 25 percent more. No rule corrects a value that is too small. The default 0 says that the time is not measured: with one of the two functions on the vehicle does not arm. If a value of 0 or less comes in flight, the vehicle uses 5 s and is slow. The deceleration is AVOID_ACCEL_MAX, or the acceleration of the mode if that is less
     // @Units: s
-    // @Range: 0.3 5
+    // @Range: 0 5
     // @Increment: 0.1
     // @User: Standard
-    AP_GROUPINFO("OBS_DELAY", 13, AC_Avoid, _obs_delay_s, 1.0f),
+    AP_GROUPINFO("OBS_DELAY", 13, AC_Avoid, _obs_delay_s, 0.0f),
 #endif
 
     AP_GROUPEND

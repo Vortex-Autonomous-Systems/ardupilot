@@ -206,8 +206,8 @@ def _command_int_over(link, command, x, y, z, timeout=5):
 FENCE = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
 
 # S-120: AP_DDS_COMPANION_INTERFACE_VERSION of the firmware under test
-# (5: DDS control 0.5.x and MAVLink profile 0.8.x: the landing pad, O4)
-IF_VER = 5
+# (6: owner rulings of 2026-12-25: the target of the station, ControlStatus with target_owner, segment_limit_ms and boot_id)
+IF_VER = 6
 
 
 def _envelope_fence(flight, half_side_deg=0.005):
@@ -481,6 +481,11 @@ def mavlink_shares_the_link(flight):
         after = flight.gcs.param_get("DDS_IF_VER")
         check(after == IF_VER, f"a write of DDS_IF_VER over DDS gave {after}, want {IF_VER}")
 
+        # the new fields of version 6
+        message = _status(flight)
+        check(message.boot_id != 0, "the control status has no number of the boot")
+        check(message.target_owner == ControlStatus.TARGET_COMPANION, f"wrong owner; {companion.describe()}")
+
         # both lanes keep flowing side by side
         status_before = companion.status_count
         heartbeats = 0
@@ -554,7 +559,8 @@ def _hz(report, topic):
 def link_budget_and_topic_rates(flight):
     """While the companion flies the vehicle the PPP link keeps room (D-50): the topic rates hold over the link,
     the autopilot sends well under the link's capacity and its load stays normal.
-    Upstream's periods, set for a moment, load the link far more: the overflow D-50 prevents."""
+    The harness sets the periods of 100 ms, as the setup of the model does. The defaults of the image are upstream's
+    periods. Set for a moment, they load the link far more: the overflow D-50 prevents."""
     companion = flight.companion
     ensure_control(flight, GUIDED)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(2, 0, 0)))

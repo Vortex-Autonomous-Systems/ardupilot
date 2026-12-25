@@ -84,6 +84,7 @@
 #include <AP_LandingGear/AP_LandingGear.h>     // Landing Gear library
 #include <AP_Follow/AP_Follow.h>
 #include <AP_ExternalControl/AP_ExternalControl_config.h>
+#include <AP_ExternalControl/AP_ExternalControl_ClimbStick.h>
 #include <AP_ExternalControl/AP_ExternalControl_SegmentLimits.h>
 #include <AP_ExternalControl/AP_ExternalControl_VtolGround.h>
 #if AP_EXTERNAL_CONTROL_ENABLED
@@ -563,27 +564,24 @@ private:
 
     /*
       Vortex F-10: a companion segment in AUTO. MAV_CMD_NAV_GUIDED_ENABLE
-      gives control to the companion, inside the limits of the last
-      MAV_CMD_DO_GUIDED_LIMITS. The limits have the Copter meanings:
+      gives control to the companion, inside the limits of its
+      MAV_CMD_DO_GUIDED_LIMITS item. The limits have the Copter meanings:
       heights above the EKF origin, horizontal distance from the start of
       the segment. A value of zero disables a height or distance limit.
       Vortex F-22: each segment has a time limit. A time limit of zero
-      gives the default time limit (nav_guided_time_limit_ms()).
+      gives the default time limit
+      (AP_ExternalControl_SegmentLimits::time_limit_ms()).
      */
     struct {
         bool started;           // the current NAV_GUIDED_ENABLE item has started
         bool vtol;              // a QuadPlane segment that hovers; fixed wing if false
         bool end_requested;     // F-22: the companion asked for the end of the segment
-        uint16_t index;         // the mission index of the NAV_GUIDED_ENABLE item
         uint32_t starts;        // F-19: the count of new segment starts. A restart of the same segment does not count
         uint32_t start_ms;      // the start of the segment
         Vector2f start_ne_m;    // the horizontal start position from the EKF origin
-        uint32_t timeout_ms;    // the time limit from the mission; zero gives the default
-        uint32_t told_limit_ms; // F-22: the time limit that the station knows; zero at the start
+        AP_ExternalControl_SegmentRun run; // the segment that did not end. It can continue after a different mode
+        AP_ExternalControl_SegmentLimits::Limits limits; // from the mission
         AP_ExternalControl_SegmentLimits limit_check; // F-22: the check of the limits, with the time without position data
-        float alt_min_m;        // the lowest height above the EKF origin
-        float alt_max_m;        // the highest height above the EKF origin
-        float horiz_max_m;      // the largest distance from the start position
     } nav_guided;
 
 #if AP_SCRIPTING_ENABLED
@@ -601,6 +599,13 @@ private:
         bool run_yaw_rate_controller;
     } nav_scripting;
 #endif
+
+    // Vortex: who gives a guided target. A request of the station or of a
+    // script ends the control of the companion (AP_ExternalControl)
+    enum class GuidedTarget : uint8_t {
+        REQUEST,    // the station, a script or the companion
+        VEHICLE,    // the vehicle itself: a mode entry, the start of a segment, the fence
+    };
 
     struct GuidedState {
         // roll pitch yaw commanded from external controller in centidegrees
@@ -633,6 +638,16 @@ private:
         uint32_t target_heading_time_ms;
         guided_heading_type_t target_heading_type;
         bool target_heading_limit;
+
+        // Vortex: end the commands MAV_CMD_GUIDED_CHANGE_HEADING and
+        // MAV_CMD_GUIDED_CHANGE_ALTITUDE. The position target applies again
+        void clear_heading_and_altitude()
+        {
+            target_heading = -4;
+            target_heading_type = GUIDED_HEADING_NONE;
+            target_alt_time_ms = 0;
+            target_location.set_alt_cm(-1, Location::AltFrame::ABSOLUTE);
+        }
 #endif // AP_PLANE_OFFBOARD_GUIDED_SLEW_ENABLED
     } guided_state;
 
@@ -860,6 +875,12 @@ private:
     AP_ExternalControl_Plane external_control;
 #endif
 
+#if HAL_QUADPLANE_ENABLED
+    // Vortex: the throttle stick in a VTOL mode that no person selected. See
+    // QuadPlane::get_pilot_desired_climb_rate_cms()
+    AP_ExternalControl_ClimbStick climb_stick;
+#endif
+
     static const AP_Scheduler::Task scheduler_tasks[];
     static const AP_Param::Info var_info[];
 
@@ -1030,13 +1051,12 @@ private:
     void do_continue_and_change_alt(const AP_Mission::Mission_Command& cmd);
     void do_altitude_wait(const AP_Mission::Mission_Command& cmd);
     // Vortex F-10: the companion segment in AUTO
-    void do_guided_limits(const AP_Mission::Mission_Command& cmd);
+    bool read_guided_limits(uint16_t segment_index, AP_ExternalControl_SegmentRun::Limits &limits) const WARN_IF_UNUSED;
+    bool guided_limits_changed(const AP_Mission::Mission_Command& cmd) WARN_IF_UNUSED;
     void do_nav_guided_enable(const AP_Mission::Mission_Command& cmd);
     bool verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd);
     bool nav_guided_limit_tripped(void);
-    uint32_t nav_guided_time_limit_ms(void) const;
-    void nav_guided_clear_limits(void);
-    void nav_guided_set_target(const Location &target);
+    void nav_guided_set_target(const Location &target, GuidedTarget source = GuidedTarget::REQUEST);
     void do_loiter_to_alt(const AP_Mission::Mission_Command& cmd);
     void do_vtol_takeoff(const AP_Mission::Mission_Command& cmd);
     void do_vtol_land(const AP_Mission::Mission_Command& cmd);
@@ -1069,7 +1089,7 @@ private:
 #endif
 
     // commands.cpp
-    void set_guided_WP(const Location &loc);
+    void set_guided_WP(const Location &loc, GuidedTarget source = GuidedTarget::REQUEST);
 
     // update home position. Return true if update done
     bool update_home();
@@ -1100,7 +1120,9 @@ private:
     void failsafe_long_on_event(enum failsafe_state fstype, ModeReason reason);
     void rc_failsafe_short_off_event();
     void failsafe_long_off_event(ModeReason reason);
+#if AP_VEHICLE_MODE_STATUS_ENABLED
     bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const override;
+#endif
     void handle_battery_failsafe(const char* type_str, const int8_t action);
     bool failsafe_in_landing_sequence() const;  // returns true if the vehicle is in landing sequence.  Intended only for use in failsafe code.
 
@@ -1110,6 +1132,7 @@ private:
     void fence_checks_async() override;
     bool fence_stickmixing() const;
     bool in_fence_recovery() const;
+    bool fence_return_continues() const;
     uint8_t orig_breaches;
 #endif
 

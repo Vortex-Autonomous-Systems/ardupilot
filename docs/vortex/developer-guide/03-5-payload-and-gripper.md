@@ -88,7 +88,7 @@ One more fact for the station:
 |---|---|---|
 | `GRIP_ENABLE` | 0 | 1 enables the gripper |
 | `GRIP_TYPE` | 0 | 3: MAVLink, a payload board |
-| `GRIP_MAV_COMPID` | 26 | The component id of the board (25 to 99). The board has the vehicle's system id |
+| `GRIP_MAV_COMPID` | 0 (not set) | The component id of the board (25 to 99). With a different value and `GRIP_TYPE` 3 the vehicle does not arm. The board has the vehicle's system id |
 
 The backend is `libraries/AP_Gripper/AP_Gripper_MAVLink.cpp`. Its rules:
 
@@ -178,6 +178,10 @@ of payload-mcu-mavlink. The station and the companion read a release
 result only from them. A change to one of these strings is an incompatible
 change of that interface (`1a74fb7988`).
 
+VX_GRIP gives the same states as a number, with the source of the command
+([section 3.9](03-9-companion-events.md#vx_grip)). It is in this tree, gate
+pending. The texts do not change.
+
 ### No Lua binding
 
 There is no Lua binding for `AP_Gripper`. A script commands the gripper
@@ -196,7 +200,7 @@ the board refused the release or did not answer (GR-1). With
 | The state Release sends the release and stores the time in `release_start_ms`. With no link to the board (`valid()` false while `release_needs_confirmation()` is true), the release fails at once | `PayloadPlace::run()`, state Release |
 | In the state Releasing, a release that the board has not confirmed (`released()` false) for 5 s fails. A link that is lost meanwhile is not a release | `AP_Gripper_Place::wait_for_release()`, from `PayloadPlace::run()` |
 | A failed release sends the warning "PayloadPlace: release failed, <reason>", sets `release_failed` and goes to the state GroundCheck | `PayloadPlace::fail_release()` |
-| On the ground the aircraft stays there (R6). After a touchdown with no detected landing, it first descends at 0.5 m/s or less for 3 s, longer only while the land detector sees first signs of a landing. In the air it then goes to Ascent_Start and climbs to `descent_start_altitude_m` | `AP_Gripper_Place::failed_release()` |
+| On the ground the aircraft stays there (R6). After a touchdown with no detected landing, it first descends at 0.5 m/s or less, and its height decides: refer to [The ground check of a failed release](#the-ground-check-of-a-failed-release). In the air it then goes to Ascent_Start and climbs to `descent_start_altitude_m` | `AP_Gripper_Place::failed_release()` |
 | On the ground the mission stops, the motors stay at ground idle until the normal disarm, and the vehicle sends "PayloadPlace: mission stopped, on the ground". The state is FailedLanded | `PayloadPlace::stay_on_ground()` |
 | After the climb, the state Ascent at the start altitude goes to the new state Failed, stops the mission (`mission.stop()`) and sends "PayloadPlace: mission stopped, holding" | `PayloadPlace::run()`, state Ascent |
 | In the state Failed, the aircraft holds the start altitude with `land_run_horizontal_control()` as in the state Done. `verify()` returns false, so the mission does not go to the next item | `PayloadPlace::run()`, `PayloadPlace::verify()` |
@@ -226,15 +230,41 @@ motors go to ground idle in each state. The wait for the board (state
 Releasing with a confirming type) and the decision after a failure continue
 there. An item that starts on the ground does not take off.
 
+If the land detector completes a landing in the state Descent, the place did not start
+its release. `PayloadPlace::landed_in_descent()` then sends "PayloadPlace: release failed,
+landed, not released", and the mission stops on the ground. State: in this tree, gate
+pending.
+
+While the place waits on the ground, the horizontal controller collects no lean demand
+([section 3.10](03-10-land-detector.md#a-payload-place-on-the-ground)).
+
+The wait of `PLDP_DELAY` starts at the end of the release
+(`AP_Gripper_Place::climb_waits()`). It is never shorter than the time from the
+touchdown. State: in this tree, gate pending.
+
 After a good release the mission continues with the climb, also when the
 hold on the ground looks like a landing: while the place releases or climbs,
 the descent demand does not select the ground contact rule. A manual release
 in the descent also gets the ground check, if the release of the place then
 fails.
 
+### The ground check of a failed release
+
+The class `AP_Gripper_Place::DescentCheck` compares the height with the demanded
+descent. State: in this tree, gate pending.
+
+- One window has 3 s or more, and a demanded descent of 1 m or more.
+- The height fell by more than half of the demanded descent: the aircraft is in the air,
+  and it climbs.
+- If not, the aircraft is on the ground, or it hangs on something. A new window starts,
+  and the descent demand stays. So the land detector gets the time that it needs.
+
+With 0.33 m/s to 0.5 m/s the window is 3 s, and the aircraft loses 1.5 m or less. A lower speed
+needs more time for the 1 m: 5 s with 0.2 m/s and 10 s with 0.1 m/s.
+
 The climb after a failed release can lose up to 1.5 m of height first. The
 decisions are pure functions in `libraries/AP_Gripper/AP_Gripper_Place.h`,
-with the test `libraries/AP_Gripper/tests/test_gripper_place.cpp`. This rule
+with the test `libraries/AP_Gripper/tests/test_gripper_place.cpp`. The rule R6
 is in the fleet since `0ecdbdd169` (gate GREEN, 2026-12-24).
 
 The landing pad can move only the descent of a payload place (O4). The states
@@ -248,7 +278,92 @@ reached". The motors are then in flight, so the aircraft climbs with the load
 and the mission stops. Each other state uses LandingTarget::NOT_USED. So the pad
 has no effect in the hold, the release, the confirmation and the climb. The
 rules are in [section 3.7](03-7-other-changes.md#the-payload-place). This part
-is built, gate pending.
+is in the fleet since `ede993e815` (gate GREEN, 2026-12-25).
+
+### A payload place with an open gripper
+
+This part is in this tree, gate pending. A place item that starts with a "released"
+gripper does not descend, and the mission continues. It sends the text "PayloadPlace: Abort: Gripper
+Open" and then the warning "PayloadPlace: not released, gripper is open".
+
+"Released" has a different source for each gripper type:
+
+| Type | "Released" is |
+|---|---|
+| Servo | The state after an own release command and the time of the servo. The servo has no sensor |
+| EPM | The state after an own release command, from its start on |
+| MAVLink | The state after the board confirmed a release |
+
+A gripper that got no command since the boot is not "released". The place then releases it.
+
+A mode change can stop an item after its release. The mission then starts the same item
+again with an open gripper. That item delivered its load, so it gives no warning.
+`AP_Gripper_Place::Delivery` keeps the item that sent the release: its number, the time of
+the arm and the time of the last change of the mission. The end of the item or a closed
+gripper ends this state. The tests are `test_gripper_place.cpp` and
+`VortexPlaceOpenGripper`.
+
+### A payload place that ends in the air
+
+This part is in this tree, gate pending. A place that ends with no release climbs to the
+start height, and the mission continues with the load (owner ruling of 2026-12-25). There
+are two cases: the largest descent (param1), and `PLDP_RNG_MAX` with no rangefinder. After
+the text with the reason comes the warning "PayloadPlace: not released, load on board".
+The test is `VortexPlaceLoadOnBoard`.
+
+### A failed climb with no progress
+
+This part is in this tree, gate pending. After a failed release the load can hang on
+something at the ground. `AP_Gripper_Place::FailedClimb` examines the climb:
+
+| Rule | Value |
+|---|---|
+| Progress | The vehicle comes 0.5 m (`PROGRESS_M`) higher than at the last progress |
+| The time with no progress | 60 s (`NO_PROGRESS_MS`). The slowest climb speed of the parameters is 0.1 m/s, which gives 6 m in this time |
+| A good end of the climb | The desired height is at the start height, and the vehicle is not more than 0.5 m (`ARRIVED_M`) below it |
+| The hold after a climb with no progress | 0.3 m (`SLACK_M`) lower than the present height |
+
+After 60 s with no progress the mission stops, the state is Failed and the text is
+"PayloadPlace: no climb, mission stopped, holding". At the present height the height error
+is zero, and the thrust would not decrease. So the hold is 0.3 m lower. A hold is never
+above the vehicle. The vehicle does not descend more, and it does not land by itself. If
+the land detector finds the ground in this hold, the vehicle stays there with the motors at
+ground idle. The tests are `test_gripper_place.cpp` and `VortexPlaceClimbHangs`.
+
+## The mission item DO_GRIPPER
+
+This part is in this tree, gate pending. The mission always continues after this item
+(owner ruling of 2026-12-25). `AP_Gripper::mission_command()` does the command, and
+`AP_Gripper_Mission` has the texts:
+
+| Case | Text for a release | Text for a grab |
+|---|---|---|
+| Servo and EPM: an own command with no confirmation | "Gripper Released" | "Gripper Grabbed" |
+| Payload board: the command is sent, or the same command waits for its answer | "Gripper release sent" | "Gripper grab sent" |
+| No gripper, a servo type with no servo output, no link to the board, or a busy link | "Mission: load NOT released" | "Mission: load NOT grabbed" |
+| Payload board: a refusal | "Mission: load NOT released" | "Mission: load NOT grabbed" |
+| Payload board: no answer in 3 s, or a new command replaced this one | "Mission: load release not confirmed" | "Mission: load grab not confirmed" |
+
+The first two rows are information, and the others are warnings. The last two rows come
+later, when the mission can be at a different item. Each item gives at most one of them. The
+gripper texts of the payload board do not change. The tests are `test_gripper_mission.cpp`
+and `VortexMissionGripperTexts`.
+
+## The values of a gripper command
+
+This part is in this tree, gate pending. The action of DO_GRIPPER is exactly 0 (release)
+or exactly 1 (grab). The number of the gripper is 0 or 1. All other values are refused, for
+example 0.5, -0.5, 2, 256 and a value that is no number. The gripper then does not
+move. `GCS_ExactParam::whole()` has the rule.
+
+| Path | Refusal |
+|---|---|
+| COMMAND_LONG, COMMAND_INT and `gcs:run_command_int()` of a script | MAV_RESULT_DENIED. With `GRIP_ENABLE` 0 the answer is MAV_RESULT_FAILED for each value |
+| The mission item DO_GRIPPER: an upload, a mission file, `mission:set_item()` | MAV_MISSION_INVALID_PARAM1 or MAV_MISSION_INVALID_PARAM2, and the mission does not change |
+| DO_AUX_FUNCTION, as a command and as a mission item. Its function 19 is the gripper | The same answers. The function is a whole number from 0 to 65535, and the position is 0, 1 or 2 |
+
+DDS has no gripper command. The tests are `test_exact_param.cpp`, `test_mission_upload.cpp`
+and `VortexGripperValues`.
 
 ## Setup rules that tests enforce
 
@@ -374,11 +489,22 @@ The `-Werror=shadow` fix `4f11aaa267` renamed the list from `sent` to
 | `VortexFaultPlaceHold` | R6: in the hold, an RC loss or a low battery gives RTL, a landing and a disarm |
 | `VortexFaultPlaceDelay` | F-21: a release that ends some seconds after the touchdown, and the mission then continues |
 | `VortexFaultPlaceManualRelease` | R6: a manual release before the touchdown detection, then a refused release: the aircraft stays on the ground |
+| `VortexPayloadPlaceGroundDrift` | The position estimate moves while the place waits on the ground: the climb starts level (in this tree, gate pending) |
+| `VortexPayloadPlaceDelay` | The board confirms after 2 s, and the lift-off is `PLDP_DELAY` after the confirmation (in this tree, gate pending) |
+| `VortexPayloadPlaceSoftTune` | A failed release on the ground with a soft vertical controller. The signs of the land detector need more than 3.5 s, and the aircraft stays on the ground (in this tree, gate pending) |
+| `VortexPayloadPlaceLanded` | A landing in the descent of the place gives the text "landed, not released", and the mission stops on the ground (in this tree, gate pending) |
 | `VortexPayloadGripperLostAnswers` | F-21: a lost answer and the same release again (it counts), a lost release answer and then a grab (no answer, no false state, the next grab counts), a retry after 5 s, five commands in 4 s (each answer keeps its command) |
 | `VortexPayloadGripperResults` | F-9 results: no link (FAILED and the no-link text, nothing sent), link busy (TEMPORARILY_REJECTED and the link-busy text, with the board's link locked by SERIAL_CONTROL EXCLUSIVE), replaced (FAILED with result_param2 2 within 3.5 s). F-9b answer orders (a) to (e): a replaced grab with a late ACCEPTED and then DENIED or ACCEPTED for the release; a grab with no answer, so the release ends with "no answer"; a late answer after the 3 s timeout; an RC grab that replaces a release |
 | `VortexPayloadSignedForward` | The vehicle signs again the board's frames for a signed station. It does not forward a board command for a different system |
 | `VortexCompanionGripper` | The companion's link operates a gripper. An unsigned link gets MAV_RESULT_DENIED |
+| `VortexGripperValues` | Only 0 and 1 move the gripper, on each path |
+| `VortexPlaceOpenGripper` | The text of a payload place that releases nothing, and no such text after a correct delivery |
+| `VortexPlaceLoadOnBoard` | The text of a payload place that ends in the air. The mission continues |
+| `VortexPlaceClimbHangs` | A failed climb that hangs on a line stops after 60 s and holds with the thrust of a hover |
+| `VortexMissionGripperTexts` | The texts of the mission item DO_GRIPPER. The mission continues after each failure |
 
-All are Copter tests. The payload place tests are in
+All are Copter tests. The last five are in `Tools/autotest/vortex_gripper_rally_tests.py` (group
+`tests1o`). The four tests with the state "gate pending" are in
+`Tools/autotest/vortex_landing_tests.py` (group `tests1l`). The other payload place tests are in
 `Tools/autotest/vortex_fault_tests.py` (group `tests3a`). The others are in
 `Tools/autotest/vehicle_test_suite.py` (group `tests2b`).

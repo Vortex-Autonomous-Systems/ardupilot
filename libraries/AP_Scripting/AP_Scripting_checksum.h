@@ -46,6 +46,14 @@ public:
         return pin == NO_PIN || (uint32_t(pin) & PARAM_MASK) == (value & PARAM_MASK);
     }
 
+    // true if the vehicle must have a pin and has none: a companion can copy a
+    // script and then start the vehicle again. With no pin this script runs,
+    // with each right of the vehicle (R1, R5)
+    static bool pin_absent(bool scripting_on, bool companion_link, int32_t pin)
+    {
+        return scripting_on && companion_link && pin == NO_PIN;
+    }
+
 private:
     uint32_t sum = 0;
 };

@@ -103,11 +103,20 @@ def clock_ratio(rows):
     return (rows[-1][1] - rows[0][1]) / (rows[-1][0] - rows[0][0]), slowest
 
 
+def until_restart(rows):
+    """The rows before the vehicle clock goes back."""
+    for index in range(1, len(rows)):
+        if rows[index][1] < rows[index - 1][1]:
+            return rows[:index]
+    return rows
+
+
 def read_clocks(folder):
-    """The (runner s, vehicle s) rows of a flight.csv. Empty if there is no such file."""
+    """The (runner s, vehicle s) rows of a flight.csv. Empty if there is no such file. A scenario can restart the
+    autopilot: the rows end there, because the vehicle clock starts again."""
     try:
         with open(os.path.join(folder, "flight.csv"), encoding="utf-8", newline="") as fh:
-            return [(float(row["t"]), float(row["boot_ms"]) / 1000.0) for row in csv.DictReader(fh)]
+            return until_restart([(float(row["t"]), float(row["boot_ms"]) / 1000.0) for row in csv.DictReader(fh)])
     except (OSError, ValueError, KeyError, TypeError):
         return []
 
@@ -206,6 +215,8 @@ def self_test():
     rows += [(20 + i / 10, 20 + i / 20) for i in range(1, 101)]
     expect("half the speed", [round(value, 3) for value in clock_ratio(rows)], [0.833, 0.5])
     expect("a short flight", clock_ratio(rows[:10]), None)
+    expect("a restart of the autopilot", until_restart([(1, 5.0), (2, 6.0), (30, 1.0), (31, 2.0)]), [(1, 5.0), (2, 6.0)])
+    expect("no restart", until_restart([(1, 5.0), (2, 6.0)]), [(1, 5.0), (2, 6.0)])
     expect("the flights of the gate", "copter_ppp" in gate_flights() and "copter" in gate_flights(), True)
 
     # the check of the EKF parameters at the start of each flight (harness.py)

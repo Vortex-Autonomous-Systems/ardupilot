@@ -967,6 +967,12 @@ bool Plane::update_target_location(const Location &old_loc, const Location &new_
 
     fix_terrain_WP(next_WP_loc, __LINE__);
 
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: in GUIDED and in a companion segment this is a guided target of
+    // a script. In the other modes the call has no effect on the control
+    external_control.note_guided_target();
+#endif
+
 #if HAL_QUADPLANE_ENABLED
     if (control_mode == &mode_qland || control_mode == &mode_qloiter) {
         mode_qloiter.last_target_loc_set_ms = AP_HAL::millis();

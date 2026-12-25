@@ -14,6 +14,8 @@ AP_FLAKE8_CLEAN
 
 from __future__ import annotations
 
+import errno
+import math
 import os
 import signal
 import struct
@@ -71,6 +73,40 @@ COMPANION_COMMANDS_WITH_RULE = (
     "COMPONENT_ARM_DISARM",
     "PREFLIGHT_REBOOT_SHUTDOWN",
 )
+# The fields of each command that must be a number, by hand: with NaN or infinity the result is DENIED
+COMPANION_COMMAND_NUMBERS = {
+    "SET_MESSAGE_INTERVAL": (1, 2, 3),
+    "GET_MESSAGE_INTERVAL": (1,),
+    "REQUEST_MESSAGE": (1,),
+    "REQUEST_AUTOPILOT_CAPABILITIES": (1,),
+    "DO_SET_MISSION_CURRENT": (1, 2),
+    "DO_JUMP_TAG": (1,),
+    "DO_SET_CAM_TRIGG_DIST": (1, 3),
+    "SET_CAMERA_ZOOM": (1, 2),
+    "SET_CAMERA_FOCUS": (1, 2),
+    "SET_CAMERA_SOURCE": (1, 2, 3),
+    "IMAGE_START_CAPTURE": (1, 2, 3),
+    "IMAGE_STOP_CAPTURE": (1,),
+    "CAMERA_TRACK_POINT": (1, 2),
+    "CAMERA_TRACK_RECTANGLE": (1, 2, 3, 4),
+    "VIDEO_START_CAPTURE": (1,),
+    "VIDEO_STOP_CAPTURE": (1,),
+    "DO_MOUNT_CONFIGURE": (1,),
+    "DO_MOUNT_CONTROL": (1, 2, 3, 4, 7),
+    "DO_GIMBAL_MANAGER_PITCHYAW": (7,),
+    "DO_GIMBAL_MANAGER_CONFIGURE": (1, 2, 7),
+    "DO_SET_ROI": (7,),
+    "DO_SET_ROI_LOCATION": (7,),
+    "DO_SET_ROI_SYSID": (1,),
+    "DO_SET_MODE": (1, 2),
+    "COMPONENT_ARM_DISARM": (1, 2),
+    "PREFLIGHT_REBOOT_SHUTDOWN": (1, 2, 3, 4, 7),
+}
+# NaN is "not set" in these fields, as in ArduPilot. Only infinity is DENIED
+COMPANION_COMMAND_NOT_SET = {
+    "REQUEST_MESSAGE": (2,),
+    "DO_GIMBAL_MANAGER_PITCHYAW": (1, 2, 3, 4),
+}
 
 # the messages that the vehicle takes from the companion
 COMPANION_MESSAGES = (
@@ -192,6 +228,7 @@ COMPANION_MISSION_ITEMS = (
 
 # the error codes of MAVLink FTP (GCS_FTP::FTP_ERROR)
 FTP_ERROR_FAIL = 1
+FTP_ERROR_FAIL_ERRNO = 2    # the next byte is the errno of the vehicle
 FTP_ERROR_EOF = 6
 FTP_ERROR_FILE_PROTECTED = 9
 
@@ -415,6 +452,12 @@ class VortexAccessTests(VortexSensorRecords):
             raise NotAchievedException("%s: mode %s of the companion gave %s, want ACCEPTED" % (where, mode, result))
         self.wait_mode(mode, timeout=5)
 
+    def vortex_access_give_control(self):
+        '''the station selects GUIDED while the vehicle is in GUIDED already. This gives the control to the companion: a
+        take-off and a target of the station ended it (owner ruling 2026-12-25)'''
+        self.assert_mode_is("GUIDED")
+        self.run_cmd_do_set_mode("GUIDED")
+
     def vortex_access_assert_modes_refused(self, companion, modes, where, commands=("NAV_LAND", "NAV_RETURN_TO_LAUNCH")):
         '''each mode of the companion gets DENIED as COMMAND_LONG and COMMAND_INT, a SET_MODE has no effect, and the
         commands that select a safety mode get DENIED. The mode of the vehicle stays. modes: names or numbers'''
@@ -453,11 +496,39 @@ class VortexAccessTests(VortexSensorRecords):
 
     # ---- commands ----
 
+    def vortex_access_no_numbers(self, companion):
+        '''send each permitted command with NaN, infinity and -infinity in each field. A field that the command uses gives
+        DENIED. In each other field the value has no effect on the refusal. SITL stops at a floating point exception,
+        so each answer also shows that the vehicle examined the value before it used it'''
+        DENIED = mavutil.mavlink.MAV_RESULT_DENIED
+        names = COMPANION_COMMANDS_OPEN + COMPANION_COMMANDS_WITH_RULE
+
+        def send(values):
+            return self.vortex_access_results(companion, form, [(command_id(name), values, False) for name in names])
+
+        for form in ("LONG", "INT"):
+            # the reference: all fields are zero
+            zero = send((0,) * 7)
+            # the fields 5 and 6 of COMMAND_INT are integers
+            for field in (1, 2, 3, 4, 5, 6, 7) if form == "LONG" else (1, 2, 3, 4, 7):
+                for value in (math.nan, math.inf, -math.inf):
+                    values = [0] * 7
+                    values[field - 1] = value
+                    for (name, result, reference) in zip(names, send(values), zero):
+                        denied = (field in COMPANION_COMMAND_NUMBERS.get(name, ()) or
+                                  field in COMPANION_COMMAND_NOT_SET.get(name, ()) and not math.isnan(value) or
+                                  reference == DENIED)
+                        if (result == DENIED) != denied:
+                            raise NotAchievedException(
+                                "%s as COMMAND_%s with %s in field %u gave %s, want %s. With zero it gave %s" %
+                                (name, form, value, field, result, "DENIED" if denied else "no DENIED", reference))
+
     def VortexAccessCommands(self):
         '''F-18 (R1): each command that is not on the permitted list of the companion gets DENIED, as COMMAND_LONG and as
         COMMAND_INT, disarmed and in flight. Commands with dangerous values have no effect on the armed state, the
         mode, home, the mission, the outputs, the position and the time since boot. The commands with no rule reach
-        the same handler as the commands of the station. The station moves an output and home (positive control)'''
+        the same handler as the commands of the station. A permitted command with a value that is no number gets DENIED,
+        and the vehicle continues. The station moves an output and home (positive control)'''
         mav = mavutil.mavlink
         self.context_push()
         companion = None
@@ -482,6 +553,12 @@ class VortexAccessTests(VortexSensorRecords):
                 if wrong:
                     raise NotAchievedException("COMMAND_%s: the result is not the one of the station: %s" %
                                                (form, "; ".join(wrong)))
+
+            self.start_subtest("disarmed: a value that is no number")
+            mode = self.mav.flightmode
+            self.vortex_access_no_numbers(companion)
+            # NAV_LAND and NAV_RETURN_TO_LAUNCH use no field, so they changed the mode
+            self.change_mode(mode)
 
             self.start_subtest("disarmed: each other command is DENIED")
             self.vortex_access_assert_commands_refused(companion, "disarmed")
@@ -512,6 +589,7 @@ class VortexAccessTests(VortexSensorRecords):
                 raise NotAchievedException("the refused commands moved the vehicle from %s to %s" % (start, end))
 
             self.start_subtest("positive control: a permitted command acts in flight")
+            self.vortex_access_give_control()
             result = self.vortex_command_result(companion, mav.MAV_CMD_NAV_LAND)
             if result != mav.MAV_RESULT_ACCEPTED:
                 raise NotAchievedException("LAND of the companion in control gave %s, want ACCEPTED" % result)
@@ -1491,6 +1569,9 @@ class VortexAccessTests(VortexSensorRecords):
             self.start_subtest("in GUIDED: each mode but a safety mode is refused")
             self.takeoff(20, mode="GUIDED")
             self.hover()
+            self.progress("the take-off of the station: a person flies, and also a safety mode is refused")
+            self.vortex_access_assert_modes_refused(companion, safety, "after the take-off of the station")
+            self.vortex_access_give_control()
             self.vortex_access_assert_modes_refused(companion, [n for n in range(0, 30) if n not in numbers],
                                                     "in GUIDED", commands=())
 
@@ -1583,6 +1664,7 @@ class VortexAccessTests(VortexSensorRecords):
                 self.vortex_fault_fly_away(alt, 300)
                 if own_mode:
                     # positive control: before the failsafe the companion selects a mode
+                    self.vortex_access_give_control()
                     self.vortex_access_assert_mode_accepted(companion, "LOITER", "before the failsafe")
                 self.vortex_fault_mark()
 
@@ -1646,8 +1728,8 @@ class VortexAccessTests(VortexSensorRecords):
         '''S-150: while the update lease is above 0 no source starts a motor: the station, a forced arm, the sticks, an RC
         switch, an aux function, a Lua script, the motor test, the turtle mode, the motor compass calibration, and an
         ESC calibration that was requested before a reboot. After the lease each source of an arm, the motor test, the
-        turtle mode and the motor compass calibration operate (positive control). A lease of the station that starts
-        in the motor compass calibration ends it. This test needs a build with DDS'''
+        turtle mode and the motor compass calibration operate (positive control). The vehicle is armed in the motor compass
+        calibration, so it refuses a lock of the station there. This test needs a build with DDS'''
         mav = mavutil.mavlink
         self.vortex_access_need_dds()
         ARM_CHANNEL = 10
@@ -1674,6 +1756,7 @@ return update, 1000
             companion = self.vortex_access_open({
                 "RC%u_OPTION" % ARM_CHANNEL: AUX_ARM_DISARM,
                 "SCR_ENABLE": 1,
+                "SCR_LD_CHECKSUM": self.vortex_script_checksum([self.installed_script_path("vx_arm.lua")]),
                 "SERVO_DSHOT_ESC": 0,
                 "DISARM_DELAY": 0,
             })
@@ -1766,7 +1849,7 @@ return update, 1000
             self.zero_throttle()
             self.set_parameter("SERVO_DSHOT_ESC", 0)
 
-            self.start_subtest("a lease that starts in the motor compass calibration ends it")
+            self.start_subtest("no lock starts in the motor compass calibration")
             result = compassmot()
             if result != mav.MAV_RESULT_ACCEPTED:
                 raise NotAchievedException("the motor compass calibration after the lease: result %s" % result)
@@ -1774,15 +1857,17 @@ return update, 1000
             # it sends this message only while it operates
             self.assert_receive_message("COMPASSMOT_STATUS", timeout=5)
             try:
-                # the vehicle is armed in this calibration, thus only the
-                # station can write a lease above 0 (VortexAccessLeaseInFlight)
-                self.vortex_write_update_lock(self.mav, 1800)
-                # the throttle stayed at zero: the calibration has no result
-                self.wait_statustext("Failed", timeout=5, check_context=True)
-            except Exception:
+                # the vehicle is armed in this calibration (VortexAccessLeaseInFlight)
+                self.mav.mav.param_set_send(self.sysid_thismav(), 1, b"DDS_UPD_LOCK", 1800, mav.MAV_PARAM_TYPE_INT16)
+                self.wait_statustext("Update lock refused: armed", timeout=5, check_context=True)
+                self.assert_receive_message("COMPASSMOT_STATUS", timeout=5)
+            finally:
+                # the station ends the calibration
                 self.mav.mav.command_ack_send(0, 1)
-                raise
+            # the throttle stayed at zero: the calibration has no result
+            self.wait_statustext("Failed", timeout=5, check_context=True)
             self.wait_disarmed()
+            self.assert_parameter_value("DDS_UPD_LOCK", 0)
 
             self.start_subtest("a saved lease stops the ESC calibration of the next boot")
             # 3 is the automatic calibration: full throttle with no pilot.
@@ -1822,59 +1907,233 @@ return update, 1000
             self.set_parameter("ESC_CALIBRATION", 0)
             self.vortex_access_close(companion)
 
-    def vortex_access_station_lease(self, seconds):
-        '''the station writes an update lease. The wait ends when the lease counts down: the vehicle then saw the write
-        and asked for its save (AP_ExternalControl::update_lock_update())'''
-        self.vortex_write_update_lock(self.mav, seconds)
-        tstart = self.get_sim_time()
-        while not 0 < self.get_parameter("DDS_UPD_LOCK", verbose=False) < seconds:
-            if self.get_sim_time() - tstart > 10:
-                raise NotAchievedException("the lease of %u s does not count down" % seconds)
+    def vortex_access_upload_parameter(self, conn, name, value):
+        '''write one INT16 parameter with a file, @PARAM/param.pck. The format is in libraries/AP_Filesystem/README.md'''
+        mav = mavutil.mavlink
+        block = struct.pack("<BB", 2, (len(name) - 1) << 4) + name.encode("ascii") + struct.pack("<h", value)
+        content = struct.pack("<HHH", 0x671b, 1, 6 + len(block)) + block
+        for (opcode, data) in ((mav.MAV_FTP_OPCODE_OPENFILEWO, b"@PARAM/param.pck"),
+                               (mav.MAV_FTP_OPCODE_WRITEFILE, content),
+                               (mav.MAV_FTP_OPCODE_TERMINATESESSION, b"")):
+            (op, answer) = self.vortex_ftp(conn, opcode, data)
+            if op != mav.MAV_FTP_OPCODE_ACK:
+                raise NotAchievedException("the upload of %s, opcode %u: %s %s" % (name, opcode, op, list(answer)))
+
+    def vortex_access_quadplane(self):
+        return self.is_plane() and self.get_parameter("Q_ENABLE") == 1
+
+    def vortex_access_motor_test(self):
+        '''one motor for 1 s with 20 percent; return the result. A Plane with no VTOL motors has no motor test: None'''
+        if self.is_plane() and not self.vortex_access_quadplane():
+            return None
+        return self.vortex_command_result(self.mav, mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST, 1, 0, 20, 1, 1)
+
+    def VortexAccessUpdateLockHold(self):
+        '''S-150, owner decision "Yes, stay locked": DDS_UPD_LOCK 30000 stops each arm and the motor test until a write of
+        0. It has no end by time, and it stays after a power cut and a reboot. The companion starts it and ends it, and
+        cannot replace it by a time. The station ends it. Each other value above 1800 is 1800 and counts down. This test
+        needs a build with DDS'''
+        mav = mavutil.mavlink
+        self.vortex_access_need_dds()
+        HOLD = self.VORTEX_LOCK_HOLD
+        REFUSAL = "Update not complete (DDS_UPD_LOCK)"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+
+        def open_link():
+            conn = self.vortex_link(5763)
+            if conn.wait_heartbeat(timeout=10) is None:
+                conn.close()
+                raise NotAchievedException("no heartbeat on the companion's link")
+            self.vortex_assert_answers(conn, "the companion's link after the start")
+            return conn
+
+        def arm_command(force):
+            return lambda: self.send_cmd(mav.MAV_CMD_COMPONENT_ARM_DISARM, p1=1, p2=force)
+
+        def assert_locked(where):
+            self.assert_parameter_value("DDS_UPD_LOCK", HOLD)
+            for (what, force) in (("the station", 0), ("the forced arm", FORCE_ARM)):
+                self.vortex_assert_arm_refused("%s: %s" % (where, what), arm_command(force), REFUSAL)
+            result = self.vortex_access_motor_test()
+            if result not in (None, mav.MAV_RESULT_FAILED):
+                raise NotAchievedException("%s: the motor test gave %s, want FAILED" % (where, result))
+            self.delay_sim_time(2)
+            if self.armed():
+                raise NotAchievedException("%s: the motor test armed the vehicle" % where)
+
+        def assert_no_lock(where):
+            self.progress("%s: the vehicle arms, and the motor test operates" % where)
+            self.assert_parameter_value("DDS_UPD_LOCK", 0)
+            self.zero_throttle()
+            if self.vortex_access_quadplane():
+                self.change_mode("QLOITER")
+            self.wait_ready_to_arm()
+            self.arm_vehicle()
+            self.disarm_vehicle()
+            result = self.vortex_access_motor_test()
+            if result not in (None, mav.MAV_RESULT_ACCEPTED):
+                raise NotAchievedException("%s: the motor test gave %s, want ACCEPTED" % (where, result))
+            # the motor test ends after 1 s
+            self.delay_sim_time(5)
+            self.wait_disarmed()
+
+        try:
+            companion = self.vortex_access_open({
+                "DDS_UPD_LOCK": 0,
+                "DISARM_DELAY": 0,
+            } if self.is_copter() else {
+                "DDS_UPD_LOCK": 0,
+            })
+            self.zero_throttle()
+            self.wait_ready_to_arm()
+
+            self.start_subtest("only the one value 30000 has no end")
+            for value in (HOLD - 1, HOLD + 1, 32767):
+                # the answer has the value 1800
+                self.vortex_write_update_lock(companion, value)
+                self.vortex_assert_arm_refused("the lease of the value %u" % value, arm_command(0), "Update in progress")
+
+            self.start_subtest("the lock has no end by time")
+            self.vortex_write_update_lock(companion, HOLD)
+            self.context_clear_collection("STATUSTEXT")
+            assert_locked("after the write")
+            if self.is_copter() or self.vortex_access_quadplane():
+                # Rover arms for its motor test: it has the text of the arm
+                self.wait_statustext("Motor Test: Update in progress", timeout=5, check_context=True)
+            self.context_clear_collection("STATUSTEXT")
+            if self.is_copter():
+                # longer than the longest lease
+                self.delay_sim_time(self.VORTEX_LEASE_MAX_S + 60)
+            else:
+                self.delay_sim_time(10)
+            for text in "Update lock expired", "Update lock cleared":
+                if self.statustext_in_collections(text):
+                    raise NotAchievedException("the text (%s) must not come" % text)
+            assert_locked("after a wait")
+
+            self.start_subtest("the companion cannot replace the lock by a time")
+            for value in (600, 1800, 1, 32767, -1):
+                self.vortex_assert_param_write_refused(companion, "DDS_UPD_LOCK", value, "a time after the lock")
+            # the same value again is permitted
+            self.vortex_write_update_lock(companion, HOLD)
+
+            self.start_subtest("the lock stays after a power cut")
+            # the end of the process does not wait for the storage thread
+            self.delay_sim_time(1)
+            companion.close()
+            companion = None
+            self.customise_SITL_commandline([])
+            assert_locked("after a power cut")
+            self.start_subtest("the lock stays after a reboot")
+            self.reboot_sitl()
+            assert_locked("after a reboot")
+
+            self.start_subtest("the companion ends the lock")
+            companion = open_link()
+            self.context_clear_collection("STATUSTEXT")
+            self.vortex_write_update_lock(companion, 0)
+            self.wait_statustext("Update lock cleared", timeout=5, check_context=True)
+            assert_no_lock("after the write of the companion")
+
+            self.start_subtest("the station ends the lock")
+            self.vortex_write_update_lock(companion, HOLD)
+            self.vortex_assert_arm_refused("the station", arm_command(0), REFUSAL)
+            self.set_parameter("DDS_UPD_LOCK", 0)
+            # the end is also in the storage
+            self.delay_sim_time(1)
+            companion.close()
+            companion = None
+            self.customise_SITL_commandline([])
+            assert_no_lock("after the write of the station and a power cut")
+        finally:
+            self.set_parameter("DDS_UPD_LOCK", 0)
+            self.vortex_access_close(companion)
 
     def VortexAccessLeaseInFlight(self):
-        '''S-150, R1: the companion starts an update lease only while the vehicle is disarmed. In flight each value that is
-        not 0 is refused over MAVLink: PARAM_ERROR, and the lease stays 0. In flight the companion ends a lease of the
-        station with the value 0. After the landing the vehicle arms again. While it is disarmed the companion starts a
-        lease, and that lease stops the arm (positive control). This test needs a build with DDS'''
+        '''S-150, R1: in flight no source starts an update lock, and the storage has no lock. The companion and the station
+        get PARAM_ERROR for each value that is not 0. A write of a Lua script and of a parameter file becomes 0. A write of
+        0 is permitted. After the landing the vehicle arms again. While it is disarmed each source starts a lock, and that
+        lock stops the arm (positive control). This test needs a build with DDS'''
         mav = mavutil.mavlink
         self.vortex_access_need_dds()
         self.context_push()
         self.context_collect("STATUSTEXT")
         companion = None
         try:
+            self.install_script_content_context("vx_lock.lua", """
+local request = Parameter('SCR_USER1')
+local function update()
+    local value = request:get()
+    if value and value > 0 then
+        request:set_and_save(0)
+        -- by its name: the DDS parameters do not exist when the scripts start
+        if param:set_and_save('DDS_UPD_LOCK', value) then
+            gcs:send_text(6, "vx lock script done")
+        end
+    end
+    return update, 100
+end
+return update, 1000
+""")
             companion = self.vortex_access_open({
                 "DDS_UPD_LOCK": 0,
+                "SCR_ENABLE": 1,
+                "SCR_LD_CHECKSUM": self.vortex_script_checksum([self.installed_script_path("vx_lock.lua")]),
             })
+            REFUSED = "Update lock refused: armed"
+
+            def script_write(value):
+                self.context_clear_collection("STATUSTEXT")
+                # one message, and no read of the value: the script sets it back to 0 at once
+                self.send_set_parameter("SCR_USER1", value)
+                self.wait_statustext("vx lock script done", timeout=20, check_context=True)
+
+            def file_write(value):
+                self.context_clear_collection("STATUSTEXT")
+                self.vortex_access_upload_parameter(self.mav, "DDS_UPD_LOCK", value)
+
             self.takeoff(10, mode="LOITER")
 
-            self.start_subtest("in flight: each lease of the companion is refused")
+            self.start_subtest("in flight: each lock of the companion and of the station is refused")
             errors = []
 
             def hook(conn, m):
                 if m.get_type() == "PARAM_ERROR" and m.param_id == "DDS_UPD_LOCK":
                     errors.append(m.error)
-            companion.message_hooks.append(hook)
-            try:
-                # a value below 0 is not a request to end the lease
-                for value in (600, 1, 0.5, -5):
-                    del errors[:]
-                    self.vortex_assert_param_write_refused(companion, "DDS_UPD_LOCK", value, "a lease in flight")
-                    # the vehicle sends PARAM_ERROR before the PARAM_VALUE of a refused write
-                    if errors != [mav.MAV_PARAM_ERROR_PERMISSION_DENIED]:
-                        raise NotAchievedException("the lease %s in flight gave the errors %s, want PERMISSION_DENIED" %
-                                                   (value, errors))
-            finally:
-                companion.message_hooks.remove(hook)
+            for (what, conn) in (("companion", companion), ("station", self.mav)):
+                conn.message_hooks.append(hook)
+                try:
+                    # a value below 0 is not a request to end the lock
+                    for value in (600, 1, 0.5, -5, self.VORTEX_LOCK_HOLD):
+                        del errors[:]
+                        self.vortex_assert_param_write_refused(conn, "DDS_UPD_LOCK", value, "the %s in flight" % what)
+                        # the vehicle sends PARAM_ERROR before the PARAM_VALUE of a refused write
+                        if errors != [mav.MAV_PARAM_ERROR_PERMISSION_DENIED]:
+                            raise NotAchievedException("the lock %s of the %s in flight gave the errors %s, "
+                                                       "want PERMISSION_DENIED" % (value, what, errors))
+                finally:
+                    conn.message_hooks.remove(hook)
+            self.wait_statustext(REFUSED, timeout=5, check_context=True)
 
-            self.start_subtest("in flight: the value 0 of the companion ends a lease")
-            # the station can write a lease at all times
-            self.vortex_access_station_lease(600)
-            self.context_clear_collection("STATUSTEXT")
+            self.start_subtest("in flight: a lock of a script or of a file becomes 0")
+            for (what, write) in (("script", script_write), ("file", file_write)):
+                for value in (600, self.VORTEX_LOCK_HOLD):
+                    self.progress("the %s writes %u" % (what, value))
+                    write(value)
+                    self.wait_statustext(REFUSED, timeout=5, check_context=True)
+                    self.assert_parameter_value("DDS_UPD_LOCK", 0)
+                    # the save is asynchronous
+                    self.delay_sim_time(2)
+                    (stored, none) = self.vortex_access_read_params(self.mav, "?stored=1")
+                    self.vortex_access_check_values("the storage in flight", stored, {"DDS_UPD_LOCK": 0})
+
+            self.start_subtest("in flight: the value 0 of the companion is permitted")
             self.vortex_write_update_lock(companion, 0)
-            self.wait_statustext("Update lock cleared", timeout=5, check_context=True)
             self.assert_parameter_value("DDS_UPD_LOCK", 0)
             if not self.armed():
-                raise NotAchievedException("a write of the lease disarmed the vehicle in flight")
+                raise NotAchievedException("a write of the lock disarmed the vehicle in flight")
 
             self.start_subtest("after the landing the vehicle arms again")
             self.land_and_disarm()
@@ -1884,12 +2143,19 @@ return update, 1000
             self.arm_vehicle()
             self.disarm_vehicle()
 
-            self.start_subtest("positive control: the companion starts a lease while the vehicle is disarmed")
-            self.vortex_write_update_lock(companion, 600)
-            self.vortex_assert_arm_refused("the station in the lease",
-                                           lambda: self.send_cmd(mav.MAV_CMD_COMPONENT_ARM_DISARM, p1=1),
-                                           "Update in progress")
-            self.vortex_write_update_lock(companion, 0)
+            self.start_subtest("positive control: each source starts a lock while the vehicle is disarmed")
+            for (what, write) in (
+                    ("companion", lambda value: self.vortex_write_update_lock(companion, value)),
+                    ("station", lambda value: self.vortex_write_update_lock(self.mav, value)),
+                    ("script", script_write),
+                    ("file", file_write),
+            ):
+                self.progress("the lock of the %s" % what)
+                write(600)
+                self.vortex_assert_arm_refused("the station in the lock of the %s" % what,
+                                               lambda: self.send_cmd(mav.MAV_CMD_COMPONENT_ARM_DISARM, p1=1),
+                                               "Update in progress")
+                self.vortex_write_update_lock(companion, 0)
             self.wait_ready_to_arm()
             self.arm_vehicle()
             self.disarm_vehicle()
@@ -1898,9 +2164,10 @@ return update, 1000
             self.vortex_access_close(companion)
 
     def VortexAccessLeaseWatchdog(self):
-        '''S-150: a watchdog reset of an armed vehicle clears a saved update lease at the boot: the text "Update lock
-        cleared" comes, the lease is 0, and the forced arm of the station starts the motors. A watchdog reset of a
-        disarmed vehicle keeps the lease, and the same forced arm is refused (control). This test needs a build with DDS
+        '''S-150: after a watchdog reset of an armed vehicle there is no update lock, also when the station tried to start
+        one in flight, and the forced arm of the station starts the motors. A watchdog reset of a disarmed vehicle keeps
+        the lock with no end by time, and the same forced arm is refused (control). In flight no lock is in the storage, so
+        only the GTests (UpdateLock) see that the boot clears one. This test needs a build with DDS
 
         SITL makes a watchdog reset with SIGALRM: the process starts again and reads the persistent data, which has the
         armed state. The physics also starts again, with the vehicle on the ground at its start position. Thus this test
@@ -1912,7 +2179,7 @@ return update, 1000
         if self.gdb or self.valgrind or self.callgrind:
             # the process of the autotest is not the process of the vehicle
             raise NotAchievedException("this test cannot run under a debugger")
-        LEASE = 1800
+        HOLD = self.VORTEX_LOCK_HOLD
         self.context_push()
         self.context_collect("STATUSTEXT")
         try:
@@ -1942,7 +2209,9 @@ return update, 1000
                 idle = self.vortex_access_largest_output(range(1, 5), 1)
                 if in_flight:
                     self.takeoff(10, mode="LOITER")
-                self.vortex_access_station_lease(LEASE)
+                    self.vortex_assert_param_write_refused(self.mav, "DDS_UPD_LOCK", HOLD, "a lock in flight")
+                else:
+                    self.vortex_write_update_lock(self.mav, HOLD)
                 # SITL saves the persistent data each 0.1 s of vehicle time,
                 # and the storage thread writes a parameter in that time
                 self.delay_sim_time(1)
@@ -1964,12 +2233,12 @@ return update, 1000
 
                 lease = self.get_parameter("DDS_UPD_LOCK")
                 if not in_flight:
-                    # the control: the lease was saved, and it stops the
+                    # the control: the lock was saved, and it stops the
                     # forced arm
-                    if not 0 < lease <= LEASE:
-                        raise NotAchievedException("%s: the lease is %s, want 1 to %u" % (what, lease, LEASE))
+                    if lease != HOLD:
+                        raise NotAchievedException("%s: the lock is %s, want %u" % (what, lease, HOLD))
                     self.vortex_assert_arm_refused("the forced arm after " + what, arm_command(FORCE_ARM),
-                                                   "Update in progress")
+                                                   "Update not complete")
                     if self.statustext_in_collections("Update lock cleared"):
                         raise NotAchievedException("%s cleared the lease" % what)
                     self.set_parameter("DDS_UPD_LOCK", 0)
@@ -1978,8 +2247,7 @@ return update, 1000
                     continue
 
                 if lease != 0:
-                    raise NotAchievedException("%s: the lease is %s, want 0" % (what, lease))
-                self.wait_statustext("Update lock cleared", timeout=5, check_context=True)
+                    raise NotAchievedException("%s: the lock is %s, want 0" % (what, lease))
                 self.context_clear_collection("STATUSTEXT")
                 self.progress("the normal arm: the lease is not a cause of a refusal")
                 result = self.vortex_command_result(self.mav, mav.MAV_CMD_COMPONENT_ARM_DISARM, 1)
@@ -1995,7 +2263,8 @@ return update, 1000
                 if largest <= idle:
                     raise NotAchievedException("%s: the largest output after the forced arm is %u (idle %u)" %
                                                (what, largest, idle))
-                if self.statustext_in_collections("Update in progress"):
+                if (self.statustext_in_collections("Update in progress") or
+                        self.statustext_in_collections("Update not complete")):
                     raise NotAchievedException("%s: the lease is a cause of a refusal" % what)
                 self.disarm_vehicle(force=True)
         finally:
@@ -2138,6 +2407,148 @@ return update, 1000
             self.set_rc(self.VORTEX_CUTOFF_CHANNEL, 1500)
             self.vortex_access_close(companion, mission=True)
 
+    def VortexAccessTimeLimits(self):
+        '''the vehicle does not arm with a wrong time limit of the companion watchdog: DDS_SP_TIMEOUT is not 1 to 1000 ms, or
+        DDS_HB_TIMEOUT is not 1 to 10000 ms. The refusal has a text with the name of the parameter, for the normal and for
+        the forced arm. The default value and the largest value permit the arm. The same for DDS_RC_CUT_CH with a number
+        that is not a channel: 17, 100 and -1.
+        With DDS_ENABLE 0 there is no companion control, and the same values refuse nothing.
+
+        Source: AP_ExternalControl::prearm_check(). This test needs a build with DDS'''
+        mav = mavutil.mavlink
+        self.vortex_access_need_dds()
+        good = {
+            "DDS_SP_TIMEOUT": 500,
+            "DDS_HB_TIMEOUT": 5000,
+        }
+        largest = {
+            "DDS_SP_TIMEOUT": 1000,
+            "DDS_HB_TIMEOUT": 10000,
+        }
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.vortex_set_dds_cutoff_channel()
+            self.set_parameters(good)
+            self.reboot_sitl()
+
+            def arms(what):
+                self.progress("the vehicle arms: %s" % what)
+                self.wait_ready_to_arm()
+                self.arm_vehicle()
+                self.disarm_vehicle()
+
+            def arm_command(force):
+                return lambda: self.send_cmd(mav.MAV_CMD_COMPONENT_ARM_DISARM, p1=1, p2=force)
+
+            arms("the default values")
+            for (name, value) in good.items():
+                self.start_subtest("%s is wrong" % name)
+                text = "%s is not 1 to %u ms" % (name, largest[name])
+                for off in (0, -1, largest[name] + 1):
+                    self.set_parameter(name, off)
+                    # the vehicle reads the parameters 20 times in a second
+                    self.delay_sim_time(1)
+                    for force in (0, FORCE_ARM):
+                        self.vortex_assert_arm_refused("%s %d" % (name, off), arm_command(force), text)
+                for right in (largest[name], value):
+                    self.set_parameter(name, right)
+                    self.delay_sim_time(1)
+                    arms("%s is %u" % (name, right))
+
+            self.start_subtest("the cut-off channel is not a channel")
+            channel = self.get_parameter("DDS_RC_CUT_CH")
+            for (number, text) in ((17, "DDS_RC_CUT_CH is not a channel (1 to 16)"),
+                                   (100, "DDS_RC_CUT_CH is not a channel (1 to 16)"),
+                                   (-1, "Companion cut-off not set (DDS_RC_CUT_CH)")):
+                self.set_parameter("DDS_RC_CUT_CH", number)
+                self.delay_sim_time(1)
+                for force in (0, FORCE_ARM):
+                    self.vortex_assert_arm_refused("DDS_RC_CUT_CH %d" % number, arm_command(force), text)
+            self.set_parameter("DDS_RC_CUT_CH", channel)
+            self.delay_sim_time(1)
+            arms("the cut-off channel is correct again")
+
+            self.start_subtest("DDS_ENABLE 0")
+            off = {
+                "DDS_ENABLE": 0,
+                "DDS_SP_TIMEOUT": 0,
+                "DDS_HB_TIMEOUT": 0,
+                "DDS_RC_CUT_CH": 17,
+            }
+            self.set_parameters(off)
+            self.reboot_sitl()
+            for (name, value) in off.items():
+                self.assert_parameter_value(name, value)
+            arms("companion control is off")
+        finally:
+            self.vortex_access_close()
+
+    def VortexAccessSetupValues(self):
+        '''the values that only the setup of a drone model knows.
+
+        1. The defaults of the image are "not set" or the values of ArduPilot.
+        2. The vehicle does not arm with FENCE_ACTION 4 and a negative FENCE_BRK_WAIT, with GRIP_TYPE 3 and a GRIP_MAV_COMPID
+           that is not 25 to 99, and with AVOID_OBS_STOP 1 or RTL_OBS_ENABLE 1 and an AVOID_OBS_DELAY of 0 or less. The
+           refusal has a text with the name of the parameter, for the normal and for the forced arm.
+        3. The vehicle arms with a good value, and with the function off.
+
+        Source: AP_Arming_SetupRules and AP_Arming_Copter::setup_checks()'''
+        mav = mavutil.mavlink
+        defaults = {
+            "FENCE_BRK_WAIT": -1,
+            "GRIP_MAV_COMPID": 0,
+            "NTF_BOOT_TUNE": 0,
+            "AVOID_OBS_DELAY": 0,
+        }
+        if self.vortex_parameter_exists("DDS_ENABLE"):
+            defaults.update({"DDS_IMU_MS": 5, "DDS_TIME_MS": 10, "DDS_CLK_MS": 10})
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.start_subtest("the defaults")
+            # GRIP_ENABLE 0 and DDS_ENABLE 0 hide the names of their group
+            self.vortex_set_dds_cutoff_channel()
+            self.set_parameter("GRIP_ENABLE", 1)
+            self.reboot_sitl()
+            for (name, value) in defaults.items():
+                self.assert_parameter_value(name, value)
+
+            def arms(what):
+                self.progress("the vehicle arms: %s" % what)
+                self.wait_ready_to_arm()
+                self.arm_vehicle()
+                self.disarm_vehicle()
+
+            def refused(name, value, text):
+                self.set_parameter(name, value)
+                for force in (0, FORCE_ARM):
+                    self.vortex_assert_arm_refused(
+                        "%s %s" % (name, value),
+                        lambda: self.send_cmd(mav.MAV_CMD_COMPONENT_ARM_DISARM, p1=1, p2=force), text)
+
+            arms("no function uses the values that are not set")
+            WAIT = "FENCE_BRK_WAIT is not set"
+            BOARD = "GRIP_MAV_COMPID is not 25 to 99"
+            DELAY = "AVOID_OBS_DELAY is not set"
+            # the switch of the function, its two values, the name of the value, the wrong values, the text, the good values
+            for (switch, off, on, name, wrong, text, right) in (
+                    ("FENCE_ACTION", 1, 4, "FENCE_BRK_WAIT", (-1, -300), WAIT, (300, 0)),
+                    ("GRIP_TYPE", 0, 3, "GRIP_MAV_COMPID", (0, 24, 100, 282), BOARD, (25, 99)),
+                    ("AVOID_OBS_STOP", 0, 1, "AVOID_OBS_DELAY", (0, -1), DELAY, (1,)),
+                    ("RTL_OBS_ENABLE", 0, 1, "AVOID_OBS_DELAY", (0, -1), DELAY, (1,))):
+                self.start_subtest("%s %u needs %s" % (switch, on, name))
+                self.set_parameter(switch, on)
+                for value in wrong:
+                    refused(name, value, text)
+                for value in right:
+                    self.set_parameter(name, value)
+                    arms("%s %s" % (name, value))
+                self.set_parameters({switch: off, name: wrong[0]})
+                arms("%s %u with %s %s" % (switch, off, name, wrong[0]))
+        finally:
+            self.vortex_access_close()
+
     def VortexAccessFenceRule(self):
         '''owner ruling 2026-12-24: the companion has control only while a fence limits the distance. With the fence off the
         station arms, takes off and flies in GUIDED as before, and it gets no text about the companion.
@@ -2149,8 +2560,8 @@ return update, 1000
         - The same with DDS_LOSS_ACT "hold": the vehicle holds. The station switches the fence on: the control starts, and
           the watchdog of the companion operates (positive control). This test needs a build with DDS'''
         self.vortex_access_need_dds()
-        # the time for the station to switch the fence off at speedup 20
-        HB_TIMEOUT_S = 20
+        # the time for the station to switch the fence off: 1 s of the computer at speedup 10. This is the largest value
+        HB_TIMEOUT_S = 10
         SKIPPED = "Guided segment: fence off, skipped"
         self.context_push()
         self.context_collect("STATUSTEXT")
@@ -2256,6 +2667,267 @@ return update, 1000
                 content += data
         finally:
             self.vortex_ftp(conn, mav.MAV_FTP_OPCODE_TERMINATESESSION)
+
+    def vortex_access_unpack_params(self, data):
+        '''unpack a file of @PARAM/param.pck, from the description in libraries/AP_Filesystem/README.md. Return the
+        values and the defaults, two dictionaries. A name with no default in the file has its default value'''
+        (magic, num_params, total_params) = struct.unpack("<HHH", data[0:6])
+        if magic not in (0x671b, 0x671c):
+            raise NotAchievedException("the parameter file has the magic number 0x%x" % magic)
+        formats = {1: "<b", 2: "<h", 3: "<i", 4: "<f"}
+        values = {}
+        defaults = {}
+        last = ""
+        at = 6
+        while True:
+            while at < len(data) and data[at] == 0:
+                at += 1
+            if at >= len(data):
+                break
+            form = formats[data[at] & 0x0F]
+            name_len = (data[at+1] >> 4) + 1
+            name = last[:data[at+1] & 0x0F] + data[at+2:at+2+name_len].decode("ascii")
+            has_default = (data[at] >> 4) & 1
+            at += 2 + name_len
+            if name in values:
+                raise NotAchievedException("%s is two times in the parameter file" % name)
+            (values[name],) = struct.unpack_from(form, data, at)
+            at += struct.calcsize(form)
+            if has_default:
+                (defaults[name],) = struct.unpack_from(form, data, at)
+                at += struct.calcsize(form)
+            last = name
+        if len(values) != num_params or num_params != total_params:
+            raise NotAchievedException("the parameter file has %u names, its header has %u and %u" %
+                                       (len(values), num_params, total_params))
+        return values, defaults
+
+    def vortex_access_read_params(self, conn, options=""):
+        path = b"@PARAM/param.pck" + options.encode("ascii")
+        return self.vortex_access_unpack_params(self.vortex_access_ftp_read(conn, path))
+
+    def vortex_access_check_values(self, where, values, want):
+        wrong = ["%s is %s (want %s)" % (name, values.get(name), value) for (name, value) in want.items()
+                 if (name in values) != (value is not None) or (value is not None and abs(values[name] - value) > 0.0001)]
+        if wrong:
+            raise NotAchievedException("%s: %s" % (where, "; ".join(wrong)))
+
+    def VortexAccessStoredParameters(self):
+        '''U8, U9: @PARAM/param.pck?stored=1 gives the companion the saved values. A Lua script sets a saved parameter and
+        a parameter that is not saved, in RAM only: the usual file has the values of the script, and the new file has the
+        saved value and the default. The new file also has the saved parameter of a function that is off, and no name of
+        this function that is not saved. An open with stored=2 is an error, so a companion can see that the firmware has
+        the option'''
+        mav = mavutil.mavlink
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+        try:
+            self.install_script_content_context("vx_ram.lua", """
+local function set_in_ram()
+    param:set("BATT_FS_LOW_ACT", 2)
+    param:set("BATT_LOW_VOLT", 10.25)
+    gcs:send_text(6, "vx_ram: values set")
+end
+return set_in_ram, 5000
+""")
+            companion = self.vortex_access_open({
+                "SCR_ENABLE": 1,
+                "BATT_FS_LOW_ACT": 1,
+                "FOLL_ENABLE": 1,
+            }, cutoff=False)
+            self.wait_statustext("vx_ram: values set", timeout=60, check_context=True)
+
+            (usual, defaults) = self.vortex_access_read_params(companion, "?withdefaults=1")
+            if "BATT_LOW_VOLT" not in defaults:
+                raise NotAchievedException("test error: the script did not change BATT_LOW_VOLT")
+            self.vortex_access_check_values("the usual file", usual, {"BATT_FS_LOW_ACT": 2, "BATT_LOW_VOLT": 10.25})
+            for (what, conn) in ("companion", companion), ("station", self.mav):
+                self.progress("the %s reads the saved values" % what)
+                (stored, none) = self.vortex_access_read_params(conn, "?stored=1")
+                self.vortex_access_check_values("the file of the %s" % what, stored, {
+                    "BATT_FS_LOW_ACT": 1,
+                    "BATT_LOW_VOLT": defaults["BATT_LOW_VOLT"],
+                })
+                if none:
+                    raise NotAchievedException("a default with no request for it: %s" % none)
+                absent = sorted(set(usual) - set(stored))
+                if absent:
+                    raise NotAchievedException("the file has no value for %s" % absent)
+            # information for the reader of the log: the vehicle code also
+            # sets some values in RAM only
+            different = sorted(name for name in usual if usual[name] != stored[name])
+            self.progress("%u names, different from the RAM: %s" % (len(usual), different))
+            # the read changes nothing
+            self.assert_parameter_value("BATT_FS_LOW_ACT", 2)
+
+            self.progress("a function that is off")
+            self.set_parameter("FOLL_DIST_MAX", 77)
+            self.set_parameter("FOLL_ENABLE", 0)
+            # the save is asynchronous
+            self.delay_sim_time(2)
+            (usual, none) = self.vortex_access_read_params(companion)
+            self.vortex_access_check_values("the usual file", usual, {"FOLL_ENABLE": 0, "FOLL_DIST_MAX": None})
+            (stored, none) = self.vortex_access_read_params(companion, "?stored=1")
+            self.vortex_access_check_values("the new file", stored, {
+                "FOLL_ENABLE": 0,
+                "FOLL_DIST_MAX": 77,
+                "FOLL_JERK_NE": None,
+            })
+
+            self.progress("the values of the option")
+            got = self.vortex_access_ftp_error(companion, mav.MAV_FTP_OPCODE_OPENFILERO, b"@PARAM/param.pck?stored=2")
+            if got != FTP_ERROR_FAIL_ERRNO:
+                raise NotAchievedException("stored=2 gave the error %s, want %s" % (got, FTP_ERROR_FAIL_ERRNO))
+            got = self.vortex_access_ftp_error(companion, mav.MAV_FTP_OPCODE_CREATEFILE, b"@PARAM/param.pck?stored=1")
+            if got != FTP_ERROR_FILE_PROTECTED:
+                raise NotAchievedException("a write of the companion gave the error %s, want %s" %
+                                           (got, FTP_ERROR_FILE_PROTECTED))
+        finally:
+            self.vortex_access_close(companion)
+
+    def vortex_access_fill_storage(self, path):
+        '''fill the parameter storage in the storage file of SITL. The new entries have a key that the firmware does not
+        have, so the vehicle ignores them. After this no new name has room. The format is in AP_Param.h (Param_header)'''
+        # StorageManager.cpp: the places of StorageParam for Copter. The size of the storage gives the number of the areas.
+        # SITL has 16 KB (HAL_STORAGE_SIZE of the H7 flash), and a board with 32 KB has one more area
+        areas = [(0, 1536), (4096, 1280), (8192, 1280)]
+        lengths = {1: 1, 2: 2, 3: 4, 4: 4, 5: 12}
+        with open(path, "rb") as fh:
+            data = bytearray(fh.read())
+        if len(data) == 32768:
+            areas.append((16384, 1280))
+        elif len(data) != 16384:
+            raise NotAchievedException("test error: %s has %u bytes, and the test knows only 16 KB and 32 KB" %
+                                       (path, len(data)))
+        places = [i for (start, length) in areas for i in range(start, start + length)]
+        if data[0:3] != b"PA\x06":
+            raise NotAchievedException("test error: %s has no parameters" % path)
+
+        def put(ofs, content):
+            for i in range(len(content)):
+                data[places[ofs + i]] = content[i]
+        ofs = 4
+        while True:
+            (header,) = struct.unpack("<I", bytes(data[i] for i in places[ofs:ofs+4]))
+            kind = (header >> 8) & 0x1F
+            if kind == 0x1F or header in (0, 0xFFFFFFFF):
+                break
+            ofs += 4 + lengths[kind]
+        self.progress("the parameters use %u of %u bytes" % (ofs, len(places)))
+
+        def possible(rest):
+            return rest == 0 or (rest > 0 and (possible(rest - 8) or possible(rest - 6) or possible(rest - 5)))
+        end = len(places) - 4
+        element = 1
+        while ofs < end:
+            # an entry has 8, 6 or 5 bytes: FLOAT, INT16, INT8
+            rest = end - ofs
+            kind = [k for k in (4, 2, 1) if rest >= 28 or possible(rest - 4 - lengths[k])][0]
+            # the key 509: 8 bits here, and its bit 8 in the bit 13
+            put(ofs, struct.pack("<I", 0xFD | kind << 8 | 1 << 13 | element << 14) + bytes(lengths[kind]))
+            element += 1
+            ofs += 4 + lengths[kind]
+        put(ofs, b"\xff\xff\xff\xff")
+        with open(path, "wb") as fh:
+            fh.write(data)
+
+    def VortexAccessStorageFull(self):
+        '''U5: the parameter storage is full. A PARAM_SET of a new name gets PARAM_ERROR and no PARAM_VALUE, and the
+        station gets one text. The value operates until the restart. The file with the saved values has the default. A name
+        that the storage has is saved as usual (positive control). An upload to @PARAM/param.pck with a new name gives an
+        error at its end'''
+        mav = mavutil.mavlink
+        NEW = "RC16_TRIM"
+        SAVED = "RC15_TRIM"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.set_parameter(SAVED, 1480)
+            default = self.get_parameter(NEW)
+            (stored, none) = self.vortex_access_read_params(self.mav, "?stored=1")
+            self.vortex_access_check_values("before the test", stored, {SAVED: 1480, NEW: default})
+            # the end of the process does not wait for the storage thread
+            self.delay_sim_time(2)
+
+            stop = self.stop_SITL
+            errors = []
+
+            def stop_and_fill():
+                stop()
+                try:
+                    self.vortex_access_fill_storage("eeprom.bin")
+                except Exception as e:
+                    # SITL must start again before the test fails: the clean-up and the next tests need it
+                    errors.append(e)
+            self.stop_SITL = stop_and_fill
+            try:
+                self.customise_SITL_commandline([])
+            finally:
+                del self.stop_SITL
+            if errors:
+                raise errors[0]
+            self.assert_parameter_value(SAVED, 1480)
+
+            seen = []
+
+            def hook(conn, m):
+                if m.get_type() == "PARAM_ERROR":
+                    seen.append(("PARAM_ERROR", m.param_id, m.error, m.target_system, m.target_component))
+                elif m.get_type() == "PARAM_VALUE" and m.param_id in (NEW, SAVED):
+                    seen.append(("PARAM_VALUE", m.param_id, m.param_value))
+            self.install_message_hook_context(hook)
+
+            def write(name, value):
+                del seen[:]
+                self.mav.mav.param_set_send(self.sysid_thismav(), 1, name.encode("ascii"), value, mav.MAV_PARAM_TYPE_INT16)
+                tstart = time.time()
+                while not seen and time.time() - tstart < 5:
+                    self.delay_sim_time(1)
+                # a second answer, which can be wrong, has time to come
+                tstart = time.time()
+                while time.time() - tstart < 0.5:
+                    self.delay_sim_time(1)
+                return list(seen)
+
+            error = ("PARAM_ERROR", NEW, mav.MAV_PARAM_ERROR_READ_ONLY, self.mav.mav.srcSystem, self.mav.mav.srcComponent)
+            # the second write has the value that the vehicle has in RAM
+            for value in (1444, 1444, 1445):
+                got = write(NEW, value)
+                if got != [error]:
+                    raise NotAchievedException("the write of the new name %s gave %s, want %s" % (NEW, got, error))
+            text = "Param %s not saved: storage full" % NEW
+            if not self.statustext_in_collections(text):
+                raise NotAchievedException("no text '%s'" % text)
+            got = write(SAVED, 1490)
+            if ("PARAM_VALUE", SAVED, 1490) not in got or [m for m in got if m[0] == "PARAM_ERROR"]:
+                raise NotAchievedException("the write of the saved name %s gave %s" % (SAVED, got))
+
+            (usual, none) = self.vortex_access_read_params(self.mav)
+            self.vortex_access_check_values("the usual file", usual, {SAVED: 1490, NEW: 1445})
+            (stored, none) = self.vortex_access_read_params(self.mav, "?stored=1")
+            self.vortex_access_check_values("the saved values", stored, {SAVED: 1490, NEW: default})
+
+            self.progress("an upload with the two names")
+            blocks = b"".join(struct.pack("<BB", 2, (len(name) - 1) << 4) + name.encode("ascii") + struct.pack("<h", value)
+                              for (name, value) in ((NEW, 1450), (SAVED, 1470)))
+            content = struct.pack("<HHH", 0x671b, 2, 6 + len(blocks)) + blocks
+            for (opcode, data) in ((mav.MAV_FTP_OPCODE_OPENFILEWO, b"@PARAM/param.pck"),
+                                   (mav.MAV_FTP_OPCODE_WRITEFILE, content)):
+                (op, answer) = self.vortex_ftp(self.mav, opcode, data)
+                if op != mav.MAV_FTP_OPCODE_ACK:
+                    raise NotAchievedException("the upload, opcode %u: %s %s" % (opcode, op, list(answer)))
+            (op, answer) = self.vortex_ftp(self.mav, mav.MAV_FTP_OPCODE_TERMINATESESSION)
+            want = [FTP_ERROR_FAIL_ERRNO, errno.ENOSPC]
+            if op != mav.MAV_FTP_OPCODE_NAK or list(answer) != want:
+                raise NotAchievedException("the end of the upload gave %s %s, want a NAK with %s" % (op, list(answer), want))
+
+            self.reboot_sitl()
+            self.assert_parameter_values({SAVED: 1470, NEW: default})
+        finally:
+            # the end of the test starts a new process with an empty storage,
+            # because customise_SITL_commandline() was in use
+            self.vortex_access_close()
 
     def VortexAccessFiles(self):
         '''F-18 (R1, R5): the files of the companion over MAVLink FTP. It reads the logs, the scripts, @PARAM, @MISSION,
@@ -2758,6 +3430,9 @@ return update, 1000
             numbers = [self.get_mode_from_mode_mapping(mode) for mode in safety]
             self.vortex_access_assert_modes_refused(companion, [n for n in range(0, 17) if n not in numbers],
                                                     "in GUIDED", commands=())
+            self.vortex_access_assert_modes_refused(companion, safety, "on the way to a target of the station",
+                                                    commands=("NAV_RETURN_TO_LAUNCH",))
+            self.vortex_access_give_control()
             for mode in ("HOLD", "RTL", "HOLD"):
                 self.vortex_access_assert_mode_accepted(companion, mode, "in GUIDED or in an own mode")
 
@@ -2858,14 +3533,123 @@ return update, 1000
         finally:
             self.vortex_access_close(companion)
 
+    def VortexAccessThrottleStick(self):
+        '''owner ruling 2026-12-25, on Copter (LOITER) and QuadPlane (QLOITER): after the companion selected the mode, the
+        throttle stick has no effect until it was in the middle one time.
+
+        1. A low stick: the vehicle holds its height, and the pilot gets a text. Then the middle and low: it goes down.
+        2. A high stick: the vehicle holds its height. The station selects the same mode: it climbs at once.
+        3. The stick is in the middle at the entry, then low: it goes down.
+        4. The RC input stops, with no failsafe action: the vehicle holds its height.
+
+        The height is 40 m, and the limit of the hold is 1 m in 10 s. A stick with its effect gives 2.5 m/s, and a QuadPlane
+        with no RC input goes down with 0.5 m/s: 5 m or more in 10 s.
+        Source: AP_ExternalControl_ClimbStick'''
+        TEXT = "Throttle ignored: move the stick to the middle"
+        mode = "QLOITER" if self.is_plane() else "LOITER"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        companion = None
+
+        def companion_selects(throttle):
+            '''the companion has the control in GUIDED and selects the mode with this stick'''
+            self.change_mode("GUIDED")
+            self.set_rc(3, throttle)
+            # GUIDED of the station again gives the control, and the vehicle stops its movement
+            self.vortex_access_give_control()
+            self.wait_climbrate(-0.2, 0.2, timeout=30, minimum_duration=2)
+            self.context_clear_collection("STATUSTEXT")
+            self.vortex_access_assert_mode_accepted(companion, mode, "with the control")
+
+        def assert_holds(seconds=10, limit=1.0):
+            start = self.get_altitude(relative=True)
+            tend = self.get_sim_time() + seconds
+            while self.get_sim_time() < tend:
+                change = self.get_altitude(relative=True) - start
+                if abs(change) > limit:
+                    raise NotAchievedException("the height changed by %.1f m, the limit is %.1f m" % (change, limit))
+            self.assert_mode_is(mode)
+            self.progress("the height changed by %.2f m in %u s" % (change, seconds))
+
+        def assert_moves(direction):
+            '''5 m in 15 s: the stick gives 2.5 m/s, and the acceleration needs 1 s to 3 s'''
+            start = self.get_altitude(relative=True)
+            tstart = self.get_sim_time()
+            while direction * (self.get_altitude(relative=True) - start) < 5:
+                if self.get_sim_time() - tstart > 15:
+                    raise NotAchievedException("the stick has no effect: %.1f m, then %.1f m" %
+                                               (start, self.get_altitude(relative=True)))
+            self.assert_mode_is(mode)
+
+        def text_came():
+            return self.statustext_in_collections(TEXT) is not None
+
+        try:
+            parameters = {
+                # an RC input that stops gives no failsafe action. A Plane then has no valid input (2: no action)
+                "THR_FAILSAFE": 2,
+                "Q_GUIDED_MODE": 1,
+                "Q_PILOT_SPD_UP": 2.5,
+                "Q_PILOT_SPD_DN": 2.5,
+            } if self.is_plane() else {
+                "FS_THR_ENABLE": 0,
+                "PILOT_SPD_UP": 2.5,
+                "PILOT_SPD_DN": 2.5,
+            }
+            companion = self.vortex_access_open(parameters)
+            if self.is_plane():
+                self.takeoff(40, mode="QLOITER", timeout=90)
+            else:
+                self.takeoff(40, mode="GUIDED")
+
+            self.start_subtest("a low stick")
+            companion_selects(1000)
+            assert_holds()
+            self.wait_statustext(TEXT, timeout=1, check_context=True)
+            self.set_rc(3, 1500)
+            self.delay_sim_time(1)
+            self.set_rc(3, 1000)
+            assert_moves(-1)
+
+            self.start_subtest("a high stick, and the station selects the same mode")
+            companion_selects(2000)
+            assert_holds()
+            self.wait_statustext(TEXT, timeout=1, check_context=True)
+            self.run_cmd_do_set_mode(mode)
+            assert_moves(1)
+
+            self.start_subtest("the stick is in the middle at the entry")
+            companion_selects(1500)
+            self.delay_sim_time(1)
+            self.set_rc(3, 1000)
+            assert_moves(-1)
+            if text_came():
+                raise NotAchievedException("a text came, but the stick has its effect")
+
+            self.start_subtest("no RC input")
+            # Copter keeps the last value of a stick with FS_THR_ENABLE 0: a low stick. A Plane has no valid input, also
+            # after the stick had its effect
+            companion_selects(1500 if self.is_plane() else 1000)
+            if self.is_plane():
+                self.delay_sim_time(1)
+            self.set_parameter("SIM_RC_FAIL", 1)
+            self.delay_sim_time(2)
+            assert_holds()
+        finally:
+            self.set_parameter("SIM_RC_FAIL", 0)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(companion)
+
     # ---- the lists for the vehicle files ----
 
     # the reasons of the skips. A run of a test by its name ignores them
     VORTEX_ACCESS_DISABLED = {
         "VortexAccessUpdateLockSources": "runs in test dds (needs --enable-DDS)",
+        "VortexAccessUpdateLockHold": "runs in test dds (needs --enable-DDS)",
         "VortexAccessLeaseInFlight": "runs in test dds (needs --enable-DDS)",
         "VortexAccessLeaseWatchdog": "runs in test dds (needs --enable-DDS)",
         "VortexAccessCutOff": "runs in test dds (needs --enable-DDS)",
+        "VortexAccessTimeLimits": "runs in test dds (needs --enable-DDS)",
         "VortexAccessFenceRule": "runs in test dds (needs --enable-DDS)",
         "VortexAccessScriptPinRomfs": "runs in test dds (needs --embed-copter_terrain_brake)",
     }
@@ -2873,16 +3657,20 @@ return update, 1000
     def vortex_access_tests_plane(self):
         return [
             Test(self.VortexAccessPlane, speedup=20),
+            Test(self.VortexAccessUpdateLockHold, speedup=20),
         ]
 
     def vortex_access_tests_quadplane(self):
         return [
             Test(self.VortexAccessQuadPlane, speedup=20),
+            Test(self.VortexAccessUpdateLockHold, speedup=20),
+            Test(self.VortexAccessThrottleStick, speedup=10),
         ]
 
     def vortex_access_tests_rover(self):
         return [
             Test(self.VortexAccessRover, speedup=20),
+            Test(self.VortexAccessUpdateLockHold, speedup=20),
         ]
 
     def vortex_access_tests_copter(self):
@@ -2901,16 +3689,22 @@ return update, 1000
             Test(self.VortexAccessUploadStation, speedup=5),
             self.VortexAccessModesGround,
             Test(self.VortexAccessModesFlight, speedup=20),
+            Test(self.VortexAccessThrottleStick, speedup=10),
             Test(self.VortexAccessModesFailsafe, speedup=20),
             self.VortexAccessFiles,
+            self.VortexAccessStoredParameters,
+            self.VortexAccessStorageFull,
             self.VortexAccessSigningKey,
             self.VortexAccessScriptPin,
             self.VortexAccessScriptPinRomfs,
             self.VortexAccessUpdateLockSources,
+            Test(self.VortexAccessUpdateLockHold, speedup=50),
             Test(self.VortexAccessLeaseInFlight, speedup=20),
             Test(self.VortexAccessLeaseWatchdog, speedup=10),
             Test(self.VortexAccessCutOff, speedup=20),
-            Test(self.VortexAccessFenceRule, speedup=20),
+            Test(self.VortexAccessTimeLimits, speedup=20),
+            Test(self.VortexAccessSetupValues, speedup=20),
+            Test(self.VortexAccessFenceRule, speedup=10),
             # the last one: it erases the logs of the tests before it
             self.VortexAccessMessageEffects,
         ]

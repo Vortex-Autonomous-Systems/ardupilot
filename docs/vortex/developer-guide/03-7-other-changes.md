@@ -4,8 +4,10 @@
 
 This section covers the smaller Vortex changes: the boot tune, the
 simulation, the F-14 flight code fixes, the F-12 Aeron frame checks, the
-change of the fence type in flight, the wait at a fence, the stop at obstacles
-and the build system.
+change of the fence type in flight, the wait at a fence, the stop at obstacles,
+the limits of a vertical correction, the message WIND, the search for a gimbal
+and a camera, the saved values of the parameters, the pause and the landing of a
+mission, the text about a strong wind and the build system.
 
 ## Boot tune (`AP_Notify`)
 
@@ -14,9 +16,9 @@ Commit `ccd5ffe268` adds the parameter `NTF_BOOT_TUNE`:
 | Value | Tune at boot |
 |---|---|
 | -1 | None |
-| 0 | The ArduPilot start-up tune |
-| 1 (default) | The Vortex tune: a spiral up three octaves at about 25 % volume, which ends on a held G6 |
-| 2 | The first line of `APM/boot_tune.txt` on the SD card. If the file is not there or is empty, the Vortex tune |
+| 0 (default) | The ArduPilot start-up tune |
+| 1 | The Vortex tune: a spiral up three octaves at about 25 % volume, which ends on a held G6 |
+| 2 | The first line of `APM/boot_tune.txt` on the SD card. If the file is not there or is empty, the ArduPilot start-up tune |
 
 The code is `AP_ToneAlarm::play_boot_tune()` and `play_boot_tune_file()` in
 `libraries/AP_Notify/ToneAlarm.cpp`. The tune text is MML, as for the other
@@ -165,6 +167,73 @@ sees it as one change. Before, it was a new change on each call, and the fence
 started again after each "off". A negative `FENCE_AUTOENABLE` had the same
 fault.
 
+A fence that is not enabled has no recorded breach. If the vehicle is outside
+when the fence is enabled again, this is a new breach with the normal action.
+`FENCE_ENABLE` 0 thus has the effect of the command: it removes the breach, and
+it ends the 10 s of the manual recovery. A fence that went off does not give the
+text "Fence breach cleared".
+
+### A second breach in the manual recovery
+
+A mode change in a breach starts the manual recovery: a person has 10 s with no
+fence action to fly back. Owner ruling of 2026-12-25, "Act after the 10 s": a
+second breach in this time has its action at the end, if it is still there. This
+rule is in this tree, gate pending.
+
+- `AC_Fence::check()` keeps each breach that is new in the 10 s. At the end it
+  returns the breach one time, as a new breach. `get_kept_breaches()` tells the
+  vehicle that the breach waited.
+- A breach that ended in the 10 s, or whose fence went off, gives no action. A
+  breach that ended and came again is new.
+- A breach that was there before the 10 s gives no action. The person knows it.
+  Its next limit stays: 20 m more on Copter for the circle and the ceiling.
+- Each further mode change of a person in a breach starts the 10 s again, and the
+  breach waits. There is no limit: a person who changes the mode again and again
+  has no fence action in this time. 10 s after the last change the action comes.
+  The same mode again is not a change.
+- A mode change of the companion does not start the 10 s (M-16), and it does not
+  move their end. The mode rule R2 does not change.
+
+The 10 s also start when the fence action or a failsafe changes the mode. Copter
+does this at the end of them:
+
+| State at the end of the 10 s | Action for the kept breach |
+|---|---|
+| A mode that a person or the companion selected | The normal fence action. With `FENCE_ACTION` 4: BRAKE and the wait |
+| BRAKE in the wait | The wait continues, and its time does not start again. More than 100 m outside: LAND |
+| A return or LAND that the autopilot selected: the fence or a failsafe | It continues, at each distance and with each `FENCE_ACTION`. The mode gets the fence reason |
+| The same, but a landing on a target that moves | The normal fence action, until the last part of the landing |
+| A landing with `FS_OPTIONS` bit 3 | LAND continues |
+| A low battery with `FENCE_ACTION` 4 | The rule for a low battery ([below](#the-wait-in-brake-at-a-fence-copter)) |
+| Near the ground | The delay of a failsafe near the ground applies |
+| On the ground (`ap.land_complete`) | The vehicle disarms |
+
+A kept breach never disarms Copter in flight. The upstream rule "a manual throttle
+mode with a zero throttle: disarm" is only for a breach that comes with no manual
+recovery.
+
+With a zero throttle stick in a manual throttle mode the motors are at idle, and
+`ap.auto_armed` is off. Each mode with a height controller then keeps the motors at
+idle until the stick leaves zero. When the fence selects a mode in flight,
+`Copter::fence_check()` sets `ap.auto_armed`: the mode starts the motors and stops the
+fall. With a sign of the ground (`ap.land_complete_maybe` or a rangefinder that shows
+the ground) it does not do this. The rule is for each breach that does not disarm.
+
+A breach that comes in the RTL of a failsafe after the 10 s is not a kept breach:
+BRAKE stops this RTL, as before.
+
+Plane and Rover have the same rule with their fence action. A return or a landing
+that the autopilot selected continues there too, and its mode reason does not
+change. `FENCE_ACTION` 5 of Rover disarms, also for a kept breach: the vehicle is on
+the ground. Sub has no manual recovery and no fence action.
+
+The text is the normal text of the breach. The tests: `test_fence_off_and_on.cpp`
+(`check()`), `test_fence_brake_wait.cpp` (the return of a failsafe),
+`VortexRuleFenceSecondBreach` and `VortexRuleFenceSecondBreachThrottle` (Copter),
+`VortexRuleFenceSecondBreachPlane` and `VortexRuleFenceSecondBreachRover`.
+
+### The names in the texts
+
 The names of the fences in a text come from `AC_Fence_Names::add()`
 (`libraries/AC_Fence/AC_Fence_Names.h`). It ignores a bit that has no name.
 The text "cleared margin breach" (`FENCE_OPTIONS` bit 2) names only the
@@ -174,6 +243,9 @@ name, and the text code read after the end of the list.
 The tests: `test_fence_names.cpp` (the names), `VortexFaultFenceMarginText`
 (Copter), `test_fence_type_change.cpp` (each rule),
 `VortexFaultFenceType` (Copter) and `VortexFaultPlaneFenceType` (Plane).
+For a fence that goes off and on: `test_fence_off_and_on.cpp`,
+`VortexRuleFenceOffAndOn` (Copter), `VortexRuleFenceOffAndOnPlane` and
+`VortexRuleFenceOffAndOnRover`.
 
 ## The wait in BRAKE at a fence (Copter)
 
@@ -190,7 +262,13 @@ next path, point and course of action. If the pilot does not do anything,
 then we return to home as a failsafe." Upstream stays in BRAKE until the
 battery failsafe.
 
-The rule is on with `FENCE_ACTION` 4 and `FENCE_BRK_WAIT` not 0. The rules
+The default of `FENCE_BRK_WAIT` is -1, "not set". With `FENCE_ACTION` 4 and a
+negative value the vehicle does not arm. If a negative value comes in flight,
+the wait is 300 s, so the return still comes. In this tree, gate pending.
+
+The rule is on with `FENCE_ACTION` 4 and `FENCE_BRK_WAIT` not 0. The three lines
+of a low battery with "no return of this rule" also apply with `FENCE_BRK_WAIT` 0
+(in this tree, gate pending): nobody ends a BRAKE that has no wait. The rules
 are in the class `AC_Fence_BrakeWait`
 (`libraries/AC_Fence/AC_Fence_BrakeWait.h`), which uses only its arguments.
 The functions `fence_wait_*` in `ArduCopter/fence.cpp` give it the state of
@@ -207,7 +285,9 @@ the vehicle and do its steps.
 | Wait | RC or station loss, the action is Land | LAND (upstream) |
 | Wait | A different source selects a mode, also BRAKE | The wait ends. No return |
 | Wait | Landed or disarmed, or the rule is set to off | The wait ends. No return |
+| Wait | The EKF failsafe selects ALT_HOLD | The wait stops. A new one comes when the position is good again ([below](#a-lost-position-in-the-wait)) |
 | Return | A new breach, at each distance | The return continues |
+| A return or LAND of a failsafe | A breach that waited for the end of the manual recovery | The return continues, with the fence reason ([above](#a-second-breach-in-the-manual-recovery)) |
 | Return | RC or station loss, the action is a return or Brake | No action. The return continues |
 | Return in SMART_RTL | The low or critical battery level is active | RTL |
 | Low battery, no return of this rule | A new breach in RTL or AUTO_RTL | That return continues, with the fence reason |
@@ -268,6 +348,179 @@ More facts:
 - Only the main loop uses the class. `Copter::fence_checks_async()` runs in the
   IO thread and does not use it.
 
+### A lost position in the wait
+
+State: in this tree, gate pending. Owner ruling of 2026-12-25: "Wait, then home".
+When the position is good again, the vehicle waits again, and then it returns. Each
+act of a person stops it.
+
+The rule applies to the wait at a fence and to the wait after a lost companion
+([section 3.1](03-1-companion-control.md#the-wait-after-a-loss)). The class
+`AP_Vehicle_WaitAgain` (`libraries/AP_Vehicle/AP_Vehicle_WaitAgain.h`) has it, and
+`ArduCopter/wait_again.cpp` gives it the state of the vehicle at 10 Hz.
+
+| `FS_EKF_ACTION` | A lost position in the wait | After that |
+|---|---|---|
+| 0 (report only) | The mode stays, and the time of the wait continues | At its end: the return. With no position: LAND |
+| 1, 3 (land) | LAND | The landing continues. No return comes |
+| 2 (ALT_HOLD) | ALT_HOLD, with the text "no position, the return waits for it" | The rule below |
+| 2, and the RC link is lost | LAND | The landing continues. No return comes |
+
+| Event in this ALT_HOLD | Action |
+|---|---|
+| The position is good and the EKF failsafe is at its end, for 5 s with no break | BRAKE, and a new wait with its full time. Then the return of that wait |
+| The position is lost again before these 5 s | The time starts again |
+| The position is lost in the new wait | ALT_HOLD again, and the same rule |
+| The position is lost on the return after the wait | ALT_HOLD, and the same rule. After the 5 s the return starts again, with no BRAKE and no new wait |
+| A person selects a mode, also ALT_HOLD again | That mode. No return |
+| A stick moves by more than its dead zone since the entry of ALT_HOLD, for 0.5 s | No return. ALT_HOLD stays |
+| A stick was in its middle at the entry, and it leaves the middle for 0.5 s | No return. ALT_HOLD stays |
+| A stick is out of its middle, and nobody moves it | No act. The rule continues |
+| A failsafe or a fence selects a mode | That action |
+| The low battery failsafe has an action | That action. RTL with no position gives LAND, as in ArduPilot |
+| The battery is low with no action | When the position is good: the straight return at once, with no wait |
+| The parameter of the wait gets the value 0 | The rule of a flight applies ([below](#a-lost-position-in-a-flight-copter)) |
+| No position comes in `FS_EKF_HOLD_S` | LAND ([below](#a-lost-position-in-a-flight-copter)) |
+| The vehicle lands or disarms | The rule ends |
+
+- The 5 s are for a wrong first position. The new wait is for the pilot: the vehicle
+  can be at a different place, because ALT_HOLD does not hold against the wind.
+- The return also comes if the breach ended: the vehicle stopped there.
+- The throttle stick is often low in AUTO, GUIDED and RTL, and nobody touches it. So
+  only a movement is an act. The sticks are roll, pitch, yaw and throttle. The dead
+  zones are the ones of the channels and `THR_DZ`, and 10 us at least for the noise
+  of the receiver. The rule does not use the effect of the stick in ALT_HOLD.
+- The EKF failsafe selected this ALT_HOLD, so the vehicle holds its height and ignores a
+  throttle stick that was not in the middle since then
+  ([section 3.1](03-1-companion-control.md#the-throttle-stick-in-a-mode-of-the-companion)).
+  A pilot who moves this stick to the middle takes the flight: no return comes.
+- At a fence the new BRAKE has the reason of the fence, and `FENCE_OPTIONS` bit 0
+  does not stop it. After a lost companion it has the reason `ModeReason::FAILSAFE`.
+  The companion cannot select a mode or fly in the two cases, and its heartbeat does
+  not end the wait.
+- A target of a person before the loss ends the wait of the companion. Then no new
+  wait comes.
+
+- On the return no new wait comes: the person had the full time for a choice, and a
+  second wait uses the battery that the return needs. With a good battery the return
+  is SMART_RTL, else RTL. With a low battery it is RTL.
+- In the land part of the return the landing continues in LAND, and no return comes
+  ([below](#a-lost-position-in-a-flight-copter)).
+- `AC_Fence_BrakeWait::returns_after_wait()`
+  and `AP_ExternalControl::loss_wait_returns()` know this return. A different source that
+  selects the same mode ends it.
+- The rule reads `Copter::position_ok()`, the state of the EKF. A position from an
+  other source than the GPS, for example visual odometry, is also a good position.
+
+The tests: `test_wait_again.cpp`, `VortexFenceWaitPositionLoss`,
+`VortexFenceWaitPositionBack` and `VortexFaultCompanionPositionBack`.
+
+### A lost position in a flight (Copter)
+
+State: in this tree, gate pending. Owner rulings of 2026-12-25: "Hold 60 s, then land
+there", "Stop, wait 5 min, then home" and "Continue the landing". The class
+`AP_Vehicle_WaitAgain` has the rules. They start when the EKF failsafe selected ALT_HOLD (`FS_EKF_ACTION` 2). With 0, 1
+and 3 nothing changes.
+
+The last part of a landing goes first. The table is for each other flight part.
+
+| Event | Action |
+|---|---|
+| The loss in the land part of RTL or SMART_RTL, of a land item or an RTL item in AUTO | LAND at once, with no pause and no position. Text: "No position: the landing continues here" |
+| The first signs of the ground came in a descent to land, in each mode ([section 3.10](03-10-land-detector.md#a-failsafe-finishes-a-landing)) | The same |
+| The loss on the way to the landing place, or in the descent to `RTL_ALT_FINAL_M` above 0 | ALT_HOLD, and the two rules below |
+| The loss in a payload place in the air | ALT_HOLD, and the two rules below. AUTO ends, so no release starts |
+| The loss while the vehicle climbs or holds after a lost landing target that moves | ALT_HOLD, and the two rules below |
+| The loss in the mode LAND | LAND continues with no position, as in ArduPilot |
+
+The land part:
+
+- `Copter::failsafe_sees_landing()` gives it, as for the other failsafes in a landing. It
+  has no limit of the height. The vehicle is above its landing place, and a descent moves
+  less with the wind than a hold and then the same descent.
+- The rule does not use `FS_OPTIONS` bit 3, and it acts with each value of `FS_EKF_HOLD_S`,
+  also with 0. It also acts if a pilot moves the vehicle with the sticks in the landing.
+- When the position is good for 5 s, the landing holds its place, as below.
+- A person can select a mode, or move the vehicle with the sticks (`LAND_REPOSITION`).
+- A landing with no position does not use a landing pad: it goes straight down.
+
+| Flight before the loss | The two rules |
+|---|---|
+| A mode with no throttle stick: AUTO, GUIDED, RTL, SMART_RTL, BRAKE and others | Yes |
+| A mode with a throttle stick (`Copter::throttle_stick_flies()`): LOITER, POSHOLD, CIRCLE and others. Each stick is in its middle, and none moved in the last 10 s | Yes: nobody is at the sticks |
+| The same, and a stick is out of its middle or moved in the last 10 s | No: a pilot flies. ALT_HOLD stays |
+| The same with no RC link, and `FS_THR_ENABLE` 0 | Yes |
+| A wait, or the return after it | The landing: yes. The return: the section above |
+
+A throttle stick that has no effect in LOITER of the companion
+([section 3.1](03-1-companion-control.md#the-throttle-stick-in-a-mode-of-the-companion))
+is no pilot. If it moves, a pilot is there.
+
+The landing:
+
+- ALT_HOLD holds the height, and the vehicle moves with the wind. A WARNING with the time
+  comes at the start and each 10 s.
+- The time is `FS_EKF_HOLD_S`: 60 s by default, 10 s to 600 s, 0 is off. It starts with
+  ALT_HOLD. A position that is good for less than 5 s does not start it again. No landing
+  starts while the position is good.
+- LAND has the reason `ModeReason::EKF_FAILSAFE`, and it starts with the 4 s of a
+  failsafe landing. The pilot can move the vehicle with the sticks (`LAND_REPOSITION`).
+- When the position is good for 5 s in this landing, LAND continues and holds its place
+  (`ModeLand::use_position()`). It does not climb. If the position is lost again, LAND
+  continues with no position. Other landings with no position do not change.
+
+The return:
+
+- The position is good for 5 s: BRAKE with the reason `ModeReason::EKF_FAILSAFE`, the
+  wait, and then SMART_RTL, else RTL, else LAND. A text comes at 60 s and at 10 s.
+- The time of the wait is `FENCE_BRK_WAIT`, with each `FENCE_ACTION`. With 0 the vehicle
+  stays in BRAKE, and no return comes.
+- With a low battery RTL starts at once. After a battery failsafe that demanded a landing
+  LAND comes.
+- If the position is lost on this return, it starts again with no new wait.
+- The companion cannot replace BRAKE or the return: the reason is a failsafe.
+
+Each act of a person ends the two rules: a mode, or a stick as in the section above. In
+this BRAKE a stick is also an act. The actions of the RC link, the station, the battery
+and the fence stay the same. An example: an RC loss with no position gives LAND.
+
+Known behaviour:
+
+- `FENCE_BRK_WAIT` 0 also sets the return after a lost position to off. The vehicle stays
+  in BRAKE.
+- A flight of the companion, with no loss of the companion before, uses `FENCE_BRK_WAIT`
+  and not `DDS_LOSS_WAIT`.
+- The EKF failsafe also comes from large variances of the EKF (`FS_EKF_THRESH`). Then the
+  vehicle lands after `FS_EKF_HOLD_S`, or continues its landing with no position, although
+  the GPS can be good.
+- A loss just before the land part gives BRAKE, the wait and a new return when the
+  position is good. The mission does not continue by itself.
+
+Limits: a transmitter with a trim that is out of the dead zone counts as a pilot in LOITER.
+Then the two rules do not start. Rover and Plane do not have them.
+
+The tests: `test_wait_again.cpp`, `VortexNoPositionLands`,
+`VortexNoPositionInLanding`, `VortexNoPositionReturns`,
+`VortexNoPositionPerson` and `VortexFaultGPSLoss`.
+
+### The order of the landing rules (Copter)
+
+State: in this tree, gate pending. Five rules can change or continue a landing. The first
+row that applies acts.
+
+| Order | State | What occurs |
+|---|---|---|
+| 1 | The landing of a critical battery ([below](#the-landing-of-a-critical-battery)) | It continues. A lost link, the fence and a second battery do not change it. A person or a termination ends it |
+| 2 | The first signs of the ground came in a descent to land | A lost position gives LAND at once. A return of a failsafe waits 13 s at most, and after the landing LAND disarms the vehicle. LAND, BRAKE and a termination act at once |
+| 3 | The land part of RTL, SMART_RTL or AUTO, or the mode LAND, and the position is lost | LAND continues with no position |
+| 4 | The position is lost in a different part of the flight | ALT_HOLD. With a lost RC link LAND. In ALT_HOLD each action of the battery, the links and the fence acts at once. A return with no position becomes LAND |
+| 5 | No position and no act of a person for `FS_EKF_HOLD_S` | LAND. When the position is good for 5 s, this LAND holds its place and continues |
+| 6 | The position is good again before that | BRAKE, the wait and the return. After a battery failsafe that demanded a landing LAND comes, and no return |
+
+LIMIT: in the LAND of the rows 3 and 5 with a position that is good again, a lost link
+with the action RTL can start a return. This is the same in each landing with
+`FS_OPTIONS` bit 3 off. At the first signs of the ground row 2 applies.
+
 ### The target of RTL after a stop (CR-0026)
 
 Owner ruling of 2026-12-24: after a stop at the fence, the straight return
@@ -299,6 +552,22 @@ always goes to home. `AC_Fence_BrakeWait::returns_home()` has the rule, and
   sequence of the mission. The fence rule never selects it. If it has no
   landing sequence, RTL comes, with the target home.
 
+### A rally point outside the fence
+
+This part is in this tree, gate pending. RTL uses no rally point that is outside the
+fence (`AP_Rally_Copter::is_valid()`). `AP_Rally::best_rally_refused()` compares the place of the
+return with the place that it has with no check of the fence. If they are different, RTL sends one
+warning for each Return:
+
+| Text | The vehicle flies |
+|---|---|
+| "RTL: rally point outside fence, flies home" | Home |
+| "RTL: rally point outside fence, flies to next" | To the nearest rally point in the fence |
+
+There is no text for a refused point that is no choice: it is after `RALLY_LIMIT_KM`, or home or a
+different point is nearer. After a stop at the fence, RTL looks at no rally point, so this text
+does not come. The tests are `test_rally_choice.cpp` and `VortexRallyOutsideFence`.
+
 Limits: a return in SMART_RTL that dead reckoning selects again gets a
 different reason, so it stops at the next fence, as in upstream. The ADS-B
 avoidance (`AVD_ENABLE`) ends the wait.
@@ -307,8 +576,8 @@ The tests: `test_fence_brake_wait.cpp` (each rule, with mutants) and the
 autotests `VortexFenceWaitSameWay`, `VortexFenceWaitLinkLoss`,
 `VortexFenceWaitLowBattery`, `VortexFenceWaitPerson`,
 `VortexFenceWaitNoSmartRTL`, `VortexFenceWaitRally`,
-`VortexFenceWaitCriticalBattery`, `VortexFenceWaitBatteryMissing`,
-`VortexFenceWaitNoReturn`, `VortexFenceWaitPositionLoss`,
+`VortexFenceWaitCriticalBattery`, `VortexFenceWaitBatteryFirst`,
+`VortexFenceWaitBatteryMissing`, `VortexFenceWaitNoReturn`, `VortexFenceWaitPositionLoss`, `VortexFenceWaitPositionBack`,
 `VortexFenceWaitLateBreach`, `VortexFenceWaitStation`,
 `VortexFenceWaitSecondZone` and `VortexFenceWaitCompanion`.
 
@@ -322,8 +591,8 @@ Owner ruling of 2026-12-24: the companion computer finds the obstacles and
 sends their distances. When the pilot flies in LOITER, the autopilot slows and
 stops the vehicle before an obstacle. An obstacle never pushes the vehicle.
 
-> **CAUTION:** This function is new in this tree. Its tests ran in SITL on
-> 2026-12-25 and were green. No aircraft flew it.
+> **CAUTION:** This function is new. It is in the fleet since `ede993e815`
+> (gate GREEN, 2026-12-25). No aircraft flew it.
 
 The function is off by default. `PRX1_TYPE` is 0: the vehicle then ignores the
 distances. `AVOID_OBS_STOP` is 0: a proximity sensor then has the effect of
@@ -336,7 +605,7 @@ model. These parameters switch it on:
 | `AVOID_ENABLE` | Bit 1 (value 2) | The default 3 has it |
 | `AVOID_OBS_STOP` | 1 | New. The default is 0, the behaviour of ArduPilot. With 1, obstacles only slow or stop the vehicle |
 | `AVOID_MARGIN` | 2 m, the default | The distance that the vehicle holds. A large or slow vehicle needs more |
-| `AVOID_OBS_DELAY` | The measured reaction time and 25 % | New. The default is 1 s. A value that is too small is dangerous. Refer to [a heavy vehicle](#a-heavy-or-slow-vehicle) |
+| `AVOID_OBS_DELAY` | The measured reaction time and 25 % | New. The default is 0, "not measured": the vehicle then does not arm with one of the obstacle functions. A value of 0 or less in flight acts as 5 s, and the vehicle is slow. A value that is too small is dangerous. Refer to [a heavy vehicle](#a-heavy-or-slow-vehicle) |
 | `AVOID_ACCEL_MAX` | 3 m/s/s, the default | The largest deceleration at an obstacle. 0: only the acceleration of the mode limits it |
 | `RCx_OPTION` | 40 | The switch of the pilot. Low: no stop at obstacles, in each mode |
 
@@ -503,7 +772,8 @@ comes again.
 - The rule is: range - `AVOID_MARGIN` = speed x `AVOID_OBS_DELAY` +
   speed^2 / (2 x a). The value a is the smaller one of `AVOID_ACCEL_MAX` and
   `LOIT_ACC_MAX_M`. The delay is the age of the data, the change of the lean and
-  the lag of the position controller. With the defaults:
+  the lag of the position controller. The default 0 is "not measured". The table is
+  for `AVOID_OBS_DELAY` 1 s and the other defaults. A larger delay gives lower speeds:
 
 | Range of the data | Largest LOITER speed |
 |---|---|
@@ -514,7 +784,7 @@ comes again.
 | 30 m | 10.3 m/s |
 | 41 m or more | 12.5 m/s, the default of `LOIT_SPEED_MS` |
 
-- If the range permits less than 1 m/s, it is short. With the defaults this is a
+- If the range permits less than 1 m/s, it is short. With a delay of 1 s this is a
   range of less than about 3.2 m. The vehicle then flies with 1 m/s or less: it stops
   in the range, but not at the margin. The limit is never less than 0.2 m/s, so
   that the pilot can fly away. One text comes for each arm: "Obstacle range
@@ -576,7 +846,7 @@ A simple model with a fixed delay gives the distance to the obstacle at the end
 of a stop in LOITER. The range is 30 m, and `AVOID_MARGIN` is 2 m. A negative
 number is a contact. No flight confirmed the numbers:
 
-| Vehicle | Default setup (1 s, 3 m/s/s) | The measured values | The measured time and 25 % | Half of the measured time |
+| Vehicle | A setup with 1 s and 3 m/s/s | The measured values | The measured time and 25 % | Half of the measured time |
 |---|---|---|---|---|
 | 0.5 s, 3 m/s/s | 2.0 m | 2.0 m | 2.0 m | -1.0 m |
 | 1 s, 3 m/s/s | 2.0 m | 2.0 m | 2.0 m | -3.7 m |
@@ -604,8 +874,8 @@ the texts with 0. The other tests set 1.
 Owner rulings of 2026-12-24: the companion finds the obstacles and can propose a
 way around them. The autopilot decides at each step, and it always has an end.
 
-> **CAUTION:** This function is new in this tree. Its flights were in the
-> simulator only: its tests ran in SITL on 2026-12-25 and were green. No
+> **CAUTION:** This function is new. It is in the fleet since `ede993e815`
+> (gate GREEN, 2026-12-25). Its flights were in the simulator only. No
 > aircraft flew it.
 
 The function is off by default (`RTL_OBS_ENABLE` 0). RTL then has no change. With
@@ -631,6 +901,7 @@ Only the station writes them. The function also needs `PRX1_TYPE` 2, bit 1 of
 |---|---|
 | The decisions, the texts and the value of VX_RETURN | The class `AC_Avoid_Return` in `libraries/AC_Avoidance/AC_Avoid_Return.h` |
 | The distances, the own track and the checks of a way | `AC_Avoid_ReturnView`, `AC_Avoid_ReturnTrack` and `AC_Avoid_ReturnPath` in `libraries/AC_Avoidance/AC_Avoid_ReturnView.h` |
+| The start with no position, the ceiling, and the height of the flight home | `AC_Avoid_ReturnStart` and `AC_Avoid_ReturnHeight` in `libraries/AC_Avoidance/AC_Avoid_ReturnLeg.h` |
 | The total limit of the ways | `AC_Avoid_ReturnSum` in `libraries/AC_Avoidance/AC_Avoid_ReturnSum.h` |
 | The outer limit of the fence | `AP_ExternalControl::fence_limits_distance()`: the rule for the control of the companion. The landing on a pad that moves uses the same function |
 | The movements | `ArduCopter/mode_rtl_obstacles.cpp` |
@@ -668,15 +939,15 @@ instances have this type, the last one applies:
 |---|---|---|---|
 | 1 | clear | Flies home. The range of the data limits the speed | An obstacle in the way: 3. A direction with no data: 2 |
 | 2 | look | Holds, and turns the sensor to the next leg | A free way. After 5 s and the time of a half turn (`ATC_RATE_WPY_MAX`, 8 s with the default): 3 on a way of the companion or after a stop with less height for a climb than one step, else 7 or 8 |
-| 3 | wait | Holds before the obstacle | A free way for 2 s: 1. A way of the companion: 2 and 4. After `RTL_OBS_WAIT`: 5 or 6. Data that is not good: 7, or no end if the height for this climb is less than `RTL_OBS_STEP` |
+| 3 | wait | Holds before the obstacle | A free way for 2 s: 1, or 6 for the rest of the height above the obstacle. A way of the companion: 2 and 4. After `RTL_OBS_WAIT`: 5 or 6. Data that is not good: 7, or no end if the height for this climb is less than `RTL_OBS_STEP` |
 | 4 | detour | Flies the way of the companion | An obstacle, or the time limit: 3 |
-| 5 | back | Flies `RTL_OBS_BACK` back on its own track with `AVOID_BACKUP_SPD`, one time for each stop | The place, an obstacle, or the time limit: 6 |
-| 6 | climb | Climbs `RTL_OBS_STEP` with `WP_SPD_UP` | The height, or the time limit: 3 |
-| 7 | rise | Climbs to the ceiling, because the data is not good after a stop | The height, or a time: 8. Good data for 3 s: 3 |
-| 8 | straight | Flies straight home with no check | Good data for 3 s: 1 or 3 |
+| 5 | back | Flies `RTL_OBS_BACK` back on its own track with `AVOID_BACKUP_SPD`, one time for each stop | The place, an obstacle, or the time limit: 6. With less than `AVOID_MARGIN` to the ceiling: 3 |
+| 6 | climb | Climbs `RTL_OBS_STEP` with `WP_SPD_UP` | The height, a lower ceiling, or the time limit: 3 |
+| 7 | rise | Climbs to the ceiling, because the data is not good after a stop | The height, a lower ceiling, or a time: 8. A lower ceiling before one step: 3. Good data for 3 s: 3 |
+| 8 | straight | Flies straight home with no check | Two good messages with an obstacle: 3. Good data for 3 s with no obstacle: 1 |
 | 9 | switched off | Flies straight home with no check, because a person selected it | The function is on again: 8 |
 | 10 | home | Is near the return point: `AVOID_MARGIN` + `WP_RADIUS_M`, and 5 m at least. No check | The end of the return leg |
-| 11 | lands | The battery is critical: lands at this place | |
+| 11 | lands | The battery is critical: lands at this place. It holds its place until the mode is LAND, and it asks for LAND each second | |
 
 - One message with an obstacle does not stop the vehicle. Two in sequence do.
 - A climb or a leg of the way (4, 6, 7) starts only when the vehicle stands. The
@@ -723,6 +994,52 @@ instances have this type, the last one applies:
   ends the tries: the vehicle climbs to the ceiling and flies straight home. With
   no height for a climb it flies straight home, also to the obstacle.
 - Data that stands still is not plausible (`AC_Avoid_ReturnView::must_change()`).
+
+### The heights at an obstacle
+
+State: in this tree, gate pending.
+
+After a climb the vehicle flies home only with `AVOID_MARGIN` above the last
+height at which it saw the obstacle in its way (`AC_Avoid_Return::top_m`). In a
+climb, a height with no good data does not show a free way.
+
+| At a free way for 2 s | What the vehicle does |
+|---|---|
+| The height is sufficient. 0.3 m less than the margin is sufficient too | It flies home |
+| The height is too small, and the ceiling permits the rest | It climbs the rest, with the text "Return: way is free, climb above the obstacle". Then it looks for 2 s again |
+| The height is too small, and the ceiling does not permit the rest | It holds, with the text "Return: ceiling too low, select a mode" |
+| It did not climb in this stop | It flies home: the obstacle went away |
+
+- The ends of the hold are: a way of the companion, "straight home", a different
+  mode, the critical battery, more height, and the time limit of 5 minutes.
+- Limit: the vehicle does not know if an obstacle went away or if it is below the
+  vehicle. After a climb to the ceiling it thus also holds if the obstacle went away.
+- Limit: with no climb the vehicle does not know the top. An obstacle whose top is at
+  its first height can be less than `AVOID_MARGIN` below it.
+- The ceiling can come lower in a movement: a sensor sees an obstacle above the
+  vehicle, or the station writes a smaller `RTL_OBS_CLIMB`. If the end of a climb is
+  then more than 1 m above the ceiling, the climb stops. A climb never goes down.
+- The flight home has the planned height, and it is not lower than the present one.
+  With `RTL_ALT_TYPE` 1 the two heights have the same source as the flight: the
+  rangefinder or the terrain database. If the height above the terrain is not known,
+  the vehicle keeps its present height above the origin.
+- With `RTL_ALT_TYPE` 0 the height of the return leg is above the origin of the EKF
+  from its start. A new home altitude in the return does not change it.
+
+### A gap of the data, and a late position
+
+State: in this tree, gate pending.
+
+- When data comes back in the state 8, two good messages with an obstacle stop the
+  vehicle. The time of 3 s applies only to "the way is free".
+- For 3 s after the last good data of the way, the speed stays in the limit of the
+  range of that data. Then the vehicle flies with its normal speed.
+- After the time limit of 5 minutes no obstacle stops the vehicle.
+- An OBSTACLE_DISTANCE with an `angle_offset` that is not a finite number has no
+  effect in the Return. The data then gets old, as with no message.
+- The function needs a position for its start. With no position in the first loop of
+  the return leg, it tries again in each loop. After 1 s the text
+  "Return: no position, no check of obstacles" comes one time.
 
 ### Data that stands still
 
@@ -841,8 +1158,19 @@ smaller, but they do not remove it. This is an owner ruling.
   flies straight home. With less height than `RTL_OBS_STEP` it stays in the wait.
 - The companion must correct the lean of the vehicle in its distances.
 - A return in RTL after a stop at a fence also has this function.
+- The arm does not examine the critical battery action (owner ruling of 2026-12-25). With no
+  such action the wait ends after 300 s. `AP_BattMonitor_Critical` has the rule: `BATTn_FS_CRT_ACT`
+  above 0, and `BATTn_CRT_VOLT` with `BATTn_LOW_TIMER`, or `BATTn_CRT_MAH` with a current sensor.
+- In a stop, a lost position starts the EKF failsafe (`FS_EKF_ACTION`), and the
+  Return ends. When the position is good again, the vehicle holds in BRAKE and waits
+  ([above](#a-lost-position-in-a-flight-copter)).
+- In a stop, the loss of the RC link or of the station changes only the reason of the
+  mode. The state continues.
 
 ## A failsafe in a landing (Copter)
+
+A failsafe that comes at the first signs of the ground, also in a mode that is no
+landing mode, is in [section 3.10](03-10-land-detector.md#a-failsafe-finishes-a-landing).
 
 The rule: while `FS_OPTIONS` bit 3 (value 8) is set, no failsafe changes a
 landing into a return, a climb or a hold. The reason: a landing at a wrong
@@ -861,7 +1189,10 @@ is set. Without bit 3 the behaviour is the upstream behaviour.
 
 These modes are a landing: LAND, and the landing part of RTL, SMART_RTL and
 AUTO. The payload place of AUTO is not a landing: its behaviour did not
-change. The descent of RTL to an `RTL_ALT_FINAL_M` above 0 is not a landing.
+change. The flight of RTL or SMART_RTL to an `RTL_ALT_FINAL_M` above 0 is not a landing.
+SMART_RTL reads this value from `mode_rtl`, because the class ModeSmartRTL has its own copy of
+the variables with only the defaults. `ModeRTL::set_descent_target_above_home_m()` changes the
+height to a height above the EKF origin for the position controller.
 
 The design:
 
@@ -884,13 +1215,12 @@ The design:
   bit, and it was the same in the RTL of the fence.
 
 After the dead-reckoning timeout (`FS_DR_TIMEOUT`), LAND continues with no
-position control: the vehicle drifts with the wind. In the landing part of
-RTL, the EKF failsafe selects ALT_HOLD with `FS_EKF_ACTION` 2.
+position control: the vehicle drifts with the wind. In the landing part of RTL, the EKF
+failsafe selects LAND also with `FS_EKF_ACTION` 2
+([above](#a-lost-position-in-a-flight-copter)).
 
 These paths can still change a landing. This change does not touch them:
 
-- The EKF failsafe can select ALT_HOLD from the landing part of RTL,
-  SMART_RTL or AUTO.
 - The ADS-B avoidance (`AVD_ENABLE`) does nothing in LAND, but it acts in the
   landing part of RTL, SMART_RTL and AUTO.
 - A script can select each mode.
@@ -901,6 +1231,35 @@ The rule also applies in an exclusion zone, and with a good battery (owner
 ruling of 2026-12-23). The fence avoidance does not act on the stick in LAND:
 a pilot can move a landing into a zone with `AVOID_ENABLE` on.
 
+### The landing of a critical battery
+
+State: in this tree, gate pending.
+
+A landing that the battery failsafe selected at the critical level continues, with
+each value of `FS_OPTIONS` and `BATT_FS_CRT_ACT`. The class
+`AP_Vehicle_BatteryLand` (`libraries/AP_Vehicle/AP_Vehicle_BatteryLand.h`) has the
+rule, and `Copter::set_mode()` gives it each mode and its reason.
+
+| Event in this landing | Result |
+|---|---|
+| The loss of the RC link or of the station, a fence breach, no terrain data, dead reckoning | LAND continues, with its text "Continuing Landing" |
+| A second battery with an action | LAND continues. The action 5 (terminate) comes |
+| A person selects a different mode | That mode. The rule ends, also for the next LAND of this person |
+| A person selects LAND again | LAND continues, and the rule stays |
+| A landing on a pad that moves | The fence applies until the last part, as before |
+
+- A LAND that a person selected before the critical level does not have this rule.
+  A LAND of the low level does not have it.
+- The Return at an obstacle also selects LAND with the reason of the battery. So the
+  rule applies there too, also with `BATT_FS_CRT_ACT` 2.
+- `FENCE_OPTIONS` bit 0 refuses each mode in a breach, but not the LAND of the
+  battery failsafe. The mode change of a person is refused, as before.
+
+The tests: `test_battery_land.cpp`, `VortexReturnLandingStays` and
+`VortexReturnFenceLock`.
+
+### The tests of the landing rule
+
 The tests: `VortexFaultLandingFence`, `VortexFaultLandingZone`,
 `VortexFaultLandingDeadReckoning`, `VortexFaultLandingTerrain` and
 `VortexFaultLandingFailsafes`. The rule has
@@ -909,7 +1268,8 @@ the vehicle code.
 
 ## The limits of the landing pad (Copter)
 
-Owner rulings O3 and O4 of 2026-12-24. This part is built, gate pending. It
+Owner rulings O3 and O4 of 2026-12-24. This part is in the fleet since
+`ede993e815` (gate GREEN, 2026-12-25). It
 is off: the default of `PLND_ENABLED` is 0, and the aircraft do not set it.
 
 The companion sees a landing pad and sends LANDING_TARGET on its MAVLink link.
@@ -1052,8 +1412,8 @@ planned point, and not only at the pad.
 
 ### A pad that moves
 
-Bit 0 of `PLND_OPTIONS` selects it, for example for a ship. This part is built,
-gate pending. It is off: `PLND_MOV_SPD` and `PLND_MOV_LOST` are 0. A green test
+Bit 0 of `PLND_OPTIONS` selects it, for example for a ship. This part is in
+the fleet since `ede993e815`. It is off: `PLND_MOV_SPD` and `PLND_MOV_LOST` are 0. A green test
 in the simulator does not permit a landing on a real ship.
 [The user guide](../user-guide/09-parameter-reference.md#a-landing-pad-that-moves)
 has the parameters.
@@ -1153,11 +1513,279 @@ The tests are in `Tools/autotest/vortex_precland_tests.py`,
 ## The state of a paused mission (Copter)
 
 MISSION_CURRENT gives the mission state "paused" only while AUTO is the flight
-mode. `ModeAuto::paused()` reads the flight mode and the flag of the waypoint
-controller, because that flag stays when AUTO ends. After a pause and then BRAKE
-or GUIDED the station gets "not started", as for each mission that stopped. AUTO
-clears the flag and continues the mission. The test is `VortexMissionPausedState`. This part is
-built, gate pending.
+mode. `ModeAuto::paused()` also reads the flight mode now. Before, it read only
+the flag of the waypoint controller, and that flag stays when AUTO ends. After a
+pause and then BRAKE or GUIDED the station thus showed "paused". It now gets
+"not started", as for each mission that stopped. AUTO clears the flag and
+continues the mission. The test is `VortexMissionPausedState`. This part is
+in the fleet since `ede993e815` (gate GREEN, 2026-12-25).
+
+## The saved values of the parameters
+
+State: in this tree, gate pending.
+
+A Lua script or the vehicle code can set a parameter in RAM only. PARAM_VALUE and
+`@PARAM/param.pck` give the value in RAM. A copy for a rollback needs the saved
+value. This file gives it:
+
+```text
+@PARAM/param.pck?stored=1
+```
+
+| Part | Rule |
+|---|---|
+| Value | The value in the parameter storage. If the storage does not have the name, the default |
+| Names | Each name of the usual list. Also each saved name of a function that is off (its ENABLE is 0) |
+| Format | The format of `param.pck` does not change. The two counts of the header are the counts of this list |
+| Other options | `withdefaults=1`, `start` and `count` operate with it |
+| Values of the option | 0 is the usual file. Each value above 1 gives the errno 22 (EINVAL) |
+| Access | Each source that can read `@PARAM`, thus also the companion. A write with this option is refused |
+
+A firmware with no such option ignores the text and gives the usual file. To see
+if the firmware has the option, open the file with `stored=2`. An error shows that
+it has the option.
+
+`AP_Param::StoredIndex` reads the headers of the storage one time, at the open. A
+name that is new after that has its default in this file. A value comes from the
+storage at the time of the read. An INT32 has all its bits, because the file has
+no float for it.
+
+Use these rules when you read the file:
+
+- A save is asynchronous. After a PARAM_SET, wait for its PARAM_VALUE. The vehicle
+  sends it after the save.
+- The value is then in the copy of the storage in RAM. The storage thread writes
+  8 bytes each millisecond to the FRAM. Wait 2 s before you remove the power.
+- Compare the file only with a second file of the same option.
+- A function that is off and has no object in the RAM has no names in this file.
+  Its saved values stay in the storage.
+- The file gives the default for a value that the vehicle code sets at each boot
+  and does not save.
+
+The read runs in the FTP thread. Its priority is below the main loop, so the read
+does not stop the main loop (read in the source). With 1400 parameters and 800
+saved names, the search in the index is about 1.1 million short steps for the full file. That
+is about 10 ms at 480 MHz (calculated, not measured). The index uses 8 bytes for
+each saved name while the file is open.
+
+### A parameter storage that is full
+
+State: in this tree, gate pending.
+
+The parameter storage of a Copter with 32 KB of storage has 5376 bytes. A new name
+uses 5 to 8 bytes, and a vector 16 bytes. A name that the storage has always keeps
+its place.
+
+| Write of a new name with no room | Answer |
+|---|---|
+| PARAM_SET | PARAM_ERROR with MAV_PARAM_ERROR_READ_ONLY (5) to the sender, on its link. No PARAM_VALUE. One text, at most each 10 s: "Param <name> not saved: storage full" |
+| `/ap/set_parameters` | "Parameter storage is full". Nothing changed. The value 0 is always accepted |
+| An upload to `@PARAM/param.pck` | The end of the session gives the errno 28 (ENOSPC). The names that have room are saved |
+| A script, a mission or the vehicle code | No answer. The arm check gives "parameter storage full" |
+
+After a PARAM_SET the new value operates until the next restart. The MAVLink
+version of this firmware has no error code for a write that failed. No other
+answer of the vehicle uses the code 5.
+
+`AP_Param::can_save()` gives the answer before the asynchronous save. While the
+storage has 21 bytes or more, it does not read the storage.
+
+### A parameter file with an error
+
+State: in this tree, gate pending.
+
+`upload_is_complete()` examines an upload to `@PARAM/param.pck` before the first
+change. Each parameter must have a known type, a name of 16 characters at most and
+all its bytes, for the number of parameters in the header. A file with an error
+changes no parameter. The end of the session gives the errno 22 (EINVAL).
+
+### The storage at a reboot
+
+State: in this tree, gate pending.
+
+A save has two steps: the queue of the saves, then the storage thread. A reboot
+command waits for the two steps, 2 s at most (`AP_Param::flush()`,
+`Storage::write_pending()` on ChibiOS and in SITL). A power loss does not wait.
+
+The tests are `libraries/AP_Filesystem/tests/test_param_stored.cpp`,
+`VortexAccessStoredParameters` and `VortexAccessStorageFull`
+([chapter 4](04-tests.md)).
+
+## The Continue command (Copter)
+
+MAV_CMD_DO_PAUSE_CONTINUE with param1 1 gets DENIED when nothing is paused, with
+the text "Failed to resume". This part is in this tree, gate pending.
+
+- In AUTO `ModeAuto::resume()` needs a pause of the waypoint controller. The rule
+  is the same in a companion segment, because AUTO is not paused there.
+- In GUIDED `ModeGuided::resume()` needs a pause of GUIDED. A denied Continue is
+  not an act of a person, so it does not end the wait after a loss.
+- Each other mode has no pause, so it also gives DENIED.
+- A sender that repeats a Continue after a lost answer thus gets DENIED the second
+  time. MISSION_CURRENT and the speed tell it if the vehicle flies.
+- ArduPilot gives ACCEPTED here in AUTO and in GUIDED. The test `PAUSE_CONTINUE`
+  has the rule of this tree.
+
+Plane and Rover have no code for this command: they answer UNSUPPORTED. The test
+is `VortexContinueNeedsPause`.
+
+## The limits of a vertical correction (Copter)
+
+This part is in this tree, gate pending. The position controller adds a correction to the desired
+vertical speed. The correction has two limits: up it is the climb speed of the mode, and down it is
+the descent speed. `AC_VerticalLimits` gives them to the controller. Down is positive on this axis, so
+the climb is the lowest output.
+
+The same two limits also give the largest height error. The controller moves its height target to that
+distance. With the gain `PSC_D_POS_P` 1, the speeds 2.5 m/s up and 1.5 m/s down, and 1 m/s/s, these are
+3.6 m for a target above the vehicle and 1.6 m for a target below it.
+
+The limits act only if the vehicle is more than this distance away from its target. In a calculation
+of usual climbs, descents, takeoffs and landings the error is less than 0.9 m. A strong
+vertical wind can move the vehicle more. The vehicle then comes back up with 2.5 m/s at most and down
+with 1.5 m/s at most, and it holds a height that is nearer to the place where the wind pushed it.
+The land detector, the demand for a landing and the fence ceiling do not use these limits.
+
+The tests are `test_vertical_limits.cpp` and `VortexVerticalCorrection`.
+
+## The message WIND (Copter)
+
+This part is in this tree, gate pending. `GCS_MAVLINK_Copter::present_wind()` permits WIND and the two
+wind fields of HIGH_LATENCY2 only if all these conditions are true:
+
+- the EKF gives an airspeed vector, so it has a velocity;
+- the EKF estimates the wind: the vehicle flies, its yaw is good, and `EK3_DRAG_BCOEF_X`,
+  `EK3_DRAG_BCOEF_Y` or `EK3_DRAG_MCOEF` is set;
+- the EKF does not use dead reckoning, because dead reckoning uses the last wind as a known value.
+
+If not, the vehicle sends no WIND, and HIGH_LATENCY2 has the wind 0. The estimate starts at 0 after the
+takeoff, and it needs some movement or some time. After a GPS loss some seconds go by before the
+EKF reports dead reckoning. In this time WIND continues. The test is `VortexWindMessage`.
+
+## The search for a gimbal and a camera
+
+This part is in this tree, gate pending. `GCS_DeviceSearch` has the times of the search of the MAVLink
+gimbal (`MNT1_TYPE` 6) and the MAVLink camera (`CAM1_TYPE` 6):
+
+| State | Search |
+|---|---|
+| The first 10 s after the boot | None |
+| Up to 60 s after the boot, or disarmed | Always. The vehicle asks a device each second |
+| Armed, more than 60 s after the boot, and no device answered | Each 10 s |
+| The device answered | It is found. The vehicle searches no more until the next boot |
+
+A gimbal that the vehicle finds in flight moves at once to the target of its mode. The tests are
+`test_device_search.cpp` and `VortexDeviceSearchInFlight`.
+
+## The speeds of a mission after a pause (Copter)
+
+State: in this tree, gate pending.
+
+`AP_Mission_Speeds` keeps the three speeds of DO_CHANGE_SPEED: along the
+ground, up and down. A pause is each time in which a different flight mode
+stops the mission. The speeds are active again after the pause only if all of
+these are equal:
+
+- the present navigation item;
+- the mission (`AP_Mission::last_change_time_ms()`);
+- the arm. A disarm resets the mission (`AP_Mission::num_resets()`).
+
+After an upload, a jump, a new arm or a restart of the mission (`MIS_RESTART`
+1), AUTO starts with `WP_SPD`, `WP_SPD_UP` and `WP_SPD_DN`. AUTO does not
+search for the speed items before the new item.
+
+DO_CHANGE_SPEED of the station in the pause sets the present flight mode, if
+that mode has a speed. It also sets the speed of the mission that waits. The
+answer is ACCEPTED if one of the two took the speed. LOITER has no speed, so
+the answer there is FAILED when the mission does not continue at its item. The
+companion cannot set a speed of the mission in this way.
+
+`AC_WPNav::wp_and_spline_init_m()` stores the present speed parameters. A
+parameter that changed before does not replace a speed of the mission.
+
+Plane and Rover do not have this function. On Plane each change of the mode sets
+the airspeed back to its default (`Mode::enter()`). On Rover AUTO starts with
+the speed of `WP_SPEED`.
+
+The tests are `VortexMissionSpeedAfterPause` and
+`VortexMissionClimbAfterPause`, and the GTests `PausedSpeeds` in
+`libraries/AP_Mission/tests/test_mission_upload.cpp`.
+
+## The landing state after a pause
+
+State: in this tree, gate pending. This part is in `AP_Mission`, so it operates
+on Copter, Plane and Rover.
+
+`AP_Mission::resume()` at the same item of an armed vehicle keeps the state "in
+a landing sequence" and "in a return path". The failsafes and AUTO_RTL then do
+the same as before the pause. If an upload changed the item, the state stays
+only if the item is in the sequence of the new mission. The selection of an item
+ends the state, and a takeoff item never has it.
+
+The tests are `VortexMissionLandingAfterPause` and the GTests
+`StoppedSequence`.
+
+## The landing of an RTL item (Copter)
+
+State: in this tree, gate pending.
+
+The landing of a NAV_RETURN_TO_LAUNCH item ends the mission as the landing of a
+NAV_LAND item does. `ModeAuto::landing_completes_item()` has the rule for the two
+items:
+
+| Condition | Result |
+|---|---|
+| `MIS_OPTIONS` bit 2 is off | The vehicle disarms |
+| Bit 2 is on, and a takeoff is the next navigation item (NAV_DELAY and DO_AUX_FUNCTION can be between them) | The mission continues with the takeoff |
+| Bit 2 is on, with no takeoff there | The vehicle disarms |
+
+`DISARM_DELAY` is a different timer and does not change the rule.
+`AUTO_OPTIONS` has no effect on it. With `RTL_ALT_FINAL_M` above 0 the item has
+no landing, and the mission continues at that height. The disarm occurs in the
+RTL item. So the station gets no MISSION_ITEM_REACHED for that item, as for
+NAV_LAND.
+
+On Rover and Plane an RTL item has no landing of this type. A Rover drives to
+home and continues the mission. A Plane circles.
+
+The test is `VortexMissionRtlItemEnds`. The GTest is
+`MissionUpload.ContinueAfterLand`.
+
+## The text about a wind that is too strong (Copter)
+
+State: in this tree, gate pending. The flight does not change, and there is no
+new parameter.
+
+`Copter::wind_drift_check()` runs 10 times in each second in each mode that
+controls the horizontal position. `AC_WindDrift` has the rule. The text
+"Wind too strong, drifting at the lean limit" (CRITICAL) comes when all of
+these are true:
+
+| Condition | Value |
+|---|---|
+| The position controller demands more than the lean limit, with no interruption | 5 s |
+| The full lean does not make the vehicle faster | It gets less than 25 % of the acceleration of the lean |
+| The vehicle does not come back | Its speed in the direction of the lean is less than the distance below in 5 s |
+| The vehicle is not at its place | The error, or the way against the lean, is `WP_RADIUS_M` or more (1 m at least) |
+
+"Drift ended, lean below its limit" (NOTICE) comes when the demand was below the
+limit for 5 s. Two warnings have 30 s or more between them. On the ground, and
+with no good position, there is no text. A landing or a mode with no position
+control ends the state with no text. AUTO and RTL fly back after a drift. Against
+the wind the lean can stay at its limit on this way: the second text comes after it.
+
+A calculation with the drag of the simulated quad (it holds 11 m/s at a lean of
+30 degrees) gives these results. The firmware did not measure them:
+
+| Case | Result |
+|---|---|
+| Hold in a wind of 10 m/s | No text |
+| Hold in a wind of 11 to 20 m/s | The text 5 s to 10 s after the wind |
+| Gusts of 3 s at 16 m/s, and of 4 s at 20 m/s | No text |
+| A brake from 10 to 20 m/s with a lean limit of 10 to 30 degrees | No text |
+
+The tests are `VortexWindDriftText`, `VortexWindDriftNoText` and
+`libraries/AC_AttitudeControl/tests/test_wind_drift.cpp`.
 
 ## Build system
 

@@ -18,7 +18,15 @@
 
   The wait belongs to the flight mode, or to the segment item, in which it
   started. A different mode, a fence action, a failsafe with an action and the
-  end of the segment thus end it.
+  end of the segment thus end it. If the next segment starts directly after the
+  segment, and no person ordered it, the same wait continues in it.
+
+  Two more cases start a wait. The vehicle holds already in both:
+  - The fence goes off in GUIDED while the companion flies, and no person gave a
+    target after the last command of the companion.
+  - The companion selected a mode that holds itself (BRAKE, LOITER, HOLD), and
+    then its heartbeat stops. This wait also ends when the heartbeat comes back:
+    the companion can then select a return itself. It does not get the control.
 
   On the ground there is no return. A loss can come before the vehicle finds
   that it flies: the wait also runs there, and only a landing after a flight
@@ -57,6 +65,7 @@ public:
         bool in_control;    // the companion has control
         bool accepted;      // the vehicle accepted a setpoint or a command of the companion in control
         Battery battery;
+        bool back;          // the companion selected the mode itself, and its heartbeat came back
     };
 
     enum class Step : uint8_t {
@@ -82,6 +91,76 @@ public:
             return uint16_t(WAIT_S_MIN);
         }
         return uint16_t(parameter);
+    }
+
+    // The state "companion lost" at one run of the watchdog
+    struct LossState {
+        bool armed;
+        bool in_mode;       // GUIDED or a segment, and no safety reason selected the mode
+        bool was_in_mode;   // the same at the run before
+        bool new_entry;     // somebody selected the mode since the run before
+        bool segment;       // the vehicle is in a segment
+        bool new_segment;   // it started since the run before
+        bool person;        // a person acted since the loss
+    };
+
+    // True if the state "companion lost" ends without a heartbeat: a person
+    // gives the companion the control again. The start of a segment is not
+    // sufficient: the mission, or a jump of the lost companion, can start it
+    static bool loss_ends(const LossState &state)
+    {
+        if (!state.armed) {
+            return true;
+        }
+        if (!state.in_mode) {
+            return false;
+        }
+        if (state.segment) {
+            return state.new_entry || (state.new_segment && state.person);
+        }
+        return state.new_entry || !state.was_in_mode;
+    }
+
+    // The present mode, for the hold that the companion selected itself
+    struct ModeState {
+        bool armed;
+        bool holds;         // a mode that holds the vehicle (companion_hold_mode())
+        bool by_companion;  // the companion selected it last, and not a person or a failsafe
+        bool since_arm;     // in this flight
+    };
+    static bool own_hold(const ModeState &state)
+    {
+        return state.armed && state.holds && state.by_companion && state.since_arm;
+    }
+
+    // A companion in the hold that it selected itself
+    struct OwnHold {
+        bool active;        // own_hold()
+        bool in_flight;
+        bool heard;         // a heartbeat came since the boot
+        bool person;        // a person acted since the companion selected the mode
+        bool done;          // this silence was examined before
+    };
+    // True if a silence of the companion starts the wait
+    static bool guards_own_hold(const OwnHold &state)
+    {
+        return state.active && state.in_flight && state.heard && !state.person && !state.done;
+    }
+
+    // Did the fence end a flight of the companion in GUIDED? A segment has its
+    // own rule (AP_ExternalControl_FenceRule::segment_must_end())
+    struct FenceEnd {
+        bool was_in_control;    // at the run before
+        bool fence_refuses;     // now, and nothing else refuses the control
+        bool segment;
+        bool new_entry;         // somebody selected the mode since the run before
+        bool present;           // the companion showed itself in this control
+        bool person;            // a person gave the last target, and not the companion
+    };
+    static bool fence_ends_flight(const FenceEnd &state)
+    {
+        return state.was_in_control && state.fence_refuses && !state.segment && !state.new_entry &&
+               state.present && !state.person;
     }
 
     // The vehicle holds. A wait that runs continues with its time.
@@ -130,7 +209,7 @@ public:
         const bool pilot = lasts(in.sticks, stick, stick_ms, now_ms, STICK_MS);
         // with the fence on again the companion has control as before
         const bool companion = in.in_control && (in.accepted || by_fence);
-        if (wait_s == 0 || in.person || pilot || companion || (on_ground && flew)) {
+        if (wait_s == 0 || in.person || pilot || companion || in.back || (on_ground && flew)) {
             waiting = false;
             return flew ? Step::ENDED : Step::NOTHING;
         }
@@ -185,7 +264,6 @@ public:
         return left_s;
     }
 
-private:
     // true if the state is on for the time with no break
     static bool lasts(bool on, bool &was_on, uint32_t &since_ms, uint32_t now_ms, uint32_t time_ms)
     {
@@ -200,6 +278,7 @@ private:
         return now_ms - since_ms >= time_ms;
     }
 
+private:
     bool waiting = false;
     bool by_fence = false;
     bool flew = false;          // the vehicle was in flight in this wait

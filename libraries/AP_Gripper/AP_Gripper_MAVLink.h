@@ -80,6 +80,9 @@ protected:
     // the payload board's COMMAND_ACK confirms a release (F-21, GR-1)
     bool release_needs_confirmation() const override { return true; }
 
+    // a release or a grab of the mission item DO_GRIPPER: a warning comes if the board does not confirm it
+    AP_Gripper_Mission::Start mission_command(bool do_release) override;
+
 private:
 
     // send MAV_CMD_DO_GRIPPER with this action (GRIPPER_ACTIONS) to the
@@ -98,6 +101,10 @@ private:
 
     // the commands sent to the board and the pairing of the answers
     AP_Gripper_Confirm confirm;
+
+    // the result of the last command, for the mission item that sent it
+    AP_Gripper_Mission mission_item;
+    void end_mission_item(AP_Gripper_Mission::End end);
 
     // the MAVLink channel of the board when the command was sent
     uint8_t command_channel = 0;

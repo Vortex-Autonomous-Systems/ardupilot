@@ -38,7 +38,9 @@ public:
     TetherSim();
 
     // Update the tether simulation state using the vehicle's earth-frame position
-    void update(const Location& veh_pos);
+    // position_relhome is the same position in metres, NED from home. A Location has steps of 1 cm, and with a
+    // step in one frame the stretch rate and the damping force get a short peak
+    void update(const Location& veh_pos, const Vector3d& position_relhome);
 
     // Retrieve earth-frame forces on the vehicle due to the tether
     // Returns true on success and fills in the forces_ef argument; false on failure
@@ -69,7 +71,7 @@ private:
 
     // Update forces exerted by the tether based on the vehicle's position
     // Takes the vehicle's position and the simulation time step (dt) as inputs
-    void update_tether_force(const Location& veh_pos, float dt);
+    void update_tether_force(const Vector3d& position_relhome, float dt);
 
     // Socket connection variables for MAVLink communication
     const char *target_address = "127.0.0.1"; // Address for MAVLink socket communication

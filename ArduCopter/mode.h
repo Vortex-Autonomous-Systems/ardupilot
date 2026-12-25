@@ -5,6 +5,8 @@
 #include <AP_ExternalControl/AP_ExternalControl_config.h> // TODO why is this needed if Copter.h includes this
 #include <AP_ExternalControl/AP_ExternalControl_SegmentLimits.h>
 #include <AC_PrecLand/AC_PrecLand_Drop.h>
+#include <AP_Gripper/AP_Gripper_Place.h>
+#include <AP_Gripper/AP_Gripper_PlaceGround.h>
 #include <AP_HAL/Semaphores.h>
 
 #if AP_COPTER_ADVANCED_FAILSAFE_ENABLED
@@ -12,6 +14,7 @@
 #endif
 #if AP_COPTER_RETURN_OBSTACLES_ENABLED
 #include <AC_Avoidance/AC_Avoid_Return.h>
+#include <AC_Avoidance/AC_Avoid_ReturnLeg.h>
 #include <AC_Avoidance/AC_Avoid_ReturnSum.h>
 #endif
 
@@ -70,7 +73,18 @@ public:
     float descent_max_m;
 
     // Vortex F-21: the Mission code calls this when the place item starts
-    void reset_release_failure() { release_failed = false; }
+    void reset_release_failure()
+    {
+        release_failed = false;
+        ground.stop();
+    }
+
+    // Vortex: true while the aircraft stands on the ground and waits for the release or for its end.
+    // The horizontal controller then has no demand, so that the climb starts level
+    bool stands_on_ground() const { return ground.stands(); }
+
+    // Vortex: the Mission code calls this when the place item number index starts
+    void start_item(uint16_t index);
 
     // Vortex: true from the start of the release to the end of the climb. The place holds or climbs
     // there, so the land detector must not complete a landing (Copter::update_throttle_mix())
@@ -82,8 +96,17 @@ private:
     // climbs to the start altitude, then it stops the mission
     void fail_release(const char *prefix_str, const char *reason);
 
+    // Vortex: does the aircraft stand on the ground? (AP_Gripper_PlaceGround)
+    void update_ground(uint32_t now_ms);
+
+    // Vortex: the demanded descent speed while the place looks for the ground
+    float ground_check_speed_ms() const;
+
     // Vortex: the release failed and the aircraft is on the ground: stop the mission, no take-off
     void stay_on_ground(const char *prefix_str);
+
+    // Vortex: a landing in the descent with no release gives a text and stops the mission
+    void landed_in_descent(const char *prefix_str);
 
     // Vortex: run() for an aircraft that landed: ground idle in each state
     void run_landed(const char *prefix_str);
@@ -101,8 +124,14 @@ private:
     Vector2p planned_point_ne_m;        // Vortex O4: where the state Return flies to
 
     uint32_t release_start_ms = 0;  // Vortex F-21: when the release started (milliseconds)
-    uint32_t release_failed_ms = 0; // Vortex: when the release failed (milliseconds)
+    uint32_t released_ms = 0;       // Vortex: when the release was complete, for PLDP_DELAY (milliseconds)
+    AP_Gripper_PlaceGround ground;                  // Vortex: refer to stands_on_ground()
+    AP_Gripper_Place::DescentCheck descent_check;   // Vortex: the height in the state GroundCheck
     bool release_failed = false;    // Vortex F-21: the climb that follows is the climb of a failed release
+    AP_Gripper_Place::FailedClimb climb;    // Vortex: the climb of a failed release has no progress
+    float failed_hold_m = 0;        // Vortex: the height of the hold in the state Failed, above the EKF origin
+    bool climb_stopped = false;     // Vortex: the climb of a failed release made no progress
+    AP_Gripper_Place::Delivery delivery;    // Vortex: the item that already sent its release
     bool touchdown = false;         // Vortex: the release started because the place felt the ground
 
     uint32_t descent_established_time_ms; // milliseconds
@@ -243,6 +272,7 @@ public:
 
     // pause and resume a mode
     virtual bool pause() { return false; };
+    // Vortex: false if there is no pause to end
     virtual bool resume() { return false; };
 
     // handle situations where the vehicle is on the ground waiting for takeoff
@@ -628,6 +658,9 @@ public:
     // Vortex: true while a payload place of the mission releases its load, or climbs after it
     bool in_payload_release() const;
 
+    // Vortex: true while a payload place of the mission stands on the ground and waits for its release
+    bool payload_place_stands() const;
+
     bool requires_position() const override;
     bool has_manual_throttle() const override { return false; }
     bool allows_arming(AP_Arming::Method method) const override;
@@ -679,7 +712,7 @@ public:
     void land_start();
     void circle_movetoedge_start(const Location &circle_center, float radius_m, bool ccw_turn);
     void circle_start();
-    // continues: the segment that was interrupted continues with its limits
+    // continues: the segment that was interrupted continues with its start time and its start position
     void nav_guided_start(bool continues);
 
     // Vortex F-19 (segment fault): the count of the starts of a
@@ -695,6 +728,13 @@ public:
     bool set_speed_NE_ms(float speed_ne_ms) override;
     bool set_speed_up_ms(float speed_up_ms) override;
     bool set_speed_down_ms(float speed_down_ms) override;
+
+    // Vortex: a person sets a speed while a different flight mode stops the mission. Returns true if AUTO uses it
+    // when the mission continues
+    bool set_speed_in_pause(AP_Mission_Speeds::Axis axis, float speed_ms);
+
+    // Vortex: start or resume the mission (based on the MIS_RESTART parameter), with the speeds that it keeps
+    void start_or_resume_mission();
 
     bool requires_terrain_failsafe() const override { return true; }
 
@@ -807,7 +847,9 @@ private:
     bool get_spline_from_cmd(const AP_Mission::Mission_Command& cmd, const Location& default_loc, Location& dest_loc, Location& next_dest_loc, bool& next_dest_loc_is_spline);
 #if AC_NAV_GUIDED
     void do_nav_guided_enable(const AP_Mission::Mission_Command& cmd);
-    void do_guided_limits(const AP_Mission::Mission_Command& cmd);
+    // Vortex: the limits of a companion segment, from the mission
+    bool read_guided_limits(uint16_t segment_index, AP_ExternalControl_SegmentRun::Limits &limits) const WARN_IF_UNUSED;
+    bool guided_limits_changed(const AP_Mission::Mission_Command& cmd) WARN_IF_UNUSED;
 #endif
     void do_nav_delay(const AP_Mission::Mission_Command& cmd);
     void do_wait_delay(const AP_Mission::Mission_Command& cmd);
@@ -831,6 +873,7 @@ private:
     void do_nav_attitude_time(const AP_Mission::Mission_Command& cmd);
 
     bool verify_takeoff();
+    bool landing_completes_item();
     bool verify_land();
     bool verify_payload_place();
     bool verify_loiter_unlimited();
@@ -912,12 +955,8 @@ private:
     // The index is AP_MISSION_CMD_INDEX_NONE if it has loaded none
     AP_Mission::Mission_Command next_leg_cmd;   // init() sets it
 
-    // desired speeds
-    struct {
-        float xy;     // desired speed horizontally in m/s. 0 if unset
-        float up;     // desired speed upwards in m/s. 0 if unset
-        float down;   // desired speed downwards in m/s. 0 if unset
-    } desired_speed_override_ms;
+    // desired speeds. Vortex: a resume at the same item keeps them
+    AP_Mission_Speeds desired_speed_override_ms;
 
     float circle_last_num_complete;
 };
@@ -1262,15 +1301,11 @@ public:
     // Vortex F-19: tell the companion control that there is a new target
     void note_new_target();
 
-    // Vortex: AUTO starts with no limits. The limits of an interrupted
-    // segment come back if the mission continues it (limit_start())
-    void limit_interrupt();
-    void limit_start(bool continues);
     void limit_init_time_and_pos();
     void limit_set(uint32_t timeout_ms, float alt_min_m, float alt_max_m, float horiz_max_m);
     bool limit_check();
     // Vortex: true if the limits have a time limit
-    bool limit_has_timeout() const;
+    uint32_t limit_timeout_ms() const;
 
     bool is_taking_off() const override;
     
@@ -1441,6 +1476,9 @@ public:
 #endif
 
     void do_not_use_GPS();
+
+    // Vortex: the position is good again. Returns true if the landing starts to hold its place
+    bool use_position();
 
     // returns true if LAND mode is trying to control X/Y position
     bool controlling_position() const { return control_position; }
@@ -1725,7 +1763,9 @@ protected:
     void land_start();
     void land_run(bool disarm_on_land);
 
-    void set_descent_target_alt(uint32_t alt) { rtl_path.descent_target.alt = alt; }
+    // Vortex: the end of the descent, for SMART_RTL. The position controller needs the height above the EKF origin.
+    // False if home or the origin is not known
+    bool set_descent_target_above_home_m(float height_m) WARN_IF_UNUSED;
 
 private:
 
@@ -1764,10 +1804,12 @@ private:
     void obstacles_sum_text(float way_m, bool outer_limit);
     bool obstacles_fence_ok(const Vector3f &place) const;
     float obstacles_room_m() const;
+    bool obstacles_height_m(float &height_m) const;
     Vector2f obstacles_goal(const Vector2f &home) const;
 
     struct {
         AC_Avoid_Return rule;
+        AC_Avoid_ReturnStart start;         // the start of the function waits for a position
         AC_Avoid_ReturnView view;
         AC_Avoid_ReturnTrack track;
         AC_Avoid_ReturnSum sum;             // the ways of the companion in this flight. Only a disarm starts it again
@@ -1813,6 +1855,7 @@ private:
     uint32_t _loiter_start_time;
 
     bool terrain_following_allowed;
+    bool rally_text_done;       // Vortex: this Return gave its text about a refused rally point
 
     // enum for RTL_OPTIONS parameter
     enum class Option : int32_t {

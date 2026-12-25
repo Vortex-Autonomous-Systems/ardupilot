@@ -1,6 +1,8 @@
 '''
 Tests of the values VX_MODE, VX_FSAFE and VX_FWAIT, and of VX_FENCE on the
-signed link of the station (Vortex CR-0022).
+signed link of the station (Vortex CR-0022). Also VX_POS (the state of the
+position), VX_FSUM (the checksum of the fence) and VX_GRIP (the gripper), with
+the texts about the position, and the Continue command.
 
 The test suites of Copter, Plane, QuadPlane and Rover use the class
 VortexStatusTests as a mixin. The Copter tests use the helpers of
@@ -13,6 +15,10 @@ AP_FLAKE8_CLEAN
 '''
 
 from __future__ import annotations
+
+import re
+import struct
+import zlib
 
 from pymavlink import mavutil
 
@@ -50,8 +56,66 @@ RAW_COMPANION_COMMAND = 56
 BIT_BATTERY_LOW = 0x01
 BIT_BATTERY_CRITICAL = 0x02
 BIT_FENCE = 0x04
+BIT_NAVIGATION = 0x08
 BIT_RC_LOST = 0x10
 BIT_STATION_LINK_LOST = 0x20
+
+# the values that each link with a VX_ value always gets
+ALWAYS = ["VX_FENCE", "VX_FSAFE", "VX_FSUM", "VX_MODE", "VX_POS"]
+
+# the bits of VX_POS
+POS_ESTIMATED = 1
+POS_MOVED = 2
+POS_NOT_EKF3 = 4
+
+# the start of each text about the position
+POSITION_TEXTS = ("Position moved", "Position only estimated", "Position measured again", "Backup estimator", "active again")
+
+# VX_GRIP: the states and the sources
+GRIP_NOT_KNOWN = 0
+GRIP_GRABBING = 1
+GRIP_GRABBED = 2
+GRIP_RELEASING = 3
+GRIP_RELEASED = 4
+BY_PILOT = 1
+BY_STATION = 2
+BY_COMPANION = 3
+BY_MISSION = 4
+BY_SCRIPT = 5
+BY_AUTOPILOT = 6
+
+# The examples of VX_FSUM in docs/vortex/developer-guide/03-9-companion-events.md
+SQUARE = ((-353650000, 1491630000), (-353650000, 1491670000), (-353610000, 1491670000), (-353610000, 1491630000))
+ZONE = ((-353640000, 1491640000), (-353640000, 1491645000), (-353636000, 1491642000))
+CIRCLE = (-353620000, 1491660000, 25.5)
+EXAMPLE_1 = 0x6D115018      # the maximum altitude
+EXAMPLE_2 = 0x758AFD7E      # and the square
+EXAMPLE_3 = 0x106D24A9      # each fence type, the square, the zone and the circle
+
+
+def fence_sum(settings, types, items=()):
+    '''the checksum of a fence, as a station calculates it: the rule of the developer guide, section 3.9. settings are the
+    parameters. An item is (command, points) for a polygon and (command, (lat, lng, radius)) for a circle'''
+    inclusion = mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION
+    exclusion = mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION
+    data = struct.pack("<BBff", 1, types, settings["FENCE_MARGIN"], settings["FENCE_MARGIN_XY"])
+    if types & 1:
+        data += struct.pack("<fB", settings["FENCE_ALT_MAX"], settings["FENCE_ALT_MAX_TP"])
+    if types & 2:
+        data += struct.pack("<f", settings["FENCE_RADIUS"])
+    if types & 8:
+        data += struct.pack("<fB", settings["FENCE_ALT_MIN"], settings["FENCE_ALT_MIN_TP"])
+    if types & 4:
+        data += struct.pack("<B", (settings["FENCE_OPTIONS"] >> 1) & 1)
+        for (command, points) in items:
+            data += struct.pack("<H", command)
+            if command in (inclusion, exclusion):
+                data += struct.pack("<B", len(points))
+                for point in points:
+                    data += struct.pack("<ii", *point)
+            else:
+                data += struct.pack("<iif", *points)
+    return max(zlib.crc32(data) & 0x7FFFFFFF, 1)
 
 
 class StatusLinks:
@@ -190,17 +254,19 @@ class VortexStatusTests:
     # ---- Copter ----
 
     def VortexStatusLinks(self):
-        '''CR-0022: which link gets VX_MODE, VX_FSAFE and VX_FENCE, and how often.
+        '''CR-0022: which link gets VX_MODE, VX_FSAFE, VX_FENCE, VX_POS and VX_FSUM, and how often.
         1. No signing key: only the link of the companion gets them. The unsigned link of the station gets none.
         2. With the key: the signed link of the station gets them too, with a signature.
         3. With the key, but SERIAL1 accepts unsigned messages (MAV2_OPTIONS bit 0): the link gets none.
         The autotest's own link (channel 0) never gets one. The vehicle is disarmed.
 
-        Each value comes at 1 Hz. VX_FSAFE and VX_FENCE have the time of the send. The limits are the limits of
-        VortexCompanionFenceMask: 950 ms to 1200 ms.
+        Each value comes at 1 Hz. All but VX_MODE have the time of the send. The limits are the limits of
+        VortexCompanionFenceMask: 950 ms to 1200 ms. A value that changes comes at once, but 100 ms after the last one or
+        later (GCS_MAVLINK::send_vortex_state()). VX_FSUM has no such rule. VX_POS changes in stage 1 and 3: after a boot
+        DCM is active (4), and some seconds later EKF3 (0).
 
         Expected vehicle time: 90 s, 3 reboots'''
-        names = ["VX_FENCE", "VX_FSAFE", "VX_MODE"]
+        names = ALWAYS
         links = None
         self.context_push()
 
@@ -222,11 +288,13 @@ class VortexStatusTests:
                     values = links.values(link, name)
                     if len(values) < 7 or len(values) > 10:
                         raise NotAchievedException("%u %s in 8 s on the link %s, want 1 Hz" % (len(values), name, link))
-                for name in ("VX_FENCE", "VX_FSAFE"):
-                    times = [t for (_, t) in links.values(link, name)]
-                    gaps = [b - a for (a, b) in zip(times, times[1:])]
-                    if min(gaps) < 950 or max(gaps) > 1200:
-                        raise NotAchievedException("the gaps of %s on the link %s are %s ms" % (name, link, gaps))
+                for name in ("VX_FENCE", "VX_FSAFE", "VX_FSUM", "VX_POS"):
+                    values = links.values(link, name)
+                    for ((before_value, before_ms), (value, time_ms)) in zip(values, values[1:]):
+                        shortest = 100 if value != before_value and name != "VX_FSUM" else 950
+                        if time_ms - before_ms < shortest or time_ms - before_ms > 1200:
+                            raise NotAchievedException("a gap of %u ms, want %u ms to 1200 ms: %s on the link %s is %s" % (
+                                time_ms - before_ms, shortest, name, link, values))
 
         try:
             self.start_subtest("no signing key")
@@ -259,7 +327,7 @@ class VortexStatusTests:
 
     def VortexStatusOtherLinks(self):
         '''CR-0022: the links that must not get a value.
-        1. SERIAL2 is a second signed link of the station: it gets the three values. This is the control for stages 2 to 4.
+        1. SERIAL2 is a second signed link of the station: it gets the values. This is the control for stages 2 to 4.
         2. SERIAL2 is the port of a payload board (MAV_PAY_PORTS).
         3. SERIAL2 is the port of the ADS-B receiver (MAV_ADSB_PORT).
         4. SERIAL2 is a high latency link (SERIAL2_PROTOCOL 43), and the station switched its messages on.
@@ -271,7 +339,7 @@ class VortexStatusTests:
         VortexCompanionCrashEvent. The event has 3 messages in 2 s, and the test reads for 5 s after the disarm.
 
         Expected vehicle time: 120 s, 6 reboots'''
-        names = ["VX_FENCE", "VX_FSAFE", "VX_MODE"]
+        names = ALWAYS
         links = None
         self.context_push()
         self.context_collect("STATUSTEXT")
@@ -562,7 +630,566 @@ class VortexStatusTests:
             self.vortex_status_close(links, self.VX_WAIT_CLEAR)
             self.clear_fence()
 
+    # ---- the position (Copter) ----
+
+    def vortex_status_position_error(self):
+        '''the position of the estimator minus the true position, in metres to the north. No stream has SIM_STATE, so the
+        test asks for each one'''
+        estimate = self.assert_receive_message("GLOBAL_POSITION_INT", timeout=5)
+        true = self.poll_message("SIM_STATE", quiet=True)
+        return (estimate.lat - true.lat_int) * 1.0e-7 * 111319.5
+
+    def vortex_status_moved_texts(self):
+        '''the distances of the texts "Position moved" since the last mark of the texts'''
+        found = [re.match(r"Position moved (\d+) m$", text) for text in self.vortex_fault_texts()]
+        return [int(m.group(1)) for m in found if m is not None]
+
+    def VortexPositionJump(self):
+        '''A GPS position jumps by 200 m in LOITER, and later it jumps back. The GPS velocity stays correct.
+
+        The EKF refuses the new position. The first text and the bit "estimated" come 1 s after the last accepted
+        position. After 10 s the EKF resets its position to the GPS (posRetryTimeUseVel_ms): one text with the distance,
+        and the bit "moved" for 10 s. Then the position is measured again.
+
+        Limits. The start: 1 s, the GPS interval of 0.2 s, its delay of 0.2 s and the 0.2 s of the checks are 1.6 s
+        together. The limit is 3 s. The distance: 0.0018 degrees are 200.4 m. In the 10 s the EKF flies on the GPS
+        velocity, so the error is below 1 m, and the limit is 10 m. The time of the bit: 10 s, and 1.2 s for the two sends.
+
+        Expected vehicle time: 100 s, 2 reboots'''
+        links = None
+        clear = {"SIM_GPS1_GLTCH_X": 0}
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            links = self.vortex_status_open(clear)
+            self.takeoff(20, mode="LOITER")
+            self.delay_sim_time(5, reason="the vehicle holds its position")
+            links.mark()
+            links.expect("VX_POS", 0)
+
+            for (what, glitch) in (("the GPS position jumps by 200 m", 0.0018), ("it jumps back", 0)):
+                self.start_subtest(what)
+                self.vortex_fault_mark()
+                links.mark()
+                self.set_parameter("SIM_GPS1_GLTCH_X", glitch)
+                jump_ms = self.get_sim_time() * 1000
+                estimated_ms = links.expect("VX_POS", POS_ESTIMATED)
+                if estimated_ms > jump_ms + 3000:
+                    raise NotAchievedException("the bit came %.1f s after the jump" % ((estimated_ms - jump_ms) * 0.001))
+                self.vortex_fault_wait_text("Position only estimated", 5)
+                moved_ms = links.expect("VX_POS", POS_MOVED, timeout=15)
+                end_ms = links.expect("VX_POS", 0, timeout=15)
+                self.progress("estimated for %u ms, moved for %u ms" % (moved_ms - estimated_ms, end_ms - moved_ms))
+                if abs(end_ms - moved_ms - 10000) > 1200:
+                    raise NotAchievedException("the bit of the move stayed for %u ms, want 10 s" % (end_ms - moved_ms))
+                self.vortex_fault_wait_text("Position measured again", 5)
+                distances = self.vortex_status_moved_texts()
+                if len(distances) != 1 or abs(distances[0] - 200) > 10:
+                    raise NotAchievedException("the texts have the distances %s m, want one text with 200 m" % distances)
+                # the next warning of the same type comes 30 s after the last one at the earliest
+                self.delay_sim_time(15)
+            links.check()
+        finally:
+            self.set_rc(3, 1000)
+            self.vortex_status_close(links, clear)
+
+    def VortexPositionLoss(self):
+        '''The GPS has no 3D fix for a short time in LOITER, and later it gives no data at all.
+
+        1. A fix of the type 2D: the bit "estimated" and the warning, also in the first seconds. The fix comes back after
+           3 s: the bit goes, and the end text comes. No failsafe acts (the EKF keeps its position for 7 s), and the
+           position does not move by 10 m.
+        2. No data: the bit and the text come 4 s or more before the EKF failsafe. The EKF loses its position 7 s after
+           the last data, and the failsafe needs 1 s more. The bit comes after 1 s, so the usual time is 7 s.
+
+        Expected vehicle time: 110 s, 2 reboots'''
+        links = None
+        clear = {"SIM_GPS1_ENABLE": 1, "SIM_GPS1_FIXTYPE": 0}
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            parameters = self.vortex_fault_airframe_params()
+            parameters.update(clear)
+            links = self.vortex_status_open(parameters)
+            self.takeoff(20, mode="LOITER")
+            self.delay_sim_time(5, reason="the vehicle holds its position")
+
+            self.start_subtest("no 3D fix for 3 s")
+            self.vortex_fault_mark()
+            links.mark()
+            links.expect("VX_POS", 0)
+            self.set_parameter("SIM_GPS1_FIXTYPE", 2)
+            loss_ms = self.get_sim_time() * 1000
+            estimated_ms = links.expect("VX_POS", POS_ESTIMATED)
+            if estimated_ms > loss_ms + 3000:
+                raise NotAchievedException("the bit came %.1f s after the loss" % ((estimated_ms - loss_ms) * 0.001))
+            self.vortex_fault_wait_text("Position only estimated", 3)
+            self.set_parameter("SIM_GPS1_FIXTYPE", 0)
+            links.expect("VX_POS", 0)
+            self.vortex_fault_wait_text("Position measured again", 10)
+            self.vortex_fault_assert_no_text("Position moved", "Failsafe")
+
+            self.start_subtest("no data")
+            self.delay_sim_time(30, reason="the time between two warnings")
+            self.vortex_fault_mark()
+            links.mark()
+            links.expect("VX_FSAFE", 0)
+            self.set_parameter("SIM_GPS1_ENABLE", 0)
+            estimated_ms = links.expect("VX_POS", POS_ESTIMATED, timeout=10)
+            self.vortex_fault_wait_text("Position only estimated", 3)
+            self.vortex_fault_assert_no_text("EKF Failsafe")
+            failsafe_ms = links.expect("VX_FSAFE", BIT_NAVIGATION, timeout=30)
+            self.progress("the bit came %u ms before the failsafe" % (failsafe_ms - estimated_ms))
+            if failsafe_ms - estimated_ms < 4000:
+                raise NotAchievedException("the bit came %u ms before the failsafe" % (failsafe_ms - estimated_ms))
+        finally:
+            self.set_rc(3, 1000)
+            self.vortex_status_close(links, clear)
+
+    def VortexPositionUsualFlight(self):
+        '''A flight with two GPS receivers and two lanes of the EKF: no text about the position comes, and VX_POS stays 0
+        from the arm to the disarm. The positions of the receivers have a difference of 4.5 m, and each lane has its own
+        receiver (EK3_AFFINITY 1). So a change of the lane and a change of the receiver move the position.
+
+        1. The lane changes to 1 and back: EK3_PRIMARY with EK3_OPTIONS 2.
+        2. The receiver of the lane 0 has only a 2D fix for some seconds: the lane takes the other receiver, and then its own
+           receiver again.
+        3. A flight of 60 m, RTL and the landing.
+
+        The control: each change moves the position of the estimator by 2 m or more, against the 4.5 m of the receivers. The
+        limit for a text is 10 m. Expected vehicle time: 150 s, 2 reboots'''
+        links = None
+        clear = {"EK3_PRIMARY": 0, "SIM_GPS1_FIXTYPE": 0}
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            parameters = {
+                "GPS2_TYPE": 1,
+                "SIM_GPS2_TYPE": 1,
+                "SIM_GPS2_ENABLE": 1,
+                "SIM_GPS2_GLTCH_X": 0.00004,    # 4.5 m
+                "SIM_GPS2_FIXTYPE": 4,          # not so good as the first receiver
+                "GPS_AUTO_SWITCH": 1,
+                "EK3_AFFINITY": 1,
+                "EK3_IMU_MASK": 3,
+                "EK3_OPTIONS": 2,
+            }
+            parameters.update(clear)
+            links = self.vortex_status_open(parameters)
+            self.wait_ready_to_arm()
+            self.delay_sim_time(10, reason="the two lanes start")
+            self.vortex_fault_mark()
+            links.mark()
+            self.vortex_fault_fly_away(20, 60)
+
+            for (what, name, value, back) in (
+                    ("the lane of the EKF", "EK3_PRIMARY", 1, 0),
+                    ("the GPS receiver", "SIM_GPS1_FIXTYPE", 2, 0),
+            ):
+                self.start_subtest("a change of %s" % what)
+                before = self.vortex_status_position_error()
+                self.set_parameter(name, value)
+                self.delay_sim_time(5)
+                other = self.vortex_status_position_error()
+                self.set_parameter(name, back)
+                self.delay_sim_time(5)
+                after = self.vortex_status_position_error()
+                self.progress("the error of the position: %.1f m, %.1f m, %.1f m" % (before, other, after))
+                if other - before < 2 or other - after < 2:
+                    raise NotAchievedException("test error: the change of %s did not move the position" % what)
+
+            self.start_subtest("the return and the landing")
+            self.do_RTL()
+            links.check()
+            self.vortex_fault_assert_no_text(*POSITION_TEXTS)
+            for link in links.got:
+                values = [value for (value, _) in links.values(link, "VX_POS")]
+                if len(values) < 30 or any(values):
+                    raise NotAchievedException("VX_POS on the link %s: %s" % (link, values))
+        finally:
+            self.set_rc(3, 1000)
+            self.vortex_status_close(links, clear)
+
+    # ---- the checksum of the fence (Copter) ----
+
+    def vortex_status_upload_fence(self, *polygons, circle=None):
+        '''upload polygons, each (command, points), and an exclusion circle. The numbers are exact: a conversion from
+        degrees can change the last digit'''
+        mav = mavutil.mavlink
+        entries = [(command, len(points), point) for (command, points) in polygons for point in points]
+        if circle is not None:
+            entries.append((mav.MAV_CMD_NAV_FENCE_CIRCLE_EXCLUSION, circle[2], circle[:2]))
+        self.upload_using_mission_protocol(mav.MAV_MISSION_TYPE_FENCE, [
+            self.mav.mav.mission_item_int_encode(1, 1, seq, mav.MAV_FRAME_GLOBAL_INT, command, 0, 0, p1, 0, 0, 0, lat, lng, 0,
+                                                 mav.MAV_MISSION_TYPE_FENCE)
+            for (seq, (command, p1, (lat, lng))) in enumerate(entries)])
+
+    def VortexFenceChecksum(self):
+        '''VX_FSUM: the checksum of the active fence, on the two links. The vehicle is disarmed.
+        1. The three examples of the developer guide. The test also calculates them, as a station does.
+        2. Fences with the same number of points: a different first point, one point that is 1e-7 degrees away, and an
+           exclusion in place of an inclusion. FENCE_TOTAL stays the same, and each checksum is different.
+        3. A margin and an altitude change it, and their old values give the old checksum.
+        4. The fence off gives 0. The same fence has the same checksum after a reboot.
+        5. An upload that starts and stops gives 0 while it runs (8 s), and then the old checksum.
+        6. With no fence items only the altitude is in it.
+
+        VX_FSUM comes at 1 Hz and the vehicle looks at the fence at 10 Hz: a new value comes in 1.2 s or less. The limit
+        is 5 s. Expected vehicle time: 110 s, 2 reboots'''
+        mav = mavutil.mavlink
+        INCLUSION = mav.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION
+        EXCLUSION = mav.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION
+        ALL = 1 | 2 | 4 | 8
+        settings = {
+            "FENCE_ALT_MAX": 120,
+            "FENCE_ALT_MAX_TP": 1,
+            "FENCE_ALT_MIN": -10,
+            "FENCE_ALT_MIN_TP": 1,
+            "FENCE_RADIUS": 300,
+            "FENCE_MARGIN": 2,
+            "FENCE_MARGIN_XY": 0,
+            "FENCE_OPTIONS": 0,
+        }
+        links = None
+        self.context_push()
+        try:
+            parameters = {"FENCE_ENABLE": 1, "FENCE_TYPE": 1, "FENCE_AUTOENABLE": 0}
+            parameters.update(settings)
+            links = self.vortex_status_open(parameters)
+            self.clear_fence()
+            self.wait_ready_to_arm()
+
+            def expect(want, types, items=()):
+                links.expect("VX_FSUM", fence_sum(settings, types, items))
+                if want is not None and fence_sum(settings, types, items) != want:
+                    raise NotAchievedException("test error: the calculation is not the example %#010x" % want)
+
+            self.start_subtest("the examples of the developer guide")
+            links.mark()
+            expect(EXAMPLE_1, 1)
+            settings["FENCE_MARGIN_XY"] = 5
+            self.set_parameters({"FENCE_MARGIN_XY": 5, "FENCE_TYPE": 5})
+            square = [(INCLUSION, SQUARE)]
+            self.vortex_status_upload_fence(*square)
+            expect(EXAMPLE_2, 5, square)
+            self.set_parameter("FENCE_TYPE", ALL)
+            self.vortex_status_upload_fence((INCLUSION, SQUARE), (EXCLUSION, ZONE), circle=CIRCLE)
+            # the floor is not on before a flight, but a command can switch it on
+            self.run_cmd(mav.MAV_CMD_DO_FENCE_ENABLE, p1=1, p2=0)
+            expect(EXAMPLE_3, ALL, [(INCLUSION, SQUARE), (EXCLUSION, ZONE), (mav.MAV_CMD_NAV_FENCE_CIRCLE_EXCLUSION, CIRCLE)])
+
+            self.start_subtest("the same number of points in a different fence")
+            self.set_parameter("FENCE_TYPE", 5)
+            one_step = ((SQUARE[0][0], SQUARE[0][1] + 1),) + SQUARE[1:]
+            for fence in ([(INCLUSION, SQUARE[1:] + SQUARE[:1])], [(INCLUSION, one_step)], [(EXCLUSION, SQUARE)], square):
+                self.vortex_status_upload_fence(*fence)
+                expect(None, 5, fence)
+                self.assert_parameter_value("FENCE_TOTAL", 6)
+                if fence != square and fence_sum(settings, 5, fence) == EXAMPLE_2:
+                    raise NotAchievedException("two fences have the same checksum")
+
+            self.start_subtest("a margin and an altitude")
+            for (name, value) in (("FENCE_MARGIN", 3), ("FENCE_ALT_MAX", 120.5)):
+                before = settings[name]
+                for v in (value, before):
+                    settings[name] = v
+                    self.set_parameter(name, v)
+                    expect(None, 5, square)
+
+            self.start_subtest("the fence off, and a reboot")
+            self.set_parameter("FENCE_ENABLE", 0)
+            links.expect("VX_FSUM", 0)
+            self.set_parameter("FENCE_ENABLE", 1)
+            expect(EXAMPLE_2, 5, square)
+            links.close()
+            self.reboot_sitl()
+            links = StatusLinks(self, signed=("station",), companion=self.vortex_link(5763),
+                                station=self.vortex_signed_station())
+            # the autopilot loads the polygons when the EKF has its origin
+            links.expect("VX_FSUM", EXAMPLE_2, timeout=60)
+
+            self.start_subtest("an upload that stops")
+            links.mark()
+            self.mav.mav.mission_count_send(1, 1, 4, mav.MAV_MISSION_TYPE_FENCE)
+            links.expect("VX_FSUM", 0)
+            links.expect("VX_FSUM", EXAMPLE_2, timeout=20)
+
+            self.start_subtest("no fence items")
+            self.clear_fence()
+            expect(None, 1)
+        finally:
+            self.vortex_status_close(links)
+            self.clear_fence()
+
+    # ---- the gripper (Copter) ----
+
+    def vortex_status_expect_gripper(self, links, number, state, source, timeout=5):
+        '''each link gets the change with this number. Returns its time'''
+        return links.expect("VX_GRIP", state | source << 4 | 1 << 8 | number << 16, timeout)
+
+    def vortex_status_gripper_mission(self):
+        '''start a mission that releases the gripper at 10 m, and lands'''
+        mav = mavutil.mavlink
+        self.upload_simple_relhome_mission([
+            (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, 10),
+            self.create_MISSION_ITEM_INT(mav.MAV_CMD_DO_GRIPPER, p1=1, p2=mav.GRIPPER_ACTION_RELEASE),
+            (mav.MAV_CMD_NAV_LAND, 0, 0, 0),
+        ])
+        self.change_mode("AUTO")
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+
+    def VortexStatusGripper(self):
+        '''VX_GRIP with a servo gripper, on the two links: a command of the pilot, the station, the companion, a script, a
+        mission item and the autopilot itself (GRIP_AUTOCLOSE), each with its source. The movement of the servo takes 0.5 s,
+        so each command gives two changes.
+
+        Nothing comes before the first change. A change comes at once, 3 times at 1 Hz, and then each 10 s: 5 times in 27 s
+        (0 s, 1 s, 2 s, 12 s and 22 s). A release of a released gripper is no change.
+
+        Expected vehicle time: 130 s, 2 reboots'''
+        mav = mavutil.mavlink
+        RELEASE = mav.GRIPPER_ACTION_RELEASE
+        GRAB = mav.GRIPPER_ACTION_GRAB
+        links = None
+        number = 0
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+
+        def send(link, action):
+            links.conns[link].mav.command_long_send(self.sysid_thismav(), 1, mav.MAV_CMD_DO_GRIPPER, 0,
+                                                    1, action, 0, 0, 0, 0, 0)
+
+        def expect_movement(action, source, timeout=5):
+            nonlocal number
+            states = (GRIP_GRABBING, GRIP_GRABBED) if action == GRAB else (GRIP_RELEASING, GRIP_RELEASED)
+            for state in states:
+                number += 1
+                time_ms = self.vortex_status_expect_gripper(links, number, state, source, timeout)
+            return time_ms
+
+        try:
+            self.install_test_script_context("vortex_gripper_lua.lua")
+            self.set_rc(9, 1500)
+            links = self.vortex_status_open({
+                "GRIP_ENABLE": 1,
+                "GRIP_TYPE": 1,
+                "GRIP_GRAB": 2000,
+                "GRIP_RELEASE": 1000,
+                "SERVO8_FUNCTION": 28,
+                "SERVO8_MIN": 1000,
+                "SERVO8_MAX": 2000,
+                "RC9_OPTION": 19,       # the gripper
+                "SCR_ENABLE": 1,
+                "SCR_LD_CHECKSUM": self.vortex_script_checksum([self.installed_script_path("vortex_gripper_lua.lua")]),
+                "AUTO_OPTIONS": 3,
+            })
+            self.delay_sim_time(10, reason="the script starts")
+            links.check()
+            if any(n == "VX_GRIP" for link in links.got for (n, _, _) in links.got[link]):
+                raise NotAchievedException("VX_GRIP before the first change")
+
+            self.start_subtest("the pilot, the companion and the station")
+            self.set_rc(9, 2000)
+            expect_movement(GRAB, BY_PILOT)
+            send("companion", RELEASE)
+            expect_movement(RELEASE, BY_COMPANION)
+            send("station", GRAB)
+            expect_movement(GRAB, BY_STATION)
+            self.set_rc(9, 1000)
+            expect_movement(RELEASE, BY_PILOT)
+
+            self.start_subtest("the auxiliary function of the station")
+            self.run_cmd(mav.MAV_CMD_DO_AUX_FUNCTION, p1=19, p2=2)
+            expect_movement(GRAB, BY_STATION)
+
+            self.start_subtest("a script, and the repeats")
+            # no read-back: the script sets SCR_USER1 to 0 at once
+            self.send_set_parameter_direct("SCR_USER1", 2)
+            change_ms = expect_movement(RELEASE, BY_SCRIPT)
+            send("station", RELEASE)
+            self.delay_sim_time(change_ms * 0.001 + 27 - self.get_sim_time())
+            links.check()
+            for link in links.got:
+                values = links.values(link, "VX_GRIP")
+                if len(values) != 5 or len(set(values)) != 1:
+                    raise NotAchievedException("the changes on the link %s in 27 s: %s, want 5 equal ones" %
+                                               (link, ["%#010x at %u" % entry for entry in values]))
+
+            self.start_subtest("a mission item")
+            send("station", GRAB)
+            expect_movement(GRAB, BY_STATION)
+            self.vortex_status_gripper_mission()
+            expect_movement(RELEASE, BY_MISSION, timeout=60)
+            self.wait_disarmed(timeout=120)
+
+            self.start_subtest("the autopilot itself: a grab by time")
+            self.set_parameter("GRIP_AUTOCLOSE", 2)
+            expect_movement(GRAB, BY_AUTOPILOT)
+        finally:
+            self.set_rc(9, 1500)
+            self.vortex_status_close(links, mission=True)
+
+    def VortexStatusGripperBoard(self):
+        '''VX_GRIP with a payload board as the gripper (GRIP_TYPE 3), on the signed link of the station: a release of the
+        station, the pilot, an onboard computer on the link of the station and a mission item. A release that the board
+        refuses, and one with no answer in 3 s, give the state "not known" with the source of the command.
+
+        The board answers at once, so the change to "releasing" can have no send of its own: the test wants only the last
+        change of each command. The number of the change counts the two. Expected vehicle time: 120 s, 2 reboots'''
+        mav = mavutil.mavlink
+        RELEASE = mav.GRIPPER_ACTION_RELEASE
+        GRAB = mav.GRIPPER_ACTION_GRAB
+        links = None
+        board = None
+        number = 0
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+
+        def send(action, compid=190):
+            station = links.conns["station"]
+            before = station.mav.srcComponent
+            station.mav.srcComponent = compid
+            station.mav.command_long_send(self.sysid_thismav(), 1, mav.MAV_CMD_DO_GRIPPER, 0, 1, action, 0, 0, 0, 0, 0)
+            station.mav.srcComponent = before
+
+        def expect_answer(state, source, seconds=3, **answer):
+            nonlocal number
+            self.vortex_payload_pump(board, seconds, **answer)
+            number += 2
+            self.vortex_status_expect_gripper(links, number, state, source)
+
+        try:
+            self.set_rc(9, 1500)
+            self.set_parameters({"MAV_CC_PORT": -1, "RC9_OPTION": 19, "AUTO_OPTIONS": 3})
+            self.vortex_payload_setup(gripper=True)
+            self.vortex_set_signing_key(self.VORTEX_SIGNING_KEY)
+            board = self.vortex_payload_board()
+            links = StatusLinks(self, signed=("station",), station=self.vortex_signed_station())
+            self.vortex_payload_pump(board, 5)
+
+            self.start_subtest("the station, the pilot and an onboard computer")
+            send(RELEASE)
+            expect_answer(GRIP_RELEASED, BY_STATION)
+            self.set_rc(9, 2000)
+            expect_answer(GRIP_GRABBED, BY_PILOT)
+            send(RELEASE, compid=191)
+            expect_answer(GRIP_RELEASED, BY_COMPANION)
+
+            self.start_subtest("a release that the board refuses, and one with no answer")
+            send(GRAB)
+            expect_answer(GRIP_GRABBED, BY_STATION)
+            send(RELEASE)
+            expect_answer(GRIP_NOT_KNOWN, BY_STATION, answer_result=mav.MAV_RESULT_DENIED)
+            self.set_rc(9, 1000)
+            expect_answer(GRIP_NOT_KNOWN, BY_PILOT, seconds=5, answer_gripper=False)
+
+            self.start_subtest("a mission item")
+            send(GRAB)
+            expect_answer(GRIP_GRABBED, BY_STATION)
+            self.vortex_payload_pump(board, 1)
+            self.vortex_status_gripper_mission()
+            before = len(links.got["station"])
+            tstart = self.get_sim_time()
+            while not any(n == "VX_GRIP" and v & 0x0F == GRIP_RELEASED for (n, v, _) in links.got["station"][before:]):
+                if self.get_sim_time_cached() - tstart > 60:
+                    raise NotAchievedException("no release by the mission item")
+                self.vortex_payload_pump(board, 1)
+            expect_answer(GRIP_RELEASED, BY_MISSION, seconds=0)
+            self.wait_disarmed(timeout=120)
+        finally:
+            for conns in (links, board):
+                if conns is not None:
+                    conns.close()
+            self.set_rc(9, 1500)
+            self.disarm_vehicle(force=True)
+            self.vortex_set_signing_key(bytes(32))
+            self.clear_mission(mav.MAV_MISSION_TYPE_MISSION)
+            self.context_pop()
+            self.reboot_sitl()
+
+    # ---- the Continue command (Copter) ----
+
+    def VortexContinueNeedsPause(self):
+        '''MAV_CMD_DO_PAUSE_CONTINUE with param1 1 gets DENIED when nothing is paused: in AUTO, in GUIDED and in BRAKE. The
+        flight does not change. Pause and Continue operate, and a second Continue gets DENIED.
+
+        The vehicle flies with 5 m/s or more on each leg. A Pause gives less than 1 m/s. Expected vehicle time: 120 s'''
+        DENIED = mavutil.mavlink.MAV_RESULT_DENIED
+        self.context_push()
+
+        def assert_pause_and_continue():
+            self.send_resume_command(want_result=DENIED)
+            self.delay_sim_time(2)
+            self.wait_groundspeed(5, 100, timeout=1)
+            self.send_pause_command()
+            self.wait_groundspeed(0, 1, timeout=20)
+            self.send_resume_command()
+            self.wait_groundspeed(5, 100, timeout=20)
+            self.send_resume_command(want_result=DENIED)
+
+        try:
+            self.vortex_mission_start_copter([(600, 0), (600, 100)])
+            self.wait_groundspeed(5, 100, timeout=30)
+            self.start_subtest("AUTO")
+            assert_pause_and_continue()
+            self.assert_mode_is("AUTO")
+
+            self.start_subtest("GUIDED")
+            self.change_mode("GUIDED")
+            self.wait_groundspeed(0, 1, timeout=30)
+            self.send_resume_command(want_result=DENIED)
+            target = self.home_relative_loc_ne(-600, 0)
+            self.run_cmd_int(mavutil.mavlink.MAV_CMD_DO_REPOSITION, p1=-1, x=int(target.lat * 1e7), y=int(target.lng * 1e7),
+                             z=20, frame=mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT)
+            self.wait_groundspeed(5, 100, timeout=30)
+            assert_pause_and_continue()
+
+            self.start_subtest("BRAKE")
+            self.change_mode("BRAKE")
+            self.send_resume_command(want_result=DENIED)
+            self.vortex_mission_end_copter()
+        finally:
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
     # ---- Plane, QuadPlane and Rover ----
+
+    def VortexPositionPlane(self):
+        '''The GPS position jumps by 200 m in LOITER of a Plane. The EKF refuses it. 4 s later the EKF tells that it uses no
+        GPS, and the vehicle takes the position of the backup estimator (DCM), which follows the GPS. After 10 s the EKF
+        resets its position, and it is active again.
+
+        The texts: only estimated, the backup estimator, and a step of 200 m. Then "EKF3 active again" and "Position measured
+        again". The limit for the step is 25 m: DCM has the position of the last GPS message, and the plane flies with
+        22 m/s, so a delay of 0.4 s gives 9 m. Expected vehicle time: 90 s, 2 reboots'''
+        links = None
+        clear = {"SIM_GPS1_GLTCH_X": 0}
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            links = self.vortex_status_open(clear)
+            self.takeoff(50, mode="TAKEOFF", timeout=60)
+            self.change_mode("LOITER")
+            self.delay_sim_time(10)
+            self.context_clear_collection("STATUSTEXT")
+            links.mark()
+            links.expect("VX_POS", 0)
+            self.set_parameter("SIM_GPS1_GLTCH_X", 0.0018)
+            links.expect("VX_POS", POS_ESTIMATED)
+            links.expect("VX_POS", POS_NOT_EKF3 | POS_MOVED, timeout=10)
+            links.expect("VX_POS", 0, timeout=30)
+            for text in ("Position only estimated", "Backup estimator active: DCM", "EKF3 active again",
+                         "Position measured again"):
+                self.wait_statustext(text, timeout=10, check_context=True)
+            texts = [m.text for m in self.context_collection("STATUSTEXT")]
+            steps = [int(text.split()[2]) for text in texts if text.startswith("Position moved")]
+            if len(steps) != 1 or abs(steps[0] - 200) > 25:
+                raise NotAchievedException("the texts have the steps %s m, want one step of 200 m" % steps)
+        finally:
+            self.set_rc(3, 1000)
+            self.vortex_status_close(links, clear)
 
     def VortexStatusPlane(self):
         '''CR-0022: an RC loss in FBWA gives CIRCLE and then RTL. The two have one reason, with one start. Then the battery
@@ -667,11 +1294,19 @@ class VortexStatusTests:
             Test(self.VortexStatusOtherLinks, speedup=10),
             Test(self.VortexStatusModes, speedup=10),
             Test(self.VortexStatusFence, speedup=10),
+            Test(self.VortexPositionJump, speedup=10),
+            Test(self.VortexPositionLoss, speedup=10),
+            Test(self.VortexPositionUsualFlight, speedup=10),
+            Test(self.VortexFenceChecksum, speedup=10),
+            Test(self.VortexStatusGripper, speedup=10),
+            Test(self.VortexStatusGripperBoard, speedup=10),
+            Test(self.VortexContinueNeedsPause, speedup=10),
         ]
 
     def vortex_status_tests_plane(self):
         return [
             Test(self.VortexStatusPlane, speedup=10),
+            Test(self.VortexPositionPlane, speedup=10),
         ]
 
     def vortex_status_tests_quadplane(self):

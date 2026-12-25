@@ -660,6 +660,7 @@ public:
     AP_Int8                 surftrak_mode;
     AP_Int8                 failsafe_dr_enable;
     AP_Int16                failsafe_dr_timeout;
+    AP_Int16                failsafe_ekf_hold_s;    // Vortex: AP_Vehicle_WaitAgain
     AP_Float                surftrak_tc;
 
     // ramp time of throttle during take-off

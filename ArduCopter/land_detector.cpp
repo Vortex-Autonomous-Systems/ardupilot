@@ -20,14 +20,14 @@ static uint32_t ground_contact_count = 0;
 // landing needs a constant height for a longer time, or a rangefinder that shows the ground (AC_LandingDemand)
 void Copter::descends_to_land()
 {
-    landing_descent = {true, false, 0.0f};
+    landing_descent.state();
 }
 
 // Vortex: the same for a height target that can be below the ground. At this height the descent has its end.
 // target_d_m: down is positive, with no offset and no terrain altitude, as the desired position of AC_PosControl
 void Copter::descends_to_land(float target_d_m)
 {
-    landing_descent = {true, true, target_d_m};
+    landing_descent.state_target(target_d_m);
 }
 
 // run land and crash detectors
@@ -102,6 +102,9 @@ void Copter::update_land_detector()
 
     // Vortex: the ground-contact signs are counted only in the last branch
     bool ground_contact_signs = false;
+    // Vortex: for a failsafe that waits for the end of a landing (AC_LandingFailsafe)
+    bool ground_signs = false;
+    bool descent_stated = false;
 
     const bool ground_shown = update_ground_reading(!motors->armed() || ap.land_complete);
     SET_LOG_FLAG(ground_shown, LandDetectorLoggingFlag::GROUND_READING);
@@ -255,15 +258,24 @@ void Copter::update_land_detector()
         // A landing on a target that moves climbs or holds its height with no
         // target (AC_PrecLand_Lost). Then there are no signs. Each of these
         // steps has a time limit.
+        AC_LandingSigns signs {};
 #if AC_PRECLAND_ENABLED
-        const bool stays_up = flightmode->is_landing() && precland_lost.stays_up();
-#else
-        const bool stays_up = false;
+        signs.stays_up = flightmode->is_landing() && precland_lost.stays_up();
 #endif
-        const bool other_signs = !stays_up && accel_stationary && descent_rate_low && rangefinder_check && WoW_check;
-        const bool contact_signs = other_signs && motor_at_lower_limit;
-        const bool level = !large_angle_request && !large_angle_error;
-        const bool landing_signs = contact_signs && level;
+#if MODE_AUTO_ENABLED
+        // a payload place holds its altitude on the ground while it releases
+        // its load. A landing there stops the mission after a good release
+        // With a failsafe that waits there is no good release: the landing is the end
+        signs.releases_load = mode_auto.in_payload_release() && !landing_failsafe.waits();
+#endif
+        signs.accel_low = accel_stationary;
+        signs.speed_low = descent_rate_low;
+        signs.rangefinder_low = rangefinder_check;
+        signs.weight_on_wheels = WoW_check;
+        signs.motors_low = motor_at_lower_limit;
+        signs.mix_at_min = throttle_mix_at_min;
+        signs.large_angle_request = large_angle_request;
+        signs.large_angle_error = large_angle_error;
 
         AC_LandingDemand::Input demand {};
         demand.now_ms = millis();
@@ -275,32 +287,22 @@ void Copter::update_land_detector()
 #endif
         demand.vel_desired_ms = pos_control->get_vel_desired_U_ms();
         demand.height_m = pos_control->get_pos_estimate_U_m();
-        demand.landing_stated = landing_descent.stated;
-        if (landing_descent.has_target) {
-            demand.has_target = true;
-            demand.target_m = -landing_descent.target_d_m;
-            // the target has no offset and no terrain altitude
-            demand.above_target_m = demand.height_m - demand.target_m - pos_control->get_pos_offset_U_m() + pos_control->get_pos_terrain_D_m();
-        }
-        demand.signs = other_signs && level;
-        demand.motors_low = motor_at_lower_limit;
-        demand.mix_at_min = throttle_mix_at_min;
-#if MODE_AUTO_ENABLED
-        // a payload place holds its altitude on the ground while it releases
-        // its load. A landing there stops the mission after a good release
-        demand.slow_permitted = !mode_auto.in_payload_release();
-#else
-        demand.slow_permitted = true;
-#endif
+        landing_descent.fill(demand, pos_control->get_pos_offset_U_m(), pos_control->get_pos_terrain_D_m());
+        signs.fill(demand);
         demand.ground_shown = ground_shown;
         const bool landed = landing_demand.update(demand);
         SET_LOG_FLAG(landing_demand.landing_permitted(), LandDetectorLoggingFlag::LANDING_PERMITTED);
         SET_LOG_FLAG(landing_demand.slow_runs(), LandDetectorLoggingFlag::SLOW_LANDING);
 
-        ground_contact_signs = contact_signs && pos_control->NE_is_active() && pos_control->D_is_active() &&
-                               landing_demand.contact_permitted(ground_contact_maybe);
+        ground_contact_signs = signs.contact(pos_control->NE_is_active(), pos_control->D_is_active(),
+                                             landing_demand.contact_permitted(ground_contact_maybe));
 
-        if (landing_signs && throttle_mix_at_min) {
+#if FRAME_CONFIG != HELI_FRAME
+        ground_signs = signs.other() && signs.motors_low && pos_control->D_is_active();
+        descent_stated = landing_demand.landing_permitted();
+#endif
+
+        if (signs.landing()) {
             // landed criteria met - increment the counter for land_complete_maybe
             if (land_detector_count < land_trigger_sec*scheduler.get_loop_rate_hz()) {
                 land_detector_count++;
@@ -317,7 +319,7 @@ void Copter::update_land_detector()
     }
 
     // Vortex: the flight mode states it again in the next loop
-    landing_descent = {};
+    landing_descent.clear();
 
     set_land_complete_maybe(ap.land_complete || (land_detector_count >= LAND_DETECTOR_MAYBE_TRIGGER_SEC*scheduler.get_loop_rate_hz()));
 
@@ -341,7 +343,20 @@ void Copter::update_land_detector()
         ground_vel_ne_ms = precland_limit.target_velocity();
     }
 #endif
-    pos_control->NE_set_ground_contact(ground_contact_maybe, ground_vel_ne_ms);
+    // A payload place that stands on the ground demands no descent while it waits, and its climb must start
+    // level. It keeps the result of its touchdown (AP_Gripper_PlaceGround)
+#if MODE_AUTO_ENABLED
+    const bool place_stands = !ap.land_complete && mode_auto.payload_place_stands();
+#else
+    const bool place_stands = false;
+#endif
+    SET_LOG_FLAG(place_stands, LandDetectorLoggingFlag::PLACE_STANDS);
+
+    // Vortex: a failsafe finishes a landing. A place that stands had its touchdown in a descent to land. The relax of the
+    // horizontal demand continues in the wait
+    landing_failsafe_update(ground_signs, ap.land_complete_maybe || ground_contact_maybe || place_stands,
+                            descent_stated || place_stands);
+    pos_control->NE_set_ground_contact(ground_contact_maybe || place_stands || landing_failsafe.waits(), ground_vel_ne_ms);
 
 #if HAL_LOGGING_ENABLED
 // @LoggerMessage: LDET

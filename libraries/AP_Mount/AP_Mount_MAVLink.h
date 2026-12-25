@@ -11,6 +11,7 @@
 
 #include <AP_Math/AP_Math.h>
 #include <AP_Common/AP_Common.h>
+#include <GCS_MAVLink/GCS_DeviceSearch.h>
 #include <GCS_MAVLink/GCS_MAVLink.h>
 
 class AP_Mount_MAVLink : public AP_Mount_Backend
@@ -62,6 +63,7 @@ private:
 
     // search for gimbal in GCS_MAVLink routing table
     void find_gimbal();
+    GCS_DeviceSearch _search;   // Vortex: the times of the search
 
     // request GIMBAL_DEVICE_INFORMATION from gimbal (holds vendor and model name, max lean angles)
     void request_gimbal_device_information() const;

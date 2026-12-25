@@ -49,6 +49,9 @@ extern const AP_HAL::HAL& hal;
 //#define AC_FENCE_DEBUG
 
 static_assert(AC_Fence_TypeChange::FLOOR == AC_FENCE_TYPE_ALT_MIN, "the floor bit is different");
+static_assert(AC_Fence_Sum::ALT_MAX == AC_FENCE_TYPE_ALT_MAX && AC_Fence_Sum::CIRCLE == AC_FENCE_TYPE_CIRCLE &&
+              AC_Fence_Sum::POLYGON == AC_FENCE_TYPE_POLYGON && AC_Fence_Sum::ALT_MIN == AC_FENCE_TYPE_ALT_MIN,
+              "the bits of the checksum are different");
 static_assert(AC_Fence_TypeChange::OTHERS == AC_FENCE_ARMING_FENCES, "the bits of the other fences are different");
 
 const AP_Param::GroupInfo AC_Fence::var_info[] = {
@@ -186,12 +189,12 @@ const AP_Param::GroupInfo AC_Fence::var_info[] = {
     // Vortex: the index 50 is far from the upstream indexes
     // @Param{Copter}: BRK_WAIT
     // @DisplayName: Fence wait time in Brake
-    // @Description: With FENCE_ACTION 4 (Brake or Land), the time that the vehicle waits in Brake after a breach for the pilot to select a mode. If no mode comes, the vehicle returns with SmartRTL. If SmartRTL is not possible it uses RTL, else Land. With a low battery the vehicle does not wait: it uses RTL at once. On this return it does not stop at a fence. The value 0 sets this function to off: the vehicle stays in Brake. Values from 1 to 9 give 10 s.
+    // @Description: With FENCE_ACTION 4 (Brake or Land), the time that the vehicle waits in Brake after a breach for the pilot to select a mode. If no mode comes, the vehicle returns with SmartRTL. If SmartRTL is not possible it uses RTL, else Land. With a low battery the vehicle does not wait: it uses RTL at once, also with the value 0. On this return it does not stop at a fence. The value 0 sets the wait to off: with a good battery the vehicle stays in Brake. The wait after a lost position (FS_EKF_HOLD_S) uses this time too, with each FENCE_ACTION: with the value 0 the vehicle does not return after a lost position, and it stays in Brake. Values from 1 to 9 give 10 s. The default -1 says that the value is not set. The setup of the model must set it: with FENCE_ACTION 4 and a negative value the vehicle does not arm. If a negative value comes in flight, the wait is 300 s.
     // @Units: s
-    // @Range: 0 900
+    // @Range: -1 900
     // @Increment: 1
     // @User: Standard
-    AP_GROUPINFO_FRAME("BRK_WAIT", 50, AC_Fence, _brake_wait_s, AC_Fence_BrakeWait::WAIT_S_DEFAULT, AP_PARAM_FRAME_COPTER | AP_PARAM_FRAME_TRICOPTER | AP_PARAM_FRAME_HELI),
+    AP_GROUPINFO_FRAME("BRK_WAIT", 50, AC_Fence, _brake_wait_s, AC_Fence_BrakeWait::PARAMETER_DEFAULT, AP_PARAM_FRAME_COPTER | AP_PARAM_FRAME_TRICOPTER | AP_PARAM_FRAME_HELI),
 
     AP_GROUPEND
 };
@@ -260,7 +263,11 @@ void AC_Fence::update()
             if (_enabled) {
                 _enabled_fences = _configured_fences.get() & ~AC_FENCE_TYPE_ALT_MIN;
             } else {
+                // Vortex: as set_enabled() for a command. The fence that
+                // comes on again examines the vehicle at once
                 _enabled_fences = 0;
+                clear_breach(AC_FENCE_ALL_FENCES);
+                _manual_recovery_start_ms = 0;
             }
             _type_change.reset(_enabled, _configured_fences);
         }
@@ -278,7 +285,47 @@ void AC_Fence::update()
         print_fence_message("breached", get_breaches());
     }
 #endif
+#if AP_FENCE_SUM_ENABLED
+    update_content_sum();
+#endif
 }
+
+#if AP_FENCE_SUM_ENABLED
+// Vortex: the settings have 25 bytes at most, so each call does them. The items
+// come again only after a change
+void AC_Fence::update_content_sum()
+{
+    AC_Fence_Sum::Settings settings {};
+    settings.types = get_enabled_fences();
+    settings.margin_m = _margin_m;
+    settings.margin_xy_m = _margin_ne_m;
+    settings.alt_max_m = _alt_max_m;
+    settings.alt_max_frame = uint8_t(_alt_max_type.get());
+    settings.radius_m = _circle_radius_m;
+    settings.alt_min_m = _alt_min_m;
+    settings.alt_min_frame = uint8_t(_alt_min_type.get());
+    settings.inclusion_union = option_enabled(OPTIONS::INCLUSION_UNION);
+
+    if (settings.types == 0) {
+        _content_sum = 0;
+        return;
+    }
+
+    AC_Fence_Sum sum;
+    sum.settings(settings);
+    const uint32_t state = sum.state();
+    const uint8_t load_count = _poly_loader.load_count();
+    if (_content_sum != 0 && state == _sum_settings && load_count == _sum_load_count) {
+        return;
+    }
+    if (settings.types & AC_FENCE_TYPE_POLYGON) {
+        _poly_loader.add_to_sum(sum);
+    }
+    _content_sum = sum.value();
+    _sum_settings = state;
+    _sum_load_count = load_count;
+}
+#endif  // AP_FENCE_SUM_ENABLED
 
 // Vortex: apply a change of FENCE_TYPE while FENCE_ENABLE stays the same.
 // While the fence is on, an added type becomes active. The floor has its own
@@ -749,7 +796,6 @@ bool AC_Fence::check_fence_alt_max()
     // clear max alt breach if present
     if ((_breached_fences & AC_FENCE_TYPE_ALT_MAX) != 0) {
         clear_breach(AC_FENCE_TYPE_ALT_MAX);
-        _alt_max_backup_m = 0.0f;
     }
 
     return false;
@@ -807,7 +853,6 @@ bool AC_Fence::check_fence_alt_min()
     // clear min alt breach if present
     if ((_breached_fences & AC_FENCE_TYPE_ALT_MIN) != 0) {
         clear_breach(AC_FENCE_TYPE_ALT_MIN);
-        _alt_min_backup_m = 0.0f;
     }
 
     return false;
@@ -954,7 +999,6 @@ bool AC_Fence::check_fence_circle()
     // clear circle breach if present
     if (_breached_fences & AC_FENCE_TYPE_CIRCLE) {
         clear_breach(AC_FENCE_TYPE_CIRCLE);
-        _circle_radius_backup_m = 0.0f;
     }
 
     return false;
@@ -967,9 +1011,14 @@ uint8_t AC_Fence::check(bool disable_auto_fences)
     uint8_t ret = 0;
     uint8_t disabled_fences = disable_auto_fences ? get_auto_disable_fences() : 0;
     uint8_t fences_to_disable = disabled_fences & _enabled_fences;
+    _kept_breaches = 0;
 
     // clear any breach from a non-enabled fence
     clear_breach(~_configured_fences);
+    // Vortex: FENCE_TYPE can have a fence that is not enabled. It has no breach
+    // too, else a breach is not new when the fence comes on again. Do not use
+    // get_enabled_fences() here: it depends also on the stored polygons
+    clear_breach(~_enabled_fences);
     // clear any breach from disabled fences
     clear_breach(fences_to_disable);
     // clear any margin breach from a non-enabled fence
@@ -1032,6 +1081,8 @@ uint8_t AC_Fence::check(bool disable_auto_fences)
     // update the location at the time the check was made
     _last_fence_check_loc_valid = AP::ahrs().get_location(_last_fence_check_loc);
 
+    const uint8_t old_breaches = _breached_fences;
+
     // maximum altitude fence check
     if (!(disabled_fences & AC_FENCE_TYPE_ALT_MAX) && check_fence_alt_max()) {
         ret |= AC_FENCE_TYPE_ALT_MAX;
@@ -1063,13 +1114,21 @@ uint8_t AC_Fence::check(bool disable_auto_fences)
     if (_manual_recovery_start_ms != 0) {
         // we ignore any fence breaches during the manual recovery period which is about 10 seconds
         if ((AP_HAL::millis() - _manual_recovery_start_ms) < AC_FENCE_MANUAL_RECOVERY_TIME_MIN) {
+            // Vortex: but keep a breach that is new. The backup limit of an
+            // old breach is not a new breach
+            _recovery_breaches |= ret & ~old_breaches;
             _poly_loader.get_loaded_fence_semaphore().give();
             return 0;
         }
         // recovery period has passed so reset manual recovery time
         // and continue with fence breach checks
         _manual_recovery_start_ms = 0;
+
+        // Vortex: a kept breach that is still there is a new breach now
+        _kept_breaches = _recovery_breaches & _breached_fences;
+        ret |= _kept_breaches;
     }
+    _recovery_breaches = 0;
 
     _poly_loader.get_loaded_fence_semaphore().give();
 
@@ -1216,10 +1275,20 @@ void AC_Fence::record_margin_breach(uint8_t fence_type)
     }
 }
 
-/// clear_breach - update breach bitmask
+/// clear_breach - update breach bitmask, and remove the backup fences
 void AC_Fence::clear_breach(uint8_t fence_type)
 {
     _breached_fences &= ~fence_type;
+
+    if (fence_type & AC_FENCE_TYPE_ALT_MAX) {
+        _alt_max_backup_m = 0.0f;
+    }
+    if (fence_type & AC_FENCE_TYPE_ALT_MIN) {
+        _alt_min_backup_m = 0.0f;
+    }
+    if (fence_type & AC_FENCE_TYPE_CIRCLE) {
+        _circle_radius_backup_m = 0.0f;
+    }
 }
 
 /// clear_margin_breach - update margin reach bitmask

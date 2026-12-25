@@ -9,6 +9,7 @@ proves that:
 - the companion has control only while a fence limits the distance (owner
   ruling 2026-12-24): the circle or an inclusion zone, with a fence action
   that acts. The arm, the station and the safety actions do not need it;
+- a take-off of the station ends the control (owner ruling 2026-12-25);
 - invalid setpoints do not end the control (there is no bad-data latch);
 - a failsafe action of the vehicle (the fence action of the operator) ends
   the control with the reason FAILSAFE. The station gives the control back
@@ -35,6 +36,7 @@ from helpers import (
     refusals_before,
     safety_modes_are_refused,
     station_gives_control,
+    station_target_ends_control,
     stop_and_hold,
 )
 from pymavlink import mavutil
@@ -163,12 +165,56 @@ def no_control_on_the_ground_without_a_fence(flight):
     return "5 cases with no control, 1 case with control"
 
 
+def station_takeoff_takes_control(flight):
+    """Owner ruling 2026-12-25: a take-off of the station is a target of the station. The companion, in control on the
+    ground, loses the control with the reason OTHER_TARGET. Its velocity in the climb and its take-off are refused, and
+    the vehicle goes to the height of the station. The station selects GUIDED again: the companion flies. The station
+    lands the vehicle, and the disarm ends the state: the next arm gives the control."""
+    companion, gcs = flight.companion, flight.gcs
+    companion.heartbeat_enabled = True
+    companion_selects_guided_on_the_ground(flight, GUIDED)
+    flight.pilot.set(3, 1000)
+    gcs.arm(120)
+    companion.wait_control(True, 3)
+    station_target_ends_control(flight, lambda: gcs.send_takeoff(copter.TAKEOFF_ALT))
+    velocity = companion.trajectory(NED, velocity=(3, 0, 0))
+    expect_refused(
+        flight, lambda: companion.pub_traj.publish(velocity), ControlStatus.RESULT_NOT_READY, "a velocity in the climb"
+    )
+    check(not companion.takeoff(copter.TAKEOFF_ALT), "the take-off of the companion was accepted")
+    start = gcs.local()
+    took = wait_until(lambda: _relative_alt(flight) > copter.TAKEOFF_ALT - 1, 60, "the take-off height of the station")
+    flight.pilot.set(3, 1500)
+    copter._wait_stopped(flight)
+    here = gcs.local()
+    # with the velocity of the companion the vehicle goes 3 m in each second
+    check(math.hypot(here.x - start.x, here.y - start.y) < 2, "the vehicle did not climb at its place")
+    companion.wait_control(False, 1, ControlStatus.REASON_OTHER_TARGET)
+
+    station_gives_control(flight, GUIDED, ask=False)
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(2, 0, 0)))
+    wait_until(lambda: gcs.local().vx > 1.5, 10, "vehicle under companion control")
+    station_target_ends_control(flight, lambda: gcs.send_guided_velocity(0, 0, 0))
+    companion.stop_stream()
+    gcs.set_mode(LAND)
+    wait_until(lambda: not gcs.armed(), 90, "vehicle to land and disarm")
+    flight.pilot.set(3, 1000)
+
+    companion_selects_guided_on_the_ground(flight, GUIDED)
+    gcs.arm(30, "the next arm of the station")
+    companion.wait_control(True, 3)
+    check(companion.arm(False), "the companion could not disarm on the ground")
+    wait_until(lambda: not gcs.armed(), 5, "disarmed state on the ground station")
+    return f"{copter.TAKEOFF_ALT:.0f} m in {took:.1f}s with no control of the companion"
+
+
 def fence_off_in_flight_ends_control(flight):
     """Owner ruling 2026-12-24: the station switches the fence off in flight. A position target of the companion
     ends, the vehicle holds, and the old target does not start again with the fence on.
 
-    Then, with the fence off: the station flies the vehicle in GUIDED as
-    before, and the companion selects LOITER and lands (its safety actions
+    Then, with the fence off: the station flies the vehicle in GUIDED, and
+    the companion selects no mode in this time. The station selects GUIDED
+    again, and the companion selects LOITER and lands (its safety actions
     need no fence)."""
     companion, gcs = flight.companion, flight.gcs
     ended, again = check_fence_off_ends_control(flight, GUIDED, distance_m=150, moving=2.0, stopped=0.6)
@@ -186,6 +232,12 @@ def fence_off_in_flight_ends_control(flight):
             time.sleep(0.3)
         gcs.send_guided_velocity(0, 0, 0)
         copter._wait_stopped(flight)
+        # owner ruling 2026-12-25: a person flies, so the companion selects no mode. With the choice of GUIDED only the
+        # fence refuses the control
+        companion.wait_control(False, 1, ControlStatus.REASON_OTHER_TARGET)
+        safety_modes_are_refused(flight, (LOITER,), "the station")
+        gcs.set_mode(GUIDED)
+        companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
 
         check(companion.set_mode(LOITER), "LOITER of the companion was refused with the fence off")
         wait_until(lambda: gcs.mode() == LOITER, 3, "the LOITER of the companion")
@@ -433,6 +485,7 @@ def parachute_release_ends_control(flight):
 
 SCENARIOS = [
     no_control_on_the_ground_without_a_fence,
+    station_takeoff_takes_control,
     copter.takeoff,
     fence_off_in_flight_ends_control,
     an_inclusion_zone_gives_control,

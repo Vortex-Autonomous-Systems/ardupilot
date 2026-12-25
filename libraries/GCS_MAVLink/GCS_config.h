@@ -60,6 +60,12 @@
 #define AP_MAVLINK_MSG_WIND_ENABLED AP_AHRS_ENABLED
 #endif
 
+// Vortex: the VX_ values for the companion and the station (GCS_Companion.cpp).
+// They only give data, so a small flash does not have them
+#ifndef AP_MAVLINK_VORTEX_EVENTS_ENABLED
+#define AP_MAVLINK_VORTEX_EVENTS_ENABLED (HAL_GCS_ENABLED && HAL_PROGRAM_SIZE_LIMIT_KB > 1024)
+#endif
+
 // allow removal of developer-centric mavlink commands
 // Vortex (owner ruling, F-7): flight controllers never carry them. They let
 // any ground station lock up the main loop, panic, wipe the parameter

@@ -28,4 +28,31 @@ public:
     {
         return guided && !takeoff && ground_idle && throttle <= IDLE_THROTTLE_LIMIT;
     }
+
+    /*
+      true when a QuadPlane waits on the ground in its mission:
+      - vtol_mode: the lift motors carry the vehicle, not the wing
+      - shut_down, ground_idle: the spool state of the motors. In the air these
+        two states come only for the short time in which the motors start after a
+        flight on the wing
+      The landing detector does not give this state: it says "flying" 5 s after
+      the motors start to idle.
+     */
+    static constexpr bool waits_in_mission(bool vtol_mode, bool shut_down, bool ground_idle)
+    {
+        return vtol_mode && (shut_down || ground_idle);
+    }
+
+    /*
+      true when the mission can lift the aircraft from the ground after a
+      companion segment:
+      - quadplane: the lift motors are available. Each item can start them
+      - throttle_suppressed: the forward motor stays off until a take-off, or until
+        the aircraft moves
+      - takeoff_follows: a take-off or a script is in the items that follow
+     */
+    static constexpr bool segment_end_can_lift(bool quadplane, bool throttle_suppressed, bool takeoff_follows)
+    {
+        return quadplane || !throttle_suppressed || takeoff_follows;
+    }
 };

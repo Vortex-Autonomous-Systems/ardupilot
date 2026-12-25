@@ -204,15 +204,96 @@ void GCS::signing_key_warning()
 }
 
 /*
-  callback to accept unsigned (or incorrectly signed) packets
+  the messages that a link with a signing key accepts with no signature: the
+  link state of a telemetry radio
  */
-extern "C" {
-
 static const uint32_t accept_list[] = {
     MAVLINK_MSG_ID_RADIO_STATUS,
     MAVLINK_MSG_ID_RADIO
 };
-    
+
+bool GCS_MAVLINK::accepts_unsigned(uint32_t msgid)
+{
+    for (const uint32_t accepted : accept_list) {
+        if (accepted == msgid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+  Vortex: true if the header that the reader has now is not the header of a
+  message that a link with signatures can use.
+
+  A byte in a message can look like the start of a message. This function
+  examines the length and the id of each header at once:
+
+  - MAVLink 1 has no signature. The link accepts only the messages of
+    accept_list, and they have one length;
+  - a known MAVLink 2 message must have the flag of a signature, or be in
+    accept_list;
+  - an id that is not known stays if it has 16 bits or less: a script or
+    the forward option can use it. A wrong header has a random id
+    of 24 bits.
+ */
+static bool false_start(const mavlink_message_t &rxmsg, const mavlink_status_t &rxstatus)
+{
+    const bool mavlink1 = (rxstatus.flags & MAVLINK_STATUS_FLAG_IN_MAVLINK1) != 0;
+    switch (rxstatus.parse_state) {
+    case MAVLINK_PARSE_STATE_GOT_COMPAT_FLAGS:
+        // for MAVLink 1 the last byte was the length
+        return mavlink1 && rxmsg.len != MAVLINK_MSG_ID_RADIO_STATUS_LEN && rxmsg.len != MAVLINK_MSG_ID_RADIO_LEN;
+    case MAVLINK_PARSE_STATE_GOT_MSGID3:
+    case MAVLINK_PARSE_STATE_GOT_PAYLOAD:
+        if (rxstatus.packet_idx != 0) {
+            // an earlier byte completed the header
+            return false;
+        }
+        break;
+    default:
+        return false;
+    }
+    if (GCS_MAVLINK::accepts_unsigned(rxmsg.msgid)) {
+        return false;
+    }
+    if (mavlink1) {
+        return true;
+    }
+    if (mavlink_get_msg_entry(rxmsg.msgid) == nullptr) {
+        return rxmsg.msgid > UINT16_MAX;
+    }
+    return (rxmsg.incompat_flags & MAVLINK_IFLAG_SIGNED) == 0;
+}
+
+uint8_t GCS_MAVLINK::frame_char(mavlink_message_t &rxmsg, mavlink_status_t &rxstatus, bool needs_signature,
+                                uint8_t c, mavlink_message_t &msg, mavlink_status_t &status)
+{
+    const uint8_t framing = mavlink_frame_char_buffer(&rxmsg, &rxstatus, c, &msg, &status);
+    if (!needs_signature || !false_start(rxmsg, rxstatus)) {
+        return framing;
+    }
+    // the reader looks for a start sign again. This byte can be one
+    rxstatus.parse_state = MAVLINK_PARSE_STATE_IDLE;
+    return mavlink_frame_char_buffer(&rxmsg, &rxstatus, c, &msg, &status);
+}
+
+/*
+  Vortex: channel 0 (USB on a flight controller) accepts each message with no
+  signature, and a link with no loaded key checks nothing. The two inputs
+  are the same as in the check of the MAVLink library
+  (accept_unsigned_callback and the signing pointer).
+ */
+bool GCS_MAVLINK::link_needs_signature(bool channel_0, bool key_loaded)
+{
+    return key_loaded && !channel_0;
+}
+
+/*
+  callback to accept unsigned (or incorrectly signed) packets
+ */
+extern "C" {
+
 static bool accept_unsigned_callback(const mavlink_status_t *status, uint32_t msgId)
 {
     if (status == mavlink_get_channel_status(MAVLINK_COMM_0)) {
@@ -220,12 +301,7 @@ static bool accept_unsigned_callback(const mavlink_status_t *status, uint32_t ms
         // is USB on ChibiOS boards
         return true;
     }
-    for (uint8_t i=0; i<ARRAY_SIZE(accept_list); i++) {
-        if (accept_list[i] == msgId) {
-            return true;
-        }
-    }
-    return false;
+    return GCS_MAVLINK::accepts_unsigned(msgId);
 }
 }
 
@@ -379,6 +455,17 @@ uint8_t GCS_MAVLINK::packet_overhead_chan(mavlink_channel_t chan)
 void GCS_MAVLINK::handle_setup_signing(const mavlink_message_t &msg) const
 {
     GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Signing is not enabled in this firmware");
+}
+
+bool GCS_MAVLINK::link_needs_signature(bool channel_0, bool key_loaded)
+{
+    return false;
+}
+
+uint8_t GCS_MAVLINK::frame_char(mavlink_message_t &rxmsg, mavlink_status_t &rxstatus, bool needs_signature,
+                                uint8_t c, mavlink_message_t &msg, mavlink_status_t &status)
+{
+    return mavlink_frame_char_buffer(&rxmsg, &rxstatus, c, &msg, &status);
 }
 
 #endif  // !AP_MAVLINK_SIGNING_ENABLED

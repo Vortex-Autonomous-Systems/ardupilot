@@ -9,7 +9,6 @@
 
 extern const AP_HAL::HAL& hal;
 
-#define AP_MOUNT_MAVLINK_SEARCH_MS  60000    // search for gimbal for 1 minute after startup
 #define AP_MOUNT_MAVLINK_ATTITUDE_INTERVAL_US    20000  // send ATTITUDE and AUTOPILOT_STATE_FOR_GIMBAL_DEVICE at 50hz
 
 // update mount position
@@ -67,14 +66,9 @@ bool AP_Mount_MAVLink::get_attitude_quaternion(Quaternion& att_quat)
 // search for gimbal in GCS_MAVLink routing table
 void AP_Mount_MAVLink::find_gimbal()
 {
-    // do not look for gimbal for first 10 seconds so user may see banner
-    uint32_t now_ms = AP_HAL::millis();
-    if (now_ms < 10000) {
-        return;
-    }
-
-    // search for gimbal for 60 seconds or until armed
-    if ((now_ms > AP_MOUNT_MAVLINK_SEARCH_MS) && hal.util->get_soft_armed()) {
+    // Vortex: while armed the search continues with a longer interval (GCS_DeviceSearch)
+    const uint32_t now_ms = AP_HAL::millis();
+    if (!_search.due(now_ms, hal.util->get_soft_armed(), _got_device_info)) {
         return;
     }
 
