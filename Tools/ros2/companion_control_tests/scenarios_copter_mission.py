@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # AP_FLAKE8_CLEAN
-"""The Copter flight: the scenarios of scenarios_copter, then two missions of the station.
+"""The Copter flight: the scenarios of scenarios_copter, then four missions of the station.
 
 Vortex F-19 (contract review of 2026-12-21, owner rulings S-116, S-122).
 The vehicle predicates of a mission have no unit test. These scenarios
@@ -10,6 +10,9 @@ prove them in SITL:
   is in control with no request. Two items one after the other are two
   segments: the second one is a new start of the control. The end of the
   last segment ends the control with the reason SEGMENT_END;
+- segment with no fence (owner ruling 2026-12-24): the vehicle skips the
+  segment. When the fence goes off in the segment, the companion has no
+  control until the station switches the fence on;
 - script item: in a NAV_SCRIPT_TIME item a Lua script flies the vehicle.
   The companion is not in control there: each setpoint and each flight
   command gets NOT_READY, and each other command (servo, fence) too.
@@ -27,7 +30,7 @@ import os
 import time
 
 import scenarios_copter as copter
-from harness import check, stays_true, wait_until
+from harness import FENCE_TEXT, SKIP_TEXT, check, stays_true, wait_until
 from helpers import expect_refused, refusals_before, safety_modes_are_refused, status, stop_and_hold
 from pymavlink import mavutil
 
@@ -210,6 +213,92 @@ def two_segments_one_after_the_other(flight):
     return f"in control {took:.2f}s after the first segment item; the end of the last segment gave SEGMENT_END"
 
 
+def segment_is_skipped_with_the_fence_off(flight):
+    """Owner ruling 2026-12-24: the fence is off, and no companion sends a heartbeat. The mission of the station has a
+    segment with no time limit. The vehicle skips the segment with one text and continues with the landing: the
+    mission goes to its end with no person and no companion."""
+    companion = flight.companion
+    _on_the_ground(flight)
+    companion.heartbeat_enabled = False
+    m = mavutil.mavlink
+    _upload(flight, [(m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, m.MAV_CMD_NAV_GUIDED_ENABLE, 1, 0, 0, 0, 0, 0, 0)])
+    since = time.monotonic()
+    try:
+        flight.gcs.fence_enable(False)
+        wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
+        _station_starts_the_mission(flight)
+        flight.gcs.wait_text(SKIP_TEXT, since, "no text for the skipped segment", timeout=60)
+        skipped = time.monotonic()
+        # item 1 is the take-off, item 2 the segment, item 3 the landing
+        wait_until(lambda: flight.gcs.mission_current() == 3, 3, "the landing item after the skipped segment")
+        check(not status(flight).in_control, f"the companion is in control; {companion.describe()}")
+        wait_until(lambda: not flight.gcs.armed(), 90, "vehicle to land and disarm")
+        took = time.monotonic() - skipped
+        check(flight.gcs.mode() == AUTO, f"the mode is {flight.gcs.mode()} at the end of the mission, expected AUTO")
+        texts = flight.gcs.count_text(SKIP_TEXT, since)
+        check(texts == 1, f"the stations got the text of the skip {texts} times")
+    finally:
+        flight.gcs.fence_enable(True)
+        companion.heartbeat_enabled = True
+    return f"the vehicle was on the ground {took:.0f}s after the skipped segment"
+
+
+def fence_off_in_a_segment_ends_control_until_it_is_on(flight):
+    """Owner ruling 2026-12-24: the fence goes off while the companion flies in its segment. The control ends with the
+    reason FENCE_OFF and one text, each velocity gets NOT_READY, and the vehicle holds in the segment. The station
+    switches the fence on: the companion has control in the same segment, and it flies. The time limit ends the
+    segment as before."""
+    companion = flight.companion
+    _on_the_ground(flight)
+    m = mavutil.mavlink
+    _upload(
+        flight,
+        [
+            # 11 s to the flight, 11 s for the stop, 4 s for the refusals and 8 s of flight: less than 36 s
+            (m.MAV_FRAME_GLOBAL, m.MAV_CMD_DO_GUIDED_LIMITS, 3 * SEGMENT_TIME_S, 0, 0, 0, 0, 0, 0),
+            (m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, m.MAV_CMD_NAV_GUIDED_ENABLE, 1, 0, 0, 0, 0, 0, 0),
+        ],
+    )
+    _station_starts_the_mission(flight)
+    wait_until(lambda: flight.gcs.mission_current() == FIRST_SEGMENT_ITEM, 60, "the segment item")
+    companion.wait_control(True, 3)
+    companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(1, 0, 0)))
+    wait_until(lambda: flight.gcs.local().vx > 0.7, 8, "the companion flies in the segment")
+
+    since = time.monotonic()
+    try:
+        flight.gcs.fence_enable(False)
+        companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
+        check(status(flight).segment, f"the control status gives no segment; {companion.describe()}")
+        flight.gcs.wait_text(FENCE_TEXT, since, "no text for the fence in the segment")
+        copter._wait_stopped(flight, timeout=8)
+        before = refusals_before(flight)
+        stays_true(
+            lambda: flight.gcs.mode() == AUTO and flight.gcs.speed() < 1.0 and not status(flight).in_control,
+            3,
+            "the vehicle holds in the segment with no control of the companion",
+        )
+        check(status(flight).rejected_count > before + 30, "the stream was not refused for 3 s")
+        check(status(flight).last_result == ControlStatus.RESULT_NOT_READY, "the stream was not refused with NOT_READY")
+        check(flight.gcs.mission_current() == FIRST_SEGMENT_ITEM, "the segment ended with the fence off")
+    finally:
+        flight.gcs.fence_enable(True)
+    companion.wait_control(True, 3)
+    wait_until(lambda: flight.gcs.local().vx > 0.7, 8, "the companion flies in the segment with the fence on")
+    companion.stop_stream()
+    wait_until(
+        lambda: flight.gcs.mission_current() == FIRST_SEGMENT_ITEM + 1,
+        3 * SEGMENT_TIME_S + 10,
+        "the landing item after the time limit of the segment",
+    )
+    companion.wait_control(False, 2, ControlStatus.REASON_SEGMENT_END)
+    texts = flight.gcs.count_text(FENCE_TEXT, since)
+    check(texts == 1, f"the stations got the text of the fence {texts} times")
+    check(flight.gcs.count_text(SKIP_TEXT, since) == 0, "the vehicle skipped a segment that was active")
+    wait_until(lambda: not flight.gcs.armed(), 90, "vehicle to land and disarm")
+    return "no control in the segment with the fence off; control in the same segment with the fence on"
+
+
 def script_item_is_not_the_control_of_the_companion(flight):
     """Vortex F-19 (script item fault, S-116, S-122): in a NAV_SCRIPT_TIME item a Lua script flies the
     vehicle. The companion is not in control. Each setpoint, each flight command (hold, take-off, end of a
@@ -262,7 +351,7 @@ def script_item_is_not_the_control_of_the_companion(flight):
         (request.CMD_HOLD, {}),
         (request.CMD_END_SEGMENT, {}),
         (request.CMD_SET_SERVO, {"param1": 9, "param2": 1500}),
-        (request.CMD_FENCE_ENABLE, {"param1": 1}),
+        (request.CMD_FENCE_ENABLE, {"param1": 0}),
     ):
         response = companion.command(command, **arguments)
         check(
@@ -288,7 +377,7 @@ def script_item_is_not_the_control_of_the_companion(flight):
         2,
         "the vehicle stays in the script item",
     )
-    check(flight.gcs.fence_enabled() is not True, "the fence command enabled the fence in the script item")
+    check(flight.gcs.fence_enabled() is not False, "the fence command switched the fence off in the script item")
 
     # the script ends the item, before its time limit
     flight.gcs.wait_text(SCRIPT_DONE, started, "the script did not end the item", timeout=SCRIPT_HOLD_S + 10)
@@ -300,6 +389,8 @@ def script_item_is_not_the_control_of_the_companion(flight):
 
 SCENARIOS = copter.SCENARIOS + [
     two_segments_one_after_the_other,
+    fence_off_in_a_segment_ends_control_until_it_is_on,
+    segment_is_skipped_with_the_fence_off,
     script_item_is_not_the_control_of_the_companion,
 ]
 

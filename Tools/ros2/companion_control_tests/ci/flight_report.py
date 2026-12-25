@@ -207,6 +207,25 @@ def self_test():
     expect("half the speed", [round(value, 3) for value in clock_ratio(rows)], [0.833, 0.5])
     expect("a short flight", clock_ratio(rows[:10]), None)
     expect("the flights of the gate", "copter_ppp" in gate_flights() and "copter" in gate_flights(), True)
+
+    # the check of the EKF parameters at the start of each flight (harness.py)
+    sys.path.insert(0, os.path.join(HERE, ".."))
+    from ekf_values import ekf_line, ekf_problems
+
+    # the vehicle sends each value as a float
+    correct = {"AHRS_EKF_TYPE": 3.0, "EK2_ENABLE": 0.0, "EK3_ENABLE": 1.0}
+    expect("the correct EKF", ekf_problems(correct), [])
+    expect("the line of the EKF", ekf_line(correct), "EKF: AHRS_EKF_TYPE 3, EK2_ENABLE 0, EK3_ENABLE 1")
+    for name, value, text in (
+        ("AHRS_EKF_TYPE", 2.0, "AHRS_EKF_TYPE is 2, expected 3"),
+        ("EK2_ENABLE", 1.0, "EK2_ENABLE is 1, expected 0"),
+        ("EK3_ENABLE", 0.0, "EK3_ENABLE is 0, expected 1"),
+        ("EK2_ENABLE", None, "EK2_ENABLE has no value, expected 0"),
+    ):
+        expect(f"{name} {value}", ekf_problems(dict(correct, **{name: value})), [text])
+        absent = {key: number for key, number in correct.items() if key != name}
+        expect(f"no {name}", len(ekf_problems(absent)), 1)
+    expect("no EKF value", len(ekf_problems({})), 3)
     return faults
 
 

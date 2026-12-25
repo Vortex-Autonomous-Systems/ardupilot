@@ -208,6 +208,22 @@ bool AP_ExternalControl_Plane::landed() const
     return !plane.is_flying();
 }
 
+// Vortex: roll and pitch with the stick mixing (STICK_MIXING), and the yaw of a
+// hovering QuadPlane. get_control_in() gives 0 in the dead zone
+bool AP_ExternalControl_Plane::pilot_moves_vehicle() const
+{
+    if (plane.stick_mixing_enabled() &&
+        (plane.channel_roll->get_control_in() != 0 || plane.channel_pitch->get_control_in() != 0)) {
+        return true;
+    }
+#if HAL_QUADPLANE_ENABLED
+    return rc().has_valid_input() && plane.quadplane.available() && plane.quadplane.in_vtol_mode() &&
+           plane.channel_rudder->get_control_in() != 0;
+#else
+    return false;
+#endif
+}
+
 // Vortex F-19 (EC-02): the end point of QuadPlane::do_user_takeoff()
 bool AP_ExternalControl_Plane::takeoff_target(float alt_m, Location &loc) const
 {

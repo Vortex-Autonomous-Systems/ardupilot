@@ -24,6 +24,10 @@ WAYPOINT = mavutil.mavlink.MAV_CMD_NAV_WAYPOINT
 ACCEPTED = mavutil.mavlink.MAV_MISSION_ACCEPTED
 CANCELLED = mavutil.mavlink.MAV_MISSION_OPERATION_CANCELLED
 
+NOT_STARTED = 2     # MISSION_STATE_NOT_STARTED: also a mission that stopped
+ACTIVE = 3          # MISSION_STATE_ACTIVE
+PAUSED = 4          # MISSION_STATE_PAUSED
+
 TIMEOUT_TEXT = "Mission upload timeout, mission not changed"
 
 
@@ -436,6 +440,61 @@ class VortexMissionTests:
 
     # speedup: at a high speedup the 8 s of the upload timeout are only some
     # milliseconds for the test program
+
+    def vortex_mission_wait_state(self, state, what):
+        '''MISSION_CURRENT gives this mission state, and it stays for 3 s of vehicle time'''
+        self.drain_mav()
+        tstart = self.get_sim_time()
+        since = None
+        while True:
+            m = self.assert_receive_message("MISSION_CURRENT", timeout=10)
+            now = self.get_sim_time_cached()
+            if m.mission_state != state:
+                since = None
+            elif since is None:
+                since = now
+            elif now - since > 3:
+                self.progress("%s: the mission state is %u" % (what, state))
+                return
+            if now - tstart > 10:
+                raise NotAchievedException("%s: the mission state is %u, want %u" % (what, m.mission_state, state))
+
+    def VortexMissionPausedState(self):
+        '''MISSION_CURRENT gives "paused" only while AUTO is the flight mode. After a pause and then BRAKE or GUIDED the
+        state is not "paused". A pause in AUTO is "paused", and a resume makes the mission active (positive control)'''
+        self.context_push()
+        try:
+            self.vortex_mission_start_copter([(600, 0), (600, 100)])
+            self.wait_groundspeed(5, 100, timeout=30)
+            self.vortex_mission_wait_state(ACTIVE, "in AUTO")
+
+            self.start_subtest("a pause in AUTO, and a resume")
+            self.send_pause_command()
+            self.wait_groundspeed(0, 1, timeout=20)
+            self.vortex_mission_wait_state(PAUSED, "after the pause")
+            self.send_resume_command()
+            self.wait_groundspeed(5, 100, timeout=20)
+            self.vortex_mission_wait_state(ACTIVE, "after the resume")
+
+            for mode in ("BRAKE", "GUIDED"):
+                self.start_subtest("a pause, and then %s" % mode)
+                self.send_pause_command()
+                self.vortex_mission_wait_state(PAUSED, "after the pause")
+                self.change_mode(mode)
+                self.vortex_mission_wait_state(NOT_STARTED, "in %s" % mode)
+                self.change_mode("AUTO")
+                self.wait_groundspeed(5, 100, timeout=20)
+                self.vortex_mission_wait_state(ACTIVE, "again in AUTO")
+            self.vortex_mission_end_copter()
+        finally:
+            self.disarm_vehicle(force=True)
+            self.context_pop()
+            self.reboot_sitl()
+
+    def vortex_mission_tests_copter_1f(self):
+        return [
+            Test(self.VortexMissionPausedState, speedup=8),
+        ]
 
     def vortex_mission_tests_copter(self):
         return [

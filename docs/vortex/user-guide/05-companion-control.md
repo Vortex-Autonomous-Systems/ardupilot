@@ -39,6 +39,8 @@ The companion flies the aircraft only while all these conditions are true:
 - the aircraft is in GUIDED, or in a companion segment of a mission
   ([chapter 6](06-payload-and-plane-guided.md));
 - the RC cut-off switch is off;
+- a fence that limits the distance is on (refer to
+  [The fence that the companion needs](#the-fence-that-the-companion-needs));
 - the companion is not lost (refer to [The watchdog](#the-watchdog)).
 
 In each other mode, the companion does not fly the aircraft. It also does
@@ -56,6 +58,48 @@ that a failsafe flies. A companion segment there ends with
 
 The companion can never arm the aircraft. In flight, it can never select
 GUIDED or AUTO itself. A person always gives control.
+
+### The fence that the companion needs
+
+The companion gets no control while no fence limits the distance. The pilot
+and the ground station arm and fly as before with the fence off. The
+companion can still hold, land, return and select a safety mode.
+
+Do these steps before the companion flies:
+
+1. Set the outer limit of the fence. Use a circle (`FENCE_TYPE` bit 1 and
+   `FENCE_RADIUS`), or an inclusion polygon (`FENCE_TYPE` bit 2).
+2. Set `FENCE_ACTION` to an action. The value 0 only reports, and the
+   companion gets no control with it.
+3. Set the fence to on, with the fence command of the ground station, the RC
+   switch or `FENCE_ENABLE` 1. As an alternative, set `FENCE_AUTOENABLE` to
+   3: the arm then sets the fence to on.
+4. Make sure that the ground station shows the fence as enabled.
+
+A maximum altitude, or an exclusion zone, is not sufficient alone.
+
+In a mission, the aircraft skips a companion segment if the fence is off at
+the start of the segment. The ground station shows
+`Guided segment: fence off, skipped`, and the mission continues. If the fence
+goes off in the segment, the aircraft holds. The time limit then ends the
+segment. With no time limit, the aircraft does `DDS_LOSS_ACT` after
+`DDS_HB_TIMEOUT`.
+
+CAUTION: On a Copter and a Rover, give each companion segment a time limit
+(`MAV_CMD_DO_GUIDED_LIMITS`). With `DDS_LOSS_ACT` 0 and `DDS_LOSS_WAIT` 0, a
+segment with no time limit holds until a person acts.
+
+If the fence is off, the ground station shows
+`Companion: switch the fence on`. If the fence goes off in flight, the
+companion loses control after 0.5 s, and the aircraft holds its position.
+
+CAUTION: If the aircraft is still in GUIDED when you set the fence to on,
+the companion has control again. To keep the companion out, first select a
+mode that is not GUIDED.
+
+CAUTION: If you remove a polygon in flight and then load a new one, the
+companion has no control between the two steps. Load the new polygon without
+a removal.
 
 ### "Companion selected GUIDED"
 
@@ -119,8 +163,11 @@ The DDS topic `/ap/control_status` gives the reason in the field `reason`:
 | Companion mode change | 8 | The companion selected a safety mode (land, return, hold) |
 | Segment end | 9 | The companion segment of the mission ended |
 | Other mode change | 10 | The autopilot or a script selected a different mode |
+| Fence off | 11 | No fence that limits the distance is on |
 
-Control does not come back by itself. A person selects GUIDED again.
+Control does not come back by itself after a mode change. A person selects
+GUIDED again. After "Cut-off" and "Fence off" it comes back when the cause
+ends and the aircraft is still in GUIDED.
 
 ## The safety modes of the companion
 
@@ -178,7 +225,7 @@ time:
 
 | `DDS_LOSS_ACT` | Action |
 |---|---|
-| 0 (default) | Hold the position and wait for the pilot |
+| 0 (default) | Hold the position and wait for the pilot. With `DDS_LOSS_WAIT` not 0, return after this time |
 | 1 | Return to launch: SMART_RTL first, then RTL. If not possible, land. If not possible, hold |
 | 2 | Land. If not possible, hold |
 
@@ -193,6 +240,31 @@ companion does not fly the aircraft. It flies again after its next
 heartbeat, if the aircraft is still in GUIDED or in its segment. A disarm,
 or a new selection of GUIDED, also ends the lost state.
 
+**The wait before the return.** `DDS_LOSS_WAIT` gives the time of the hold in
+seconds. The setup of each model gives the value. With 0 (the default) the
+aircraft holds until a person acts, or until a failsafe acts.
+
+1. The companion stops. The ground station shows
+   `ExtCtrl: companion lost, holding, home in <n> s`.
+2. The aircraft holds. At each full minute before the return, and 10 s before
+   it, the ground station shows `ExtCtrl: home in <n> s, select a mode`.
+3. To keep the aircraft, select a mode. You can also send a new target or a
+   pause in GUIDED, or move the yaw stick. The ground station then shows
+   `ExtCtrl: wait ended, no return`, or the new mode.
+4. If you do nothing, the aircraft returns: SMART_RTL first, then RTL. If not
+   possible, it lands.
+
+CAUTION: After you send a new target or a pause, the aircraft does not return
+by itself. It holds at its target until you act.
+
+- With a low battery the aircraft does not wait. It returns at once.
+- The heartbeat of the companion does not stop the time. Only a setpoint or a
+  command that the aircraft accepts from the companion stops it.
+- If the fence stops the aircraft in this time, the wait of the fence starts
+  ([chapter 7](07-safety-and-operating-rules.md)).
+- In a mission, a time limit of the segment can end the segment first. The
+  mission then continues.
+
 ### Watchdog messages
 
 | Message | Description | Pilot action |
@@ -200,6 +272,7 @@ or a new selection of GUIDED, also ends the lost state.
 | `ExtCtrl: setpoint timeout, holding` | The aircraft holds its position in GUIDED | Monitor. Take control if the hold continues |
 | `ExtCtrl: setpoint timeout, hold failed` | The hold did not start | Take control immediately |
 | `ExtCtrl: companion lost, holding` | Heartbeat or link loss. The aircraft holds its position | Take control |
+| `ExtCtrl: companion lost, holding, home in <n> s` | Heartbeat or link loss. The aircraft holds, and it returns after this time | Select a mode, or let the aircraft return |
 | `ExtCtrl: companion lost, returning` | Heartbeat or link loss. The aircraft returns to launch | Monitor the return. Take control if necessary |
 | `ExtCtrl: companion lost, landing` | Heartbeat or link loss. The aircraft lands | Monitor the landing. Take control if necessary |
 | `ExtCtrl: companion lost, hold failed` | No action started | Take control immediately |
@@ -224,7 +297,10 @@ While the cut-off switch is off, the companion can also:
 - start the update lock `DDS_UPD_LOCK`, only while the aircraft is disarmed.
   It writes no other parameter ([Permitted parameters](#permitted-parameters));
 - make and change missions and rally points, also in flight. Refer to
-  [How to change a mission in flight](07-safety-and-operating-rules.md#how-to-change-a-mission-in-flight).
+  [How to change a mission in flight](07-safety-and-operating-rules.md#how-to-change-a-mission-in-flight);
+- send the position of a landing pad. The aircraft uses it only in a landing
+  that a different source started, and only if `PLND_ENABLED` is 1
+  ([chapter 7](07-safety-and-operating-rules.md#the-landing-pad)).
 
 The autopilot checks each setpoint before use. It does not accept:
 
@@ -278,6 +354,7 @@ the list is refused. With this list the companion can:
   scripts folder while disarmed. The station approves it
   ([chapter 3](03-from-build-to-aircraft.md#the-script-checksum-pin));
 - operate the camera and the gimbal, and the gripper;
+- send the position of a landing pad, with the time of the autopilot;
 - disarm with no force, under the upstream checks;
 - select a mode under the rule above;
 - reboot the autopilot while it is disarmed. It can start the bootloader for

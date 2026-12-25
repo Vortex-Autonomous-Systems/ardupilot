@@ -44,6 +44,9 @@ enum class MessageRule : uint8_t {
     MISSION_SELECT,     // process, not with the cut-off on, and not while a failsafe flies the mission (R3)
     MISSION_READ,       // process for the mission and the fence
     INTERVAL_REQUEST,   // drop a stream request with no refusal, refuse each other command
+    OBSTACLES,          // process correct and new obstacle distances, drop them with no refusal while the cut-off is on
+    RETURN_WAY,         // process with a new time, drop with no refusal while the cut-off is on. The vehicle checks the way (AC_Avoid_ReturnPath)
+    LANDING_TARGET,     // process with correct values and the time of the vehicle, not with the cut-off on
 };
 
 struct MessageRow {
@@ -82,6 +85,8 @@ static const MessageRow companion_messages[] = {
     { MAVLINK_MSG_ID_MISSION_ITEM, MessageRule::MISSION_ITEM }, // R3, the mission item table applies
     { MAVLINK_MSG_ID_MISSION_ITEM_INT, MessageRule::MISSION_ITEM }, // R3, the mission item table applies
     { MAVLINK_MSG_ID_MISSION_SET_CURRENT, MessageRule::MISSION_SELECT }, // R3
+    { MAVLINK_MSG_ID_OBSTACLE_DISTANCE, MessageRule::OBSTACLES }, // ruling of 2026-12-24: the stop at obstacles
+    { MAVLINK_MSG_ID_TRAJECTORY_REPRESENTATION_WAYPOINTS, MessageRule::RETURN_WAY }, // ruling of 2026-12-24: a way around an obstacle in the return
     { MAVLINK_MSG_ID_CAMERA_INFORMATION, MessageRule::PROCESS }, // the companion is the camera
     { MAVLINK_MSG_ID_GIMBAL_DEVICE_INFORMATION, MessageRule::PROCESS }, // the companion is the gimbal
     { MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS, MessageRule::PROCESS }, // the companion is the gimbal
@@ -90,6 +95,7 @@ static const MessageRow companion_messages[] = {
     { MAVLINK_MSG_ID_GIMBAL_MANAGER_INFORMATION, MessageRule::FORWARD }, // for the station
     { MAVLINK_MSG_ID_GIMBAL_MANAGER_STATUS, MessageRule::FORWARD }, // for the station
     { MAVLINK_MSG_ID_TUNNEL, MessageRule::FORWARD }, // the payload messages for the station
+    { MAVLINK_MSG_ID_LANDING_TARGET, MessageRule::LANDING_TARGET }, // O4: the landing pad. AC_PrecLand_Limit has the limits of its use
     // VORTEX-TABLE-END companion-messages
 };
 

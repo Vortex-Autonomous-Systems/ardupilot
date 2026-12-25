@@ -642,6 +642,12 @@ class VortexFaultTests:
             parameters.update({
                 "AUTO_OPTIONS": 3,
                 "FS_THR_ENABLE": 6,
+                # the companion has control only while a fence limits the
+                # distance. The flight goes to 500 m from home
+                "FENCE_ENABLE": 1,
+                "FENCE_TYPE": 2,
+                "FENCE_ACTION": 1,
+                "FENCE_RADIUS": 2000,
                 # no companion sends a heartbeat here: a loss action
                 # (hold in AUTO) must not come in the control
                 "DDS_LOSS_ACT": 0,
@@ -752,9 +758,10 @@ class VortexFaultTests:
                 raise NotAchievedException("the vehicle does not land: %.1f m, then %.1f m" %
                                            (start, self.vortex_fault_true_alt()))
 
-    def vortex_fault_segment(self, alt=20):
-        '''fly a mission with a companion segment (NAV_GUIDED_ENABLE): takeoff, segment, RTL. Returns when the segment
-        is active. In the segment the companion is in control (S-116)'''
+    def vortex_fault_segment(self, alt=20, wait=True):
+        '''fly a mission with a companion segment (NAV_GUIDED_ENABLE) with no time limit: takeoff, segment, RTL. Returns
+        when the segment is active, or after the arm if wait is False. In the segment the companion is in control
+        (S-116)'''
         mav = mavutil.mavlink
         items = self.vortex_access_items([
             (mav.MAV_CMD_NAV_TAKEOFF, 0, 0, alt),
@@ -768,7 +775,8 @@ class VortexFaultTests:
         self.change_mode("AUTO")
         self.wait_ready_to_arm()
         self.arm_vehicle()
-        self.wait_current_waypoint(2, timeout=120)
+        if wait:
+            self.wait_current_waypoint(2, timeout=120)
 
     def VortexFaultFenceInSegment(self):
         '''F-24, F-19: a fence breach in a companion segment of a mission. The fence action wins: RTL. The companion, which
@@ -1655,7 +1663,14 @@ class VortexFaultTests:
         HB_TIMEOUT_S = 5
         try:
             self.set_parameters(self.vortex_fault_airframe_params())
-            self.set_parameter("AUTO_OPTIONS", 3)
+            self.set_parameters({
+                "AUTO_OPTIONS": 3,
+                # the companion has control only while a fence limits the distance
+                "FENCE_ENABLE": 1,
+                "FENCE_TYPE": 2,
+                "FENCE_ACTION": 1,
+                "FENCE_RADIUS": 300,
+            })
             self.vortex_set_dds_cutoff_channel()
 
             def start(loss_action, timeout_s):
@@ -1701,6 +1716,179 @@ class VortexFaultTests:
             self.set_rc(3, 1000)
             self.vortex_access_close(mission=True)
 
+    def VortexFaultCompanionLossWait(self):
+        '''owner ruling 2026-12-24: after a companion loss with the action "hold" the vehicle holds for DDS_LOSS_WAIT, and
+        then it returns. No companion sends a heartbeat over DDS here, so the companion is lost after DDS_HB_TIMEOUT in the
+        segment of the mission. The flights of Tools/ros2/companion_control_tests have a real companion, and the wait in
+        GUIDED.
+
+        1. Nobody acts: SmartRTL at the end of the wait, not early and not late. The texts come at the start, 10 s before
+           the end and at the return.
+        2. A battery failsafe with no action in the wait: RTL on the straight line at once.
+        3. The station link stops in the wait. With the option "continue in AUTO" the wait continues. With no option the
+           failsafe returns, and the wait does nothing more.
+        4. A fence breach in the wait: BRAKE with the wait of the fence. At the end of the companion wait nothing occurs.
+        5. The pilot moves the yaw stick, the station selects LOITER, the parameter gets the value 0: no return.
+        6. The fence goes off in the segment: the wait starts, and the return follows.
+
+        Source: AP_ExternalControl_LossWait and AP_ExternalControl::update_loss_wait(). This test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        WAIT_S = 30
+        LOST = "ExtCtrl: companion lost, holding, home in %u s" % WAIT_S
+        RETURN = "ExtCtrl: companion lost, returning"
+        ENDED = "ExtCtrl: wait ended, no return"
+        clear = {
+            "SIM_BATT_VOLTAGE": self.VX_FAULT_BATT_FULL_V,
+            "FS_GCS_ENABLE": 0,
+            "FS_OPTIONS": 0,
+            "FENCE_ALT_MAX": 100,
+        }
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        texts = self.vortex_collect_timed_texts()
+        try:
+            wanted = self.vortex_fault_airframe_params()
+            wanted.update(self.vortex_fault_battery_params())
+            wanted.update(clear)
+            wanted.update({
+                "AUTO_OPTIONS": 3,
+                # only the wait acts on the battery failsafe
+                "BATT_FS_LOW_ACT": 0,
+                "BATT_LOW_TIMER": 2,
+                # the companion has control only while a fence limits the distance
+                "FENCE_ENABLE": 1,
+                "FENCE_TYPE": 3,
+                "FENCE_ACTION": 4,
+                "FENCE_RADIUS": 300,
+                # longer than the rest of the companion wait
+                "FENCE_BRK_WAIT": WAIT_S + 10,
+                "DDS_LOSS_ACT": 0,
+                # the station failsafe counts only the heartbeats of this station
+                "MAV_GCS_SYSID": self.mav.source_system,
+            })
+            self.set_parameters(wanted)
+            self.vortex_set_dds_cutoff_channel()
+
+            def start(timeout_s=5):
+                '''a clean vehicle in the companion segment, 20 m above home'''
+                self.set_parameters({"DDS_LOSS_WAIT": WAIT_S, "DDS_HB_TIMEOUT": timeout_s * 1000})
+                self.reboot_sitl()
+                self.wait_ready_to_arm()
+                self.vortex_fault_mark()
+                self.vortex_fault_segment()
+
+            def lost():
+                start()
+                self.vortex_fault_wait_text(LOST, 10)
+
+            def took(first, last):
+                '''the vehicle time from the text first to the text last. The two texts have the same path. A text needs less
+                than 1 s of vehicle time to come here, and 2 s more are for a slow computer'''
+                seconds = self.vortex_fence_wait_time(texts, last) - self.vortex_fence_wait_time(texts, first)
+                self.progress("(%s) came %.1f s after (%s)" % (last, seconds, first))
+                return seconds
+
+            def assert_at_the_end(first, last):
+                seconds = took(first, last)
+                if seconds < WAIT_S - 1 or seconds > WAIT_S + 3:
+                    raise NotAchievedException("the return came after %.1f s, want %u s" % (seconds, WAIT_S))
+
+            def assert_no_return(mode):
+                '''the mode stays for longer than the complete wait'''
+                self.vortex_fault_hold(WAIT_S + 5, mode)
+                self.vortex_fault_assert_no_text(RETURN)
+
+            self.start_subtest("nobody acts: the return comes at the end of the wait")
+            lost()
+            self.vortex_fault_hold(WAIT_S - 5, "AUTO", alt_ref=self.vortex_fault_true_alt(), alt_limit=2, dist_limit=3)
+            self.vortex_fault_wait_text("ExtCtrl: home in 10 s, select a mode", 1)
+            self.vortex_fault_assert_no_text(RETURN)
+            self.vortex_fault_wait_text(RETURN, 15)
+            self.wait_mode("SMART_RTL", timeout=5)
+            assert_at_the_end(LOST, RETURN)
+            self.wait_disarmed(timeout=120)
+
+            self.start_subtest("a battery failsafe with no action: the straight return at once")
+            lost()
+            self.set_parameter("SIM_BATT_VOLTAGE", self.VX_FAULT_BATT_LOW_V)
+            self.vortex_fault_wait_text("ExtCtrl: battery low, returning", 10)
+            self.wait_mode("RTL", timeout=5)
+            if took(LOST, "ExtCtrl: battery low, returning") > WAIT_S / 2:
+                raise NotAchievedException("the return with a low battery came too late")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the station link stops, with the option to continue in AUTO")
+            lost()
+            self.set_parameters({"FS_OPTIONS": 2, "FS_GCS_ENABLE": 1})
+            self.set_heartbeat_rate(0)
+            self.vortex_fault_wait_text("GCS Failsafe - Continuing Auto Mode", 15)
+            self.vortex_fault_wait_text(RETURN, WAIT_S)
+            self.set_heartbeat_rate(1)
+            assert_at_the_end(LOST, RETURN)
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the station link stops: the failsafe returns")
+            lost()
+            self.set_parameters({"FS_OPTIONS": 0, "FS_GCS_ENABLE": 1})
+            self.set_heartbeat_rate(0)
+            self.vortex_fault_wait_text("GCS Failsafe", 15)
+            self.wait_mode("RTL", timeout=5)
+            self.set_heartbeat_rate(1)
+            self.wait_disarmed(timeout=120)
+            self.vortex_fault_assert_no_text(RETURN, "ExtCtrl: home in", "ExtCtrl: wait ended")
+            self.set_parameters(clear)
+
+            self.start_subtest("a fence breach: the wait of the fence replaces the wait")
+            lost()
+            # the vehicle is at 20 m
+            self.set_parameter("FENCE_ALT_MAX", 12)
+            self.wait_mode("BRAKE", timeout=10)
+            self.vortex_fault_wait_text("%s %u s" % (self.VX_WAIT_START, WAIT_S + 10), 5)
+            assert_no_return("BRAKE")
+            self.vortex_fault_assert_no_text("ExtCtrl: home in", "ExtCtrl: wait ended")
+            self.vortex_fault_wait_text(self.VX_WAIT_SAME_WAY, 15)
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the pilot moves the yaw stick")
+            lost()
+            self.set_rc(4, 1700)
+            self.vortex_fault_wait_text(ENDED, 10)
+            self.set_rc(4, 1500)
+            assert_no_return("AUTO")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the station selects LOITER")
+            lost()
+            # a middle throttle holds the altitude
+            self.set_rc(3, 1500)
+            self.change_mode("LOITER")
+            assert_no_return("LOITER")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the parameter gets the value 0 in the wait")
+            lost()
+            self.set_parameter("DDS_LOSS_WAIT", 0)
+            self.vortex_fault_wait_text(ENDED, 5)
+            assert_no_return("AUTO")
+            self.vortex_fault_end_flight(clear)
+
+            self.start_subtest("the fence goes off in the segment")
+            # the time for the station to switch the fence off at speedup 20
+            start(timeout_s=20)
+            self.do_fence_disable()
+            fence_off = "ExtCtrl: fence off, holding, home in %u s" % WAIT_S
+            self.vortex_fault_wait_text(fence_off, 25)
+            self.vortex_fault_wait_text("ExtCtrl: fence off, returning", WAIT_S + 10)
+            assert_at_the_end(fence_off, "ExtCtrl: fence off, returning")
+            self.vortex_fault_assert_no_text("companion lost")
+            self.vortex_fault_end_flight(clear)
+        finally:
+            self.set_heartbeat_rate(1)
+            self.set_parameters(clear)
+            self.set_rc(3, 1000)
+            self.set_rc(4, 1500)
+            self.vortex_access_close(mission=True)
+
     # ---- the list for arducopter.py ----
 
     # the reasons of the skips. A run of a test by its name ignores them
@@ -1708,6 +1896,7 @@ class VortexFaultTests:
         "VortexFaultSegmentFailsafe": "runs in test dds (needs --enable-DDS)",
         "VortexFaultCutOffInReturn": "runs in test dds (needs --enable-DDS)",
         "VortexFaultCompanionAndRCLoss": "runs in test dds (needs --enable-DDS)",
+        "VortexFaultCompanionLossWait": "runs in test dds (needs --enable-DDS)",
     }
 
     def vortex_fault_tests_copter(self):
@@ -1733,6 +1922,8 @@ class VortexFaultTests:
             Test(self.VortexFaultLandingFailsafes, speedup=8),
             Test(self.VortexFaultCutOffInReturn, speedup=20),
             Test(self.VortexFaultCompanionAndRCLoss, speedup=20),
+            # the wait has a time: a text must not come late in vehicle time
+            Test(self.VortexFaultCompanionLossWait, speedup=10),
         ]
 
 

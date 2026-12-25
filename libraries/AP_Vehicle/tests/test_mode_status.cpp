@@ -293,6 +293,35 @@ TEST(ModeStatus, ReasonWithNoRowIsUnknown)
     }
 }
 
+// The return after a lost landing target has the same reason as the loss
+// action of the companion. The companion did not select it
+TEST(ModeStatus, LostLandingTarget)
+{
+    for (uint16_t active = 0; active < 128; active++) {
+        Status s = in_mode_5();
+        Status::Vehicle v = vehicle(6, 25, active);
+        v.landing_target_lost = true;
+        s.update(3000, v);
+        EXPECT_EQ(cls(s), 14) << "active " << active;
+        EXPECT_EQ(raw(s), 25);
+        // with a low or a critical battery the reason is the battery
+        Status t = in_mode_5();
+        v = vehicle(6, 4, active);
+        v.landing_target_lost = true;
+        t.update(3000, v);
+        EXPECT_EQ(cls(t), (active & B_CRITICAL) != 0 ? 2 : 1) << "active " << active;
+    }
+    // a different mode, and then the loss action of the companion
+    Status s = in_mode_5();
+    Status::Vehicle v = vehicle(6, 25);
+    v.landing_target_lost = true;
+    s.update(3000, v);
+    s.update(4000, vehicle(4, 2));
+    EXPECT_EQ(cls(s), 9);
+    s.update(5000, vehicle(6, 25));
+    EXPECT_EQ(cls(s), 10);
+}
+
 // the level of the battery comes from the state of the battery monitor
 TEST(ModeStatus, BatteryLevel)
 {
@@ -475,6 +504,29 @@ TEST(ModeStatus, LowBatteryReturnAtAFence)
     s.update(4000, vehicle(9, 4, B_CRITICAL | B_FENCE));
     EXPECT_EQ(s.mode_value(), 0x04090602);
     EXPECT_EQ(s.mode_start_ms(), 4000U);
+}
+
+// the return around obstacles has its own value, and it does not change the class
+TEST(ModeStatus, ReturnState)
+{
+    Status s = in_mode_5();
+    EXPECT_EQ(s.return_value(), 0);
+    Status::Vehicle v = vehicle(6, 3, 0);
+    v.return_value = 0x1003;
+    v.return_start_ms = 1234;
+    s.update(2000, v);
+    EXPECT_EQ(s.return_value(), 0x1003);
+    EXPECT_EQ(s.return_start_ms(), 1234U);
+    const int32_t mode_value = s.mode_value();
+    v.return_value = 0x1006;
+    v.return_start_ms = 2345;
+    s.update(3000, v);
+    EXPECT_EQ(s.return_value(), 0x1006);
+    EXPECT_EQ(s.return_start_ms(), 2345U);
+    EXPECT_EQ(s.mode_value(), mode_value);
+    EXPECT_EQ(s.mode_start_ms(), 2000U);
+    s.update(4000, vehicle(6, 3, 0));
+    EXPECT_EQ(s.return_value(), 0);
 }
 
 // a fence stop, the wait, the return on the same way, then a low battery

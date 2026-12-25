@@ -78,6 +78,8 @@ flights. The flight code changes are smaller.
 | The reason of the mode and the active failsafes | `libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h`, `libraries/AP_Vehicle/AP_Vehicle.cpp`, `libraries/GCS_MAVLink/GCS_Companion.cpp` | CR-0022 | [3.9](03-9-companion-events.md) |
 | Companion events | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `libraries/GCS_MAVLink/GCS.h`, `ArduCopter/crash_check.cpp`, `libraries/AP_Parachute/AP_Parachute.cpp` | F-13, D-183, D-176 | [3.9](03-9-companion-events.md) |
 | Land detector ground contact, armed ground hold | `ArduCopter/land_detector.cpp`, `ArduCopter/motors.cpp`, `libraries/AC_AttitudeControl/AC_PosControl.cpp` | F-16, F-20 | [3.10](03-10-land-detector.md) |
+| Remote ID | `libraries/AP_OpenDroneID` | O6 | [3.11](03-11-remote-id.md) |
+| The limits of the landing pad | `libraries/AC_PrecLand`, `ArduCopter/mode.cpp`, `ArduCopter/precision_landing.cpp`, `libraries/GCS_MAVLink/GCS_Companion.cpp` | O3, O4 | [3.7](03-7-other-changes.md) |
 | MAVLink gripper answer pairing | `libraries/AP_Gripper/AP_Gripper_MAVLink.cpp` | F-9b | [3.5](03-5-payload-and-gripper.md) |
 
 ### Simulation, build and test code

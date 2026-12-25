@@ -162,6 +162,26 @@ for t in $CI_BUILD_TARGET; do
         run_autotest "Copter" "build.Copter" "test.CopterTests1e"
         continue
     fi
+    if [ "$t" == "sitltest-copter-tests1f" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1f"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests1g" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1g"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests1h" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1h"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests1i" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1i"
+        continue
+    fi
+    if [ "$t" == "sitltest-copter-tests1j" ]; then
+        run_autotest "Copter" "build.Copter" "test.CopterTests1j"
+        continue
+    fi
     if [ "$t" == "sitltest-copter-tests2a" ]; then
         run_autotest "Copter" "build.Copter" "test.CopterTests2a"
         continue
@@ -435,11 +455,12 @@ for t in $CI_BUILD_TARGET; do
     fi
 
     if [ "$t" == "dds-cube" ]; then
-        # Vortex: the build flown on SENTINEL, Cube Orange+ Copter with DDS.
+        # Vortex: the aircraft build, Cube Orange+ Copter with DDS
+        # and Remote ID (off by default).
         # The build fails if the image does not fit the flash; the images
         # and their SHA-256 are kept for the release record.
         echo "Building Copter with DDS for CubeOrangePlus"
-        $waf configure --board CubeOrangePlus --enable-DDS
+        $waf configure --board CubeOrangePlus --enable-DDS --enable-opendroneid
         $waf clean
         $waf copter
         mkdir -p /tmp/vortex_cube
@@ -459,7 +480,7 @@ for t in $CI_BUILD_TARGET; do
         # Vortex S-150, U-19: DDS_UPD_LOCK and the DDS controls exist only
         # in a build with DDS. The copter suites skip these tests for that
         # build reason; they run here, in the image with microxrceddsgen
-        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessLeaseInFlight,VortexAccessLeaseWatchdog,VortexAccessCutOff,VortexFaultCutOffInReturn,VortexFaultSegmentFailsafe,VortexFaultCompanionAndRCLoss"
+        run_autotest "CopterDDS" "build.Copter" "test.Copter.VortexUpdateLock,VortexCompanionProtectedParameters,VortexOperatorOnlyList,VortexAccessReboot,VortexAccessUpdateLockSources,VortexAccessLeaseInFlight,VortexAccessLeaseWatchdog,VortexAccessCutOff,VortexAccessFenceRule,VortexFaultCutOffInReturn,VortexFaultSegmentFailsafe,VortexFaultCompanionAndRCLoss,VortexFaultCompanionLossWait,VortexPrecLandCutOff,VortexObstacleCutOff"
         # R5: with a wrong script pin a script in ROMFS runs. This needs a
         # build with a script in ROMFS
         run_autotest "CopterRomfsScript" "build.Copter" "test.Copter.VortexAccessScriptPinRomfs"

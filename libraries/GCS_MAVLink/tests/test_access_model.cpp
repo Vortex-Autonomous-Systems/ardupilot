@@ -34,6 +34,7 @@
 #include <AP_HAL/AP_HAL.h>
 #include <GCS_MAVLink/GCS_Dummy.h>
 #include <GCS_MAVLink/GCS_Companion_Tables.h>
+#include <GCS_MAVLink/GCS_Message_Time.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
 
@@ -53,6 +54,10 @@ public:
     using GCS_MAVLINK::restricted_message_gate;
     using GCS_MAVLINK::restricted_command_refused;
     using GCS_MAVLINK::upload_gives_way;
+    using GCS_MAVLINK::command_needs_disarm;
+#if AP_MAVLINK_MSG_SERIAL_CONTROL_ENABLED
+    using GCS_MAVLINK::serial_control_waits;
+#endif
     using GCS_MAVLINK::companion_mission_item_permitted;
     using GCS_MAVLINK::class_inputs;
     using GCS_MAVLINK::class_from_inputs;
@@ -99,9 +104,14 @@ static const char *const state_names[NUM_STATES] = {
     "disarmed", "disarmed, cut-off on", "armed", "armed, cut-off on"
 };
 
+// the time of the vehicle in each state: 100 s after the boot
+static const uint64_t BOOT_US = 100000000ULL;
+
 static State make_state(uint8_t index)
 {
     State state {};
+    state.landing_target_limited = true;
+    state.boot_us = BOOT_US;
     state.armed = index >= 2;
     state.cut_off = (index % 2) == 1;
     state.bootloader_permitted = true;
@@ -201,8 +211,11 @@ static const AccessRow access_model[] = {
     MSG(GIMBAL_DEVICE_INFORMATION,      "YYYY", '-',    '-',    '-'),
     MSG(GIMBAL_DEVICE_ATTITUDE_STATUS,  "YYYY", '-',    '-',    '-'),
     MSG(GIMBAL_MANAGER_SET_PITCHYAW,    "YYYY", '-',    '-',    '-'),
+    MSG(OBSTACLE_DISTANCE,              "YFYF", '-',    '-',    '-'),
+    MSG(TRAJECTORY_REPRESENTATION_WAYPOINTS, "YFYF", '-', '-', '-'),
     MSG(TUNNEL,                         "FFFF", '-',    '-',    '-'),
     MSG(UAVIONIX_ADSB_TRANSCEIVER_HEALTH_REPORT, "----", '-', 'Y', '-'),
+    MSG(LANDING_TARGET,                 "Y-Y-", '-',    '-',    '-'),
 
     CMD(SET_MESSAGE_INTERVAL,           "YYYY", '-',    '-',    'Y'),
     CMD(REQUEST_MESSAGE,                "YYYY", '-',    '-',    'Y'),
@@ -405,6 +418,50 @@ static mavlink_message_t command_long(uint16_t command)
     return make_message(MAVLINK_MSG_ID_COMMAND_LONG, packet);
 }
 
+// the obstacle distances that a correct companion sends: 72 distances of 5
+// degrees from the nose, from 0.2 m to 20 m, with no obstacle
+static mavlink_obstacle_distance_t obstacle_packet()
+{
+    mavlink_obstacle_distance_t packet {};
+    packet.time_usec = BOOT_US;
+    packet.frame = MAV_FRAME_BODY_FRD;
+    packet.increment = 5;
+    packet.min_distance = 20;
+    packet.max_distance = 2000;
+    for (uint8_t i = 0; i < 72; i++) {
+        packet.distances[i] = 2001;
+    }
+    return packet;
+}
+
+// a way of the companion around an obstacle, with the time of the vehicle
+static mavlink_message_t way_message(uint64_t time_usec)
+{
+    mavlink_trajectory_representation_waypoints_t packet {};
+    packet.time_usec = time_usec;
+    packet.valid_points = 1;
+    return make_message(MAVLINK_MSG_ID_TRAJECTORY_REPRESENTATION_WAYPOINTS, packet);
+}
+
+static mavlink_message_t obstacle_message(const mavlink_obstacle_distance_t &packet)
+{
+    return make_message(MAVLINK_MSG_ID_OBSTACLE_DISTANCE, packet);
+}
+
+// a position of the landing pad 2 m to the north, from a vehicle at a height
+// of 10 m, with the time of the vehicle
+static mavlink_landing_target_t landing_target()
+{
+    mavlink_landing_target_t packet {};
+    packet.time_usec = BOOT_US;
+    packet.frame = MAV_FRAME_LOCAL_FRD;
+    packet.position_valid = 1;
+    packet.x = 2;
+    packet.z = 10;
+    packet.distance = 10.2f;
+    return packet;
+}
+
 // a message of this id with correct content. The content of the messages
 // of the mission protocol is all zero: the type is "mission"
 static mavlink_message_t correct_message(uint32_t msgid)
@@ -418,6 +475,12 @@ static mavlink_message_t correct_message(uint32_t msgid)
         return mission_item_int(MAV_CMD_NAV_WAYPOINT);
     case MAVLINK_MSG_ID_COMMAND_LONG:
         return command_long(MAV_CMD_SET_MESSAGE_INTERVAL);
+    case MAVLINK_MSG_ID_OBSTACLE_DISTANCE:
+        return obstacle_message(obstacle_packet());
+    case MAVLINK_MSG_ID_TRAJECTORY_REPRESENTATION_WAYPOINTS:
+        return way_message(BOOT_US);
+    case MAVLINK_MSG_ID_LANDING_TARGET:
+        return make_message(MAVLINK_MSG_ID_LANDING_TARGET, landing_target());
     default:
         break;
     }
@@ -550,6 +613,32 @@ TEST(AccessModel, StationHasNoMessageGate)
     }
 }
 
+// Remote ID: only the station gives the ID and the operator location. A
+// restricted source can also not pose as the module (ARM_STATUS)
+TEST(AccessModel, RemoteIdOnlyFromTheStation)
+{
+    const uint32_t remote_id_messages[] = {
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_BASIC_ID,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_LOCATION,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_AUTHENTICATION,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_SELF_ID,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_SYSTEM,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_OPERATOR_ID,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_MESSAGE_PACK,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_ARM_STATUS,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_SYSTEM_UPDATE,
+    };
+    for (uint8_t i = 0; i < NUM_STATES; i++) {
+        const State state = make_state(i);
+        for (const uint32_t msgid : remote_id_messages) {
+            for (const Source source : restricted_sources) {
+                EXPECT_EQ(message_cell(source, correct_message(msgid), state), '-') << source_name(source) << " " << msgid;
+            }
+            EXPECT_EQ(message_cell(Source::UNRESTRICTED, correct_message(msgid), state), 'Y') << msgid;
+        }
+    }
+}
+
 // a message id has 24 bits. An id that has the low bits of a permitted id
 // is a different message
 TEST(AccessModel, HighMessageIdIsNotAnAlias)
@@ -650,6 +739,277 @@ TEST(AccessModel, EachMissionItemOfTheCompanion)
     }
 }
 
+// ruling of 2026-12-24: the companion sends OBSTACLE_DISTANCE and
+// LANDING_TARGET, and no other message with a distance, a position or traffic.
+// The sweep of each message id has them too. This list stays when somebody
+// changes the two tables
+TEST(AccessModel, OnlyOneMessageWithDistances)
+{
+    const uint32_t refused[] = {
+        MAVLINK_MSG_ID_DISTANCE_SENSOR,
+        MAVLINK_MSG_ID_OBSTACLE_DISTANCE_3D,
+        MAVLINK_MSG_ID_ODOMETRY,
+        MAVLINK_MSG_ID_VISION_POSITION_ESTIMATE,
+        MAVLINK_MSG_ID_ADSB_VEHICLE,
+        MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_BASIC_ID,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_LOCATION,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_AUTHENTICATION,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_SELF_ID,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_SYSTEM,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_OPERATOR_ID,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_MESSAGE_PACK,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_ARM_STATUS,
+        MAVLINK_MSG_ID_OPEN_DRONE_ID_SYSTEM_UPDATE,
+    };
+    for (uint8_t i = 0; i < NUM_STATES; i++) {
+        for (const uint32_t msgid : refused) {
+            EXPECT_EQ(message_cell(Source::COMPANION, correct_message(msgid), make_state(i)), '-') << msgid << " " << state_names[i];
+        }
+    }
+}
+
+// a message can have each address in the memory. The sanitizer build finds a read that needs an aligned address
+TEST(AccessModel, MessageAtEachAddress)
+{
+    alignas(8) uint8_t memory[sizeof(mavlink_message_t) + 8];
+    const mavlink_message_t obstacles = obstacle_message(obstacle_packet());
+    const mavlink_message_t way = way_message(BOOT_US);
+    const State state = make_state(2);
+    for (uint8_t offset = 0; offset < 8; offset++) {
+        for (const mavlink_message_t *source : { &obstacles, &way }) {
+            memcpy(&memory[offset], source, sizeof(*source));
+            const mavlink_message_t &msg = *reinterpret_cast<const mavlink_message_t *>(&memory[offset]);
+            EXPECT_EQ(uint64_t(BOOT_US), mavlink_message_time_usec(msg)) << int(offset);
+            EXPECT_EQ(message_cell(Source::COMPANION, *source, state), message_cell(Source::COMPANION, msg, state)) << int(offset);
+        }
+        // the cut-off is off in this state: the message passes
+        EXPECT_EQ(message_cell(Source::COMPANION, obstacles, state), 'Y');
+    }
+}
+
+// one wrong value at a time. Each other value is correct
+TEST(AccessModel, ObstacleDistanceValues)
+{
+    typedef mavlink_obstacle_distance_t Packet;
+    struct {
+        const char *name;
+        bool correct;
+        std::function<void(Packet &)> change;
+    } cases[] = {
+        { "no change", true, [](Packet &p) {} },
+        { "frame 0, north", false, [](Packet &p) { p.frame = MAV_FRAME_GLOBAL; } },
+        { "frame local", false, [](Packet &p) { p.frame = MAV_FRAME_LOCAL_NED; } },
+        { "frame local FRD", false, [](Packet &p) { p.frame = MAV_FRAME_LOCAL_FRD; } },
+        { "width 0", false, [](Packet &p) { p.increment = 0; } },
+        { "width 1", true, [](Packet &p) { p.increment = 1; } },
+        { "width 45", true, [](Packet &p) { p.increment = 45; } },
+        { "width 46", false, [](Packet &p) { p.increment = 46; } },
+        { "width 7.5 as a float", true, [](Packet &p) { p.increment = 0; p.increment_f = 7.5f; } },
+        { "the float applies", false, [](Packet &p) { p.increment_f = 60; } },
+        { "width 0.9", false, [](Packet &p) { p.increment_f = 0.9f; } },
+        { "a negative width", false, [](Packet &p) { p.increment_f = -5; } },
+        { "width NaN", false, [](Packet &p) { p.increment_f = NAN; } },
+        { "width infinite", false, [](Packet &p) { p.increment_f = INFINITY; } },
+        { "offset 360", true, [](Packet &p) { p.angle_offset = 360; } },
+        { "offset -360", true, [](Packet &p) { p.angle_offset = -360; } },
+        { "offset 361", false, [](Packet &p) { p.angle_offset = 361; } },
+        { "offset -361", false, [](Packet &p) { p.angle_offset = -361; } },
+        { "offset NaN", false, [](Packet &p) { p.angle_offset = NAN; } },
+        { "minimum 0", false, [](Packet &p) { p.min_distance = 0; } },
+        { "minimum 0 and an obstacle that touches", false, [](Packet &p) { p.min_distance = 0; p.distances[4] = 0; } },
+        { "minimum 1 and an obstacle that touches", true, [](Packet &p) { p.min_distance = 1; p.distances[4] = 0; } },
+        { "minimum 1", true, [](Packet &p) { p.min_distance = 1; } },
+        { "no range", false, [](Packet &p) { p.min_distance = 2000; } },
+        { "a negative range", false, [](Packet &p) { p.max_distance = 19; } },
+        { "a very short range", true, [](Packet &p) { p.max_distance = 21; } },
+        { "the shortest range", true, [](Packet &p) { p.min_distance = 1; p.max_distance = 2; } },
+        { "maximum 0", false, [](Packet &p) { p.min_distance = 0; p.max_distance = 0; } },
+        { "maximum 4 m", true, [](Packet &p) { p.max_distance = 400; } },
+        { "maximum 200 m", true, [](Packet &p) { p.max_distance = 20000; } },
+        { "the largest maximum", true, [](Packet &p) { p.max_distance = UINT16_MAX; } },
+        { "an obstacle at the minimum", true, [](Packet &p) { p.distances[3] = 20; } },
+        { "an obstacle below the minimum", true, [](Packet &p) { p.distances[3] = 19; } },
+        { "a distance 0", true, [](Packet &p) { p.distances[71] = 0; } },
+        { "one direction is not known", true, [](Packet &p) { p.distances[0] = UINT16_MAX; } },
+        { "one direction is known", true, [](Packet &p) {
+            for (uint8_t i = 1; i < 72; i++) {
+                p.distances[i] = UINT16_MAX;
+            }
+        } },
+        { "an obstacle below the minimum in each direction", true, [](Packet &p) {
+            for (uint8_t i = 0; i < 72; i++) {
+                p.distances[i] = 0;
+            }
+        } },
+        { "no direction is known", false, [](Packet &p) {
+            for (uint8_t i = 0; i < 72; i++) {
+                p.distances[i] = UINT16_MAX;
+            }
+        } },
+        { "only a direction that is not used is known", false, [](Packet &p) {
+            p.increment = 45;
+            for (uint8_t i = 0; i < 8; i++) {
+                p.distances[i] = UINT16_MAX;
+            }
+        } },
+        { "a distance that is not used is 0", true, [](Packet &p) { p.increment = 45; p.distances[8] = 0; } },
+        { "the last distance that is used is 0", true, [](Packet &p) { p.increment = 45; p.distances[7] = 0; } },
+    };
+    for (const auto &c : cases) {
+        Packet packet = obstacle_packet();
+        c.change(packet);
+        for (uint8_t i = 0; i < NUM_STATES; i++) {
+            const State state = make_state(i);
+            // the cut-off drops a correct message with no refusal. A wrong message is a refusal in each state
+            const char expected = !c.correct ? '-' : state.cut_off ? 'F' : 'Y';
+            EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(packet), state), expected) << c.name << ", " << state_names[i];
+        }
+    }
+    // a MAVLink 1 frame ends before the frame field: refused
+    mavlink_message_t mavlink1 = obstacle_message(obstacle_packet());
+    memset(&_MAV_PAYLOAD_NON_CONST(&mavlink1)[MAVLINK_MSG_ID_OBSTACLE_DISTANCE_MIN_LEN], 0,
+           MAVLINK_MSG_ID_OBSTACLE_DISTANCE_LEN - MAVLINK_MSG_ID_OBSTACLE_DISTANCE_MIN_LEN);
+    EXPECT_EQ(message_cell(Source::COMPANION, mavlink1, make_state(2)), '-');
+}
+
+// CR-0023: an old "no obstacle" is dangerous. The numbers are here as values
+TEST(AccessModel, ObstacleDistanceAge)
+{
+    State state = make_state(2);
+    mavlink_obstacle_distance_t packet = obstacle_packet();
+    // the offset to the time of the vehicle in ms, and the result
+    static const struct {
+        int64_t offset_ms;
+        char cell;
+    } cases[] = {
+        { 0, 'Y' },
+        { -100, 'Y' },
+        { -499, 'Y' },
+        { -501, '-' },
+        { -2400, '-' },     // from a link that was interrupted
+        { -60000, '-' },
+        { 499, 'Y' },
+        { 501, '-' },
+        { 60000, '-' },
+    };
+    static const uint64_t UTC_US = 1782000000000000ULL;     // 2026
+    for (const auto &c : cases) {
+        packet.time_usec = BOOT_US + c.offset_ms * 1000;
+        state.utc_us = 0;
+        EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(packet), state), c.cell) << c.offset_ms;
+        // the vehicle knows the UTC time: the two clocks are good
+        state.utc_us = UTC_US;
+        EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(packet), state), c.cell) << c.offset_ms;
+        packet.time_usec = UTC_US + c.offset_ms * 1000;
+        EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(packet), state), c.cell) << c.offset_ms;
+        state.utc_us = 0;
+        EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(packet), state), '-') << c.offset_ms;
+    }
+    // no time, and times that are not from the vehicle
+    state.utc_us = UTC_US;
+    for (const uint64_t time_us : { uint64_t(0), uint64_t(1), uint64_t(UINT64_MAX), uint64_t((1ULL << 32) * 1000000ULL + BOOT_US) }) {
+        packet.time_usec = time_us;
+        EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(packet), state), '-') << time_us;
+    }
+    // directly after the boot the time 0 is also not a time
+    state.boot_us = 1000;
+    state.utc_us = 0;
+    packet.time_usec = 0;
+    EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(packet), state), '-');
+    // an old message is a refusal, also with the cut-off on
+    state = make_state(3);
+    packet.time_usec = BOOT_US - 600000;
+    EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(packet), state), '-');
+}
+
+// a way of the companion for the Return: 1 s old at most, 0.5 s ahead at most
+TEST(AccessModel, ReturnWayAge)
+{
+    State state = make_state(2);
+    static const struct {
+        int64_t offset_ms;
+        char cell;
+    } cases[] = {
+        { 0, 'Y' },
+        { -499, 'Y' },
+        { -501, 'Y' },
+        { -999, 'Y' },
+        { -1001, '-' },
+        { -5000, '-' },
+        { -60000, '-' },
+        { 499, 'Y' },
+        { 501, '-' },
+        { 60000, '-' },
+    };
+    static const uint64_t UTC_US = 1782000000000000ULL;     // 2026
+    for (const auto &c : cases) {
+        state.utc_us = 0;
+        EXPECT_EQ(message_cell(Source::COMPANION, way_message(BOOT_US + c.offset_ms * 1000), state), c.cell) << c.offset_ms;
+        EXPECT_EQ(message_cell(Source::COMPANION, way_message(UTC_US + c.offset_ms * 1000), state), '-') << c.offset_ms;
+        state.utc_us = UTC_US;
+        EXPECT_EQ(message_cell(Source::COMPANION, way_message(BOOT_US + c.offset_ms * 1000), state), c.cell) << c.offset_ms;
+        EXPECT_EQ(message_cell(Source::COMPANION, way_message(UTC_US + c.offset_ms * 1000), state), c.cell) << c.offset_ms;
+    }
+    for (const uint64_t time_us : { uint64_t(0), uint64_t(1), uint64_t(UINT64_MAX) }) {
+        EXPECT_EQ(message_cell(Source::COMPANION, way_message(time_us), state), '-') << time_us;
+    }
+    // directly after the boot: no time, and no wrap of the clock
+    state.utc_us = 0;
+    state.boot_us = 1000;
+    EXPECT_EQ(message_cell(Source::COMPANION, way_message(0), state), '-');
+    EXPECT_EQ(message_cell(Source::COMPANION, way_message(1000), state), 'Y');
+    EXPECT_EQ(message_cell(Source::COMPANION, way_message(1000000), state), '-');
+}
+
+// The second form of the time rule: at most old_us old, and at most 0.5 s ahead. The edge is permitted. It uses whole
+// numbers: the build has -fsingle-precision-constant, so 0.001 is 0.00100000005 and 1 s becomes 1000.00005 ms
+static bool time_permitted(uint64_t time_us, uint64_t boot_us, uint64_t old_us)
+{
+    if (time_us == 0) {
+        return false;
+    }
+    return time_us > boot_us ? time_us - boot_us <= 500000ULL : boot_us - time_us <= old_us;
+}
+static const uint64_t WAY_OLD_US = 1000000ULL;
+static const uint64_t DATA_OLD_US = 500000ULL;
+
+// each edge of the time rule, to the microsecond: the way of the Return, and the data of the sensors
+TEST(AccessModel, EdgesOfTheTime)
+{
+    State state = make_state(2);
+    static const struct {
+        int64_t offset_us;
+        char way;
+        char data;
+    } cases[] = {
+        { -1000001, '-', '-' },
+        { -1000000, 'Y', '-' },
+        { -500001,  'Y', '-' },
+        { -500000,  'Y', 'Y' },
+        { 500000,   'Y', 'Y' },
+        { 500001,   '-', '-' },
+    };
+    static const uint64_t UTC_US = 1782000000000000ULL;     // 2026
+    for (const auto &c : cases) {
+        for (const bool utc : { false, true }) {
+            state.utc_us = utc ? UTC_US : 0;
+            const uint64_t time_us = (utc ? UTC_US : BOOT_US) + c.offset_us;
+            mavlink_obstacle_distance_t obstacle = obstacle_packet();
+            obstacle.time_usec = time_us;
+            mavlink_landing_target_t pad = landing_target();
+            pad.time_usec = time_us;
+            EXPECT_EQ(message_cell(Source::COMPANION, way_message(time_us), state), c.way) << c.offset_us << " " << utc;
+            EXPECT_EQ(message_cell(Source::COMPANION, obstacle_message(obstacle), state), c.data) << c.offset_us << " " << utc;
+            EXPECT_EQ(message_cell(Source::COMPANION, make_message(MAVLINK_MSG_ID_LANDING_TARGET, pad), state), c.data)
+                    << c.offset_us << " " << utc;
+        }
+        // the second form of the fuzz has the same edges
+        EXPECT_EQ(time_permitted(BOOT_US + c.offset_us, BOOT_US, WAY_OLD_US), c.way == 'Y') << c.offset_us;
+        EXPECT_EQ(time_permitted(BOOT_US + c.offset_us, BOOT_US, DATA_OLD_US), c.data == 'Y') << c.offset_us;
+    }
+}
+
 TEST(AccessModel, SetModeMessage)
 {
     for (uint8_t i = 0; i < NUM_STATES; i++) {
@@ -671,6 +1031,128 @@ TEST(AccessModel, SetModeMessage)
     // no mode rule: no mode
     const State no_rule {};
     EXPECT_EQ(message_cell(Source::COMPANION, set_mode(MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 5), no_rule), '-');
+}
+
+// ---------------------------------------------------------------------
+// the landing pad (O4)
+// ---------------------------------------------------------------------
+
+static char landing_target_cell(const mavlink_landing_target_t &packet, const State &state)
+{
+    return message_cell(Source::COMPANION, make_message(MAVLINK_MSG_ID_LANDING_TARGET, packet), state);
+}
+
+TEST(AccessModel, LandingTargetObeysTheCutOff)
+{
+    State state = make_state(2);    // armed
+    EXPECT_EQ(landing_target_cell(landing_target(), state), 'Y');
+    // only the cut-off refuses it here
+    state.cut_off = true;
+    EXPECT_EQ(landing_target_cell(landing_target(), state), '-');
+}
+
+// Rover, Plane and each other vehicle: no limits of the landing target
+TEST(AccessModel, LandingTargetNeedsAVehicleWithLimits)
+{
+    for (uint8_t i = 0; i < NUM_STATES; i++) {
+        State state = make_state(i);
+        EXPECT_EQ(landing_target_cell(landing_target(), state), i % 2 == 0 ? 'Y' : '-') << state_names[i];
+        state.landing_target_limited = false;
+        EXPECT_EQ(landing_target_cell(landing_target(), state), '-') << state_names[i];
+        // the rule is only for the companion: the station has no message gate
+        EXPECT_EQ(message_cell(Source::UNRESTRICTED, make_message(MAVLINK_MSG_ID_LANDING_TARGET, landing_target()), state), 'Y');
+    }
+    // the live state of a vehicle that says nothing about limits
+    EXPECT_FALSE(Access::companion_state().landing_target_limited);
+}
+
+TEST(AccessModel, LandingTargetFrames)
+{
+    const State state = make_state(2);
+    for (uint16_t frame = 0; frame <= UINT8_MAX; frame++) {
+        mavlink_landing_target_t packet = landing_target();
+        packet.frame = frame;
+        EXPECT_EQ(landing_target_cell(packet, state), frame == 12 || frame == 20 ? 'Y' : '-') << frame;
+    }
+}
+
+// libraries/AC_PrecLand/tests has the complete rule of the values
+TEST(AccessModel, LandingTargetValues)
+{
+    const State state = make_state(2);
+    for (const float bad : { NAN, INFINITY, -INFINITY, 1000.0f, FLT_MAX }) {
+        mavlink_landing_target_t packet = landing_target();
+        packet.x = bad;
+        EXPECT_EQ(landing_target_cell(packet, state), '-') << bad;
+        packet = landing_target();
+        packet.distance = bad;
+        EXPECT_EQ(landing_target_cell(packet, state), '-') << bad;
+        packet = landing_target();
+        packet.position_valid = 0;
+        EXPECT_EQ(landing_target_cell(packet, state), 'Y');
+        packet.angle_x = bad;
+        EXPECT_EQ(landing_target_cell(packet, state), '-') << bad;
+    }
+}
+
+// CR-0023: the age of the data. The numbers are here as values
+TEST(AccessModel, LandingTargetAge)
+{
+    State state = make_state(2);
+    mavlink_landing_target_t packet = landing_target();
+    // the offset to the time of the vehicle in ms, and the result
+    static const struct {
+        int64_t offset_ms;
+        char cell;
+    } cases[] = {
+        { 0, 'Y' },
+        { -10, 'Y' },
+        { -499, 'Y' },
+        { -501, '-' },
+        { -2400, '-' },     // from a link that was interrupted
+        { -60000, '-' },
+        { 499, 'Y' },
+        { 501, '-' },
+        { 60000, '-' },
+    };
+    static const uint64_t UTC_US = 1782000000000000ULL;     // 2026
+    for (const auto &c : cases) {
+        packet.time_usec = BOOT_US + c.offset_ms * 1000;
+        state.utc_us = 0;
+        EXPECT_EQ(landing_target_cell(packet, state), c.cell) << c.offset_ms;
+        // the vehicle knows the UTC time: the two clocks are good
+        state.utc_us = UTC_US;
+        EXPECT_EQ(landing_target_cell(packet, state), c.cell) << c.offset_ms;
+        packet.time_usec = UTC_US + c.offset_ms * 1000;
+        EXPECT_EQ(landing_target_cell(packet, state), c.cell) << c.offset_ms;
+        state.utc_us = 0;
+        EXPECT_EQ(landing_target_cell(packet, state), '-') << c.offset_ms;
+    }
+    // no time, and times that are not from the vehicle
+    state.utc_us = UTC_US;
+    for (const uint64_t time_us : { uint64_t(0), uint64_t(1), uint64_t(UINT64_MAX), uint64_t((1ULL << 32) * 1000000ULL + BOOT_US) }) {
+        packet.time_usec = time_us;
+        EXPECT_EQ(landing_target_cell(packet, state), '-') << time_us;
+    }
+    // directly after the boot the time 0 is also not a time
+    state.boot_us = 1000;
+    state.utc_us = 0;
+    packet.time_usec = 0;
+    EXPECT_EQ(landing_target_cell(packet, state), '-');
+}
+
+// D2: the other data of a companion that upstream accepts
+TEST(AccessModel, OtherSensorDataOfTheCompanionStaysRefused)
+{
+    for (const uint32_t msgid : { MAVLINK_MSG_ID_DISTANCE_SENSOR, MAVLINK_MSG_ID_OBSTACLE_DISTANCE_3D,
+                                  MAVLINK_MSG_ID_ODOMETRY, MAVLINK_MSG_ID_VISION_POSITION_ESTIMATE,
+                                  MAVLINK_MSG_ID_ADSB_VEHICLE, MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
+                                  MAVLINK_MSG_ID_OPEN_DRONE_ID_BASIC_ID, MAVLINK_MSG_ID_OPEN_DRONE_ID_LOCATION,
+                                  MAVLINK_MSG_ID_OPEN_DRONE_ID_SYSTEM }) {
+        for (uint8_t i = 0; i < NUM_STATES; i++) {
+            EXPECT_EQ(message_cell(Source::COMPANION, correct_message(msgid), make_state(i)), '-') << msgid;
+        }
+    }
 }
 
 TEST(AccessModel, PayloadBoardAsksOnlyForItsStreams)
@@ -719,6 +1201,31 @@ static char command_cell(Source source, const mavlink_command_int_t &packet, con
         break;
     }
     return '?';
+}
+
+// ruling of 2026-12-24: only a person selects "straight home, no avoidance",
+// and only the station writes the limits of the return
+TEST(AccessModel, CompanionCannotChangeTheReturn)
+{
+    for (uint8_t i = 0; i < NUM_STATES; i++) {
+        const State state = make_state(i);
+        for (const float position : { 0.0f, 1.0f, 2.0f }) {
+            mavlink_command_int_t packet {};
+            packet.command = MAV_CMD_DO_AUX_FUNCTION;
+            packet.param1 = 40;     // RC_Channel::AUX_FUNC::AVOID_PROXIMITY
+            packet.param2 = position;
+            EXPECT_EQ(command_cell(Source::COMPANION, packet, state), '-') << position << ", " << state_names[i];
+            EXPECT_EQ(command_cell(Source::UNSIGNED, packet, state), '-') << position << ", " << state_names[i];
+            // positive control: the station
+            EXPECT_EQ(command_cell(Source::UNRESTRICTED, packet, state), 'Y') << position;
+        }
+        for (const char *name : { "RTL_OBS_ENABLE", "RTL_OBS_WAIT", "RTL_OBS_CLIMB", "RTL_OBS_BACK", "RTL_OBS_STEP", "RTL_OBS_WAY", "AVOID_OBS_STOP", "AVOID_OBS_DELAY", "AVOID_ENABLE",
+                                  "AVOID_MARGIN", "PRX1_TYPE", "BATT_FS_CRT_ACT" }) {
+            for (const float value : { 0.0f, 1.0f, 100.0f }) {
+                EXPECT_FALSE(GCS_MAVLINK::companion_parameter_permitted(name, value, state.armed)) << name << " " << value;
+            }
+        }
+    }
 }
 
 // R2, R3: while a failsafe flies the mission, the companion cannot change it
@@ -1099,6 +1606,23 @@ static const char *const tuning_parameters[] = {
     "MOT_THST_HOVER", "MOT_THST_EXPO", "MOT_HOVER_LEARN",
 };
 
+// the limits of the landing pad are a setting of each model. The companion
+// sends the data of the pad, so it must not write them
+TEST(AccessModel, LandingPadParametersAreRefused)
+{
+    static const char *const names[] = {
+        "PLND_ENABLED", "PLND_TYPE", "PLND_STRICT", "PLND_RET_MAX", "PLND_XY_DIST_MAX", "PLND_OPTIONS",
+        "PLND_LIM_DIST", "PLND_LIM_TIME", "PLND_LIM_JUMP", "PLND_LIM_SPD", "PLND_LIM_ALT", "PLND_LIM_ERR",
+        "PLND_MOV_SPD", "PLND_MOV_DIST", "PLND_MOV_ACC", "PLND_MOV_RSPD",
+        "PLND_MOV_LOST", "PLND_MOV_HOLD", "PLND_MOV_TRY", "PLND_MOV_BATT",
+        "RNGFND1_GNDCLR", "RNGFND1_TYPE",
+    };
+    for (const char *name : names) {
+        EXPECT_LE(strlen(name), size_t(AP_MAX_NAME_SIZE)) << name;
+        expect_parameter(name, "----");
+    }
+}
+
 TEST(AccessModel, TuningParametersAreRefused)
 {
     for (const char *name : tuning_parameters) {
@@ -1131,7 +1655,7 @@ static const char *const dangerous_parameters[] = {
     "MAV_SYSID", "MAV_GCS_SYSID", "MAV_OPTIONS", "MAV_CC_PORT", "MAV_PAY_PORTS", "MAV_ADSB_PORT",
     "MAV1_OPTIONS", "SERIAL1_PROTOCOL", "SERIAL2_BAUD", "SERIAL2_OPTIONS", "NET_ENABLE", "NET_P1_TYPE",
     "DDS_ENABLE", "DDS_RC_CUT_CH", "DDS_HB_TIMEOUT", "DDS_SP_TIMEOUT", "DDS_LOSS_ACT", "DDS_OPTIONS",
-    "DDS_ALT_MIN", "DDS_SERVO_MASK", "DDS_UDP_PORT", "DDS_IF_VER",
+    "DDS_LOSS_WAIT", "DDS_ALT_MIN", "DDS_SERVO_MASK", "DDS_UDP_PORT", "DDS_IF_VER",
     "FRAME_CLASS", "FRAME_TYPE", "FORMAT_VERSION", "AHRS_EKF_TYPE", "AHRS_ORIENTATION", "AHRS_GPS_USE",
     "EK3_ENABLE", "EK3_SRC1_POSXY", "EK3_SRC1_YAW", "EK3_IMU_MASK", "COMPASS_ENABLE", "COMPASS_USE",
     "COMPASS_OFS_X", "GPS1_TYPE", "INS_USE", "INS_ENABLE_MASK", "INS_ACCOFFS_X", "INS_FAST_SAMPLE",
@@ -1541,6 +2065,78 @@ TEST(AccessModel, OnlyTheStationTakesAnUploadOfTheCompanion)
     }
 }
 
+// These commands are only for a disarmed vehicle. The numbers are the ones of
+// MAVLink. Each other command, and each other value, keeps its own checks
+TEST(CommandWhileArmed, OnlyTheCommandsOfTheRule)
+{
+    const auto needs_disarm = [](uint16_t command, float p1, float p2, float p3, float p4) {
+        mavlink_command_int_t packet {};
+        packet.command = command;
+        packet.param1 = p1;
+        packet.param2 = p2;
+        packet.param3 = p3;
+        packet.param4 = p4;
+        return Access::command_needs_disarm(packet);
+    };
+    const uint16_t FLASH_BOOTLOADER = 42650;
+    const uint16_t PREFLIGHT_STORAGE = 245;
+    const uint16_t PREFLIGHT_REBOOT_SHUTDOWN = 246;
+    const uint16_t START_RX_PAIR = 500;
+    const uint16_t FIXED_MAG_CAL_YAW = 42006;
+
+    for (const uint16_t command : { START_RX_PAIR, FIXED_MAG_CAL_YAW }) {
+        EXPECT_TRUE(needs_disarm(command, 0, 0, 0, 0)) << command;
+        EXPECT_TRUE(needs_disarm(command, 90, 1, 1, 1)) << command;
+    }
+
+    EXPECT_TRUE(needs_disarm(FLASH_BOOTLOADER, 0, 0, 0, 0));
+    EXPECT_TRUE(needs_disarm(FLASH_BOOTLOADER, 1, 1, 1, 1));
+
+    // the reset of the parameters is the value 2 only
+    EXPECT_TRUE(needs_disarm(PREFLIGHT_STORAGE, 2, 0, 0, 0));
+    for (const float value : { 0.0f, 1.0f, 3.0f }) {
+        EXPECT_FALSE(needs_disarm(PREFLIGHT_STORAGE, value, 0, 0, 0)) << value;
+    }
+
+    // the DFU mode is these four values only. The usual reboot has its own check,
+    // and a person can force it
+    EXPECT_TRUE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, 71, 99));
+    EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 1, 0, 0, 0));
+    EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 3, 0, 0, 0));
+    EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 1, 24, 71, 99));
+    EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 0, 71, 99));
+    EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, 0, 99));
+    EXPECT_FALSE(needs_disarm(PREFLIGHT_REBOOT_SHUTDOWN, 42, 24, 71, 98));
+
+    // no other command, for example an arm, a disarm, a mode or a landing
+    for (uint32_t command = 0; command <= UINT16_MAX; command++) {
+        if (command != FLASH_BOOTLOADER && command != PREFLIGHT_STORAGE && command != PREFLIGHT_REBOOT_SHUTDOWN &&
+            command != START_RX_PAIR && command != FIXED_MAG_CAL_YAW) {
+            ASSERT_FALSE(needs_disarm(command, 2, 0, 0, 0)) << command;
+            ASSERT_FALSE(needs_disarm(command, 42, 24, 71, 99)) << command;
+        }
+    }
+}
+
+#if AP_MAVLINK_MSG_SERIAL_CONTROL_ENABLED
+// a message waits if it has a time or the blocking flag (value 8), and for no
+// other reason
+TEST(CommandWhileArmed, SerialControlThatWaits)
+{
+    for (uint16_t flags = 0; flags <= UINT8_MAX; flags++) {
+        mavlink_serial_control_t packet {};
+        packet.flags = flags;
+        packet.baudrate = 57600;
+        packet.count = 70;
+        EXPECT_EQ(Access::serial_control_waits(packet), (flags & 8) != 0) << flags;
+        for (const uint16_t timeout : { 1, 256, 65535 }) {
+            packet.timeout = timeout;
+            EXPECT_TRUE(Access::serial_control_waits(packet)) << flags << " " << timeout;
+        }
+    }
+}
+#endif
+
 TEST(AccessModel, SourceClassOfEachComponent)
 {
     for (uint16_t compid = 0; compid <= UINT8_MAX; compid++) {
@@ -1832,6 +2428,52 @@ TEST(AccessModelFuzz, Messages)
             const uint8_t current = random.below(5);
             msg = msgid == MAVLINK_MSG_ID_MISSION_ITEM ? mission_item(command, type, current) : mission_item_int(command, type, current);
         }
+        if (random.one_in(2) && msgid == MAVLINK_MSG_ID_OBSTACLE_DISTANCE) {
+            // random bytes are almost never correct distances
+            mavlink_obstacle_distance_t p = obstacle_packet();
+            p.increment = random.below(60);
+            p.increment_f = random_float(random);
+            p.angle_offset = random_float(random);
+            p.min_distance = random.below(50);
+            p.max_distance = random.below(12000);
+            p.distances[random.below(72)] = random.below(40);
+            p.frame = random.below(4) + 10;
+            p.time_usec += int64_t(random.below(1200)) * 1000 - 600000;
+            msg = obstacle_message(p);
+        }
+        if (msgid == MAVLINK_MSG_ID_TRAJECTORY_REPRESENTATION_WAYPOINTS && random.one_in(2)) {
+            msg = way_message(BOOT_US + int64_t(random.below(2000)) * 1000 - 1200000);
+        }
+        if (msgid == MAVLINK_MSG_ID_LANDING_TARGET && !random.one_in(4)) {
+            // a correct position or direction with one value of the fuzz
+            mavlink_landing_target_t p = landing_target();
+            p.position_valid = random.below(3);
+            p.time_usec += int64_t(random.below(1200)) * 1000 - 600000;
+            switch (random.below(7)) {
+            case 0:
+                p.frame = random.below(24);
+                break;
+            case 1:
+                p.x = random_float(random);
+                break;
+            case 2:
+                p.y = random_float(random);
+                break;
+            case 3:
+                p.z = random_float(random);
+                break;
+            case 4:
+                p.distance = random_float(random);
+                break;
+            case 5:
+                p.angle_x = random_float(random);
+                break;
+            default:
+                p.angle_y = random_float(random);
+                break;
+            }
+            msg = make_message(MAVLINK_MSG_ID_LANDING_TARGET, p);
+        }
         const Source source = restricted_sources[random.below(ARRAY_SIZE(restricted_sources))];
         const uint8_t state_index = random.below(NUM_STATES);
         const State state = make_state(state_index);
@@ -1845,6 +2487,20 @@ TEST(AccessModelFuzz, Messages)
                 mavlink_set_mode_t p;
                 mavlink_msg_set_mode_decode(&msg, &p);
                 if ((p.base_mode & 1) == 0 || !state.mode_permitted(p.custom_mode)) {
+                    expected = '-';
+                }
+                break;
+            }
+            case MAVLINK_MSG_ID_LANDING_TARGET: {
+                mavlink_landing_target_t p;
+                mavlink_msg_landing_target_decode(&msg, &p);
+                const bool frame = p.frame == 12 || p.frame == 20;
+                const bool time = time_permitted(p.time_usec, state.boot_us, DATA_OLD_US);
+                const bool far = !(fabsf(p.distance) <= 100) || p.distance < 0;
+                const bool pos = p.distance >= 0.01f && fabsf(p.x) <= 100 && fabsf(p.y) <= 100 && fabsf(p.z) <= 100;
+                const bool angles = fabsf(p.angle_x) <= 1.396f && fabsf(p.angle_y) <= 1.396f;
+                const bool content = p.position_valid == 1 ? pos : (p.position_valid == 0 && angles);
+                if (!frame || !time || far || !content) {
                     expected = '-';
                 }
                 break;
@@ -1889,6 +2545,33 @@ TEST(AccessModelFuzz, Messages)
                     expected = '-';
                 } else if (item_type == 0 && find_row(Kind::MISSION_ITEM, command) == nullptr) {
                     expected = 'a';
+                }
+                break;
+            }
+            case MAVLINK_MSG_ID_TRAJECTORY_REPRESENTATION_WAYPOINTS: {
+                if (!time_permitted(mavlink_message_time_usec(msg), state.boot_us, WAY_OLD_US)) {
+                    expected = '-';
+                }
+                break;
+            }
+            case MAVLINK_MSG_ID_OBSTACLE_DISTANCE: {
+                mavlink_obstacle_distance_t p;
+                mavlink_msg_obstacle_distance_decode(&msg, &p);
+                const double width = fabsf(p.increment_f) < FLT_EPSILON ? double(p.increment) : double(p.increment_f);
+                bool correct = p.frame == 12 && width >= 1 && width <= 45 && p.angle_offset >= -360 && p.angle_offset <= 360 &&
+                               p.min_distance >= 1 && p.min_distance < p.max_distance;
+                if (correct) {
+                    const int used = std::min(72, int(360 / width + 0.5));
+                    int unknown = 0;
+                    for (int i = 0; i < used; i++) {
+                        unknown += p.distances[i] == 65535 ? 1 : 0;
+                    }
+                    correct = unknown < used;
+                }
+                // CR-0023: the time of the vehicle, and not more than 0.5 s of difference
+                correct = correct && time_permitted(p.time_usec, state.boot_us, DATA_OLD_US);
+                if (!correct) {
+                    expected = '-';
                 }
                 break;
             }

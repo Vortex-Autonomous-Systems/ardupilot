@@ -27,6 +27,12 @@
 
 extern const AP_HAL::HAL& hal;
 
+// Vortex: the time and the blocking flag make the main loop wait
+bool GCS_MAVLINK::serial_control_waits(const mavlink_serial_control_t &packet)
+{
+    return packet.timeout != 0 || (packet.flags & SERIAL_CONTROL_FLAG_BLOCKING) != 0;
+}
+
 /**
    handle a SERIAL_CONTROL message
  */
@@ -40,6 +46,18 @@ void GCS_MAVLINK::handle_serial_control(const mavlink_message_t &msg)
 
     if (packet.flags & SERIAL_CONTROL_FLAG_REPLY) {
         // how did this packet get to us?
+        return;
+    }
+
+    // Vortex: no wait while the vehicle is armed. The message has no answer, so
+    // there is a text, at most one each 5 s
+    if (hal.util->get_soft_armed() && serial_control_waits(packet)) {
+        static uint32_t last_text_ms;
+        const uint32_t now_ms = AP_HAL::millis();
+        if (last_text_ms == 0 || now_ms - last_text_ms >= 5000) {
+            last_text_ms = now_ms;
+            GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Disarm to allow SERIAL_CONTROL with a wait");
+        }
         return;
     }
 

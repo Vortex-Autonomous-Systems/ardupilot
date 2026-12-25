@@ -56,8 +56,9 @@ the vehicle and on the station.
 | In a GUIDED that the companion selected, the sticks, the RC switches and the aux functions do not arm (R2) | `companion_mode_checks()` | No | The pilot can think that he has the vehicle |
 | No mode button is high (S-93) | `rc_mode_button_checks()` | Yes | The first push of such a button does nothing |
 | The script set agrees with `SCR_LD_CHECKSUM` (R5) | `AP_Scripting::arming_checks()` | Yes | A changed script has full rights in the vehicle |
+| With `DID_OPTIONS` bit 0, the Remote ID data is complete (O6) | `opendroneid_checks()` | No, but it is not necessary after a watchdog reset in flight ([section 3.11](03-11-remote-id.md#the-arm-after-a-restart-in-flight)) | The model or the country can need the signal. Off by default |
 
-The first six functions are in `libraries/AP_Arming/AP_Arming.cpp`. The
+The first six functions and the last one are in `libraries/AP_Arming/AP_Arming.cpp`. The
 decisions about the companion are in
 `libraries/AP_ExternalControl/AP_ExternalControl.cpp`. The companion cannot
 arm because the command has no row in its table

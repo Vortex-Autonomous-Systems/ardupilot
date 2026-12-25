@@ -6,8 +6,8 @@ name: vortex sim-only check
 #
 # F-26 F (CI-1): the build has the configuration of the release image: the
 # same container (by its digest), the same Micro-XRCE-DDS-Gen (by its
-# commit) and --enable-DDS. Keep the container and the generator equal to
-# the ones of vortex_release_image.yml. The comparison base is the merge base
+# commit), --enable-DDS and --enable-opendroneid. Keep the container and the
+# generator equal to the ones of vortex_release_image.yml. The comparison base is the merge base
 # with the fleet branch. When that gives no simulation-only difference (the
 # fleet branch itself, or a topic branch without a SITL change) the script
 # uses the tag Copter-4.7.3. If it finds no difference at all, it exits with

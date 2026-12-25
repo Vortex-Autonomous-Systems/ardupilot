@@ -15,7 +15,8 @@ Vortex F-18, F-19 (owner rulings S-122 to S-129, R1 to R3 of 2026-12-23, and
 a permitted list. The companion writes the update lease DDS_UPD_LOCK while
 the vehicle is disarmed and no other parameter, uploads a mission with
 permitted items, commands the gripper, and selects a mode that the mode rule
-permits. Everything else is refused: each other parameter, the fence, the
+permits. It also sends the position of the landing pad (O4). Everything else
+is refused: each other parameter, the fence, the
 signing key, the arm, RC input and flight setpoints. After a loss of the link the next heartbeat gives the control
 back in GUIDED: there is no latch.
 """
@@ -26,7 +27,7 @@ import os
 import time
 
 import scenarios_copter as copter
-from harness import check, stays_true, wait_until
+from harness import CheckFailed, check, stays_true, wait_until
 from helpers import (
     HOLD_TEXT,
     check_companion_writes_the_lease,
@@ -65,6 +66,13 @@ PARAMS.update(
         f"SERVO{GRIPPER_OUTPUT}_MAX": 2000,
     }
 )
+
+# O4: the landing pad of the companion, with the values of a model for a
+# lost pad. The function is off in the fleet: each other scenario of this
+# flight shows that a vehicle with no pad data lands as before
+PARAMS.update({"PLND_ENABLED": 1, "PLND_TYPE": 1, "PLND_STRICT": 0, "PLND_RET_MAX": 0})
+# the pad needs a downward rangefinder: the analog sensor of SITL, as in the autotest
+PARAMS.update({"RNGFND1_TYPE": 1, "RNGFND1_MIN": 0, "RNGFND1_MAX": 40, "RNGFND1_SCALING": 12.12, "RNGFND1_PIN": 0})
 
 # a signing key, provisioned as the station would at pairing
 SIGNING_KEY = bytes(range(101, 133))
@@ -198,8 +206,8 @@ def _command_int_over(link, command, x, y, z, timeout=5):
 FENCE = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
 
 # S-120: AP_DDS_COMPANION_INTERFACE_VERSION of the firmware under test
-# (4: DDS control 0.4.x and MAVLink profile 0.6.x, CR-0023)
-IF_VER = 4
+# (5: DDS control 0.5.x and MAVLink profile 0.8.x: the landing pad, O4)
+IF_VER = 5
 
 
 def _envelope_fence(flight, half_side_deg=0.005):
@@ -297,7 +305,7 @@ def companion_mavlink_link_is_restricted(flight):
     takeoff, with the key provisioned.
 
     Refused: the signing key, a parameter that is not on the list
-    (ARMING_SKIPCHK, SERVO9_FUNCTION, SCR_ENABLE, the tuning parameters), the
+    (ARMING_SKIPCHK, SERVO9_FUNCTION, SCR_ENABLE, FORMAT_VERSION, the tuning parameters), the
     fence disable, the arm (S-125), the flight termination, the home position,
     and a mission with a servo item. Accepted: the update lease and a mission
     upload (R3).
@@ -321,7 +329,12 @@ def companion_mavlink_link_is_restricted(flight):
         after = flight.gcs.param_get("ARMING_SKIPCHK")
         check(abs(after - before) < 1e-4, f"ARMING_SKIPCHK changed from {before} to {after}")
 
-        writes = (("SERVO9_FUNCTION", 51), ("SCR_ENABLE", 1), ("SCR_LD_CHECKSUM", 1)) + copter.TUNING_WRITES
+        writes = (
+            ("SERVO9_FUNCTION", 51),
+            ("SCR_ENABLE", 1),
+            ("SCR_LD_CHECKSUM", 1),
+            ("FORMAT_VERSION", 0),
+        ) + copter.TUNING_WRITES
         for name, value in writes:
             before = flight.gcs.param_get(name)
             reported = _param_set_over(link, name, value)
@@ -373,7 +386,7 @@ def companion_mavlink_link_is_restricted(flight):
 
 # the fence parameters and values a companion could use to mirror its
 # envelope into the fence; F-11 refuses each one from the companion
-_FENCE_WRITES = (("FENCE_ENABLE", 1), ("FENCE_ACTION", 4), ("FENCE_TYPE", 7), ("FENCE_ALT_MAX", 80), ("FENCE_MARGIN", 3))
+_FENCE_WRITES = (("FENCE_ENABLE", 0), ("FENCE_ACTION", 4), ("FENCE_TYPE", 7), ("FENCE_ALT_MAX", 80), ("FENCE_MARGIN", 3))
 
 
 def _assert_companion_cannot_write_the_fence(flight, link, where):
@@ -392,6 +405,7 @@ def _assert_companion_cannot_write_the_fence(flight, link, where):
     for name, value in _FENCE_WRITES:
         before = _param_read_over(link, name)
         check(before is not None, f"{where}: {name} could not be read")
+        check(before != value, f"{where}: test error: {name} has the value {value} already")
         reported = _param_set_over(link, name, value)
         check(reported is not None, f"{where}: no answer to the MAVLink write of {name}")
         check(_param_read_over(link, name) == before, f"{where}: {name} changed over MAVLink")
@@ -989,6 +1003,166 @@ def short_link_loss_refuses_a_late_target(flight):
     )
 
 
+# the height of the hover before each landing. The descent has 0.5 m/s
+PAD_ALT_M = 8.0
+# the end of the text of a refusal. ArduPilot also sends "PrecLand: Target Lost" and "PrecLand: Target Found": they are the
+# state of the sensor, also with no landing
+PAD_REFUSED = ", straight down"
+# a vehicle that lands straight down holds its place within 1 m
+PAD_HOLD_M = 1.0
+
+
+class _Pad:
+    """A landing pad east of the vehicle, seen by the companion: LANDING_TARGET over the PPP link at 20 Hz, with the
+    vehicle time in time_usec (O4, CR-0023)."""
+
+    def __init__(self, flight, link, east_m):
+        self.flight = flight
+        self.link = link
+        start = flight.gcs.local()
+        self.start = (start.x, start.y)
+        self.pad = (start.x, start.y + east_m)
+
+    def moved(self):
+        """The distance to the east of the start place."""
+        return self.flight.gcs.local().y - self.start[1]
+
+    def error(self):
+        local = self.flight.gcs.local()
+        return math.hypot(self.pad[0] - local.x, self.pad[1] - local.y)
+
+    def height(self):
+        return -self.flight.gcs.local().z
+
+    def send(self):
+        local = self.flight.gcs.local()
+        yaw = self.flight.gcs.yaw()
+        north, east, down = self.pad[0] - local.x, self.pad[1] - local.y, max(-local.z, 0.05)
+        stamp = self.flight.companion.vehicle_stamp()
+        self.link.mav.landing_target_send(
+            stamp.sec * 1000000 + stamp.nanosec // 1000,
+            0,
+            mavutil.mavlink.MAV_FRAME_LOCAL_FRD,
+            0,
+            0,
+            math.sqrt(north * north + east * east + down * down),
+            0,
+            0,
+            math.cos(yaw) * north + math.sin(yaw) * east,
+            -math.sin(yaw) * north + math.cos(yaw) * east,
+            down,
+            [1, 0, 0, 0],
+            mavutil.mavlink.LANDING_TARGET_TYPE_VISION_OTHER,
+            1,
+        )
+
+    def send_until(self, condition, timeout, description):
+        """Send until the condition is true. Returns the time."""
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            self.send()
+            if condition():
+                return time.monotonic() - start
+            time.sleep(0.05)
+        raise CheckFailed(f"{description}: not in {timeout}s; height {self.height():.1f} m, moved {self.moved():.1f} m")
+
+    def send_for(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.send()
+            time.sleep(0.05)
+
+
+def _hover_for_a_landing(flight):
+    """The companion holds the vehicle at PAD_ALT_M above its present place."""
+    companion = flight.companion
+    ensure_control(flight, GUIDED)
+    companion.stop_stream()
+    _wait_stopped(flight)
+    here = flight.gcs.local()
+    companion.pub_traj.publish(companion.trajectory(NED, position=(here.x, here.y, -PAD_ALT_M)))
+    wait_until(lambda: abs(flight.gcs.local().z + PAD_ALT_M) < 0.4, 40, f"height of {PAD_ALT_M} m")
+    _wait_stopped(flight, limit=0.2)
+
+
+def _station_lands(flight):
+    """The data never starts a landing: the station selects LAND. Returns the time."""
+    since = time.monotonic()
+    flight.gcs.set_mode(copter.LAND)
+    wait_until(lambda: flight.gcs.mode() == copter.LAND, 3, "land mode")
+    return since
+
+
+def landing_pad_of_the_companion_is_used(flight):
+    """O4: with the pad in view the vehicle stays in GUIDED at its place. After the station selects LAND, the
+    vehicle goes 3 m to the pad."""
+    _hover_for_a_landing(flight)
+    link = _mavlink_over_ppp(flight)
+    try:
+        pad = _Pad(flight, link, 3.0)
+        pad.send_for(4)
+        check(abs(pad.moved()) < PAD_HOLD_M, f"the pad data moved the vehicle {pad.moved():.1f} m in GUIDED")
+        check(flight.gcs.mode() == GUIDED, "the pad data changed the mode")
+        since = _station_lands(flight)
+        # 3 m at 1 m/s (PLND_LIM_SPD), with the acceleration
+        took = pad.send_until(lambda: pad.error() < 0.5, 12, "vehicle above the pad")
+        check(not flight.gcs.saw_text(PAD_REFUSED, since), "the vehicle refused a good pad")
+    finally:
+        link.close()
+    station_gives_control(flight, GUIDED)
+    return f"{took:.1f}s to a pad at 3 m"
+
+
+def cut_off_stops_the_landing_pad(flight):
+    """O4: the cut-off switch of the pilot stops the correction at once, and the vehicle lands straight down."""
+    _hover_for_a_landing(flight)
+    link = _mavlink_over_ppp(flight)
+    try:
+        pad = _Pad(flight, link, 4.5)
+        pad.send_for(4)
+        since = _station_lands(flight)
+        pad.send_until(lambda: pad.moved() > 1.0, 10, "correction to the pad")
+        flight.pilot.set(copter.CUTOFF_CHANNEL, 1900)
+        told = flight.gcs.wait_text("PrecLand: pad cut off, straight down", since, "the cut-off did not stop the pad")
+        stopped = pad.moved()
+        pad.send_for(5)
+        after = pad.moved() - stopped
+        # from 1 m/s the stop needs 0.75 m: 0.45 m for the target, and the vehicle is 0.3 s behind it
+        check(abs(after) < PAD_HOLD_M, f"the vehicle moved {after:.1f} m to the pad after the cut-off")
+        check(pad.height() < PAD_ALT_M - 1, f"no descent after the cut-off: {pad.height():.1f} m")
+    finally:
+        flight.pilot.set(copter.CUTOFF_CHANNEL, 1100)
+        link.close()
+    wait_until(lambda: not _status(flight).rc_cutoff, 3, "cut-off to clear")
+    station_gives_control(flight, GUIDED)
+    return f"text after {told:.2f}s, {after:.2f} m of movement after it"
+
+
+def landing_pad_data_stops(flight):
+    """O3, D7: the data of the pad stops in the landing. One text comes, and the vehicle lands straight down: no
+    climb, no hold, and no use of the pad when the data comes back."""
+    _hover_for_a_landing(flight)
+    link = _mavlink_over_ppp(flight)
+    try:
+        pad = _Pad(flight, link, 4.5)
+        pad.send_for(4)
+        since = _station_lands(flight)
+        pad.send_until(lambda: pad.moved() > 1.0, 10, "correction to the pad")
+        # the last data is too old after 2 s
+        told = flight.gcs.wait_text("PrecLand: pad lost, straight down", since, "no text for the lost pad", timeout=6)
+        stopped, height = pad.moved(), pad.height()
+        pad.send_for(5)
+        after = pad.moved() - stopped
+        check(abs(after) < PAD_HOLD_M, f"the vehicle moved {after:.1f} m to a pad that came back")
+        check(pad.height() < height - 1, f"no descent after the loss: {height:.1f} m to {pad.height():.1f} m")
+        count = flight.gcs.count_text(PAD_REFUSED, since)
+        check(count == 1, f"{count} texts for one lost pad, want 1")
+    finally:
+        link.close()
+    station_gives_control(flight, GUIDED)
+    return f"text {told:.1f}s after the last data, {after:.2f} m of movement after it"
+
+
 def pppd_restarts_in_flight(flight):
     """pppd is killed in flight and started again, as its service does: the vehicle holds, and the companion
     is lost. With the link back the next heartbeat gives the control back in GUIDED (S-122)."""
@@ -1021,6 +1195,9 @@ SCENARIOS = [
     companion_mavlink_mode_rule_in_flight,
     link_budget_and_topic_rates,
     gripper_command_obeys_the_cutoff,
+    landing_pad_of_the_companion_is_used,
+    cut_off_stops_the_landing_pad,
+    landing_pad_data_stops,
     short_link_loss_bounds_an_old_setpoint,
     short_link_loss_refuses_a_late_target,
     cable_unplugged_in_flight_and_plugged_back,

@@ -33,7 +33,7 @@
 
 // Vortex (owner decision D-50): the IMU, time and clock topics default to
 // 10 Hz, not upstream's 200/100/100 Hz. At the upstream rates DDS alone
-// used 59 of the 92 KB/s a 921600 baud PPP link carries on SENTINEL; at
+// used 59 of the 92 KB/s that a 921600 baud PPP link carries; at
 // 10 Hz the link ran at 21 %. These are the defaults of DDS_IMU_MS,
 // DDS_TIME_MS and DDS_CLK_MS, which set the periods at run time.
 #ifndef AP_DDS_DELAY_IMU_TOPIC_MS
@@ -200,12 +200,24 @@
 // - the RC cut-off ends after 0.5 s of low values
 // 4: DDS control 0.4.x and MAVLink profile 0.7.x (CR-0023): the stamp in the
 // header of each setpoint is the vehicle time or 0. A late setpoint is refused
+// 5: DDS control 0.5.x and MAVLink profile 0.8.x (owner rulings of
+// 2026-12-24):
+// - LANDING_TARGET, OBSTACLE_DISTANCE and
+//   TRAJECTORY_REPRESENTATION_WAYPOINTS from the companion, with the vehicle
+//   time. VX_RETURN from the vehicle
+// - DDS: the companion has control only while a fence limits the distance.
+//   ControlStatus has the new reason REASON_FENCE_OFF. The format of the
+//   messages did not change
 #ifndef AP_DDS_COMPANION_INTERFACE_VERSION
-#define AP_DDS_COMPANION_INTERFACE_VERSION 4
+#define AP_DDS_COMPANION_INTERFACE_VERSION 5
 #endif
 
 #ifndef AP_DDS_COMPANION_CONTROL_ENABLED
 #define AP_DDS_COMPANION_CONTROL_ENABLED AP_EXTERNAL_CONTROL_ENABLED
+#endif
+
+#if AP_DDS_ENABLED && AP_DDS_COMPANION_CONTROL_ENABLED && !AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED
+#error "companion control needs AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED"
 #endif
 
 #ifndef AP_DDS_DELAY_CONTROL_STATUS_TOPIC_MS

@@ -9,6 +9,11 @@
 # message that the image must carry is in it. The second check proves that
 # the first check can find a text in this image.
 #
+# Remote ID (owner ruling of 2026-12-24): the function must be in the image. A
+# build without --enable-opendroneid fails here. The part of ArduPilot that
+# writes the ID into the bootloader sector must not be in the image: a power
+# loss in that write can stop the board for ever.
+#
 # Tools/scripts/build_ci.sh (target dds-cube) and the workflow "vortex
 # release image" call this script, thus the two builds get the same checks.
 # Exit status 0: the image passed. 1: it did not.
@@ -25,3 +30,10 @@ for s in "entering lockup" "dereferencing a bad thing" "calling AP_HAL::panic" "
     fi
 done
 echo "no failure-creation handler in $image"
+
+grep -a -q -F "ODID: lost transmitter" "$image" || { echo "Remote ID is not in $image: configure with --enable-opendroneid"; exit 1; }
+if grep -a -q -F "DID_UAS_ID=" "$image"; then
+    echo "$image can write the Remote ID into the bootloader sector: found \"DID_UAS_ID=\""
+    exit 1
+fi
+echo "Remote ID is in $image, and it does not write the bootloader sector"

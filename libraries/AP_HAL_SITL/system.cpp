@@ -4,6 +4,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 #include <AP_HAL/AP_HAL.h>
 #include <AP_HAL/system.h>
@@ -120,6 +123,12 @@ static void run_command_on_ownpid(const char *commandname)
              (int)getpid(),
              output_filepath);
     fprintf(stderr, "Running: %s\n", cmd);
+
+#if defined(__linux__) && defined(PR_SET_PTRACER)
+    // Vortex: the debugger of the script is a child process. Linux permits
+    // it to attach only if this process agrees
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
 
 	if (system(cmd)) {
         fprintf(stderr, "Failed\n");

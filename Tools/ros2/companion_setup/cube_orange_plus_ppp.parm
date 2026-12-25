@@ -2,7 +2,7 @@
 # Cube Orange+, TELEM2 (SERIAL2) wired to the companion computer.
 #
 # The firmware has to be built with DDS:
-#   ./waf configure --board CubeOrangePlus --enable-DDS
+#   ./waf configure --board CubeOrangePlus --enable-DDS --enable-opendroneid
 #
 # The addresses match the defaults of setup_companion.sh: the companion is
 # 192.168.144.15 and gives the autopilot 192.168.144.14.

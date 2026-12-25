@@ -29,11 +29,12 @@ period parameters have an effect immediately, with no boot.
 | `DDS_SP_TIMEOUT` | 500 ms | 0 to 10000 ms, step 50 | The setpoint timeout. If a streamed setpoint stops for longer than this, the vehicle holds position. The companion stays in control. 0 disables |
 | `DDS_HB_TIMEOUT` | 5000 ms | 0 to 30000 ms, step 100 | The heartbeat time limit. If the companion flies the aircraft and no new heartbeat comes for longer than this, `DDS_LOSS_ACT` occurs. The companion flies again after its next heartbeat, a disarm, or a new selection of GUIDED. 0 disables |
 | `DDS_LOSS_ACT` | 0 | 0 Hold, 1 RTL, 2 Land | The action when the heartbeat or the DDS link stops while the companion flies the armed vehicle. RTL tries SMART_RTL first. If RTL is not possible, Land, then Hold |
+| `DDS_LOSS_WAIT` | 0 s | 0, or 10 to 900 s | With `DDS_LOSS_ACT` 0, the time that the vehicle holds after a companion loss. If no person acts, it then returns as with `DDS_LOSS_ACT` 1. With a low battery it returns at once. 0: no return. Values from 1 to 9 give 10 s, and a negative value gives 900 s. A change also applies to a wait that runs ([chapter 5](05-companion-control.md#the-watchdog)) |
 | `DDS_RC_CUT_CH` | 0 | 0 to 16 | The RC channel of the pilot's cut-off switch. At 1700 or more, the companion does not fly the aircraft, and the autopilot refuses its commands and mode changes over DDS and MAVLink. The switch goes off after 0.5 s at 1500 or less with valid RC input. With 0 and `DDS_ENABLE` 1 the aircraft does not arm, unless `DDS_OPTIONS` bit 2 is set |
 | `DDS_UPD_LOCK` | 0 s | 0 to 1800 s | The update lock (S-150). The companion sets it before an update install and sets 0 after it. Above 0 the aircraft does not arm, the RC included. The aircraft counts it down each second. It stays after a reboot, but a watchdog reset in flight clears it. The companion writes a value above 0 only while disarmed. You can set 0 to end it. At the end of its time the aircraft sends "Update lock expired" |
 | `DDS_ALT_MIN` | 2 m | -1 to 1000 m | The altitude floor of the companion, above home (S-102). The autopilot refuses a position target of the companion below it. It is not a fence, and it does not act on the pilot or on the ground station. It does not apply to Rover. A negative value disables it |
 | `DDS_SERVO_MASK` | 0 | Bitmask, channels 1 to 16 | The servo outputs that the companion can drive. A channel with a flight control function is always refused |
-| `DDS_IF_VER` | 4 | Read only | The companion interface version (S-120). 4: DDS control 0.4.x and MAVLink profile 0.7.x. The companion does not fly the aircraft with a value that it does not know |
+| `DDS_IF_VER` | 5 | Read only | The companion interface version (S-120). 5: DDS control 0.5.x and MAVLink profile 0.8.x. The companion does not fly the aircraft with a value that it does not know |
 | `DDS_IMU_MS` | 100 ms | 5 to 1000 ms | The period of the IMU topic. Upstream uses 5 ms. A shorter period than 5 ms is never used |
 | `DDS_TIME_MS` | 100 ms | 10 to 1000 ms | The period of the topic `/ap/time`. Upstream uses 10 ms. A shorter period than 10 ms is never used |
 | `DDS_CLK_MS` | 100 ms | 10 to 1000 ms | The period of the topic `/ap/clock`. Upstream uses 10 ms. A shorter period than 10 ms is never used |
@@ -81,7 +82,46 @@ helicopter.
 This parameter exists on Copter only. Only the station writes it. The
 companion cannot write it (R1).
 
-The return needs these values:
+The stop at obstacles has two new parameters. They exist on Copter only, and only
+the station writes them. They have no effect while `PRX1_TYPE` is 0. Refer to
+[chapter 7](07-safety-and-operating-rules.md#the-stop-at-obstacles).
+
+| Parameter | Default | Values | Description |
+|---|---|---|---|
+| `AVOID_OBS_STOP` | 0 | 0 or 1 | The setup of a model sets 1. 1: an obstacle slows and stops the aircraft, and never pushes it. The range of the data limits the LOITER speed. 0: the aircraft slides along an obstacle and backs away from it, as in ArduPilot |
+| `AVOID_OBS_DELAY` | 1 s | 0.3 to 5 s | The reaction time of the model and of its sensor. The factory setup measures it before `AVOID_OBS_STOP` is 1, and sets at least 25 % more. **A value that is too small is dangerous: the aircraft can hit the obstacle.** No other rule corrects this. A larger value makes the aircraft slower |
+
+The Return around obstacles has six parameters, on Copter only. Only the
+station writes them. Refer to
+[chapter 7](07-safety-and-operating-rules.md#the-return-around-obstacles).
+
+| Parameter | Default | Range | Description |
+|---|---|---|---|
+| `RTL_OBS_ENABLE` | 0 | 0 or 1 | 1: RTL stops at an obstacle on its way home, waits, climbs and tries again. 0: RTL flies straight home. Read the warning below |
+| `RTL_OBS_WAIT` | 5 s | 2 to 60 s | The wait at an obstacle before the climb. The companion computer has this time to propose a way |
+| `RTL_OBS_CLIMB` | 30 m | 0 to 100 m | The largest climb because of obstacles, above the height at the start of the return leg. 0, or less than `AVOID_MARGIN`: no climb |
+| `RTL_OBS_STEP` | 10 m | 1 to 100 m | The height of one climb. `RTL_OBS_CLIMB` stays the limit of all climbs. The speed is `WP_SPD_UP`. If the obstacle data stops in a stop and less than one step of height is left, the aircraft stays there |
+| `RTL_OBS_BACK` | 5 m | 0 to 15 m | The flight back on its own track before the climb. The speed is `AVOID_BACKUP_SPD` |
+| `RTL_OBS_WAY` | 200 m | 0 to 1000 m | The longest way of the companion computer. If no circle fence and no inclusion zone is on, or if `FENCE_ACTION` is 0, this is the limit of all ways together from the arm to the disarm. 0: each way is refused |
+
+WARNING: While `RTL_OBS_ENABLE` is 1 and an obstacle holds the aircraft, a critical
+battery always lands it at that place, also over water. This goes before
+`BATT_FS_CRT_ACT`. Do not use this function on a flight over water or over
+persons, or select "straight home" before the battery is critical.
+
+- `PRX1_MAX` limits the speed of this return, if it is less than the range of the
+  sensor. In the zones of `PRX1_IGN_ANG1` to `PRX1_IGN_WID4` the return has no
+  data: use them for a part of the aircraft in the view. LOITER does not use these
+  zones, thus the companion computer must also remove this part.
+- In such a stop a low battery changes nothing. This goes before
+  `BATT_FS_LOW_ACT`.
+- If `BATT_FS_CRT_ACT` is 0, there is no landing at a critical battery. After 5
+  minutes the aircraft climbs and flies straight home.
+- The owner rule is: the aircraft flies back before it climbs. With
+  `AVOID_BACKUP_SPD` 0 or `RTL_OBS_BACK` 0 there is no flight back, and the climb
+  starts at the place of the stop. Only the setup of a model can do this.
+
+The return after a fence stop needs these values:
 
 | Parameter | Value | Why |
 |---|---|---|
@@ -89,6 +129,77 @@ The return needs these values:
 | `SRTL_POINTS` | Not 0 | With 0 there is no way back on the same way |
 | `RTL_ALT_FINAL_M` | 0 | With a value above 0 the aircraft hovers at home and does not land |
 | `FENCE_OPTIONS` | Bit 0 clear | With this bit the pilot cannot select a mode in the wait |
+
+## Remote ID
+
+These are upstream parameters. This firmware changes `DID_ENABLE` and
+`DID_OPTIONS`. Only the station writes them.
+
+| Parameter | Default | Range or values | Description |
+|---|---|---|---|
+| `DID_ENABLE` | 0 | 0 Off, 1 On | Remote ID. A change acts after a reboot |
+| `DID_CANDRIVER` | 0 | 0 None, 1, 2 | The DroneCAN driver of the module |
+| `DID_MAVPORT` | -1 | -1 None, 0 to 6 | The serial port of a MAVLink module. Keep -1: the aircraft refuses the messages of such a module |
+| `DID_OPTIONS` | 0 | Bitmask | Bit 0: refuse the arm while the data is not complete. Bit 1: permit a position that does not come from the GPS. Bit 2: no effect in this firmware |
+
+[Chapter 3](03-from-build-to-aircraft.md#set-up-remote-id) gives the setup.
+
+## Landing pad
+
+These parameters exist on Copter only. They have an effect only with
+`PLND_ENABLED` 1. The default is 0, and the aircraft do not set it. Only the
+station writes them. A value outside the range acts as the nearest limit, so
+no value switches a limit off.
+[Chapter 7](07-safety-and-operating-rules.md#the-landing-pad) gives the rule.
+
+| Parameter | Default | Range or values | Description |
+|---|---|---|---|
+| `PLND_LIM_DIST` | 5 m | 1 to 10 m | The largest distance from the start of the landing to the pad. A pad that is farther away is not used |
+| `PLND_LIM_TIME` | 20 s | 1 to 60 s | The total time in one landing in which the pad can stop or slow the descent |
+| `PLND_LIM_JUMP` | 1 m | 0.3 to 5 m | The largest step of the position of the pad |
+| `PLND_LIM_SPD` | 1 m/s | 0.3 to 2 m/s | The largest horizontal speed to the pad. A landing uses the pad only after the aircraft was at this speed or slower |
+| `PLND_LIM_ALT` | 0.5 m | 0.3 to 30 m | Below this height the aircraft goes straight down. For a load that hangs below the aircraft, add the length of its line. The value must be lower than the range of the downward rangefinder. If not, the aircraft never uses the pad |
+| `PLND_LIM_ERR` | 0.5 m | 0.3 to 2 m | The aircraft reached the pad, the start height or the planned drop point if its error is not larger than this |
+| `FENCE_MARGIN_XY` | 0 | 0 to 50 m | The smallest distance from the pad to the edge of the fence. With 0, `FENCE_MARGIN` (2 m by default) applies |
+| `RNGFND1_GNDCLR` | 0.1 m | 0.05 to 1.5 m | The distance that the downward rangefinder shows on the ground. Measure it on each model and set it. The aircraft subtracts it from the reading |
+
+If you switch the function on, also set `PLND_TYPE`, and make sure that a
+downward rangefinder operates. The setup of the model selects the other two
+values. The table shows the values for an aircraft that never climbs or holds
+after a lost pad:
+
+| Parameter | Value | Why |
+|---|---|---|
+| `PLND_TYPE` | 1 | The pad data comes from the companion |
+| `PLND_STRICT` | 0 | After a lost pad the aircraft lands straight down. The ArduPilot default is 1: the aircraft climbs and looks for the pad again, and it holds |
+| `PLND_RET_MAX` | 0 | No climb after a lost pad. The ArduPilot default is 4 |
+
+### A landing pad that moves
+
+These parameters have an effect only with bit 0 of `PLND_OPTIONS`. Keep
+`PLND_MOV_SPD` 0 on each aircraft until a real test of its model is complete.
+[Chapter 7](07-safety-and-operating-rules.md#a-landing-pad-that-moves) gives the
+rule.
+
+| Parameter | Default | Range or values | Description |
+|---|---|---|---|
+| `PLND_MOV_SPD` | 0 | 0 to 10 m/s | The largest speed of the pad. With 0 the aircraft does not use a pad that moves |
+| `PLND_MOV_DIST` | 0 | 0 to 300 m | The largest distance from the start of the landing to the pad. With 0, `PLND_LIM_DIST` applies |
+| `PLND_MOV_ACC` | 0.5 m/s/s | 0.1 to 3 m/s/s | The largest change of the velocity of the pad. The estimator has a limit too: about 0.6 m/s/s with 10 measurements in each second, and 1.4 m/s/s with 50. A faster change counts as a jump, also with a larger value |
+| `PLND_MOV_RSPD` | 0.3 m/s | 0.1 to 1 m/s | The largest speed relative to the pad at `PLND_LIM_ALT`. With a larger speed the aircraft waits at this height |
+| `PLND_MOV_LOST` | 0 | 0 to 5 | The action after a lost pad. 0: not selected, and the aircraft does not use a pad that moves. 1: climb, hold, one new try, then return. 2: climb, hold, then return. 3: climb, new tries at the predicted place, then return. 4: land straight down. 5: return at once |
+| `PLND_MOV_HOLD` | 20 s | 1 to 900 s | The time of the hold after a lost pad |
+| `PLND_MOV_TRY` | 1 | 1 to 5 | The largest number of new tries in one flight, for `PLND_MOV_LOST` 3 |
+| `PLND_MOV_BATT` | 0 | 0, 1 | The action with a critical battery after a lost pad. 0: land straight down. 1: return. If the landing never used a pad, there is no return: the aircraft lands |
+
+Also set these parameters:
+
+- `PLND_EST_TYPE` 1. Only this estimator gives the velocity of the pad.
+- `WP_SPD` larger than the sum of `PLND_MOV_SPD` and `PLND_LIM_SPD`.
+- A circle fence or an inclusion zone that is on, with a `FENCE_ACTION` that
+  is not 0.
+- `PLND_ALT_MAX` higher than the highest part of the ship. The aircraft waits
+  at this height until it sees the pad.
 
 ## Notify
 

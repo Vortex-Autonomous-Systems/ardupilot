@@ -804,6 +804,15 @@ void ModeAuto::do_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
         return;
     }
 
+#if AP_EXTERNAL_CONTROL_ENABLED
+    // Vortex: no fence limits the distance, so the companion gets no control.
+    // The verify function then completes the item
+    if (rover.external_control.companion_segment_skipped()) {
+        nav_guided_segment.end();
+        return;
+    }
+#endif
+
     // Vortex: the start of the same item continues its segment
     const AP_ExternalControl_SegmentRun::Item item { cmd.index, cmd.p1, hal.util->get_last_armed_change() };
     const bool continues = nav_guided_segment.continues(item, rover.arming.is_armed());
@@ -906,7 +915,8 @@ bool ModeAuto::verify_nav_guided_enable(const AP_Mission::Mission_Command& cmd)
 {
     // if we failed to enter guided or this command disables guided
     // return true so we move to next command
-    if (_submode != SubMode::Guided || cmd.p1 == 0) {
+    // Vortex: also for a segment that do_nav_guided_enable() skipped
+    if (_submode != SubMode::Guided || cmd.p1 == 0 || !nav_guided_segment.active()) {
         return true;
     }
 

@@ -123,6 +123,24 @@ const AP_Param::GroupInfo AC_Avoid::var_info[] = {
     AP_GROUPINFO_FRAME("ANG_MAX", 11,  AC_Avoid, _angle_max_deg, 10.0, AP_PARAM_FRAME_COPTER | AP_PARAM_FRAME_HELI | AP_PARAM_FRAME_TRICOPTER),
 #endif
 
+#if APM_BUILD_COPTER_OR_HELI
+    // @Param{Copter}: OBS_STOP
+    // @DisplayName: Avoidance stop at obstacles
+    // @Description: What the distances of a proximity sensor (PRX1_TYPE) do in the modes with a stop, for example Loiter. The default 0 is the behaviour of ArduPilot. With 1 the vehicle slows and stops AVOID_MARGIN before an obstacle. It never moves sideways or backward because of an obstacle. The range of the sensor limits the speed of Loiter. With 0 the vehicle slides along an obstacle and backs away from it (AVOID_BEHAVE, AVOID_BACKUP_SPD, AVOID_BACKZ_SPD), as at a fence. The stop at a fence does not change. This parameter has no effect while AVOID_ENABLE has no bit 1, or with no proximity sensor
+    // @Values: 0:Slide and back away,1:Slow and stop only
+    // @User: Standard
+    AP_GROUPINFO("OBS_STOP", 12, AC_Avoid, _obs_stop, 0),
+
+    // @Param{Copter}: OBS_DELAY
+    // @DisplayName: Avoidance reaction time at obstacles
+    // @Description: The time from an obstacle in the range of the sensor to the start of the deceleration: the age of the data, the change of the lean and the lag of the vehicle. The speed limit from the range of the sensor uses it (AVOID_OBS_STOP 1 and RTL_OBS_ENABLE 1). A heavy or slow vehicle needs a larger value: it then flies slower. A value that is too small is dangerous: the vehicle can hit the obstacle. Measure the time at the factory setup before AVOID_OBS_STOP is 1, and set at least 25 percent more. No rule corrects a value that is too small. The deceleration is AVOID_ACCEL_MAX, or the acceleration of the mode if that is less
+    // @Units: s
+    // @Range: 0.3 5
+    // @Increment: 0.1
+    // @User: Standard
+    AP_GROUPINFO("OBS_DELAY", 13, AC_Avoid, _obs_delay_s, 1.0f),
+#endif
+
     AP_GROUPEND
 };
 
@@ -221,6 +239,9 @@ void AC_Avoid::adjust_velocity_fence(float kP, float accel_cmss, Vector3f &desir
 */
 void AC_Avoid::adjust_velocity(Vector3f &desired_vel_neu_cms, bool &backing_up, float kP, float accel_cmss, float kP_z, float accel_z_cmss, float dt)
 {
+    _obstacle_slows = false;
+    _obstacle_slides = false;
+
     // exit immediately if disabled
     if (_enabled == AC_AVOID_DISABLED) {
         return;
@@ -238,10 +259,12 @@ void AC_Avoid::adjust_velocity(Vector3f &desired_vel_neu_cms, bool &backing_up, 
     float back_vel_down_cms = 0.0f;
     
     // Avoidance in response to proximity sensor
-    if (proximity_avoidance_enabled() && _proximity_alt_enabled) {
+    const bool use_obstacles = proximity_avoidance_enabled() && _proximity_alt_enabled;
+    if (use_obstacles && _obs_stop == 0) {
         // Store velocity needed to back away from physical obstacles
         Vector3f backup_vel_proximity_neu_cms;
         adjust_velocity_proximity(kP, accel_limited_cmss, desired_vel_neu_cms, backup_vel_proximity_neu_cms, kP_z,accel_z_cmss, dt);
+        _obstacle_slides = desired_vel_neu_cms != desired_vel_original_neu_cms || !backup_vel_proximity_neu_cms.is_zero();
         find_max_quadrant_velocity_3D(backup_vel_proximity_neu_cms, quad_1_back_vel_ne_cms, quad_2_back_vel_ne_cms, quad_3_back_vel_ne_cms, quad_4_back_vel_ne_cms, back_vel_up_cms, back_vel_down_cms);
     }
     
@@ -250,6 +273,11 @@ void AC_Avoid::adjust_velocity(Vector3f &desired_vel_neu_cms, bool &backing_up, 
     adjust_velocity_fence(kP, accel_cmss, desired_vel_neu_cms, backup_vel_fence_neu_cms, kP_z, accel_z_cmss, dt);
     find_max_quadrant_velocity_3D(backup_vel_fence_neu_cms , quad_1_back_vel_ne_cms, quad_2_back_vel_ne_cms, quad_3_back_vel_ne_cms, quad_4_back_vel_ne_cms, back_vel_up_cms, back_vel_down_cms);
     
+    if (use_obstacles && _obs_stop != 0) {
+        // Vortex: after the fence. Thus the fence code gets the same velocity with and without obstacles
+        limit_speed_to_obstacles(kP, accel_cmss, desired_vel_neu_cms, dt);
+    }
+
     // Desired backup velocity is sum of maximum velocity component in each quadrant
     const Vector2f desired_backup_vel_ne_cms = quad_1_back_vel_ne_cms + quad_2_back_vel_ne_cms + quad_3_back_vel_ne_cms + quad_4_back_vel_ne_cms;
     const float desired_backup_vel_u_cms = back_vel_down_cms + back_vel_up_cms;
@@ -336,6 +364,13 @@ void AC_Avoid::limit_accel_NEU_cm(const Vector3f &original_vel_neu_cms, Vector3f
     if (AP_HAL::millis() - _last_limit_time > AC_AVOID_ACCEL_TIMEOUT_MS) {
         // reset this velocity because its been a long time since avoidance was active
         _prev_avoid_vel_neu_cms = original_vel_neu_cms;
+        Vector3f vel_ned_ms;
+        if (_obstacle_slows && AP::ahrs().get_velocity_NED(vel_ned_ms)) {
+            // Vortex: at an obstacle, start from the speed of the vehicle. A fence does not change
+            const float part = AC_Avoid_ObstacleStop::flown_part(original_vel_neu_cms.xy(), vel_ned_ms.xy() * 100.0f);
+            _prev_avoid_vel_neu_cms.x *= part;
+            _prev_avoid_vel_neu_cms.y *= part;
+        }
     }
 
     // acceleration demanded by avoidance
@@ -472,9 +507,17 @@ void AC_Avoid::adjust_velocity_z(float kP, float accel_cmss, float& climb_rate_c
     AP_Proximity *proximity = AP::proximity();
     if (proximity && proximity_avoidance_enabled() && proximity->get_upward_distance(proximity_alt_diff_m)) {
         proximity_alt_diff_m -= _margin_m;
-        if (!limit_max_alt || proximity_alt_diff_m < max_alt_diff_m) {
+        const float climb_max_cms = is_positive(proximity_alt_diff_m) ? get_max_speed(kP, accel_limited_cmss, proximity_alt_diff_m * 100.0f, dt) : 0.0f;
+        if (_obs_stop != 0) {
+            // Vortex: slow or stop the climb only. The altitude limits below do not change
+            float vel_d_ms = 0.0f;
+            const bool vel_good = _ahrs.get_velocity_D(vel_d_ms);
+            const float flown_ms = AC_Avoid_ObstacleStop::toward_speed(vel_good, -vel_d_ms, climb_rate_cms * 0.01f);
+            climb_rate_cms = MIN(climb_rate_cms, obstacle_speed_max_cms(kP, accel_cmss, proximity_alt_diff_m, flown_ms, dt));
+        } else if (!limit_max_alt || proximity_alt_diff_m < max_alt_diff_m) {
             max_alt_diff_m = proximity_alt_diff_m;
             limit_max_alt = true;
+            _obstacle_slides = _obstacle_slides || climb_rate_cms > climb_max_cms || !is_positive(proximity_alt_diff_m);
         }
     }
 #endif
@@ -1365,6 +1408,82 @@ void AC_Avoid::adjust_velocity_proximity(float kP, float accel_cmss, Vector3f &d
     const Vector2f backup_vel_ne_cms = _ahrs.body_to_earth2D(desired_back_vel_cms_xy);
     backup_vel_neu_cms = Vector3f{backup_vel_ne_cms.x, backup_vel_ne_cms.y, desired_back_vel_cms_z};
 #endif // HAL_PROXIMITY_ENABLED
+}
+
+/*
+ * Vortex: the largest speed in cm/s toward an obstacle: the limit of ArduPilot, or less for a vehicle with a slow reaction.
+ * distance_left_m is the distance less AVOID_MARGIN. accel_cmss is the acceleration of the mode
+ */
+float AC_Avoid::obstacle_speed_max_cms(float kP, float accel_cmss, float distance_left_m, float flown_ms, float dt) const
+{
+    if (!is_positive(distance_left_m)) {
+        return 0.0f;
+    }
+    const float ardupilot_cms = get_max_speed(kP, MIN(accel_cmss, AC_AVOID_ACCEL_CMSS_MAX), distance_left_m * 100.0f, dt);
+    const float accel_mss = AC_Avoid_ObstacleStop::accel_max(_accel_max_mss.get(), accel_cmss * 0.01f);
+    return MIN(ardupilot_cms, AC_Avoid_ObstacleStop::speed_at_distance(distance_left_m, flown_ms, _obs_delay_s.get(), accel_mss) * 100.0f);
+}
+
+/*
+ * Vortex: make the horizontal velocity smaller, so that the vehicle stops AVOID_MARGIN before each obstacle.
+ * The rule is in AC_Avoid_ObstacleStop.
+ */
+void AC_Avoid::limit_speed_to_obstacles(float kP, float accel_cmss, Vector3f &desired_vel_neu_cms, float dt)
+{
+#if HAL_PROXIMITY_ENABLED
+    const AP_Proximity *proximity = AP::proximity();
+    if (proximity == nullptr) {
+        return;
+    }
+
+    // the obstacles are in body frame
+    const Vector2f vel_body_cms = AP::ahrs().earth_to_body2D(Vector2f{desired_vel_neu_cms.x, desired_vel_neu_cms.y});
+    Vector3f vel_ned_ms;
+    const bool vel_good = AP::ahrs().get_velocity_NED(vel_ned_ms);
+    const Vector2f flown_body_ms = AP::ahrs().earth_to_body2D(vel_ned_ms.xy());
+
+    float part = 1.0f;
+    for (uint8_t i = 0; i < proximity->get_obstacle_count(); i++) {
+        float yaw_deg, pitch_deg, distance_m;
+        if (!proximity->get_obstacle_info(i, yaw_deg, pitch_deg, distance_m)) {
+            // no obstacle in this sector
+            continue;
+        }
+        // Use the distance with no filter. With the default of PRX_FILT (0.25 Hz) the filtered distance of an obstacle
+        // that comes nearer at 3 m/s is about 2 m too large
+        const AP_Proximity_Boundary_3D::Face face(i / PROXIMITY_NUM_SECTORS, i % PROXIMITY_NUM_SECTORS);
+        if (!proximity->boundary.get_distance(face, distance_m)) {
+            continue;
+        }
+        const Vector2f direction{cosf(radians(yaw_deg)), sinf(radians(yaw_deg))};
+        const float distance_left_m = distance_m * cosf(radians(pitch_deg)) - get_margin_m();
+        const float flown_ms = AC_Avoid_ObstacleStop::toward_speed(vel_good, flown_body_ms * direction, (vel_body_cms * direction) * 0.01f);
+        const float max_speed_cms = obstacle_speed_max_cms(kP, accel_cmss, distance_left_m, flown_ms, dt);
+        part = MIN(part, AC_Avoid_ObstacleStop::part(vel_body_cms, direction, max_speed_cms));
+    }
+
+    if (part < 1.0f) {
+        _obstacle_slows = true;
+        desired_vel_neu_cms.x *= part;
+        desired_vel_neu_cms.y *= part;
+    }
+#endif // HAL_PROXIMITY_ENABLED
+}
+
+float AC_Avoid::speed_max_for_range_ms(float accel_mss) const
+{
+#if HAL_PROXIMITY_ENABLED
+    const AP_Proximity *proximity = AP::proximity();
+    if (_obs_stop != 0 && proximity_avoidance_enabled() && _proximity_alt_enabled &&
+        proximity != nullptr && proximity->num_sensors() > 0) {
+        float range_m = 0.0f;
+        if (!proximity->get_range_m(range_m)) {
+            return 0.0f;
+        }
+        return speed_for_range_ms(range_m, accel_mss);
+    }
+#endif
+    return FLT_MAX;
 }
 
 /*

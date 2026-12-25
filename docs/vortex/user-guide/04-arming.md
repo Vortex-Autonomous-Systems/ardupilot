@@ -29,6 +29,7 @@ tables show the text with the `PreArm:` prefix.
 | Barometer without data at boot | `PreArm: Baro: not healthy` | Yes, but not from a restricted link | [Barometer late calibration](#barometer-late-calibration) |
 | A mode button is high (S-93) | `PreArm: RC<n>: mode button is high` | Yes, but not from a restricted link | [The mode button check](#the-mode-button-check) |
 | The companion selected GUIDED | `Arm: Companion selected GUIDED` | No. The sticks and switches cannot arm. The ground station can | [Arming from the companion](#arming-from-the-companion) |
+| Remote ID data is missing (only with `DID_OPTIONS` bit 0) | `PreArm: OpenDroneID: <text>` | No | [The Remote ID check](#the-remote-id-check) |
 
 The script checksum check and the barometer check are upstream checks. The
 Vortex setup pins the script set, and a Vortex commit changes the barometer
@@ -254,6 +255,28 @@ PreArm: RC9: mode button is high
 - A button in the middle position or in the low position does not fail.
 
 To clear the failure, put the button in the low position.
+
+## The Remote ID check
+
+This check operates only if the aircraft has Remote ID with the refusal of the arm
+(`DID_OPTIONS` bit 0). It is off by default. The setup is in
+[chapter 3](03-from-build-to-aircraft.md#set-up-remote-id).
+
+| Message | Cause | Remedy |
+|---|---|---|
+| `PreArm: OpenDroneID: UA_TYPE required in BasicID` | The ground station did not send the ID of the aircraft | Enter the ID in the ground station |
+| `PreArm: OpenDroneID: operator location must be set` | The ground station did not send its position | Give the ground station a position |
+| `PreArm: OpenDroneID: SYSTEM not available` | The position of the ground station is older than 3 s | Examine the ground station and its link |
+| `PreArm: OpenDroneID: ARM_STATUS not available` | No status from the module | Examine the module and the CAN bus |
+| `PreArm: OpenDroneID: DID_ENABLE must be 1` | The parameters do not agree | Set `DID_ENABLE` to 1, or clear bit 0 of `DID_OPTIONS` |
+| `PreArm: OpenDroneID: DID_ENABLE changed, reboot` | The function starts only at a boot | Reboot |
+| `PreArm: OpenDroneID: <other text>` | The module reports an error | Refer to the manual of the module |
+
+- A forced arm does not skip this check.
+- After a watchdog reset in flight the check does not refuse the arm, until the
+  aircraft landed. The aircraft is more important than the message.
+- Without bit 0 there is no refusal. The `ODID:` texts give the fault
+  ([chapter 8](08-logs-and-troubleshooting.md#remote-id)).
 
 ## Arming from the companion
 

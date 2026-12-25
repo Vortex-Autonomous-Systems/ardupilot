@@ -4,10 +4,15 @@
 #include <AP_Math/chirp.h>
 #include <AP_ExternalControl/AP_ExternalControl_config.h> // TODO why is this needed if Copter.h includes this
 #include <AP_ExternalControl/AP_ExternalControl_SegmentLimits.h>
+#include <AC_PrecLand/AC_PrecLand_Drop.h>
 #include <AP_HAL/Semaphores.h>
 
 #if AP_COPTER_ADVANCED_FAILSAFE_ENABLED
 #include "afs_copter.h"
+#endif
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+#include <AC_Avoidance/AC_Avoid_Return.h>
+#include <AC_Avoidance/AC_Avoid_ReturnSum.h>
 #endif
 
 class Parameters;
@@ -40,7 +45,8 @@ private:
 class PayloadPlace {
 public:
     void run();
-    void start_descent();
+    // Vortex: at_mission_point is true if wp_nav flew to the position of the mission item
+    void start_descent(bool at_mission_point);
     bool verify();
 
     enum class State : uint8_t {
@@ -56,6 +62,7 @@ public:
         Failed,     // Vortex F-21: the release failed; hold at the start altitude with the mission stopped
         GroundCheck,    // Vortex: the release failed; is the aircraft on the ground?
         FailedLanded,   // Vortex: the release failed on the ground; stay at ground idle with the mission stopped
+        Return,         // Vortex O4: the landing pad was refused; climb to the start height, then fly back to the planned drop point
     };
 
     // these are set by the Mission code:
@@ -80,6 +87,18 @@ private:
 
     // Vortex: run() for an aircraft that landed: ground idle in each state
     void run_landed(const char *prefix_str);
+
+#if AC_PRECLAND_ENABLED
+    // Vortex O4: after a refusal of the landing pad, go to the planned drop point (AC_PrecLand_Drop)
+    void update_drop_point(const char *prefix_str, uint32_t now_ms);
+
+    AC_PrecLand_Drop drop;
+    bool descent_thrust_measured = false;   // descent_thrust_level is complete
+    bool return_climbs = false;         // the state Return climbs, and it does not fly back yet
+    bool have_mission_point = false;    // the mission item gives the drop point, and the pilot did not move it
+    Vector2p mission_point_ne_m;        // the position of the mission item, from the EKF origin
+#endif
+    Vector2p planned_point_ne_m;        // Vortex O4: where the state Return flies to
 
     uint32_t release_start_ms = 0;  // Vortex F-21: when the release started (milliseconds)
     uint32_t release_failed_ms = 0; // Vortex: when the release failed (milliseconds)
@@ -248,8 +267,17 @@ protected:
     // Return stopping point as a location with above origin alt frame
     Location get_stopping_point() const;
 
+    // Vortex O4: how a descent can use the landing target
+    enum class LandingTarget : uint8_t {
+        DESCENT_WAITS,      // a landing: the descent stops or slows for the target
+        DESCENT_CONTINUES,  // the descent of a payload place: its speed does not change for the target. The target is fixed
+        NOT_USED,           // the hold, the release and the climb of a payload place
+        PLANNED_POINT,      // the way back of a payload place to its planned point, after a refusal
+    };
+
     // functions to control normal landing.  pause_descent is true if vehicle should not descend
-    void land_run_horizontal_control();
+    // planned_point_ne_m: for PLANNED_POINT only
+    void land_run_horizontal_control(LandingTarget landing_target = LandingTarget::DESCENT_WAITS, const Vector2p *planned_point_ne_m = nullptr);
     void land_run_vertical_control(bool pause_descent = false);
     void land_run_horiz_and_vert_control(bool pause_descent = false) {
         land_run_horizontal_control();
@@ -266,6 +294,36 @@ protected:
     void land_run_normal_or_precland(bool pause_descent = false);
 
 #if AC_PRECLAND_ENABLED
+    // Vortex: true if the cut-off switch of the pilot stops the use of the landing target
+    bool landing_target_cut_off() const;
+
+    // Vortex: true if the battery failsafe demands a landing. The landing target then never stops the descent (D5)
+    bool landing_target_battery_critical() const;
+
+    // Vortex: the state of the downward rangefinder for AC_PrecLand_Limit
+    AC_PrecLand_Limit::Rangefinder landing_target_rangefinder() const;
+
+    // Vortex: the state of the vehicle and the source for AC_PrecLand_Limit
+    AC_PrecLand_Limit::Target landing_target_state(const Vector2p &target_ne_m) const;
+
+    // Vortex: true if the landing can use the landing target now (AC_PrecLand_Limit). target_ne_m is then its position
+    bool landing_target_permitted(LandingTarget landing_target, Vector2p &target_ne_m);
+
+    // Vortex: true if this landing uses the rules of a target that moves (PLND_OPTIONS bit 0)
+    bool landing_target_moves(LandingTarget landing_target) const;
+
+    // Vortex: the movement for a target that moves. It changes vel_ne_ms, the velocity for the vehicle
+    void moving_target_run(Vector2f &vel_ne_ms);
+
+    // Vortex: true if the climb after a lost target is at its end. way_m is the way up to that height
+    bool moving_target_climb(float &way_m) const;
+
+    // Vortex: true if a return gives a different landing. It is a part of the class, because it uses private data of Copter
+    static bool moving_target_return_possible();
+
+    // Vortex: true if the retry of a lost landing target can fly to this position
+    bool landing_target_retry_permitted(const Vector3p &retry_pos_ned_m);
+
     // Go towards a position commanded by prec land state machine in order to retry landing
     // The passed in location is expected to be NED and in meters
     void precland_retry_position(const Vector3p &retry_pos);
@@ -1211,6 +1269,8 @@ public:
     void limit_init_time_and_pos();
     void limit_set(uint32_t timeout_ms, float alt_min_m, float alt_max_m, float horiz_max_m);
     bool limit_check();
+    // Vortex: true if the limits have a time limit
+    bool limit_has_timeout() const;
 
     bool is_taking_off() const override;
     
@@ -1337,6 +1397,10 @@ public:
     // inherit constructor
     using ModeGuided::Mode;
     Number mode_number() const override { return Number::GUIDED_NOGPS; }
+
+    // Vortex: this mode does not call ModeGuided::run(), so it has no automatic takeoff that can become complete. An
+    // attitude target lifts the vehicle
+    bool is_taking_off() const override { return false; }
 
     bool init(bool ignore_checks) override;
     void run() override;
@@ -1613,6 +1677,20 @@ public:
 
     void restart_without_terrain();
 
+    // Vortex: the point to which an RTL returns if it starts now
+    Location return_point() const;
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    // Vortex: the Return around obstacles (mode_rtl_obstacles.cpp)
+    bool obstacles_enabled() const { return obs_enable > 0; }
+    bool obstacles_active() const;
+    AC_Avoid_Return::Battery obstacles_battery_action() const;  // the action of the battery failsafe in a stop
+    void obstacles_track();                                     // call it 3 times each second
+    void obstacles_status(int32_t &value, uint32_t &start_ms) const;    // VX_RETURN, 0 for no return
+    void handle_obstacle_distance(const mavlink_message_t &msg);
+    void handle_way(const mavlink_message_t &msg);
+    void obstacles_straight_home(bool on) { obs.straight = on; }    // a person selected it. The start of RTL ends it
+#endif
+
     // enum for RTL_ALT_TYPE parameter
     enum class RTLAltType : int8_t {
         RELATIVE = 0,
@@ -1664,6 +1742,54 @@ private:
     AP_Float speed_ms;
     AP_Float alt_final_m;
     AP_Float climb_min_m;
+
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    AP_Int8 obs_enable;
+    AP_Int16 obs_wait_s;
+    AP_Float obs_climb_m;
+    AP_Float obs_back_m;
+    AP_Float obs_step_m;
+    AP_Float obs_way_m;
+
+    void obstacles_start();
+    bool obstacles_run();
+    void obstacles_act(AC_Avoid_Return::Action action, const Vector2f &home, const Vector2f &here);
+    void obstacles_fly_home(const Vector2f &direction);
+    void obstacles_face(const Vector2f &direction);
+    void obstacles_hold();
+    void obstacles_speed();
+    float obstacles_range_speed_ms() const;
+    void obstacles_check_way(const Vector3f &here);
+    bool obstacles_outer_limit() const;
+    void obstacles_sum_text(float way_m, bool outer_limit);
+    bool obstacles_fence_ok(const Vector3f &place) const;
+    float obstacles_room_m() const;
+    Vector2f obstacles_goal(const Vector2f &home) const;
+
+    struct {
+        AC_Avoid_Return rule;
+        AC_Avoid_ReturnView view;
+        AC_Avoid_ReturnTrack track;
+        AC_Avoid_ReturnSum sum;             // the ways of the companion in this flight. Only a disarm starts it again
+        AC_Avoid_ReturnView::Way way;       // the way to the goal, from the message number way_message
+        uint32_t way_message;               // 0: calculate it again
+        Vector3f points[AC_Avoid_ReturnPath::POINTS];   // a way of the companion
+        Vector3f points_from;               // the position of the vehicle at its checks
+        uint8_t num_points;
+        float path_m;                       // the length of this way
+        uint16_t place;                     // the next place for the fence check
+        bool way_ready;                     // each check is correct
+        AC_Avoid_ReturnPath::Result way_result;
+        Vector2f back;                      // the place on the own track
+        float best_m;                       // the smallest distance to the return point at a stop
+        float start_up_m;                   // the height at the start of the return leg, above the origin
+        float speed_ms;                     // the speed with no obstacle function
+        float speed_set_ms;                 // the speed that wp_nav has
+        bool arrived;                       // the last movement is at its end
+        bool limit_text;
+        bool straight;                      // "straight home" for this Return
+    } obs {};
+#endif
 
     SubMode _state = SubMode::INITIAL_CLIMB;  // records state of rtl (initial climb, returning home, etc)
     bool _state_complete = false; // set to true if the current state is completed
@@ -2053,6 +2179,9 @@ public:
     // inherit constructor
     using ModeGuided::Mode;
     Number mode_number() const override { return Number::FOLLOW; }
+
+    // Vortex: this mode does not call ModeGuided::run(), so it has no automatic takeoff that can become complete
+    bool is_taking_off() const override { return false; }
 
     bool init(bool ignore_checks) override;
     void exit() override;

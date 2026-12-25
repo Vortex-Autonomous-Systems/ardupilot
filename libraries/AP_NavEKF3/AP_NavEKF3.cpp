@@ -11,6 +11,7 @@
 
 #include "AP_DAL/AP_DAL.h"
 
+#include <atomic>
 #include <new>
 
 /*
@@ -801,36 +802,46 @@ bool NavEKF3::InitialiseFilter(void)
         }
         num_cores = 0;
 
+        // Vortex: core and num_cores get their values after the last
+        // constructor. Until then the cores are only in these variables
+        NavEKF3_core *new_core = nullptr;
+        uint8_t new_num_cores = 0;
+
         // count IMUs from mask
         for (uint8_t i=0; i<INS_MAX_INSTANCES; i++) {
             if (_imuMask & (1U<<i)) {
-                coreSetupRequired[num_cores] = true;
-                coreImuIndex[num_cores] = i;
-                num_cores++;
+                coreSetupRequired[new_num_cores] = true;
+                coreImuIndex[new_num_cores] = i;
+                new_num_cores++;
             }
         }
 
         // check if there is enough memory to create the EKF cores
-        if (dal.available_memory() < sizeof(NavEKF3_core)*num_cores + 4096) {
+        if (dal.available_memory() < sizeof(NavEKF3_core)*new_num_cores + 4096) {
             GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "EKF3 not enough memory");
             _enable.set(0);
-            num_cores = 0;
             return false;
         }
 
         //try to allocate from CCM RAM, fallback to Normal RAM if not available or full
-        core = (NavEKF3_core*)dal.malloc_type(sizeof(NavEKF3_core)*num_cores, AP_DAL::MemoryType::FAST);
-        if (core == nullptr) {
+        new_core = (NavEKF3_core*)dal.malloc_type(sizeof(NavEKF3_core)*new_num_cores, AP_DAL::MemoryType::FAST);
+        if (new_core == nullptr) {
             _enable.set(0);
-            num_cores = 0;
             GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "EKF3 allocation failed");
             return false;
         }
 
         // Call constructors on all cores
-        for (uint8_t i = 0; i < num_cores; i++) {
-            new (&core[i]) NavEKF3_core(this, dal);
+        for (uint8_t i = 0; i < new_num_cores; i++) {
+            new (&new_core[i]) NavEKF3_core(this, dal);
         }
+
+        // Vortex: a different thread sees the pointer only after the
+        // constructors, and the number only after the pointer
+        std::atomic_thread_fence(std::memory_order_release);
+        core = new_core;
+        std::atomic_thread_fence(std::memory_order_release);
+        num_cores = new_num_cores;
     }
 
     // Set up any cores that have been created

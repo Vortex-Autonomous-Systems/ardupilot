@@ -34,7 +34,8 @@ build of the fleet branch is a release.
 The image that goes on an aircraft is a controlled build (owner ruling
 S-83). The CI workflow `vortex release image` makes it (item F-23). Each
 push to a `vortex/**` branch starts this workflow. It builds Copter with
-DDS for the Cube Orange+ two times from the same commit. This is the
+DDS and Remote ID for the Cube Orange+ two times from the same commit. Remote ID
+is off until a person sets `DID_ENABLE`. This is the
 configuration that flies. The workflow:
 
 - uses a build container that is pinned by its digest, and a code generator
@@ -42,6 +43,7 @@ configuration that flies. The workflow:
 - uses no build cache;
 - makes sure that the image carries the real commit hash and is not dirty;
 - fails if the image contains the developer failure-creation code;
+- fails if Remote ID is not in the image;
 - compares the two builds byte for byte, and fails if they are different.
 
 Each build keeps the `.apj`, `.abin` and `.bin` files with a `SHA256SUMS`

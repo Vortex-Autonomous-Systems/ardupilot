@@ -694,6 +694,9 @@ protected:
         bool safety_mode_permitted;     // the mode rule permits a safety mode now
         bool mission_permitted;         // no failsafe flies the mission now
         bool (*mode_permitted)(uint32_t mode);  // the mode rule for a mode number, nullptr permits none
+        bool landing_target_limited;    // the vehicle limits the use of the landing target
+        uint64_t boot_us;               // the time since the boot
+        uint64_t utc_us;                // the UTC time, 0 if it is not known
     };
     // the state now
     static CompanionState companion_state();
@@ -714,6 +717,13 @@ protected:
     // upload or a clear. upload_gives_way() is the rule
     void station_takes_upload(const mavlink_message_t &msg, MAV_MISSION_TYPE mission_type);
     static bool upload_gives_way(SourceClass active, SourceClass source);
+    // Vortex: true if the vehicle does this command only while it is
+    // disarmed. This is for the commands that have no armed check of their own
+    static bool command_needs_disarm(const mavlink_command_int_t &packet);
+#if AP_MAVLINK_MSG_SERIAL_CONTROL_ENABLED
+    // Vortex: true if the main loop can wait for this message
+    static bool serial_control_waits(const mavlink_serial_control_t &packet);
+#endif
     // send the count of the refusals, at most one text each 5 s
     void restricted_refusal_text();
     // the command gate. Returns true if the gate gave the result (the
@@ -973,7 +983,7 @@ private:
     uint16_t restricted_refused_count;
     uint32_t restricted_refused_text_ms;
 
-    // Vortex (F-13, CR-0022): send VX_FENCE, VX_MODE, VX_FSAFE and VX_FWAIT
+    // Vortex (F-13, CR-0022): send VX_FENCE, VX_MODE, VX_FSAFE, VX_FWAIT and VX_RETURN
     // (NAMED_VALUE_INT) on the companion's link and on a signed link of the
     // station, and VX_CRASH on the companion's link. See GCS_Companion.cpp.
     void send_vortex_events();
@@ -985,6 +995,7 @@ private:
         AP_Vehicle_ModeStatus::Repeat mode;         // the last VX_MODE
         AP_Vehicle_ModeStatus::Repeat failsafes;    // the last VX_FSAFE
         AP_Vehicle_ModeStatus::Repeat fence_wait;   // the last VX_FWAIT
+        AP_Vehicle_ModeStatus::Repeat return_state; // the last VX_RETURN
         uint32_t crash_count;           // count of the VX_CRASH event in progress
         uint32_t crash_last_ms;         // time of the last VX_CRASH
         uint8_t crash_sends_left;       // sends of that event still to do
@@ -1471,6 +1482,10 @@ public:
 
     void get_sensor_status_flags(uint32_t &present, uint32_t &enabled, uint32_t &health);
     virtual bool vehicle_initialised() const { return true; }
+
+    // Vortex O3: true if the vehicle limits the use of the landing target (AC_PrecLand_Limit). If not, the companion
+    // cannot send LANDING_TARGET
+    virtual bool landing_target_limited() const { return false; }
 
     virtual bool simple_input_active() const { return false; }
     virtual bool supersimple_input_active() const { return false; }

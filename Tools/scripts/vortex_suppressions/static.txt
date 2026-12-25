@@ -16,6 +16,10 @@
 # workflow "test chibios" compiles it with the warnings of the build.
 build:not-in-the-build:libraries/AP_HAL_ChibiOS/Storage.cpp
 
+# A file of the flight controllers also. The change only removes the Remote ID
+# part of the persistent parameters. "test chibios" compiles the file.
+build:not-in-the-build:libraries/AP_HAL_ChibiOS/Util.cpp
+
 # cppcheck cannot read the #if blocks inside the long upstream switch of this
 # file. gcc and clang-tidy read the complete file.
 cppcheck:not-analysed:libraries/RC_Channel/RC_Channel.cpp

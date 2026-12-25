@@ -46,6 +46,8 @@
 #include <AC_AttitudeControl/AC_AttitudeControl_Heli.h>         // Attitude control library for traditional helicopter
 #include <AC_AttitudeControl/AC_PosControl.h>                   // Position control library
 #include <AC_AttitudeControl/AC_CommandModel.h>                 // Command model library
+#include <AC_AttitudeControl/AC_LandingDemand.h>                // Vortex: the descent demand of the land detector
+#include <AC_AttitudeControl/AC_GroundReading.h>                // Vortex: the rangefinders and the ground, for the land detector
 #include <AP_Motors/AP_Motors.h>            // AP Motors library
 #include <Filter/Filter.h>                  // Filter library
 #include <AP_Vehicle/AP_Vehicle.h>          // needed for AHRS build
@@ -106,6 +108,7 @@
 
 #if AP_AVOIDANCE_ENABLED
  #include <AC_Avoidance/AC_Avoid.h>
+ #include <AC_Avoidance/AC_Avoid_ReturnSwitch.h>
 #endif
 #if AP_OAPATHPLANNER_ENABLED
  #include <AC_WPNav/AC_WPNav_OA.h>
@@ -400,6 +403,21 @@ private:
     // update_land_detector()
     bool ground_contact_maybe;
 
+    // Vortex: the descent demand that a landing and a ground contact need.
+    // See update_land_detector()
+    AC_LandingDemand landing_demand;
+
+    // Vortex: the statement of the flight mode in this loop, see descends_to_land()
+    struct {
+        bool stated;
+        bool has_target;
+        float target_d_m;
+    } landing_descent;
+
+    // Vortex: do the downward rangefinders show the ground? See
+    // update_ground_reading()
+    AC_GroundReading ground_reading;
+
     // Vortex F-20: armed ground hold after a landing in GUIDED. See
     // GUID_LAND_HOLD and guided_ground_hold_update()
     struct {
@@ -527,6 +545,11 @@ private:
 
 #if AP_AVOIDANCE_ENABLED
     AC_Avoid avoid;
+#if HAL_PROXIMITY_ENABLED
+    // Vortex: the texts when the obstacle data stops or comes back
+    AC_Avoid_DataWatch obstacle_data_watch;
+    AC_Avoid_ShortRange obstacle_short_range;
+#endif
 #endif
 
     // Rally library
@@ -558,6 +581,18 @@ private:
 #if AC_PRECLAND_ENABLED
     AC_PrecLand precland;
     AC_PrecLand_StateMachine precland_statemachine;
+    // Vortex O3, O4: the limits of the landing target in the present landing
+    AC_PrecLand_Limit precland_limit;
+    // Vortex: what a landing on a target that moves does with no target
+    AC_PrecLand_Lost precland_lost;
+    // Vortex: the present mode is the return after a lost landing target, and precland_return() sets its mode now
+    bool precland_returns;
+    bool precland_sets_mode;
+    // Vortex: the place where the present landing started, and its height above the EKF origin
+    struct {
+        Location loc;
+        float alt_m;
+    } precland_start;
 #endif
 
     // Pilot Input Management Library
@@ -778,6 +813,13 @@ private:
 
     // avoidance.cpp
     void low_alt_avoidance();
+    void obstacle_data_check();
+#if AP_AVOIDANCE_ENABLED && HAL_PROXIMITY_ENABLED
+    bool obstacle_functions_enabled() const;
+#endif
+#if AP_AVOIDANCE_ENABLED
+    bool obstacle_switch_command(const RC_Channel::AuxFuncTrigger &trigger, bool &accepted);
+#endif
 
 #if HAL_ADSB_ENABLED || AP_ADSB_AVOIDANCE_ENABLED
     // avoidance_adsb.cpp
@@ -844,6 +886,8 @@ private:
     bool should_disarm_on_failsafe();
     void do_failsafe_action(FailsafeAction action, ModeReason reason);
     bool landing_continues_in_failsafe() const;
+    bool landing_continues_in_breach() const;
+    bool failsafe_sees_landing() const;
     void announce_failsafe(const char *type, const char *action_undertaken=nullptr);
     bool get_failsafe_status(AP_Vehicle_ModeStatus::Vehicle &v) const override;
 
@@ -883,8 +927,11 @@ private:
     void read_inertia();
 
     // landing_detector.cpp
+    void descends_to_land();
+    void descends_to_land(float target_d_m);
     void update_land_and_crash_detectors();
     void update_land_detector();
+    bool update_ground_reading(bool landed);
     void set_land_complete(bool b);
     void set_land_complete_maybe(bool b);
     void update_throttle_mix();
@@ -904,13 +951,16 @@ private:
         MOTOR_AT_LOWER_LIMIT = 1U <<  9,
         THROTTLE_MIX_AT_MIN  = 1U << 10,
         GROUND_CONTACT_MAYBE = 1U << 11,  // Vortex
+        LANDING_PERMITTED    = 1U << 12,  // Vortex: the descent demand permits a landing
+        SLOW_LANDING         = 1U << 13,  // Vortex: the time of the landing with no demand runs
+        GROUND_READING       = 1U << 14,  // Vortex: the downward rangefinders show the ground
     };
     struct {
         uint32_t last_logged_ms;
         uint32_t last_logged_count;
         uint16_t last_logged_flags;
     } land_detector;
-    void Log_LDET(uint16_t logging_flags, uint32_t land_detector_count);
+    void Log_LDET(uint16_t logging_flags, uint32_t land_detector_count, float height_change_m);
 #endif
 
 #if AP_LANDINGGEAR_ENABLED
@@ -1001,6 +1051,15 @@ private:
     // precision_landing.cpp
     void init_precland();
     void update_precland();
+#if AC_PRECLAND_ENABLED
+    void precland_landing_start();
+    bool precland_return_possible() const;
+    bool precland_battery_lands() const;
+    AC_PrecLand_Lost::Battery precland_battery() const;
+    void precland_return();
+    bool precland_holds_failsafe(FailsafeAction action, ModeReason reason);
+    void precland_mode_selected(Mode::Number mode, Mode::Number mode_before, ModeReason reason);
+#endif
 
     // radio.cpp
     void default_dead_zones();

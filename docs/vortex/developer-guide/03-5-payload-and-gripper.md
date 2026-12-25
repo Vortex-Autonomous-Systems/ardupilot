@@ -237,6 +237,19 @@ decisions are pure functions in `libraries/AP_Gripper/AP_Gripper_Place.h`,
 with the test `libraries/AP_Gripper/tests/test_gripper_place.cpp`. This rule
 is in the fleet since `0ecdbdd169` (gate GREEN, 2026-12-24).
 
+The landing pad can move only the descent of a payload place (O4). The states
+Descent_Start and Descent use LandingTarget::DESCENT_CONTINUES: the descent
+does not stop or slow for the pad. After a refused pad the state Return first
+climbs straight up to the start height, with LandingTarget::NOT_USED. Then it
+flies back to the planned drop point, with LandingTarget::PLANNED_POINT. If the
+aircraft does not reach the height (20 s to 300 s) or the point (20 s to 60 s)
+in its time, `fail_release()` applies with the text "PayloadPlace: release failed, point not
+reached". The motors are then in flight, so the aircraft climbs with the load
+and the mission stops. Each other state uses LandingTarget::NOT_USED. So the pad
+has no effect in the hold, the release, the confirmation and the climb. The
+rules are in [section 3.7](03-7-other-changes.md#the-payload-place). This part
+is built, gate pending.
+
 ## Setup rules that tests enforce
 
 `VortexAirframeParameters` ([chapter 4](04-tests.md)) fails an airframe file

@@ -3,7 +3,9 @@
 # The flight mode is the authority. The companion flies the vehicle (it is
 # "in control") while the vehicle is armed, in GUIDED or in a companion
 # segment of a mission (NAV_GUIDED_ENABLE), the pilot's RC cut-off is off,
-# and the companion was not lost (DDS_LOSS_ACT). The station or the pilot
+# a fence that limits the distance is on (a circle or an inclusion zone, with
+# a FENCE_ACTION that acts), and the companion was not lost (DDS_LOSS_ACT).
+# The station or the pilot
 # gives control with a choice of GUIDED and takes it back with a choice of
 # a different mode.
 
@@ -25,6 +27,7 @@ uint8 REASON_FAILSAFE = 7 # a failsafe of the vehicle selected a mode
 uint8 REASON_COMPANION_MODE_CHANGE = 8 # the companion selected a different mode (land, return)
 uint8 REASON_SEGMENT_END = 9 # the companion segment of the mission ended
 uint8 REASON_OTHER_MODE_CHANGE = 10 # the autopilot or a script selected a different mode
+uint8 REASON_FENCE_OFF = 11 # no fence that limits the distance is on. Also when only this refused the control
 uint8 reason # why the companion last lost control, or the last setpoint timeout
 
 uint8 SETPOINT_NONE = 0
@@ -40,7 +43,7 @@ uint8 setpoint_type # the last setpoint the vehicle accepted
 
 uint8 RESULT_ACCEPTED = 0
 uint8 RESULT_CUT_OFF = 1 # the pilot's RC cut-off switch is on
-uint8 RESULT_NOT_READY = 2 # not in control: not armed, not in GUIDED or its segment, a script item, or the companion was lost
+uint8 RESULT_NOT_READY = 2 # not in control: not armed, not in GUIDED or its segment, a script item, no fence, or the companion was lost
 uint8 RESULT_INVALID = 3 # non-finite, out of range or malformed
 uint8 RESULT_UNSUPPORTED = 4 # not supported by this vehicle
 uint8 RESULT_DENIED = 5 # the vehicle refused (for example the arm, or a mode that is not a safety mode in flight)

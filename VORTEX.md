@@ -146,6 +146,9 @@ Release signing is deferred and will be added to this process later.
     different link (`libraries/GCS_MAVLink/MAVLink_routing.cpp`).
   - The operator gets one text for a link at most each 5 s:
     "MAV3: restricted source, 12 refused".
+- Remote ID (O6) is in the aircraft image, off by default
+  (`docs/vortex/developer-guide/03-11-remote-id.md`). A failure in flight gives
+  texts only. The firmware never writes the ID into the bootloader sector.
 - The maintenance window (S-100), the parameter write ban (S-89) and the DDS
   authority protocol (request, grant, session, trust latch) were removed on
   2026-12-21 (S-121 to S-126). The flight mode is the authority now.

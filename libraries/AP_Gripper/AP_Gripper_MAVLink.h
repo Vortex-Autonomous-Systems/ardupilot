@@ -15,8 +15,8 @@
 
 /*
   Vortex F-9 (owner decisions D-134, D-135, D-142): a gripper that is a
-  payload board on a MAVLink link (MAV_PAY_PORTS), for example the drop
-  release of Ranger. The vehicle sends MAV_CMD_DO_GRIPPER to the board
+  payload board on a MAVLink link (MAV_PAY_PORTS), for example a drop
+  release. The vehicle sends MAV_CMD_DO_GRIPPER to the board
   once for each grab or release command, from any source (a mission item,
   the station, the companion, the pilot's RC switch).
 

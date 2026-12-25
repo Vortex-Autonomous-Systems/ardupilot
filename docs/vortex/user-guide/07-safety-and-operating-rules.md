@@ -241,6 +241,42 @@ cases, the land detector must not detect a landing. The autotests
 `VortexGuidedLandHold` test the other modes, an updraft, and the time in
 GUIDED.
 
+### When the autopilot detects a landing
+
+- While the pilot, the mode or the companion demands a descent, the autopilot
+  detects the landing 1 second after all signs are true.
+- With no descent demand, it needs 10 seconds with no change of height. The
+  motors can also need some seconds to go to idle first. So hold the
+  throttle stick down until the autopilot shows the landing. If the stick goes
+  to the centre at the touchdown, the total can be more than 20 seconds.
+- A downward rangefinder that shows the ground makes this faster: 1 second
+  after the motors are at idle, also with no descent demand. An aircraft with
+  no rangefinder, or with a wrong setup, needs the 10 seconds.
+- In STABILIZE and ACRO, the autopilot does not use the demand.
+
+> **WARNING:** After the touchdown, do not touch the aircraft before it is
+> disarmed. An armed aircraft in LOITER can increase its motor power when a
+> person tilts it.
+
+**Setup of a downward rangefinder.** Do this at the factory setup of each
+aircraft, and after each change of the sensor or of the landing gear:
+
+1. Put the aircraft on a level floor with its landing gear and its load
+   mechanism.
+2. Read the distance of the sensor in the ground station.
+3. Set `RNGFND1_GNDCLR` to this distance.
+4. Make sure that `RNGFND1_MIN` is less than this distance. A sensor that is
+   nearer to the ground than its minimum range cannot show the ground.
+5. Make sure that no cable, load or part of the aircraft is in front of the
+   sensor.
+
+A wrong `RNGFND1_GNDCLR` does not give a landing in the air. The aircraft then
+only stays armed longer after a touchdown.
+
+> **CAUTION:** In a very strong updraft, do not demand a descent if the motors
+> are at idle and the aircraft does not descend. The autopilot can detect a
+> landing in the air. Fly out of the updraft first.
+
 ### Limits that stay
 
 - In flight, the stick disarm does nothing. On SENTINEL and Ranger in
@@ -364,6 +400,10 @@ fly it there. To give control to the companion, select GUIDED again.
 
 Do not add bit 3 (the fence floor). See the fence floor rule.
 
+While the companion flies, keep the circle or the inclusion polygon on. If
+you remove the last outer limit, the companion loses control and the aircraft
+holds ([chapter 5](05-companion-control.md#the-fence-that-the-companion-needs)).
+
 ## The wait in BRAKE at a fence
 
 This rule is for Copter with `FENCE_ACTION` 4 (Brake). It is the owner ruling
@@ -415,7 +455,7 @@ the zone in this time.
 
 CAUTION: With `FENCE_OPTIONS` bit 0, you cannot select a mode while the
 breach stays. The return starts also with this bit. If the aircraft has no
-position, you can select a mode (built, gate pending). Keep this bit clear.
+position, you can select a mode. Keep this bit clear.
 
 ### Limits
 
@@ -423,7 +463,7 @@ position, you can select a mode (built, gate pending). Keep this bit clear.
   lands (ArduPilot).
 - BRAKE needs a position. At a breach with no good position, the aircraft waits
   for the position, 2 s or less, and then it stops. If the position does not come
-  back in this time, the aircraft lands. This rule is built, gate pending.
+  back in this time, the aircraft lands.
 - A fence that you switch off in the wait does not end the wait. The return
   comes.
 - If you set `FENCE_BRK_WAIT` to 0 or change `FENCE_ACTION` in the wait, the
@@ -436,13 +476,154 @@ position, you can select a mode (built, gate pending). Keep this bit clear.
   aircraft does not wait: it flies the straight line home.
 - After a stop at the fence, each RTL that the aircraft starts by itself goes
   to home. It uses no rally point. This rule ends when a person or the
-  companion selects a mode, at the landing and at the disarm. This rule is
-  built, gate pending.
+  companion selects a mode, at the landing and at the disarm.
 - An RTL that you select in the wait can land at a rally point. The same
   applies to an RTL with no stop before it, for example when the battery is
   low before the fence. The rally point must be 300 m or less from the
   aircraft (`RALLY_LIMIT_KM`) and nearer than home.
 - The same way back (SmartRTL) always goes to the start place.
+
+## The stop at obstacles
+
+The companion computer can send the distances of obstacles to the autopilot. In
+LOITER the aircraft then slows, and stops about 2 m before an obstacle
+(`AVOID_MARGIN`). It never moves back or to the side because of an obstacle.
+
+> **CAUTION:** This function is new. No aircraft flew it. It is off by default:
+> `PRX1_TYPE` is 0, and `AVOID_OBS_STOP` is 0. The setup of the model sets 1 for
+> `AVOID_OBS_STOP`, after the sensor is tuned and the reaction time of the model
+> is measured (`AVOID_OBS_DELAY`).
+
+WARNING: With a sensor and `AVOID_OBS_STOP` 0 the aircraft has the behaviour of
+ArduPilot. It then slides along an obstacle and moves back from it. This section
+is about the value 1.
+
+WARNING: The aircraft has this stop only in LOITER and for a velocity target in
+GUIDED. SMART_RTL, LAND, AUTO, BRAKE and POSHOLD fly through an obstacle. RTL
+also does, if `RTL_OBS_ENABLE` is 0 (refer to
+[the Return around obstacles](#the-return-around-obstacles)).
+There is no stop for an obstacle below the aircraft. There is one above it only
+if the aircraft has a sensor that looks up. It operates when the pilot controls
+the climb (for example in LOITER, ALT_HOLD and POSHOLD), and for a velocity
+target in GUIDED.
+
+What the pilot does:
+
+1. Before the flight, set the switch with the function 40 (Proximity Avoidance)
+   to high.
+2. Make sure that the cut-off switch of the companion is off.
+3. Arm the aircraft, and read the texts. With no data the aircraft arms, but it
+   does not stop at an obstacle.
+4. If the arm is refused with "Proximity" and "want > 0.6m", look for an object
+   near the aircraft. If there is no object, the data is false. Set the switch
+   to low, or set the cut-off switch to on. Then arm again.
+5. If the aircraft stops with no obstacle near it, set the switch to low. The
+   aircraft then follows the sticks at once.
+6. If the aircraft does not follow the sticks, select POSHOLD, RTL or LAND.
+
+If the sensor is faulty, the ways out are:
+
+- the switch with the function 40;
+- the cut-off switch of the companion;
+- the parameter `AVOID_ENABLE` from the signed station.
+
+The command "straight home" of the station does not switch this stop off.
+
+The texts:
+
+| Text | Meaning |
+|---|---|
+| "No obstacle data: no stop at obstacles" | There is no data at the arm. The aircraft flies, and it does not stop at an obstacle |
+| "Obstacle data stopped: no stop at obstacles" | The data stopped. The flight goes on, and the aircraft does not stop at an obstacle |
+| "Obstacle data is back" | The stop operates again |
+| "Obstacle range 2.5 m: slow" | The range of the sensor is too short for a stop at `AVOID_MARGIN`. The aircraft flies with 1 m/s or less, and it stops nearer to an obstacle. A return with `RTL_OBS_ENABLE` 1 is slow too: start it early |
+
+The cut-off switch of the companion also stops the obstacle data. The text comes
+then too.
+
+A low battery starts its return and a critical battery starts its landing, also
+when false data holds the aircraft. If `RTL_OBS_ENABLE` is 1, the return can stop
+at an obstacle too.
+
+The range of the sensor limits the speed in LOITER: 4.5 m/s for 10 m, 7.8 m/s
+for 20 m and 10.3 m/s for 30 m. Refer to the
+[developer guide](../developer-guide/03-7-other-changes.md#the-limits). When the
+data stops, this limit stays while you hold the stick. It ends when you move the
+stick back one time.
+
+## The Return around obstacles
+
+With `RTL_OBS_ENABLE` 1 the aircraft stops before an obstacle on its way home in
+RTL. The default is 0: RTL then flies straight home and does not stop.
+
+> **CAUTION:** This function is new. No aircraft flew it.
+
+WARNING: The aircraft climbs at an obstacle, and it cannot see an obstacle above
+it. Do not use this function below a bridge, a roof, a line or trees.
+
+What the aircraft does at an obstacle:
+
+1. It stops and waits (`RTL_OBS_WAIT`, 5 s). The companion computer can give a
+   way around the obstacle. The aircraft then examines the way and flies it.
+2. With no way, it flies back (`RTL_OBS_BACK`, 5 m) and climbs (`RTL_OBS_STEP`,
+   10 m). Then it tries again.
+3. It climbs `RTL_OBS_CLIMB` at most (30 m). Then it holds its place.
+4. It lands at its place when the battery is critical. A low battery changes
+   nothing.
+5. If the obstacle data stops, the aircraft climbs to the largest height and
+   flies straight home. If this climb is less than `RTL_OBS_STEP` (10 m), it
+   holds its place.
+
+A return that starts with a critical battery flies home if no obstacle is on its
+way. At an obstacle it does not wait: it lands there.
+
+WARNING: The landing at a critical battery also comes over water. It goes before
+the parameter `BATT_FS_CRT_ACT`. If an obstacle holds the aircraft over water,
+select "straight home" or an other mode before the battery is critical.
+
+What the pilot does:
+
+- To fly home with no stop, select "straight home" at the station, or set the
+  switch with the function 40 to low. The aircraft then flies through the place
+  of the obstacle.
+- To stop the return, select a different mode. LOITER is the usual one.
+
+"Straight home" of the station acts on the present return only. The station can
+end it. The next return stops at obstacles again. In each other mode the station
+gets the text "Straight home: only in a Return", and nothing changes.
+
+| Text | Meaning |
+|---|---|
+| "Return: obstacle, wait. Way out: straight home" | The aircraft holds before an obstacle. The text comes again each 60 s |
+| "Return: no data, wait. Way out: straight home" | An obstacle stopped the aircraft, and then the obstacle data stopped. The height for a climb is less than `RTL_OBS_STEP`, so the aircraft holds. Select "straight home" only if you see no obstacle. The text comes again each 60 s |
+| "Return: wrong data, wait. Way out: straight home" | The same, but the data does not change while the aircraft moves to the obstacle or away from it |
+| "Return: way not seen, wait. Way out: straight home" | The same, but the sensor does not see the direction to home |
+| "Return: obstacle data is back, wait" | The aircraft continues the normal wait |
+| "Return: way around the obstacle" | The aircraft flies a way of the companion computer |
+| "Return: way around is not free, wait" | The aircraft found an obstacle on this way |
+| "Return: fence off, all ways together max 200 m" | No fence limits the distance. All ways of the companion computer in this flight together have this length at most (`RTL_OBS_WAY`) |
+| "Return: ways at limit. Way out: straight home" | The aircraft refused a way, because the ways together are too long. It continues to wait and to climb. You can select "straight home" |
+| "Return: no way, climb and try again" | The aircraft climbs |
+| "Return: no way, select a mode or straight home" | The aircraft cannot climb higher. It holds until you select something, or until the battery is critical |
+| "Return: way is free" | The aircraft flies home |
+| "Return: no obstacle data, straight home" | The data stopped. The aircraft flies straight home. From a stop at an obstacle it climbs first |
+| "Return: no data of the way, straight home" | The sensor does not see the direction to home. The same action |
+| "Return: wrong obstacle data, straight home" | The data does not change while the aircraft moves to an obstacle or away from it. The same action |
+| "Return: obstacle data is back" | The aircraft stops at obstacles again |
+| "Return: straight home, no avoidance" | You selected "straight home" |
+| "Return: no battery limit, straight home in 300 s" | The critical battery has no action. After this time the aircraft climbs and flies straight home |
+| "Return: wait ended, straight home" | The time limit of 5 minutes ended |
+| "Return: battery critical, land here" | The aircraft lands at its place. If the battery becomes critical during the stop, only the battery texts come, and the mode is LAND |
+
+False data can hold the aircraft until the battery is critical. If the aircraft
+holds and you see no obstacle, select "straight home".
+
+With a circle fence or an inclusion zone, each way of the companion computer has
+a limit, but the number of ways has none. With false data the aircraft can then
+fly many ways in the fence. Select "straight home" to end them.
+
+CAUTION: When you set the switch to low, the limit ends at once. If you hold the
+stick, the aircraft then flies faster.
 
 ## A failsafe in a landing
 
@@ -472,6 +653,103 @@ breach stays. Keep this bit clear.
 
 Without bit 3, a fence breach in a landing starts `FENCE_ACTION`, for
 example RTL. The aircraft can then climb with a low battery.
+
+## The landing pad
+
+This function is off in the aircraft. The owner decides when it goes on.
+
+The companion can see a landing pad with its camera. The aircraft then moves
+to the pad while it lands. This applies in LAND, in the landing part of RTL,
+SMART_RTL and AUTO, and in the descent of a payload place. The companion cannot
+start a landing with it.
+
+- The aircraft moves 5 m at most from the place where the landing starts, with
+  1 m/s at most. These are the defaults: the setup of the model can have other
+  values ([chapter 9](09-parameter-reference.md#landing-pad)). It never goes out
+  of the fence for the pad.
+- CAUTION: The movement to the pad (`PLND_LIM_DIST` at most) does not examine
+  obstacles, also not in a landing after a stop at an obstacle.
+- If the pad is far, the aircraft first moves sideways at its height, and then
+  it goes down. It waits for the pad for 20 s at most by default.
+- Near the ground the aircraft always goes straight down.
+- With a critical battery the aircraft does not wait for the pad.
+- The aircraft needs a downward rangefinder for the pad. Without it, the
+  aircraft lands straight down, and each arm gives a message. Above the range
+  of the rangefinder the aircraft goes straight down and does not use the pad.
+
+If the aircraft cannot use the pad, it lands straight down where it is. With
+`PLND_STRICT` 1 or 2 it first climbs or holds after a lost pad, in the same
+limits. The ground station shows "PrecLand: <reason>, straight down"
+([chapter 8](08-logs-and-troubleshooting.md#the-landing-pad)).
+
+In a payload place the aircraft does not go straight down. It climbs straight
+up to the height where the descent started, because a load can hang on a line.
+Then it flies back to the planned drop point, goes down and releases there. The
+planned drop point is the position of the mission item. If the item has no
+position, it is the place where the descent started. If the aircraft does not
+reach the height (20 s to 300 s) or the point (20 s to 60 s) in its time, it
+does not release: it climbs, and the mission stops.
+
+What the pilot does:
+
+1. To stop the correction, set the cut-off switch, or move the stick, or
+   select a different mode.
+2. To stop the landing, select a different mode. The cut-off switch does not
+   stop the landing.
+
+WARNING: In a payload place the cut-off switch does not stop the drop. The
+aircraft goes straight down where it is, and it releases the load there. To
+stop the drop, select a different mode.
+
+WARNING: The aircraft cannot know that a pad in `PLND_LIM_DIST` is false. For a
+payload place, keep all persons farther than `PLND_LIM_DIST` (5 m by default)
+from the point of the mission item, plus the size of the aircraft. It is not sufficient to keep them away from the pad.
+
+### A landing pad that moves
+
+This function is off (`PLND_OPTIONS` bit 0). It is not permitted in a real
+flight. The simulator shows a deck that moves up and down only as one regular
+movement, and the tests fly only some phases of it. A real sea is different.
+
+CAUTION: In such a landing, do not touch the stick over water. The first
+movement of the stick ends the use of the pad. With `PLND_OPTIONS` bit 1 the
+aircraft uses the pad again when the stick is in its centre. If not, it goes straight
+down at the place that you select with the stick, also into the water. This is
+the rule of ArduPilot: the pilot has priority. The ground station shows
+"PrecLand: stick moved, landing with no pad". To stop the landing, select a
+different mode.
+
+CAUTION: The movement to a pad that moves, and the climb after a lost pad, do
+not examine obstacles.
+
+CAUTION: The last part of the descent (below `PLND_LIM_ALT`) uses no new data.
+It keeps the last speed of the pad. If the aircraft misses the deck, it goes
+down beside the ship and does not stop.
+
+CAUTION: Do not land on a deck that moves more than the limits below. At about
+1 m/s or 1 m/s/s the landing is not certain: the aircraft can find it late or not
+at all. The motors then do not stop.
+
+| Movement of the deck | Limit |
+|---|---|
+| The acceleration up and down | Less than 1 m/s/s |
+| The speed up and down | Less than 1 m/s |
+| Examples of permitted movement | 0.5 m up and down in 5 s or more, 1 m in 7 s or more |
+
+These limits are a calculation for the demanded descent speed (0.5 m/s). The
+simulator tests examine some cases of it, and not the limits. A landing above the
+limits in a test is no permission. The aircraft model can need smaller limits,
+for example for the angle of the deck.
+
+What the pilot does in the last part:
+
+1. If the station shows "PrecLand: no deck below, take control", select a
+   different mode at once and climb.
+2. If it shows "PrecLand: no touchdown, take control", look at the aircraft. If
+   it is on the deck, disarm it. If it flies, select a different mode.
+
+With a critical battery the aircraft lands. `PLND_MOV_BATT` 1 gives a return
+only if this landing used the pad and lost it.
 
 ## Failsafes of the aircraft
 
@@ -511,7 +789,8 @@ On SENTINEL, button B2 (CH10) selects the maximum endurance mode of
 endurance.lua. Then the 10 % RTL only gives a warning. The 5 % Land stays.
 
 For the companion, `DDS_LOSS_ACT` gives the action when its heartbeat
-stops or when its link stops.
+stops or when its link stops. With the action "hold", `DDS_LOSS_WAIT` gives
+the time before the aircraft returns. With 0 it does not return.
 Refer to [chapter 5](05-companion-control.md#the-watchdog).
 
 Each failsafe action of this table that changes the flight mode also ends
@@ -588,3 +867,5 @@ checks:
 7. On Ranger, make sure that the LEDs of buttons A to D are off.
 8. On Ranger, put the SA switch up (LOITER) for take-off.
 9. On Ranger, put the SC switch at the LATCH end.
+10. If the companion flies, make sure that the fence is on and has an outer
+    limit ([chapter 5](05-companion-control.md#the-fence-that-the-companion-needs)).

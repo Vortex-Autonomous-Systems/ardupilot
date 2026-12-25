@@ -592,6 +592,8 @@ public:
     void limit_start(bool continues);
     void limit_init_time_and_location();
     bool limit_breached() const;
+    // Vortex: true if the limits have a time limit
+    bool limit_has_timeout() const { return limit.timeout_ms > 0; }
 
 protected:
 

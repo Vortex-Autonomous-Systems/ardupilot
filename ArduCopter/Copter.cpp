@@ -757,6 +757,12 @@ void Copter::three_hz_loop()
 
     // check if avoidance should be enabled based on alt
     low_alt_avoidance();
+
+    // Vortex: tell the pilot when the obstacle data stops
+    obstacle_data_check();
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    mode_rtl.obstacles_track();
+#endif
 }
 
 // ap_value calculates a 32-bit bitmask representing various pieces of

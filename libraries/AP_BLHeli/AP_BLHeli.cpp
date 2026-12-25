@@ -1384,7 +1384,13 @@ void AP_BLHeli::update(void)
 
     if (initialised || (channel_mask.get() == 0 && channel_auto.get() == 0)) {
         if (initialised && run_test.get() > 0) {
-            run_connection_test(run_test.get() - 1);
+            if (hal.util->get_soft_armed()) {
+                // Vortex: no test, and none after the disarm
+                run_test.set_and_notify(0);
+                GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Disarm to allow the ESC test");
+            } else {
+                run_connection_test(run_test.get() - 1);
+            }
         }
     }
 }

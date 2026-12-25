@@ -369,11 +369,12 @@ def ekf_failsafe_takes_the_vehicle_from_the_companion(flight):
 
 
 def circle_fence_breach_takes_the_vehicle_from_the_companion(flight):
-    """The vehicle is outside the circle fence when the operator enables it. The fence action wins (S-122).
+    """The vehicle is outside the circle fence when the operator makes it smaller. The fence action wins (S-122).
 
-    The companion flies 40 m north of home. The operator sets a circle of
-    30 m (the smallest value of `FENCE_RADIUS`) with the action RTL or land,
-    and enables the fence. The vehicle is 10 m outside: more than the
+    The fence is on for the full flight: the companion has no control
+    without it. The companion flies 40 m north of home. The operator sets a
+    circle of 30 m (the smallest value of `FENCE_RADIUS`) with the action
+    RTL or land. The vehicle is 10 m outside: more than the
     margin of 2 m (`FENCE_MARGIN`)."""
     companion = flight.companion
     _ensure_control(flight)
@@ -385,21 +386,17 @@ def circle_fence_breach_takes_the_vehicle_from_the_companion(flight):
     wait_until(lambda: flight.gcs.local().x > 38.0, 60, "the vehicle 40 m north of home")
     _wait_stopped(flight)
     companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 1, 0)))
-    old = {name: flight.gcs.param_get(name) for name in ("FENCE_TYPE", "FENCE_RADIUS", "FENCE_ACTION")}
+    old = {name: flight.gcs.param_get(name) for name in ("FENCE_RADIUS", "FENCE_ACTION")}
     try:
-        flight.gcs.param_set("FENCE_TYPE", 2)
-        flight.gcs.param_set("FENCE_RADIUS", 30)
         flight.gcs.param_set("FENCE_ACTION", 1)
-        took, mode = _failsafe_wins(flight, RETURN_MODES, 10, lambda: flight.gcs.fence_enable(True))
+        took, mode = _failsafe_wins(flight, RETURN_MODES, 10, lambda: flight.gcs.param_set("FENCE_RADIUS", 30))
     finally:
-        flight.gcs.fence_enable(False)
         for name, value in old.items():
             flight.gcs.param_set(name, value)
-    wait_until(lambda: flight.gcs.fence_enabled() is False, 5, "fences reported as disabled")
     _control_stays_away(flight)
     companion.stop_stream()
     given = _station_gives_control_back(flight)
-    return f"mode {_mode_names((mode,))} {took:.2f}s after the fence was enabled; control again {given:.2f}s after GUIDED"
+    return f"mode {_mode_names((mode,))} {took:.2f}s after the fence was smaller; control again {given:.2f}s after GUIDED"
 
 
 def battery_low_takes_the_vehicle_from_the_companion(flight):

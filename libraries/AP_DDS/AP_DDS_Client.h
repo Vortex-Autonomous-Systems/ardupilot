@@ -469,6 +469,9 @@ public:
     //! @brief Action taken when the companion heartbeat is lost
     AP_Int8 loss_action;
 
+    //! @brief Wait in s before the return with the loss action hold, 0 is off
+    AP_Int16 loss_wait_s;
+
     //! @brief RC channel which locks the companion out when high
     AP_Int8 rc_cutoff_channel;
 

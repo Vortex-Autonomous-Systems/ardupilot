@@ -13,10 +13,13 @@ the control back.
 import math
 import time
 
-from harness import check, critical, stays_true, wait_until
+from harness import SKIP_TEXT, check, critical, stays_true, wait_until
 from helpers import (
     check_arming_needs_the_cutoff,
+    check_fast_entry_ends_the_loss,
+    check_fence_off_ends_control,
     check_fence_refuses_a_far_target,
+    check_loss_wait_returns,
     check_mode_block,
     check_mode_rule_in_flight,
     companion_selects_guided_on_the_ground,
@@ -32,6 +35,7 @@ from helpers import (
     stop_and_hold,
     wait_stopped,
 )
+from pymavlink import mavutil
 
 from ardupilot_msgs.msg import AttitudeSetpoint, ControlStatus, TrajectorySetpoint
 from ardupilot_msgs.srv import VehicleCommand
@@ -209,6 +213,87 @@ def position_target_outside_the_fence_is_refused(flight):
     check(flight.gcs.mode() == GUIDED and flight.gcs.armed(), "mode or arming changed")
 
 
+def fence_off_ends_control(flight):
+    """Owner ruling 2026-12-24: the station switches the fence off on the way to a position target. The control
+    ends with the reason FENCE_OFF, and the vehicle stops. With the fence on the companion has control again."""
+    ended, again = check_fence_off_ends_control(flight, GUIDED, distance_m=60, moving=1.0, stopped=0.4)
+    return f"control ended {ended:.2f}s after the fence went off, and came back {again:.2f}s after it was on"
+
+
+def segment_with_no_fence_always_ends(flight):
+    """Owner ruling 2026-12-24: a companion segment of a mission with no time limit has an end when the fence is off.
+
+    The mission has the segment and a waypoint 15 m north. First the fence is
+    off at the start, and no companion sends a heartbeat: the rover skips the
+    segment with one text and drives to the waypoint. Then the fence goes off
+    in the segment, while the companion drives and sends its heartbeat: the
+    rover stops, and after DDS_HB_TIMEOUT (3 s here) it returns
+    (DDS_LOSS_ACT 1)."""
+    companion, gcs = flight.companion, flight.gcs
+    ensure_control(flight, GUIDED)
+    here = gcs.get("GLOBAL_POSITION_INT", max_age=5)
+    check(here is not None, "no position for the mission")
+    m = mavutil.mavlink
+    relative = m.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+    # 15 m north: 1 degree of latitude is 111.3 km
+    north_of_here = here.lat + int(15 / 111300 * 1e7)
+    mission = [
+        # item 0 is the home item
+        (m.MAV_FRAME_GLOBAL, m.MAV_CMD_NAV_WAYPOINT, 0, 0, 0, 0, here.lat, here.lon, here.alt / 1000.0),
+        (relative, m.MAV_CMD_NAV_GUIDED_ENABLE, 1, 0, 0, 0, 0, 0, 0),
+        (relative, m.MAV_CMD_NAV_WAYPOINT, 0, 0, 0, 0, north_of_here, here.lon, 0),
+    ]
+    start = gcs.local()
+    old = {name: gcs.param_get(name) for name in ("DDS_LOSS_ACT", "DDS_HB_TIMEOUT", "MIS_RESTART")}
+    try:
+        # each choice of AUTO starts the mission at its first item
+        gcs.param_set("MIS_RESTART", 1)
+        gcs.param_set("DDS_LOSS_ACT", 1)
+        gcs.param_set("DDS_HB_TIMEOUT", 3000)
+        result = gcs.mission_upload(mission)
+        check(result == m.MAV_MISSION_ACCEPTED, f"the mission upload gave the result {result}")
+
+        # the fence is off at the start of the segment
+        gcs.fence_enable(False)
+        companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
+        companion.heartbeat_enabled = False
+        since = time.monotonic()
+        gcs.set_mode(AUTO)
+        gcs.wait_text(SKIP_TEXT, since, "no text for the skipped segment", timeout=5)
+        wait_until(lambda: gcs.local().x - start.x > 11, 60, "the waypoint after the skipped segment")
+        check(gcs.mode() == AUTO, f"the mode is {gcs.mode()} after the skipped segment, expected AUTO")
+        texts = gcs.count_text(SKIP_TEXT, since)
+        check(texts == 1, f"the stations got the text of the skip {texts} times")
+
+        # the fence goes off in the segment
+        gcs.fence_enable(True)
+        companion.heartbeat_enabled = True
+        station_gives_control(flight, GUIDED)
+        gcs.set_mode(AUTO)
+        wait_until(
+            lambda: status(flight).segment and status(flight).in_control, 5, "control in the segment with the fence on"
+        )
+        companion.stream(companion.pub_traj, companion.trajectory(NED, velocity=(0, 2, 0)))
+        wait_until(lambda: gcs.ground_speed() > 1.2, 25, "rover under companion control in the segment")
+        off = time.monotonic()
+        gcs.fence_enable(False)
+        companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
+        check(gcs.mode() == AUTO, "the fence off changed the mode at once")
+        gcs.wait_text("ExtCtrl: fence off, returning", off, "no loss action in the segment with no fence", timeout=8)
+        took = time.monotonic() - off
+        check(took > 2.5, f"the loss action came {took:.1f}s after the fence went off, before its time")
+        wait_until(lambda: gcs.mode() in (RTL, SMART_RTL), 3, "the return of the loss action")
+    finally:
+        companion.stop_stream()
+        companion.heartbeat_enabled = True
+        gcs.fence_enable(True)
+        for name, value in old.items():
+            gcs.param_set(name, value)
+    station_gives_control(flight, GUIDED)
+    wait_stopped(flight, limit=0.3, horizontal=True, timeout=20)
+    return f"segment skipped at its start; return {took:.1f}s after the fence went off in the segment"
+
+
 def mode_service_accepts_only_safety_modes(flight):
     """Owner ruling R2: while the rover is armed the mode service refuses each mode that is not a safety
     mode, GUIDED and AUTO included. A safety mode that the operator stops with FLTMODE_GCSBLOCK is refused also."""
@@ -264,7 +349,14 @@ def heartbeat_loss_holds(flight):
     finally:
         companion.heartbeat_enabled = True
     companion.wait_control(True, 2)
+    check_fast_entry_ends_the_loss(flight, HOLD, GUIDED)
     return f"companion lost {released:.2f}s after it died; control again with the next heartbeat"
+
+
+def lost_companion_returns_after_the_wait(flight):
+    """The action hold with DDS_LOSS_WAIT: the rover stops and waits, and then it drives home."""
+    took = check_loss_wait_returns(flight, GUIDED, (RTL, SMART_RTL))
+    return f"returning {took:.1f}s after the start of the wait (mode {flight.gcs.mode()})"
 
 
 def heartbeat_loss_returns_home(flight):
@@ -334,9 +426,12 @@ SCENARIOS = [
     unsupported_setpoints_are_refused,
     position_target_is_driven_without_a_stream,
     position_target_outside_the_fence_is_refused,
+    fence_off_ends_control,
+    segment_with_no_fence_always_ends,
     mode_service_accepts_only_safety_modes,
     pilot_mode_switch_takes_control,
     heartbeat_loss_holds,
+    lost_companion_returns_after_the_wait,
     heartbeat_loss_returns_home,
     stop_and_disarm,
 ]

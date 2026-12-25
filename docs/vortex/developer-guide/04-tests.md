@@ -9,8 +9,8 @@
 
 > **CAUTION:** The rules of 2026-12-23 (R1 to R7) are in the fleet since
 > `0ecdbdd169` (gate GREEN, 2026-12-24). A green gate is a proof in
-> simulation. No aircraft flew this firmware. This page does not give the
-> result of a run: the gate record of a commit gives it. The rule for each change is in [section 4.9](#49-a-test-for-each-rule-r7).
+> simulation. No aircraft flew this firmware. This page does not give a gate
+> result: the gate record of a commit gives it. The rule for each change is in [section 4.9](#49-a-test-for-each-rule-r7).
 
 ## 4.1 The test layers
 
@@ -57,6 +57,13 @@ real test.
 | `VortexLandDetectorNoFalseGroundContact` | `arducopter.py` | Copter | F-16: the ground-contact relax does not act in the air in four cases with the motors near the lower limit. No GROUND_CONTACT_MAYBE above 2 m |
 | `VortexLandDetectorAllPositionModes` | `arducopter.py` | Copter | F-20: after a touchdown while the horizontal target moves away, the land detector detects the landing and the vehicle disarms, in GUIDED (velocity target, position target below the ground), CIRCLE, RTL and AUTO (a waypoint below the ground) |
 | `VortexLandDetectorUpdraftHold` | `arducopter.py` | Copter | F-20: a vehicle that holds its altitude in an updraft that puts the motors at the lower limit gives no GROUND_CONTACT_MAYBE above 2 m, in LOITER, GUIDED and LAND. The log proves that the other signs were true |
+| `VortexLandDetectorUpdraftLong` | `arducopter.py` | Copter, T1d | Holds of 60 s in an updraft that puts the motors at the lower limit, in GUIDED, LOITER, BRAKE, AUTO and RTL: no landing above 2 m, and no ground hit after the updraft. The vehicle demands no descent in these holds |
+| `VortexLandDetectorSecondUpdraft` | `arducopter.py` | Copter, T1d | GUIDED after the takeoff, two types of a GUIDED position target, RTL at its final height, and FOLLOW. An updraft lifts the vehicle, and a second updraft stops its descent to the held height for 25 s, with the motors at the lower limit: no landing. The log must show all signs of a landing and the demanded descent together for 2 s or more |
+| `VortexLandDetectorUsualLanding` | `arducopter.py` | Copter, T1d | LAND, RTL, AUTO, GUIDED, LOITER and ALT_HOLD go down to land: each landing comes less than 5 s after the touchdown, with a demand |
+| `VortexGuidedTakeoffState` | `arducopter.py` | Copter, T1d | A change from GUIDED to FOLLOW in the climb of a takeoff gives IN_AIR in 3 s, and so does the change back: GUIDED then holds the height, and the takeoff does not continue. GUIDED_NOGPS climbs with an attitude target after a takeoff command, and it gives IN_AIR |
+| `VortexLandDetectorEndOfDemand` | `arducopter.py` | Copter, T1d | Touchdowns at which the descent demand ends, without and with a rangefinder. A touchdown with no demand gives a slow landing |
+| `VortexLandDetectorConstantRangefinder` | `arducopter.py` | Copter, T1d | A rangefinder with a constant low reading gives no landing in an updraft. A hold that starts at 1.5 m with a correct rangefinder gives no ground reading |
+| `VortexLandDetectorGroundHeight` | `arducopter.py` | Copter, T1d | Landings in GUIDED on ground that is higher and lower than home. The vehicle holds a target above the lower ground, with no updraft |
 | `VortexGuidedLandHold` | `arducopter.py` | Copter | F-20 (S-82): the armed time of `GUID_LAND_HOLD` after a touchdown in GUIDED, a new takeoff in this time, the disarm at its end, a mode change and a disarm command in this time, and the default 0 |
 | `VortexBaroLateCalibration` | `arduplane.py` | Plane | F-14: a baro with no data at boot is calibrated later, only while disarmed. A baro that is never healthy still blocks arming |
 | `VortexBaroLateCalibrationSpread` | `arduplane.py` | Plane | F-26 B (BARO-1): noise of 50 m (`SIM_BAR2_RND`) keeps the late calibration away for 15 s. After the noise goes, the calibration comes at least 2 s later, one time. It does not prove the minimum of 8 samples, or the restart on a sample that is not healthy |
@@ -66,7 +73,7 @@ real test.
 | `VortexSimImuSaturation` | `vehicle_test_suite.py` | Copter | F-6: IMU saturation per instance, and the clip count |
 | `VortexSimGpsFixType` | `vehicle_test_suite.py` | Copter | F-6: the simulated GPS fix type |
 | `VortexSigningExemption` | `vehicle_test_suite.py` | Copter | F-5: only the declared ports may accept unsigned MAVLink. A wrong exemption fails pre-arm, forced arming too. F-18 (S-114): each change of bit 0 or `MAV_ADSB_PORT` has a reboot after it |
-| `VortexCompanionLinkRestricted` | `vehicle_test_suite.py` | Copter | F-18 (S-125, S-127, R1, R3, R5): the companion's link and each onboard-computer component id have the permitted list. The companion uploads and clears the mission and the rally points (also armed), reads files, writes a file in the scripts folder and restarts the vehicle. It cannot write a tuning parameter or a parameter that is not on the list, change the fence or the signing key, arm, or send a fence, home, reset, switch or motor command. The signed station can (F-11) |
+| `VortexCompanionLinkRestricted` | `vehicle_test_suite.py` | Copter | F-18 (S-125, S-127, R1, R3, R5): the companion's link and each onboard-computer component id have the permitted list. The companion uploads and clears the mission and the rally points (also armed), reads files, writes a file in the scripts folder and restarts the vehicle. The stored parameters stay after the restart. It cannot write a tuning parameter or a parameter that is not on the list, change the fence or the signing key, arm, or send a fence, home, reset, switch or motor command. The signed station can (F-11) |
 | `VortexCompanionProtectedParameters` | `vehicle_test_suite.py` | Copter, Plane | F-18, F-19 (R1): the companion cannot write a dangerous parameter (failsafes, fence, arming checks, ports, outputs, RC switches, motors, scripts). The value, the outputs and the armed state stay. It cannot write a tuning parameter, disarmed and armed (owner ruling of 2026-12-24). The station writes the same value (positive control). A build with DDS also writes and ends the update lease |
 | `VortexOperatorOnlyList` | `vehicle_test_suite.py` | Copter | CR-0003 (R1): the parameters that the companion can write are exactly the permitted list. It writes each parameter of the vehicle with its present value. The vehicle accepts only `DDS_UPD_LOCK` (a build with DDS), and nothing with no DDS |
 | `VortexParamErrorLink` | `vehicle_test_suite.py` | Copter | F-18: the PARAM_ERROR for a parameter that does not exist goes only to the link that asked. The test asks on two links |
@@ -106,14 +113,23 @@ real test.
 
 The files are in `Tools/autotest`. `vortex_access_tests.py`,
 `vortex_fault_tests.py`, `vortex_fence_wait_tests.py`,
-`vortex_mission_tests.py` and `vortex_status_tests.py` are mixins of the vehicle
-suites. The CI jobs are these:
+`vortex_mission_tests.py`, `vortex_obstacle_tests.py`,
+`vortex_precland_tests.py`, `vortex_remoteid_tests.py`,
+`vortex_return_tests.py` and `vortex_status_tests.py` are mixins of the
+vehicle suites. `vortex_sensor_record.py` keeps a record of the simulated
+sensors. The CI jobs are these:
 
 | Short name | Job |
 |---|---|
 | T3a | `test copter`, job `sitltest-copter-tests3a` |
+| T1d | `test copter`, job `sitltest-copter-tests1d` |
 | T1b | `test copter`, job `sitltest-copter-tests1b` |
 | T1c | `test copter`, job `sitltest-copter-tests1c` |
+| T1f | `test copter`, job `sitltest-copter-tests1f` (the tests of candidate 5) |
+| T1g | `test copter`, job `sitltest-copter-tests1g` (the landing pad, the first half) |
+| T1h | `test copter`, job `sitltest-copter-tests1h` (the stop at obstacles) |
+| T1i | `test copter`, job `sitltest-copter-tests1i` (the Return around obstacles, the second half) |
+| T1j | `test copter`, job `sitltest-copter-tests1j` (the landing pad, the second half) |
 | P1b | `test plane`, job `sitltest-plane-tests1b` |
 | QP | `test plane`, job `sitltest-quadplane` |
 | R | `test rover` |
@@ -129,6 +145,8 @@ on hardware: the vehicle is a generic quad in SITL (S-77).
 |---|---|---|---|---|---|
 | `VortexAccessCommands` | access | Copter, T3a | R1 | Each command off the list gets DENIED, as COMMAND_LONG and COMMAND_INT, disarmed and in flight. Dangerous values have no effect. The station moves an output and home | DDS commands |
 | `VortexAccessReboot` | access | Copter, T3a and CopterDDS | R1 | Each reboot with a second meaning, and each reboot while armed, gets DENIED. The plain reboot is accepted. In CopterDDS: the bootloader only with the update lease | The bootloader of a real flight controller |
+| `VortexAccessArmedCommands` | access | Copter, T3a | 2026-12-24 | While armed, the station gets FAILED and a text for the write of the bootloader, the reset of the parameters, the DFU mode, the compass calibration from a yaw and the bind of the RC receiver. A saved parameter stays. Disarmed, SITL answers the bootloader command with UNSUPPORTED (control) | The write of the flash of a board |
+| `VortexAccessArmedSerialControl` | access | Copter, T3a | 2026-12-24 | While armed, a SERIAL_CONTROL message with a time or with the blocking flag has no effect and gives a text. A message with no wait locks a port. Disarmed, a message with a time also locks it (control) | The ESC test (`SERVO_BLH_TEST`): SITL does not have that code |
 | `VortexAccessMessageList` | access | Copter, T3a | R1 | Each message id of the dialect off the list gives a refusal. The listed ones give none | The effect of each message |
 | `VortexAccessMessageEffects` | access | Copter, T3a | R1 | The serial lock, a device write, a GPS position, the time and the log erase have no effect from the companion | Real CAN or device buses |
 | `VortexAccessMissionItems` | access | Copter, T3a | R3 | The writable mission items are exactly the list. A refused item leaves the old mission | The flight of each permitted item |
@@ -147,9 +165,10 @@ on hardware: the vehicle is a generic quad in SITL (S-77).
 | `VortexAccessLeaseInFlight` | access | Copter, DDS | S-150, R1 | In flight the companion cannot set the update lock. It can write 0, and the vehicle arms after the landing | Plane and Rover |
 | `VortexAccessLeaseWatchdog` | access | Copter, DDS | S-150 | A watchdog reset in flight clears a saved update lock, and the forced arm of the station starts the motors. After a reset on the ground the lock stays | An arm of an aircraft that falls: SITL starts again on the ground |
 | `VortexFaultSegmentFailsafe` | fault | Copter, DDS | R2, F-24 | A failsafe that flies the mission ends the companion segment, and the mission continues to the landing | Plane and Rover |
+| `VortexAccessFenceRule` | access | Copter, DDS | Owner ruling 2026-12-24 | With the fence off the station flies in GUIDED with no text, and a mission with a companion segment goes to its end with no person. When the fence goes off in the segment, the loss action comes. With the action "hold" the vehicle holds, and with the fence on again the watchdog operates | A real companion: the flight `copter_latch` has it |
 | `VortexAccessCutOff` | access | Copter, DDS | R2, R3, S-101 | With the cut-off on, no gripper, mode, mission write, item selection, turn or disarm of the companion | The DDS refusals |
-| `VortexAccessRover` | access | Rover, R | R1, R2 | The mode rule and the command list on a Rover | Rover failsafes other than RC loss |
-| `VortexAccessPlane` | access | Plane, P1b | R1, R2 | The mode rule and the command list on a Plane | RTL_AUTOLAND |
+| `VortexAccessRover` | access | Rover, R | R1, R2, O3 | The mode rule and the command list on a Rover. A correct LANDING_TARGET of the companion is refused | Rover failsafes other than RC loss |
+| `VortexAccessPlane` | access | Plane, P1b | R1, R2, O3 | The mode rule and the command list on a Plane. A correct LANDING_TARGET of the companion is refused | RTL_AUTOLAND |
 | `VortexAccessQuadPlane` | access | QuadPlane, QP | R2 | The VTOL safety modes, and no replacement of a mode of the station | Forward flight |
 | `VortexPayloadPlaceRelease` | fault | Copter, T3a | F-21, R6 | A confirmed release goes on. After a touchdown with no release the aircraft stays on the ground. In the air it climbs and holds | A real board, and uneven ground |
 | `VortexFaultPlaceLink` | fault | Copter, T3a | R6 | With no board link, or a link lost after the release, the aircraft stays on the ground | A link that returns |
@@ -170,6 +189,26 @@ on hardware: the vehicle is a generic quad in SITL (S-77).
 | `VortexFaultPlaneFenceType` | fault | Plane, P1b | F-24 | From the default type 4, the added ceiling is active: the climb gives a breach and RTL, and the plane flies below the ceiling again | A type that the station removes in the fence return |
 | `VortexFaultCutOffInReturn` | fault | Copter, DDS | F-19, F-24 | The cut-off on and off in a battery RTL does not stop the return | Other failsafes |
 | `VortexFaultCompanionAndRCLoss` | fault | Copter, DDS | F-19, F-24 | The companion and the RC link are lost in each sequence, in a segment | A real companion: no heartbeat comes over DDS here |
+| `VortexFaultCompanionLossWait` | fault | Copter, DDS | Owner ruling 2026-12-24 | In a segment: the hold, the texts and SMART_RTL at the end of `DDS_LOSS_WAIT`. A low battery returns at once. A station loss, a fence stop, the yaw stick, LOITER and the value 0 in the wait. The fence off gives the same wait | The wait in GUIDED and a real companion: the companion flights have them. The wait of 300 s: the wait is 30 s |
+| `VortexPrecLandUsed` | precland | Copter, T1g | O4 | LAND, RTL, SMART_RTL and a mission land on a pad at 3 m, with 1 m/s. In LOITER, GUIDED and the cruise of RTL the pad has no effect | A real camera, and wind |
+| `VortexPrecLandRefused` | precland | Copter, T1g | O3, D4 | A pad at 6.5 m, out of the fence, in the margin of a circle, of a polygon and of an exclusion zone, with a jump, with values that are not finite or with old data: the aircraft lands straight down. After a loss at 5 m and at 1 m there is no climb | The union of areas (`FENCE_OPTIONS` bit 1) |
+| `VortexPrecLandTime` | precland | Copter, T1g | O3, D3 | The pad stops the descent for 20 s, then the aircraft lands. The limit also ends the hold of `PLND_STRICT` 2 | The climb of `PLND_RET_MAX` |
+| `VortexPrecLandRetry` | precland | Copter, T1g | O3 | With the ArduPilot defaults of `PLND_STRICT` and `PLND_RET_MAX`, with `PLND_RET_BEHAVE` 1 (the retry flies to the pad) and 0 (it flies back to the place of the loss): the time limit ends a retry, the retry has the speed limit, and a different pad after a retry is a jump | More than one retry in a landing (the GTest has it) |
+| `VortexPrecLandMoving` | precland | Copter, T1g | O3 | `PLND_OPTIONS` bit 0: with `PLND_MOV_SPD` 0 and with no fence the vehicle does not follow a pad that moves. With both it follows a pad with 1.5 m/s and with 4 m/s down to 0.25 m | A touchdown on a deck: the ground of SITL does not move with the pad |
+| `VortexPrecLandMovingLost` | precland | Copter, T1g | O3 | `PLND_MOV_LOST`: a lost radio starts the RTL to a pad that moves. After a loss of 5 s the aircraft climbs, holds and tries again. With no pad it waits at `PLND_ALT_MAX`, holds, and lands. Far from home a lost pad starts one RTL. `VX_MODE` gives this return the class 14 (other). LAND of the station in the hold is a landing straight down | The cut-off in the hold (the GTests have the rule) |
+| `VortexPrecLandMovingFence` | precland | Copter, T1g | O3 | A breach in the approach to a pad that moves, and in the hold after a lost pad, gives RTL, also with `FS_OPTIONS` bit 3. Control: with `PLND_OPTIONS` 0 the same breach does not stop the landing | The other values of `FENCE_ACTION` |
+| `VortexPrecLandMovingLastPart` | precland | Copter, T1g | O3 | A lost radio, a lost station, a low and a critical battery and a breach do not change the last part. "Terminate" stops the motors there. Control: a lost radio in the approach gives RTL | A failsafe of the navigation in the last part |
+| `VortexPrecLandMovingUpdraft` | precland | Copter, T1g | O3 | An updraft puts the motors at the lower limit for 30 s of the search and 30 s of the hold: no landing, and the motors do not stop. The log must show each sign of a landing, and no accepted sign | The climb after a lost pad |
+| `VortexPrecLandMovingBattery` | precland | Copter, T1g | O3 | `PLND_MOV_BATT` 1, and a critical battery selects LAND far from home. After a lost pad the aircraft returns (the control). With no pad it lands. If the battery stopped an RTL or an AUTO_RTL, a lost pad starts no other return | The stop of the Return at an obstacle (`VortexReturnMovingPad`) |
+| `VortexPrecLandDeck` | precland | Copter, T1j | O3 | A touchdown on the simulated ship with 5 m/s: the aircraft does not lean against the movement, the motors stop, and the aircraft stays on the deck | A deck that goes up and down (`VortexPrecLandDeckHeave`), or that has an angle |
+| `VortexPrecLandDeckHeave` | precland | Copter, T1j | O3 | 16 landings on a deck that goes up and down, 2 m above the ground. The times of the touchdown and of the landing agree with the calculation of [section 3.10](03-10-land-detector.md#a-deck-that-moves), for the demanded speed in the log. With an amplitude of 1 m and a period of 5 s there is no landing, and the pilot gets one text. With 6 s the test prints the landing and examines only the touchdown | All phases of the deck, a sea with more than one period, an angle of the deck, and a ship that also has a speed |
+| `VortexPrecLandBattery` | precland | Copter, T1j | D5 | A pad at 4.5 m stops the descent with a good battery, and not with a critical battery | The battery of the aircraft |
+| `VortexPrecLandPlace` | precland | Copter, T1j | O4 | A payload place with a good pad, with no pad and with three false pads: the aircraft stays in the 5 m. After a refusal it climbs to the start height, flies back and releases in 1 m of the planned point. The load on its line of 2 m is on the ground at the release. The pad has no effect after the start of the release | A load below the aircraft |
+| `VortexPrecLandPlaceReturn` | precland | Copter, T1j | O4 | A lost pad and a pad that is not reached: the release is in 1 m of the planned point. Each way back starts after the climb to the start height. No way back in 20 s: no release, and the mission stops | A wind that stops the way back: a low `WP_SPD` does it here. A climb that does not end (the GTest has it) |
+| `VortexPrecLandPlaceReturnUpdraft` | precland | Copter, T1j | none ([section 3.10](03-10-land-detector.md)) | The aircraft carries its load and holds the start height. An updraft lifts it, and it goes down in a weaker updraft. A second updraft stops it with the motors at the lower limit for 25 s. All signs of a landing and the demanded descent are there for 2 s or more (log), and there is no landing. The way back ends after its 60 s, and the aircraft comes back to the start height | An updraft in the climb to the start height |
+| `VortexPrecLandRangefinder` | precland | Copter, T1j | O3 | With no rangefinder the arm gives one text, and the landing goes straight down with no text. Above the range of the sensor the pad moves nothing, and below it the vehicle uses the pad. A sensor that the pilot switches off ends the use after 1 s | A gap of less than 1 s (the GTest has it) |
+| `VortexPrecLandOff` | precland | Copter, T1j | D8 | With `PLND_ENABLED` 0 the pad has no effect | |
+| `VortexPrecLandCutOff` | precland | Copter, DDS | O4 | The cut-off stops the correction at once, and its end does not start it again. In a payload place the release is in 1 m of the place of the cut-off | |
 | `VortexFenceWaitSameWay` | wait | Copter, T1c | 2026-12-24 | The default of `FENCE_BRK_WAIT` is 300 s. A breach gives BRAKE, the full wait, one reminder and SMART_RTL. The way back leaves the zone where the vehicle went in, does not go into it again and ends at home | The wait of 300 s in flight: the wait is 20 s |
 | `VortexFenceWaitLinkLoss` | wait | Copter, T1c | 2026-12-24 | An RTL of an RC loss stops at the zone and waits. RC loss, RC return and station loss in the wait do not change its time. An RC loss on the way back does not change the way | The other values of `FS_THR_ENABLE` and `FS_GCS_ENABLE` (the GTest has them) |
 | `VortexFenceWaitLowBattery` | wait | Copter, T1c | 2026-12-24 | A low battery before the zone: RTL across it with no stop. A low battery in the wait: RTL at once, also with `BATT_FS_LOW_ACT` 0. A person in LOITER at the zone: RTL at once | The low level on the way back (`VortexFenceWaitRally` has it), and the critical level (`VortexFenceWaitCriticalBattery` has it) |
@@ -190,7 +229,47 @@ on hardware: the vehicle is a generic quad in SITL (S-77).
 | `VortexMissionUploadBadItem` | mission | Copter, T3a | R4 | A wrong item or jump target, too many items or a second source change nothing | No memory for the upload (a GTest has it) |
 | `VortexMissionUploadFile` | mission | Copter, T3a | R4 | A mission file over FTP is all or nothing | A file from a real station |
 | `VortexMissionUploadLarge` | mission | Copter, T3a | R4 | An upload of 250 items gives no long loop in SITL | The loop time on a Cube (`PM.MaxT`, open) |
+| `VortexMissionPausedState` | mission | Copter, T1f | none ([section 3.7](03-7-other-changes.md#the-state-of-a-paused-mission-copter)) | After a pause and then BRAKE or GUIDED, MISSION_CURRENT does not give "paused". A pause in AUTO gives it, and a resume ends it | The pause of GUIDED, which has no state in MISSION_CURRENT |
 | `VortexMissionUploadPlane` | mission | Plane, P1b | R4 | The same on Plane, and an empty mission gives RTL | QuadPlane |
+| `VortexRemoteIdOff` | remoteid | Copter, T1f | O6 | With the default there is no message, no text and no change of the arm, also with a station and a module that send. `DID_ENABLE` 1 acts after a reboot and says so. After the reboot the messages come | The DroneCAN code |
+| `VortexRemoteIdArm` | remoteid | Copter, T1f | O6 | With `DID_OPTIONS` 0 the vehicle arms and gives texts. With bit 0 each missing part refuses the normal and the forced arm with its own text. Bit 2 has no effect on the ID | A write into the flash of a board (the image check finds that code) |
+| `VortexRemoteIdFlight` | remoteid | Copter, T1f | O6 | The rate and the content of the data for the module. A lost module, a module error, a lost station, a zero location, no ID and no GPS give texts only. Two texts have 5 s between them. The mode and the place stay | The radio signal |
+| `VortexRemoteIdWatchdog` | remoteid | Copter, T1f | S-150, O6 | After a watchdog reset in flight the forced arm needs no data. After the landing, and after a reset of a disarmed vehicle, it is refused | An arm of an aircraft that falls |
+| `VortexRemoteIdSources` | remoteid | Copter, T1f | O6 | The companion, a payload board, the ADS-B receiver and an unsigned link give no data and no module status. The signed station gives the data | A false node on the CAN bus |
+| `VortexObstacleLoiterStop` | obstacle | Copter, T1h | 2026-12-24 | With the full stick at a wall, LOITER stops the vehicle 1 m to 4 m before it. The release of the stick gives no movement back. The pilot flies away, and the switch (option 40) ends the stop | A real sensor, wind, and a speed that is too high for the range |
+| `VortexObstacleRangeSpeed` | obstacle | Copter, T1h | 2026-12-24 | With a range of 10 m the full stick gives 3.9 to 5.2 m/s in LOITER. A wall that comes into the range at this speed stops the vehicle. With the switch off the speed goes above 8 m/s. When the data stops, the limit stays until the stick was at the middle | Other ranges (the GTest has the numbers), and the feel of the sticks |
+| `VortexObstacleShortRange` | obstacle | Copter, T1h | 2026-12-24 | With a range of 2.5 m one text comes at the arm. The full stick gives about 1 m/s in LOITER, and a wall stops the vehicle. With a range of 30 m the stick gives more than 5 m/s | A heavy vehicle, and a real sensor |
+| `VortexObstacleWind` | obstacle | Copter, T1h | 2026-12-24 | A wind of 5 m/s with turbulence blows at the wall. With the full stick LOITER holds the margin for 40 s, with 4 swings at most, and the vehicle flies away at once | A slow vehicle (the GTest has it) |
+| `VortexObstacleClimb` | obstacle | Copter, T1h | 2026-12-24 | A sensor that looks up sees a ceiling. With the full stick LOITER climbs and stops 1.5 m to 2.7 m below it. A nearer ceiling does not push the vehicle down, and the descent is free. With the switch off the vehicle flies through the place of the ceiling | A rangefinder that looks up: the distance comes in DISTANCE_SENSOR of the station |
+| `VortexObstacleNoPush` | obstacle | Copter, T1h | 2026-12-24 | An obstacle that comes to 0.5 m, and obstacles on each side, do not move the vehicle. An obstacle at 0.05 m and at 0 m stops it. With `AVOID_OBS_STOP` 0 the same obstacle pushes it | The push of a fence |
+| `VortexObstacleFalseData` | obstacle | Copter, T1h | 2026-12-24 | False data on each side stops LOITER, and no stick moves the vehicle. A climb and the switch operate. A low battery gives RTL and a landing at home, with the false data all the time | A battery failsafe with the action 0 |
+| `VortexObstacleCriticalBattery` | obstacle | Copter, T1h | 2026-12-24 | A critical battery in a false stop gives LAND and a disarm at the place | A landing on an obstacle |
+| `VortexObstacleDataStops` | obstacle | Copter, T1h | 2026-12-24 | In flight: one text when the data stops, one after 3 s when it is back, no change of the mode, and the stop operates again | A link with gaps (the GTest has it) |
+| `VortexObstacleArm` | obstacle | Copter, T1h | 2026-12-24 | With no data the vehicle arms with one text and flies. False data at 0.5 m refuses the arm. The switch and the end of the data permit it. A rangefinder with no data refuses the arm | The other types of sensors |
+| `VortexObstacleDefault` | obstacle | Copter, T1h | 2026-12-24 | The default of `AVOID_OBS_STOP` is 0. With 0, no data refuses the arm, a range of 10 m does not limit LOITER, and the end of the data gives no text | An obstacle: the upstream test `AC_Avoidance_Proximity` has it |
+| `VortexObstacleGuidedVelocity` | obstacle | Copter, T1h | 2026-12-24 | A velocity target of the station, one each second, stops before the wall. A new target after a pause does not push the vehicle. It flies away from the wall | The setpoints of the companion over DDS, and an acceleration target |
+| `VortexGuidedFenceStop` | obstacle | Copter, T1h | 2026-12-24 | A velocity target of GUIDED stops at the margin of a circle fence, at the same place with one target each second and with fast targets. With the fence off it flies on | A polygon fence, the altitude fence, and wind |
+| `VortexObstacleFenceWait` | obstacle | Copter, T1h | 2026-12-24 | With false data the wait in BRAKE has the same time, and SMART_RTL lands at home | A return in RTL after a stop |
+| `VortexObstacleOtherModes` | obstacle | Copter, T1h | 2026-12-24 | False data has no effect in POSHOLD, on a position target of GUIDED and in AUTO | CIRCLE, FOLLOW and ZIGZAG |
+| `VortexObstacleRefused` | obstacle | Copter, T1h | 2026-12-24 | The other messages with distances or positions, and an OBSTACLE_DISTANCE with a wrong value, are refused and give no data. With `PRX1_TYPE` 0 correct distances have no effect | Each wrong value (the GTest has them) |
+| `VortexObstacleCutOff` | obstacle | Copter, DDS | 2026-12-24 | The cut-off stops the data: the text, no refusal text, and the vehicle flies on. The vehicle arms with the cut-off on, also after false data refused the arm | The time of 1.75 s |
+| `VortexReturnOffSame` | return | Copter, T1f | 2026-12-24 | With `RTL_OBS_ENABLE` 0, RTL has the same track, height and time with an obstacle on its way and with no data. With 1 the same obstacle stops the vehicle | The same with wind |
+| `VortexReturnWayAround` | return | Copter, T1f | 2026-12-24 | The wait, the refusal of six wrong ways, no effect of the companion on the switch and the parameters, no effect of a way of the station. A correct way goes around the obstacle and home | A way with five points, and a real planner |
+| `VortexReturnMount` | return | Copter, T1f | 2026-12-24 | With a sensor that is turned 90 degrees, and with one that is upside down, RTL and LOITER stop before the same obstacle | Two sensors of the type 2 |
+| `VortexReturnAirframe` | return | Copter, T1f | 2026-12-24 | A part of the airframe is in the view. With no ignore zone the Return stops, and with a zone it flies home. `PRX1_MAX` 10 m gives 3.4 to 5.2 m/s, and 0 gives more than 6.5 m/s | A zone at the nose (the GTest has it) |
+| `VortexReturnClimb` | return | Copter, T1f | 2026-12-24 | With no way: 5 m back, a climb of 10 m, and the flight home above the obstacle | An obstacle above the vehicle: there is no data |
+| `VortexReturnNoWay` | return | Copter, T1f | 2026-12-24 | At the ceiling the vehicle holds. The two texts come after 30 s and 60 s. A low battery changes nothing, and a critical battery lands the vehicle there | A wait of many minutes |
+| `VortexReturnNoDataNoClimb` | return | Copter, T1f | 2026-12-25 | An obstacle stops the aircraft, the data stops, and there is no height for a climb. The aircraft holds. "Straight home" of the pilot and a critical battery end it | Data that is not plausible, and a direction with no data (the GTest has them) |
+| `VortexReturnCriticalBattery` | return | Copter, T1f | 2026-12-24 | A critical battery on the way back, in a climb and on a way of the companion lands the vehicle there | The state 2 (the GTest has it) |
+| `VortexReturnAlongWall` | return | Copter, T1i | 2026-12-25 | The aircraft flies along a long wall, and a sensor with coarse steps gives equal data for more than 10 m. The data stays good. Control: a sensor that stands still in a stop is found on the flight back, before the first climb | A sensor that stands still in a flight along a wall: no rule can find it |
+| `VortexReturnCriticalStart` | return | Copter, T1i | 2026-12-25 | A critical battery starts the Return (`BATT_FS_CRT_ACT` 2). With no obstacle the vehicle lands at home. At an obstacle it lands at the place of the stop | A Return that starts with no data (the GTest has it) |
+| `VortexReturnLandsItself` | return | Copter, T1i | 2026-12-25 | The Return itself selects LAND on the way back, in a climb, on a way of the companion, and in the climb with no data. The battery failsafe has no action there. The vehicle can arm again: there was no internal error | The look before a leg (the GTest has the rule) |
+| `VortexReturnStopFirst` | return | Copter, T1i | 2026-12-25 | The data stops while the aircraft brakes before an obstacle. The way to the stop is not longer than with good data, and the climb comes after the stop | A leg of the companion that starts in the brake (the GTest has it) |
+| `VortexReturnBatteryPad` | return | Copter, T1i | D5, 2026-12-24 | The Return holds at an obstacle, a landing pad is in view, and `BATT_FS_CRT_ACT` is RTL. A critical battery gives LAND, and its descent does not wait for the pad. Control: a LAND of the station with a good battery waits | A pad on the side of the obstacle |
+| `VortexReturnMovingPad` | return | Copter, T1i | O3 | The Return holds at an obstacle, and a critical battery gives LAND on a pad that moves. After the loss of the pad the aircraft lands there, also with `PLND_MOV_BATT` 1. Control: with no return before the landing, the same loss gives RTL, and the vehicle lands at home | A return that the vehicle refuses |
+| `VortexReturnNoData` | return | Copter, T1i | 2026-12-24 | Data that stops in flight gives one text and the straight flight home. In a stop the vehicle climbs first | The cut-off (`VortexObstacleCutOff` has it in LOITER) |
+| `VortexReturnStraightHome` | return | Copter, T1i | 2026-12-24 | "Straight home" of the station acts on the present Return only. In LOITER and BRAKE it is DENIED, and the vehicle still stops. After it, LOITER and the next Return stop | A mission item and a script (the GTest has them) |
+| `VortexReturnTotalLimit` | return | Copter, T1i | 2026-12-25 | False obstacles again and again, and ways of 25 m with `RTL_OBS_WAY` 60 m. With a circle fence the vehicle flies three ways, and it refuses the next one when the fence goes off. With no fence it flies two ways and refuses the third one, also after LOITER and a new RTL. The disarm starts the sum again | A fence that goes off in the look before a way (the GTest has it) |
 | `VortexStatusLinks` | status | Copter, T1b | CR-0022 | Which link gets VX_FENCE, VX_MODE and VX_FSAFE, with no key, with a key, and on a link that accepts unsigned messages. The rate is 1 Hz | A payload board, the ADS-B receiver, a high latency link and VX_CRASH (`VortexStatusOtherLinks` has them) |
 | `VortexStatusOtherLinks` | status | Copter, T1b | CR-0022 | A payload board, the ADS-B receiver and a high latency link get no value, also when the port makes signatures. The signed station gets no VX_CRASH, and the companion gets it | A parachute release, and VX_FWAIT on these links |
 | `VortexStatusModes` | status | Copter, T1b | CR-0022 | VX_MODE and VX_FSAFE on the two links: the station, the RC switch, the mode switch, the companion, AUTO_RTL, an RC loss, a station loss, a low and a critical battery, and the end of each link loss | The EKF, dead-reckoning and terrain failsafes, a script and the ADS-B avoidance (the GTest has their classes) |
@@ -206,24 +285,73 @@ on Copter only. It does not prove the case with the RC cut-off.
 
 In the file column, "access" is `vortex_access_tests.py`, "fault" is
 `vortex_fault_tests.py`, "wait" is `vortex_fence_wait_tests.py`, "mission"
-is `vortex_mission_tests.py` and "status" is `vortex_status_tests.py`.
+is `vortex_mission_tests.py`, "obstacle" is `vortex_obstacle_tests.py`,
+"remoteid" is `vortex_remoteid_tests.py`, "return" is `vortex_return_tests.py`
+and "status" is `vortex_status_tests.py`.
 
-The status tests did not run when they were written (rule M-50). The authors
+The status tests ran in SITL on 2026-12-25 and were green. The authors
 estimate 90 s, 120 s, 200 s and 220 s of vehicle time for the four Copter tests. They
 are in `tests1b`, which had the shortest run time (230 s on 2026-12-07, against
 260 s for `tests1c` before the wait tests).
 
-The authors estimate 2400 s of vehicle time for the 14 wait tests in `tests1c`.
-They run at speedup 10. The six newest did not run when they were written.
+The Remote ID tests ran in SITL on 2026-12-25 and were green. The authors estimate
+110 s, 270 s, 230 s, 200 s and 260 s of vehicle time for them, in the sequence of
+the table. They are in `tests1f`, and they run at speedup 10. SITL has no
+Remote ID module: the test plays a
+MAVLink module on SERIAL2. [Section 3.11](03-11-remote-id.md#tests) gives what only a
+bench test proves.
 
-These tests are new in this tree: `VortexFenceWaitRally`,
-`VortexFenceWaitCriticalBattery`, `VortexFenceWaitBatteryMissing`,
-`VortexFenceWaitNoReturn`, `VortexFenceWaitPositionLoss`,
-`VortexFenceWaitLateBreach`, `VortexFenceWaitStation` and
-`VortexStatusOtherLinks`. Their gate is pending.
+The authors estimate 2400 s of vehicle time for the 14 wait tests in `tests1c`.
+They run at speedup 10. The wait tests ran in SITL on 2026-12-25 and were green.
+
+The authors estimate 3550 s of vehicle time for the 17 return tests in `tests1f`
+and `tests1i`. `VortexReturnAlongWall` has 260 s of it.
+`VortexReturnNoDataNoClimb` had a fault in the test. The corrected test was
+green in 10 of 10 repeats. The other return tests were green.
+
+The authors estimate 1915 s of vehicle time for the 16 obstacle tests in
+`tests1h`, and 120 s for `VortexObstacleCutOff`. The obstacle tests ran in SITL
+on 2026-12-25 and were green.
+
+Each test with a simulated sensor (obstacle data or a landing pad) runs at
+speedup 2 (`SENSOR_SPEEDUP`). The vehicle uses the data for 0.5 s. In 160 repeats
+on the runners of CI the longest pause of the test was 0.126 s. At speedup 5
+this gave a gap of 516 ms for the vehicle, so a test could fail with no fault of
+the vehicle. At speedup 2 the same pause is about 0.25 s of vehicle time.
+
+At its end each of these tests prints the lines "SENSOR RECORD": the largest gap
+and the largest age of the data. The vehicle itself gives the time at which a
+message arrived (TIMESYNC). A gap of more than 0.5 s that the test made has the
+line "TEST ERROR" with its numbers. Read these lines before you examine the
+flight code.
+
+These tests are new in this tree: the 16 VortexObstacle tests, the 17
+VortexReturn tests, `VortexGuidedFenceStop` and the five tests of Remote ID.
+Their gate is pending. No aircraft flew these functions. The new tests of the
+wait at a fence and `VortexStatusOtherLinks` are in the fleet since
+`f22d5ac267` (gate GREEN, 2026-12-24).
+
+The authors estimate 1300 s, 450 s, 500 s and 300 s of vehicle time for the first four tests of the demand for a landing,
+650 s for `VortexLandDetectorSecondUpdraft` and 250 s for `VortexLandDetectorUsualLanding`. `VortexGuidedTakeoffState`
+needs 150 s. The land detector tests ran in SITL on 2026-12-25 and were green.
+They are in `tests1d`.
+
+The authors estimate 200 s of vehicle time for `VortexPrecLandPlaceReturnUpdraft`.
+The landing pad tests and the moving pad tests ran in SITL on 2026-12-25 and
+were green. The estimates for more of these tests are: `VortexPrecLandDeck`
+60 s, `VortexPrecLandMovingFence` 130 s, `VortexPrecLandMovingLastPart` 150 s,
+`VortexPrecLandMovingUpdraft` 200 s, `VortexPrecLandMovingBattery` 300 s and
+`VortexPrecLandDeckHeave` 750 s.
+
+The group `tests2b` has the longest run time. From the CI times of
+the tests, the authors estimate these times with speedup 2: `tests1d` 15 minutes,
+`tests1f` 22 minutes, `tests1g` 21 minutes, `tests1h` 24 minutes, `tests1i` 22
+minutes and `tests1j` 21 minutes. `VortexPrecLandCutOff` and
+`VortexObstacleCutOff` run only in the DDS job.
 
 The test groups: the Copter tests of the main table are in `tests2b` of `arducopter.py` (CI
-job `sitltest-copter-tests2b`), but the VortexFault tests (F-24, section
+job `sitltest-copter-tests2b`), but the tests with T1b, T1c, T1d and T1f to T1j are in the group
+with this name (CI job `sitltest-copter-tests1g` for T1g), and the VortexFault tests (F-24, section
 [4.8](#48-fault-tests-in-sitl-f-24)) are in `tests3a` (CI job
 `sitltest-copter-tests3a`). The Plane tests are in `tests1b` of
 `arduplane.py` (CI job `sitltest-plane-tests1b`). The QuadPlane tests are
@@ -257,6 +385,15 @@ Rules for a Vortex test that uses a second MAVLink link (F-18, CI run
   control on the new link) before a frame for it is sent
   (`VortexRouteTableLimit`). A loop with a limit in vehicle time and a
   blocking read of 0.5 s of wall time gets only one try at speedup 100.
+- Do not use a text of the boot as the only proof. The vehicle sends a
+  text only on a link from which it received a message, or which has
+  streams. After a reboot the autotest asks at the moment of the
+  reconnect (`detect_and_handle_reboot()`), but a text that comes one
+  time has no second try. Use a state that stays, for example the arm
+  check, or cause the text again when the link is ready.
+- After a landing at a different place the next arm sets the home there.
+  Reboot the vehicle before the next flight if the test has places from
+  the start (`vortex_return_next_flight()`).
 - A change of `MAVn_OPTIONS` bit 0 or bit 14, `MAV_CC_PORT`,
   `MAV_ADSB_PORT` or `MAV_PAY_PORTS` acts after a reboot only (S-114).
 
@@ -298,6 +435,7 @@ Other tests that the Vortex work added or changed, without the "Vortex" name:
 | QAUTOTUNEYawRepoint | `quadplane.py` | F-14: the upstream AutoTune fixes |
 | VectorNavEAHRSInvalidData | `arduplane.py` | F-14: the VectorNav driver rejects invalid frames |
 | AeronEAHRSInvalidData | `arduplane.py` (group `tests1b`) | F-12: the Aeron driver drops frames with a correct checksum and an invalid value. It fails with a floating point exception without the fix |
+| PrecisionLanding | `arducopter.py` | Upstream test. It keeps the failure of the first backend now: before, a good second backend removed it. Its pad is at 3.8 m now, and not at 5.7 m: the limit is 5 m. It compares the landing with the place where the simulator has its pad, and the limit is 0.5 m. It sets `RNGFND1_GNDCLR` to the reading on the ground, and the speed at the ground proves the straight end. SITL keeps `SIM_PLD_LAT` and `SIM_PLD_LON` as float, with an error of 1 m or more |
 | ScriptStats | `arduplane.py` | Upstream test. The test fix `ebdfa1478a` sets `LOG_DARM_RATEMAX` 0 and `LOG_FILE_RATEMAX` 0 ([chapter 7](07-debug-lessons.md)) |
 | TakeoffAuto1 to TakeoffAuto4, TakeoffTakeoff1 to TakeoffTakeoff4 | `arduplane.py` | Upstream tests. The test fixes `8dcffef76e` and `6b0818080d` read the altitude bands from a 25 Hz GLOBAL_POSITION_INT stream ([chapter 7](07-debug-lessons.md)) |
 | FlyManual | `blimp.py` | Upstream test. The test fixes `ae87d866ed` and `9c6f2106b5` (F-17) start the right leg from rest, keep the 2 m point fixed and put the 4 m point on the course of the coast ([chapter 7](07-debug-lessons.md)) |
@@ -361,7 +499,7 @@ suites, with the reason:
 
 | Tests | Build | Where they run |
 |---|---|---|
-| `VortexUpdateLock`, `VortexAccessUpdateLockSources`, `VortexAccessLeaseInFlight`, `VortexAccessLeaseWatchdog`, `VortexAccessCutOff`, `VortexFaultCutOffInReturn`, `VortexFaultSegmentFailsafe`, `VortexFaultCompanionAndRCLoss` | DDS | `test dds`, part CopterDDS |
+| `VortexUpdateLock`, `VortexAccessUpdateLockSources`, `VortexAccessLeaseInFlight`, `VortexAccessLeaseWatchdog`, `VortexAccessCutOff`, `VortexAccessFenceRule`, `VortexObstacleCutOff`, `VortexFaultCutOffInReturn`, `VortexFaultSegmentFailsafe`, `VortexFaultCompanionAndRCLoss`, `VortexFaultCompanionLossWait` | DDS | `test dds`, part CopterDDS |
 | `VortexAccessScriptPinRomfs` | An applet of ArduPilot in ROMFS (`--embed-copter_terrain_brake`) | `test dds`, part CopterRomfsScript |
 
 The `sitltest` config of `test dds` (`test_dds.yml`) uses the image
@@ -390,8 +528,15 @@ test on AWS, ask the vortex-sim session for an autotest job on your head.
 | `libraries/AP_BuildIdentity/tests/test_sha256.cpp` | `test unit tests and sitl building` |
 | `libraries/AP_BuildIdentity/tests/test_sha256_differential.cpp` | `test unit tests and sitl building` |
 | `libraries/GCS_MAVLink/tests/test_access_model.cpp` | the same |
+| `libraries/AC_PrecLand/tests/test_precland_limit.cpp` | the same |
+| `libraries/AC_PrecLand/tests/test_precland_message.cpp` | the same |
+| `libraries/AC_PrecLand/tests/test_precland_drop.cpp` | the same |
+| `libraries/AC_PrecLand/tests/test_precland_moving.cpp` | the same |
+| `libraries/AC_PrecLand/tests/test_precland_lost.cpp` | the same |
 | `libraries/AP_ExternalControl/tests/test_segment_limits.cpp` | the same |
 | `libraries/AP_ExternalControl/tests/test_vtol_ground.cpp` | the same |
+| `libraries/AP_ExternalControl/tests/test_fence_rule.cpp` | the same |
+| `libraries/AP_ExternalControl/tests/test_loss_wait.cpp` | the same |
 | `libraries/AP_ExternalControl/tests/test_mode_reason.cpp` | the same |
 | `libraries/AP_DDS/tests/test_ap_dds_params.cpp` | the same |
 | `libraries/AP_DDS/tests/test_ap_dds_external_control.cpp` | `vortex gtest sanitizers` (the DDS job) |
@@ -403,10 +548,20 @@ test on AWS, ask the vortex-sim session for an autotest job on your head.
 | `libraries/AP_Gripper/tests/test_gripper_place.cpp` | the same |
 | `libraries/AP_Baro/tests/test_baro_late_cal.cpp` | the same |
 | `libraries/AC_AttitudeControl/tests/test_ground_contact_relax.cpp` | the same |
+| `libraries/AC_AttitudeControl/tests/test_landing_demand.cpp` | the same |
+| `libraries/AC_AttitudeControl/tests/test_ground_reading.cpp` | the same |
 | `libraries/AC_Fence/tests/test_fence_type_change.cpp` | the same |
 | `libraries/AC_Fence/tests/test_fence_names.cpp` | the same |
 | `libraries/AC_Fence/tests/test_fence_brake_wait.cpp` | the same |
 | `libraries/AP_Vehicle/tests/test_mode_status.cpp` | the same |
+| `libraries/AP_OpenDroneID/tests/test_remoteid_rules.cpp` | the same |
+| `libraries/AC_Avoidance/tests/test_obstacle_stop.cpp` | the same |
+| `libraries/AC_Avoidance/tests/test_return.cpp` | the same |
+| `libraries/AC_Avoidance/tests/test_return_view.cpp` | the same |
+| `libraries/AC_Avoidance/tests/test_return_switch.cpp` | the same |
+| `libraries/AC_Avoidance/tests/test_return_sum.cpp` | the same |
+| `libraries/AP_Proximity/tests/test_proximity_mav_distance.cpp` | the same |
+| `libraries/AP_Proximity/tests/test_proximity_mav_setup.cpp` | the same |
 
 `Tools/scripts/vortex_run_gtests.py` finds each GTest by its path. A new
 test needs no change there.
@@ -426,15 +581,16 @@ The tests follow the model of S-122 to S-126 and the rules R1 to R3
 | Mission rule and arm rule | R3: the cases that refuse a mission change. R2: no arm by the pilot in a GUIDED that the companion selected |
 | Request | S-126: the text at most one time in 10 s, and no change of the state |
 | Watchdog | The setpoint timeout holds and the companion stays in control. A heartbeat or link loss does the loss action one time. The lost state ends at the next heartbeat, a disarm, or a new entry into GUIDED or a segment |
+| Fence | With no fence that limits the distance there is no control: the reason, one text, the hold, the gap of 0.5 s, and the safety actions that stay permitted. In a segment: the skip at its start, and the loss action if it has no time limit |
 | Cut-off | The hysteresis, the state with no RC input, the arming check and the input on the channel, no lock-out while the DDS client does not run |
 | Arm | S-125: the arm is always DENIED. The disarm only on the ground, never forced, in the main thread, with the request number |
 | Front door | Each value check, each limit of the vehicle, the altitude floor, the fence, the take-off and the commands |
 
-`test_authority.cpp` has 151 test cases (2026-12-23). Each test name says what it proves:
+`test_authority.cpp` has 222 test cases (2026-12-24). Each test name says what it proves:
 
 | Fixture | Count | Tests |
 |---|---|---|
-| `CompanionControl` | 89 | `InControlWhenArmedInGuided`, `NotInControlWhenDisarmed`, `NotInControlOutsideGuidedOrASegment`, `NotInControlWhileCutOff`, `NoVehicleMeansNoControl`, `PilotModeChangeEndsControl`, `ModeChangeIsSeenByTheNextCommand`, `EachPersonReasonIsAPilotModeChange`, `FailsafeEndsControl`, `AutopilotModeChangeIsOtherModeChange`, `DisarmEndsControl`, `CompanionModeChangeEndsControlWithItsOwnReason`, `StationOrPilotSelectsGuidedAgain`, `CompanionSelectsOnlyASafetyModeInFlight`, `CompanionReplacesOnlyItsOwnSafetyMode`, `GuidedOfAFailsafeIsNotReplaced`, `ActiveFailsafeOwnsTheSafetyModeOfTheCompanion`, `ModeRuleReadsTheVehicleNow`, `LostCompanionSelectsNoMode`, `LossActionIsNotReplaced`, `OnTheGroundOnlySafetyModesAndGuided`, `PresentModeIsRefusedAndKeepsItsOwner`, `ModeFromBeforeTheArmIsNotTheModeOfTheCompanion`, `ModeRuleFollowsTheCutoffFilter`, `MissionOfAFailsafeIsNotChanged`, `MissionThatAFailsafeContinues`, `CutoffRefusesEachMissionChange`, `PilotDoesNotArmInGuidedOfTheCompanion`, `CompanionModeIsCutOffWhileCutOff`, `CompanionNeverArms`, `ArmRequestOfAThreadIsDenied`, `CompanionDisarmOnlyWhenLanded`, `CompanionDisarmIsCutOffWhileCutOff`, `DisarmRequestOfAThreadIsCarriedOut`, `OnlyOneArmRequestAtATime`, `AbandonedArmRequestIsNotCarriedOut`, `ArmResultGoesOnlyToItsOwnRequest`, `SlowDisarmDoesNotTripTheHeartbeatWatchdog`, `SlowDisarmKeepsAHeartbeatThatCameInIt`, `RequestTextAtMostEachTenSeconds`, `StaleStreamHoldsAndTheCompanionKeepsControl`, `FailedHoldIsCommandedOneTime`, `FreshSetpointsKeepTheWatchdogQuiet`, `GoToTargetNeverTimesOut`, `GoToTargetAfterAStreamStopsTheWatchdog`, `SetpointWatchdogDisabled`, `SetpointWatchdogActsOnlyInControl`, `StreamStartedOnTheGroundIsWatchedOnceArmed`, `OldStreamDoesNotTripTheWatchdogAfterRearming`, `ConfigChangeTakesEffectWhileRunning`, `RejectedSetpointsDoNotFeedTheWatchdog`, `HeartbeatLossHoldsByDefault`, `CompanionThatNeverSendsAHeartbeatLosesControl`, `NoLossActionWithNoCompanion`, `NoLossActionWhenTheCompanionStoppedBeforeGuided`, `CommandWithNoHeartbeatIsWatched`, `HeartbeatLossRtl`, `HeartbeatLossRtlFallsBackToLand`, `HeartbeatLossRtlFallsBackToHoldWhenNothingElseWorks`, `HeartbeatLossLand`, `HeartbeatLossLandFallsBackToHold`, `LossActionIsTakenOnce`, `HeartbeatLossAfterASetpointTimeout`, `NewEntryIntoGuidedEndsTheLoss`, `DisarmEndsTheLoss`, `LinkLostEndsControl`, `LinkLostWithoutControlDoesNothing`, `HeartbeatLossOutsideControlDoesNothing`, `HeartbeatWithSameCounterDoesNotFeed`, `HeartbeatWatchdogDisabled`, `HeartbeatKeepsControl`, `CutoffEndsControlAndHoldsAStream`, `CutoffHoldsOnlyWhenTheVehicleFollowsTheCompanion`, `CutoffWhileDisarmedDoesNotHold`, `CutoffRefusesEachCompanionCommand`, `CutoffThreshold`, `CutoffHysteresis`, `CutoffKeepsItsStateWithoutRcInput`, `ShortLowValuesDoNotEndTheCutoff`, `CutoffChannelZeroDisables`, `NoRcInputIsNotACutoff`, `PrearmNeedsTheCutoffChannel`, `PrearmNeedsInputOnTheCutoffChannel`, `PrearmPassesWithNoRcByDesign`, `PrearmPassesWhenCompanionIsOff`, `NoLockOutWhenTheDdsClientDoesNotRun`, `StatusReportsAgesAndCounters`, `ChangeCountFollowsEachChange`, `SurvivesMillisecondCounterWrap` |
+| `CompanionControl` | 103 | `InControlWhenArmedInGuided`, `NotInControlWhenDisarmed`, `NotInControlOutsideGuidedOrASegment`, `NotInControlWhileCutOff`, `NoVehicleMeansNoControl`, `PilotModeChangeEndsControl`, `ModeChangeIsSeenByTheNextCommand`, `EachPersonReasonIsAPilotModeChange`, `FailsafeEndsControl`, `AutopilotModeChangeIsOtherModeChange`, `DisarmEndsControl`, `CompanionModeChangeEndsControlWithItsOwnReason`, `StationOrPilotSelectsGuidedAgain`, `CompanionSelectsOnlyASafetyModeInFlight`, `CompanionReplacesOnlyItsOwnSafetyMode`, `GuidedOfAFailsafeIsNotReplaced`, `NoControlInGuidedOfASafetyReason`, `FenceTakesGuidedFromTheCompanion`, `ActiveFailsafeOwnsTheSafetyModeOfTheCompanion`, `ModeRuleReadsTheVehicleNow`, `LostCompanionSelectsNoMode`, `LossActionIsNotReplaced`, `OnTheGroundOnlySafetyModesAndGuided`, `PresentModeIsRefusedAndKeepsItsOwner`, `ModeFromBeforeTheArmIsNotTheModeOfTheCompanion`, `NewModeOfTheCompanionBelongsToItAtOnce`, `AutoIsNeverTheModeOfTheCompanion`, `ModeRuleFollowsTheCutoffFilter`, `MissionOfAFailsafeIsNotChanged`, `MissionThatAFailsafeContinues`, `CutoffRefusesEachMissionChange`, `PilotDoesNotArmInGuidedOfTheCompanion`, `CompanionModeIsCutOffWhileCutOff`, `OwnSafetyModeIsCutOffWhileCutOff`, `CompanionNeverArms`, `ArmRequestOfAThreadIsDenied`, `CompanionDisarmOnlyWhenLanded`, `CompanionDisarmIsCutOffWhileCutOff`, `DisarmRequestOfAThreadIsCarriedOut`, `OnlyOneArmRequestAtATime`, `AbandonedArmRequestIsNotCarriedOut`, `ArmResultGoesOnlyToItsOwnRequest`, `SlowDisarmDoesNotTripTheHeartbeatWatchdog`, `SlowDisarmKeepsAHeartbeatThatCameInIt`, `RequestTextAtMostEachTenSeconds`, `StaleStreamHoldsAndTheCompanionKeepsControl`, `FailedHoldIsCommandedOneTime`, `FreshSetpointsKeepTheWatchdogQuiet`, `GoToTargetNeverTimesOut`, `GoToTargetAfterAStreamStopsTheWatchdog`, `NewerTargetOfTheStationStays`, `CutoffDoesNotStopTheTargetOfTheStation`, `LossActionAlsoWithATargetOfTheStation`, `SetpointWatchdogDisabled`, `SetpointWatchdogActsOnlyInControl`, `StreamStartedOnTheGroundIsWatchedOnceArmed`, `OldStreamDoesNotTripTheWatchdogAfterRearming`, `ConfigChangeTakesEffectWhileRunning`, `RejectedSetpointsDoNotFeedTheWatchdog`, `HeartbeatLossHoldsByDefault`, `CompanionThatNeverSendsAHeartbeatLosesControl`, `NoLossActionWithNoCompanion`, `NoLossActionWhenTheCompanionStoppedBeforeGuided`, `CommandWithNoHeartbeatIsWatched`, `HeartbeatLossRtl`, `HeartbeatLossRtlFallsBackToLand`, `HeartbeatLossRtlFallsBackToHoldWhenNothingElseWorks`, `HeartbeatLossLand`, `HeartbeatLossLandFallsBackToHold`, `LossActionIsTakenOnce`, `HeartbeatLossAfterASetpointTimeout`, `NewEntryIntoGuidedEndsTheLoss`, `DisarmEndsTheLoss`, `LinkLostEndsControl`, `LinkLostWithoutControlDoesNothing`, `HeartbeatLossOutsideControlDoesNothing`, `HeartbeatWithSameCounterDoesNotFeed`, `HeartbeatWatchdogDisabled`, `HeartbeatKeepsControl`, `CutoffEndsControlAndHoldsAStream`, `CutoffHoldsOnlyWhenTheVehicleFollowsTheCompanion`, `CutoffWhileDisarmedDoesNotHold`, `CutoffRefusesEachCompanionCommand`, `CutoffThreshold`, `CutoffHysteresis`, `CutoffKeepsItsStateWithoutRcInput`, `ShortLowValuesDoNotEndTheCutoff`, `CutoffChannelZeroDisables`, `NoRcInputIsNotACutoff`, `PrearmNeedsTheCutoffChannel`, `PrearmNeedsInputOnTheCutoffChannel`, `PrearmPassesWithNoRcByDesign`, `PrearmPassesWhenCompanionIsOff`, `NoLockOutWhenTheDdsClientDoesNotRun`, `StatusReportsAgesAndCounters`, `ChangeCountFollowsEachChange`, `SurvivesMillisecondCounterWrap`, `FastEntryEndsTheLoss`, `FastEntryOfASafetyReason`, `FastEntryIsReported`, `FastEntryStartsTheWatchdogsAgain`, `FastArmIsReported`, `FastArmTakesTheSafetyModeOfTheCompanion` |
 | `ModeRule` | 1 | `CompleteTable` |
 | `MissionRule` | 1 | `CompleteTable` |
 | `ArmMethodRule` | 1 | `CompleteTable` |
@@ -443,11 +599,22 @@ The tests follow the model of S-122 to S-126 and the rules R1 to R3
 | `CutoffInOneCycle` | 3 | `HeartbeatLoss`, `LinkLoss`, `CutoffAlone` |
 | `CounterWrap` | 5 | `Heartbeat`, `Setpoint`, `Lease`, `RequestText`, `Cutoff` |
 | `CompanionThreads` | 1 | `CountsAndStatesAgree` |
-| `MissionSegment` | 8 | `SetpointsAreAcceptedInTheSegment`, `SegmentEndGivesSegmentEnd`, `NewSegmentRestartsTheWatchdog`, `PilotModeChangeInTheSegment`, `CompanionCommandsInTheSegment`, `TakeoffIsNotReadyInASegment`, `NoCompanionInTheSegmentDoesTheLossAction`, `HeartbeatLossInTheSegmentDoesTheLossAction` |
+| `MissionSegment` | 20 | `SetpointsAreAcceptedInTheSegment`, `NoFenceGivesNoControlInTheSegment`, `SkippedWithNoFence`, `SkipTextHasASpacing`, `NoFenceAndNoTimeLimitDoesTheLossAction`, `NoFenceAndNoCompanionLands`, `NoFenceWithNoLossAction`, `FenceOnAgainContinuesTheSegment`, `NewSegmentStartsTheTimeWithNoFenceAgain`, `NoFenceAndNoActionPossibleHoldsOneTime`, `SegmentEndGivesSegmentEnd`, `SegmentOfAFailsafeIsRefused`, `SegmentInTheLandingOfAFailsafe`, `NewSegmentRestartsTheWatchdog`, `PilotModeChangeInTheSegment`, `CompanionCommandsInTheSegment`, `TakeoffIsNotReadyInASegment`, `NoCompanionInTheSegmentDoesTheLossAction`, `HeartbeatLossInTheSegmentDoesTheLossAction`, `GuidedAfterTheSegmentEndsTheLoss` |
 | `MissionScriptItem` | 4 | `SetpointsAndFlightCommandsAreNotReady`, `SafetyModesAreDenied`, `NoLossActionInAScriptItem`, `RuleAppliesOnlyWhileArmed` |
-| `FrontDoor` | 25 | `AcceptedSetpointsReachTheVehicleAndAreRecorded`, `StreamedVelocityIsWatched`, `VelocityAboveTheLimitIsInvalid`, `ClimbAboveTheLimitIsInvalid`, `AccelerationAboveTheLimitIsInvalid`, `LeanAboveTheLimitIsInvalid`, `RateAboveTheLimitIsInvalid`, `ThrustOutsideTheBandIsInvalid`, `AttitudeWhileLandedIsNotReady`, `QuaternionThatIsNotARotationIsInvalid`, `PositionBelowTheFloorIsInvalid`, `FloorCanBeSwitchedOffAndDoesNotApplyToARover`, `PositionOutsideTheFenceIsDenied`, `PositionOutsideTheFenceIsNotReadyWhenNotInControl`, `ValuesThatAreNotFiniteAreInvalid`, `MalformedSetpointIsRecordedAlsoWhenNotInControl`, `ValuesThatAreNotCommandedReachTheVehicleAsZero`, `YawIsWrapped`, `VehicleRefusalIsNotReadyOrDenied`, `BodyVelocityIsTurnedByTheYawOfTheVehicle`, `TakeoffNeedsArmedLandedGuided`, `LandReturnAndHoldCommands`, `HoldDoesNotTakeTheVehicleFromAMission`, `EndSegmentNeedsAnActiveSegment`, `GlobalPositionThatIsAllZeroIsInvalid` |
+| `FrontDoor` | 28 | `AcceptedSetpointsReachTheVehicleAndAreRecorded`, `StreamedVelocityIsWatched`, `VelocityAboveTheLimitIsInvalid`, `ClimbAboveTheLimitIsInvalid`, `AccelerationAboveTheLimitIsInvalid`, `LeanAboveTheLimitIsInvalid`, `RateAboveTheLimitIsInvalid`, `EachRateAxisHasItsLimitAndItsTolerance`, `ClimbRateOfAnAttitudeHasItsLimitAndItsTolerance`, `ThrustOutsideTheBandIsInvalid`, `AttitudeWhileLandedIsNotReady`, `QuaternionThatIsNotARotationIsInvalid`, `PositionBelowTheFloorIsInvalid`, `FloorCanBeSwitchedOffAndDoesNotApplyToARover`, `PositionOutsideTheFenceIsDenied`, `PositionOutsideTheFenceIsNotReadyWhenNotInControl`, `ValuesThatAreNotFiniteAreInvalid`, `MalformedSetpointIsRecordedAlsoWhenNotInControl`, `ValuesThatAreNotCommandedReachTheVehicleAsZero`, `YawIsWrapped`, `VehicleRefusalIsNotReadyOrDenied`, `BodyVelocityIsTurnedByTheYawOfTheVehicle`, `TakeoffNeedsArmedLandedGuided`, `TakeoffChecksItsRealEndPoint`, `LandReturnAndHoldCommands`, `HoldDoesNotTakeTheVehicleFromAMission`, `EndSegmentNeedsAnActiveSegment`, `GlobalPositionThatIsAllZeroIsInvalid` |
 | `HeadingFrame` | 1 | `HeadingFrameToNedUsesYawOnly` |
-| `UpdateLock` | 8 | `LeaseStopsTheArm`, `CountsDownOneSecondAtATimeInRam`, `ExpiryClearsAndReports`, `WriteOfZeroClears`, `WriteStartsTheCountAgain`, `LeaseHoldsAfterAReboot`, `LeaseHasALimit`, `NoLeaseWithNoParameter` |
+| `UpdateLock` | 9 | `LeaseStopsTheArm`, `CountsDownOneSecondAtATimeInRam`, `ExpiryClearsAndReports`, `WriteOfZeroClears`, `WriteStartsTheCountAgain`, `LeaseHoldsAfterAReboot`, `WatchdogResetInFlightClearsTheLease`, `LeaseHasALimit`, `NoLeaseWithNoParameter` |
+| `FenceControl` | 14 | `NoFenceGivesNoControl`, `FenceThatIsNoLimitGivesNoControl`, `FenceOffEndsControlAndHoldsAPositionTarget`, `FenceOffHoldsAStreamAndATakeoff`, `TargetOfTheStationStays`, `NoLossActionInGuided`, `NoCompanionNoText`, `ShortGapDoesNotEndControl`, `SafetyActionsStayPermitted`, `HoldNeedsEachOtherCondition`, `OtherReasonsComeFirst`, `FenceThatStartsAtTheArm`, `FenceOffAndCompanionLost`, `FastEntryGivesTheTextAgain` |
+| `LossWaitControl` | 20 | `HoldsThenReturns`, `OffHoldsWithNoEnd`, `OnlyWithTheActionHold`, `NoReturnPossible`, `PersonInTheSameMode`, `TargetBeforeTheLoss`, `StickOfThePilot`, `NewModeEndsTheWait`, `DisarmAndLandingEndTheWait`, `HeartbeatDoesNotStopTheTime`, `NewLossesDoNotStartTheTimeAgain`, `AcceptedSetpointEndsTheWait`, `AcceptedCommandEndsTheWait`, `LowBattery`, `NewValueInTheWait`, `LossBeforeTheVehicleShowsAFlight`, `NoReturnFromTheGround`, `NoFenceInGuided`, `FastEntryEndsTheWait`, `FastArmEndsTheLossAndTheWait` |
+| `LossWaitSegment` | 7 | `LossReturns`, `NextSegmentHasItsOwnWait`, `NoFence`, `NoFenceAndNoWait`, `LossAtTheStartOfTheNextSegment`, `FenceOnAgain`, `NoFenceWithATimeLimit` |
+
+`test_fence_rule.cpp` tests which fence limits the distance: the complete table
+of the fence bits, the radius, each `FENCE_ACTION` of each vehicle, and the end
+of a segment with no time limit.
+
+`test_loss_wait.cpp` tests the wait after a companion loss: the limits of the
+parameter, each event that ends the wait, the events that do not, the times and
+the texts.
 
 `test_vtol_ground.cpp` tests the rule for a QuadPlane that waits in GUIDED on
 the ground. `test_authority.cpp` tests who takes the mode of a fence action.
@@ -481,6 +648,41 @@ tests prove that code.
 each pair of failsafes, the bits, the sign and the send rule. It does not
 compile the code of the vehicles: only the SITL tests prove that code. A new
 ModeReason with no row does not compile.
+
+`test_remoteid_rules.cpp` tests the class `AP_OpenDroneID_Rules`
+([section 3.11](03-11-remote-id.md)): each fault, the time between the texts with
+random faults, and the arm after a restart in flight. It does not compile
+`AP_OpenDroneID.cpp`: only the SITL tests prove that code.
+
+`test_precland_limit.cpp` tests the class `AC_PrecLand_Limit`
+([section 3.7](03-7-other-changes.md#the-limits-of-the-landing-pad-copter)):
+each limit, each refusal and its text. `test_precland_drop.cpp` tests
+`AC_PrecLand_Drop`, the rule of a payload place after a refusal.
+`test_precland_moving.cpp` tests `AC_PrecLand_Limit::use_moving()`, the limits of
+a pad that moves. `test_precland_lost.cpp` tests `AC_PrecLand_Lost`: the action
+with no pad, the battery, and the last part.
+`test_precland_message.cpp` tests the values of LANDING_TARGET. The tests look
+at the FE_INVALID flag of the processor: a GTest does not stop at a comparison
+of a value that is not a number, and SITL does. They do not compile
+`ArduCopter/mode.cpp` and `mode_auto.cpp`: only the SITL tests prove that code.
+
+`test_obstacle_stop.cpp` tests the classes `AC_Avoid_ObstacleStop` and
+`AC_Avoid_DataWatch`
+([section 3.7](03-7-other-changes.md#the-stop-at-obstacles-copter)): the speed
+that remains, for each direction and with more obstacles, the stick at the
+stop, the speed for each range, and the texts. It does not compile
+`AC_Avoid.cpp`, `AC_Loiter.cpp` and the arm check: only the SITL tests prove
+that code.
+
+`test_return.cpp`, `test_return_view.cpp`, `test_return_switch.cpp` and
+`test_return_sum.cpp` test the classes of the Return
+([section 3.7](03-7-other-changes.md#the-return-around-obstacles-copter)): each
+state and its end, a critical battery in each stop, the texts, VX_RETURN, the
+distances, the own track, the checks of a way, the total limit of the ways, and
+the table of the auxiliary function 40. They do not compile `mode_rtl_obstacles.cpp`: only the SITL tests
+prove that code. `test_proximity_mav_distance.cpp` tests the rule for one
+distance of OBSTACLE_DISTANCE. `test_proximity_mav_setup.cpp` tests the ignore
+zones and `PRXn_MAX`.
 
 `test_access_model.cpp` tests the access model of
 [section 3.2](03-2-mavlink-rules.md#the-access-model): each table, each row,
@@ -605,37 +807,49 @@ with `Companion.vehicle_stamp()`. Each other setpoint of the harness has the
 stamp 0. The unit tests of `AP_DDS_Stamp_Check` have the limits, the step of
 the clock and the wrap. No scenario has a late service request.
 
+Three scenarios of `copter_ppp` have the landing pad (O4).
+`landing_pad_of_the_companion_is_used` lands on a pad at 3 m, after the station
+selected LAND. `cut_off_stops_the_landing_pad` and `landing_pad_data_stops` stop
+the correction, and the vehicle goes straight down. The companion sends
+LANDING_TARGET over the PPP link with the vehicle time. The flight has the
+analog rangefinder of SITL: without it the vehicle uses no pad.
+
 The counts below include the stall result of each flight. They are the
-counts of this tree (R1 to R3):
+counts of this tree (R1 to R3, O4, and the fence that control needs):
 
 | Phase | Flight | Results |
 |---|---|---|
-| companion | `copter` | 59 |
+| companion | `copter` | 63 |
 | companion | `copter_implicit` | 10 |
-| companion | `copter_latch` | 6 |
+| companion | `copter_latch` | 9 |
 | companion | `copter_failsafe` | 11 |
-| companion | `rover` | 17 |
-| companion | `quadplane` | 14 |
-| companion | `quadplane_fw` | 12 |
-| companion | `copter_serial` | 57 |
-| companion | `rover_serial` | 17 |
-| ppp | `copter_ppp` | 69 |
-| ppp | `rover_ppp` | 17 |
-| ppp | `quadplane_ppp` | 14 |
+| companion | `rover` | 20 |
+| companion | `quadplane` | 17 |
+| companion | `quadplane_fw` | 13 |
+| companion | `copter_serial` | 59 |
+| companion | `rover_serial` | 20 |
+| ppp | `copter_ppp` | 74 |
+| ppp | `rover_ppp` | 20 |
+| ppp | `quadplane_ppp` | 17 |
 
-The phase totals are companion 203 and ppp 100. The total is 303. Without the
-12 stall results, the total is 291. Before 2026-12-24 the total was 360,
+The phase totals are companion 222 and ppp 111. The total is 333. Without the
+12 stall results, the total is 321. Before the fence rule and the three landing
+pad scenarios of 2026-12-24 the total was 303. Before 2026-12-24 the total was
+360,
 with the 58 results of the phase vdca. Before the rulings of 2026-12-23 the
 total was 341. The old flight names did not change. The flight
 `copter_latch` keeps its name, but it has no latch now: it proves the
-failsafe and crash cases.
+failsafe and crash cases, and the fence that control needs.
+
+The harness sets a circle fence of 2000 m for each flight (`harness.py`). The
+values are for the tests only.
 
 In the QuadPlane flights:
 
 - The take-off command comes 6 s after the arm, because the upstream landing
   detector has a limit of 5 s.
 - After the fence return in GUIDED and the fence off, the aircraft stays in
-  GUIDED with no control of the companion. GUIDED of the station then gives
+  GUIDED with no control of the companion, also with the fence on again. GUIDED of the station then gives
   control.
 - A scenario that needs a disarmed aircraft or forward flight makes that state
   itself. Thus a failure of an earlier scenario does not cause its failure.
@@ -764,6 +978,9 @@ record of that tool.
 
 ### The results of a flight (F-23)
 
+- The harness prints `AHRS_EKF_TYPE`, `EK2_ENABLE` and `EK3_ENABLE` at the start
+  of each flight, and the flight fails if they are not 3, 0 and 1: the record
+  shows the EKF of the run. This is not a result of its own.
 - Each flight has one more result, `harness_never_stalled`. It is PASS only
   when `stalls.log` exists and is empty. A stall of the harness voids the
   timing of the flight.
@@ -935,8 +1152,9 @@ first.
 The `cube` config of `test dds` builds Copter with DDS for the Cube Orange+
 through `Tools/scripts/build_ci.sh` (target `dds-cube`). The job fails if
 the image does not fit the flash, or if
-`Tools/scripts/vortex_check_cube_image.sh` finds failure-creation code in
-it.
+`Tools/scripts/vortex_check_cube_image.sh` finds a fault: failure-creation code
+is in the image, Remote ID is not in it, or the image can write the Remote ID
+into the bootloader sector.
 
 > **CAUTION:** Do not use an image from this job on an aircraft.
 > `Tools/scripts/build_ci.sh` puts placeholder values for the git version
@@ -961,7 +1179,8 @@ path:
   that it is the pinned commit.
 - They use no ccache and no cache action.
 - They make sure that the work tree is clean before the build.
-- They run `./waf configure --board CubeOrangePlus --enable-DDS` and
+- They run
+  `./waf configure --board CubeOrangePlus --enable-DDS --enable-opendroneid` and
   `./waf copter` directly, not through `Tools/scripts/build_ci.sh`. The git
   version variables of the environment are not set.
 - They make sure that `ap_version.h` has the full commit and the dirty flag
@@ -1012,7 +1231,7 @@ fails:
 | `source_sha` | 40 lowercase hex | `GIT_VERSION_FULL` of the build `ap_version.h`. It must be `GITHUB_SHA` |
 | `flight_custom_version` | The first 8 hex of `source_sha` | As in `AUTOPILOT_VERSION` |
 | `dirty` | `false` | `GIT_VERSION_DIRTY` must be 0, else the tool stops |
-| `dds_if_ver` | `4` at this time | `AP_DDS_COMPANION_INTERFACE_VERSION` of `libraries/AP_DDS/AP_DDS_config.h`, 0 if it is not there. The parameter `DDS_IF_VER` reports it |
+| `dds_if_ver` | `5` at this time | `AP_DDS_COMPANION_INTERFACE_VERSION` of `libraries/AP_DDS/AP_DDS_config.h`, 0 if it is not there. The parameter `DDS_IF_VER` reports it |
 | `embedded_scripts` | `{}` at this time: the image has no script since 2026-12-24 | Each `ROMFS scripts/<name>.lua` line of the hwdef, with the CRC32 of the source file (start value 0, no final XOR, as `Tools/scripts/crc32.py`). A module in `scripts/modules/` is not a loaded script and is not in the list. `SCR_LD_CHECKSUM` includes these values: it is the sum of (CRC32 + 1) of each script (S-60) |
 | `files` | `sha256` and `size` of `arducopter.apj`, `arducopter.bin`, `arducopter.abin` | The released files |
 | `image_sha256` | The `sha256` of `arducopter.bin` | The value that `@SYS/build.json` reports |
@@ -1049,8 +1268,8 @@ topic head, was green, and the two builds were the same.
 from the same commit with `--consistent-builds`: once as it is, and once
 with the SITL-only paths put back to a comparison base. The two images must
 be identical. The build has the configuration of the release image: the
-same container, the same Micro-XRCE-DDS-Gen and `--enable-DDS` (F-26 F,
-CI-1). Exit status 0: identical. 1: different. 2: the check could not run.
+same container, the same Micro-XRCE-DDS-Gen, `--enable-DDS` and
+`--enable-opendroneid` (F-26 F, CI-1). Exit status 0: identical. 1: different. 2: the check could not run.
 3: nothing was compared.
 
 The comparison base is the merge base with `origin/vortex/fleet-4.7`. On the
@@ -1285,8 +1504,8 @@ To add a rule, do these steps:
 
 A permitted report of a sanitizer or of the static analysis goes into
 `Tools/scripts/vortex_suppressions`, with its reason. Do not add an entry
-that hides a fault of Vortex code. The static analysis has three entries: the
-ChibiOS `Storage.cpp` is not in the SITL build, cppcheck cannot read
+that hides a fault of Vortex code. The static analysis has four entries: the
+ChibiOS `Storage.cpp` and `Util.cpp` are not in the SITL build, cppcheck cannot read
 `libraries/RC_Channel/RC_Channel.cpp`, and one cppcheck note names no file.
 
 The mutation check runs the full list each Saturday and on request. A push

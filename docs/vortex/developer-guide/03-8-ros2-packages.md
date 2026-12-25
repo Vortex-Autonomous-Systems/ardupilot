@@ -33,7 +33,7 @@ exact definitions are in
 
 A companion with the old definitions cannot read a changed message: the
 two sides must change together. Raise `DDS_IF_VER` with each contract
-change. This tree has DDS control 0.4.x (`DDS_IF_VER` 4).
+change. This tree has DDS control 0.5.x (`DDS_IF_VER` 5).
 
 ## `ardupilot_dds_tests`
 
@@ -67,6 +67,7 @@ The colcon workflow also has Vortex changes: a 300 s limit for each test
 |---|---|
 | `run.py` | Starts the flights. Each vehicle flies in its own process and ROS 2 domain |
 | `harness.py` | SITL, the Micro XRCE-DDS agent, a simulated RC transmitter, the companion node, the MAVLink ground station, the stall watch |
+| `ekf_values.py` | The EKF parameters that each flight must have. `ci/flight_report.py --self-test` tests it |
 | `helpers.py` | Common checks, and the scenarios that more than one vehicle has |
 | The `scenarios_*.py` files | The scenarios for each flight ([chapter 4](04-tests.md)) |
 | `scripts/e2e_nav_script_time.lua` | The Lua script of the NAV_SCRIPT_TIME item of the flight `copter` |

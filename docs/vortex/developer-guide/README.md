@@ -17,13 +17,13 @@ since `0ecdbdd169`
 owner removed the cloud arming lock: one normal arm
 ([section 3.4](03-4-arming.md)).
 
-The book describes the next version after fleet `67859ab324`. The new points
+The book describes the next version after fleet `f22d5ac267`. The new points
 of this version are built, gate pending
 ([chapter 8](08-open-work.md#new-in-this-tree)). The fleet branch takes it
 only after its gate record is GREEN and the owner approves. Its gate record is
 not in this book. A book cannot name the commit that contains it.
 
-The fleet head is `67859ab324` (gate GREEN, 2026-12-24).
+The fleet head is `f22d5ac267` (gate GREEN, 2026-12-24).
 [Chapter 8](08-open-work.md#fleet-heads-and-their-gates) gives each fleet head
 and its gate. Chapters 3.1, 3.2 and 3.6 give the rules of F-19, F-18 and F-22.
 Chapters 3.10 and 3.5 give the rules of F-20 and F-21.
@@ -61,7 +61,8 @@ to write a page that passes it.
 | 3.7 [Other changes](03-7-other-changes.md) | `AP_Notify`, SITL and HAL_SITL, the F-14 flight code fixes, the F-12 Aeron frame checks, the wait in BRAKE at a fence, the build system |
 | 3.8 [ROS 2 packages](03-8-ros2-packages.md) | The packages under `Tools/ros2` |
 | 3.9 [Companion events and status values](03-9-companion-events.md) | F-13 and CR-0022: VX_FENCE, VX_MODE, VX_FSAFE, VX_FWAIT and VX_CRASH, `GCS_Companion.cpp`, `AP_Vehicle_ModeStatus.h` |
-| 3.10 [Land detector ground contact](03-10-land-detector.md) | F-16, F-20: `ground_contact_maybe`, LDET bit 11, `AC_PosControl::NE_set_ground_contact()`, the armed ground hold `GUID_LAND_HOLD` |
+| 3.10 [Land detector ground contact](03-10-land-detector.md) | F-16, F-20: `ground_contact_maybe`, LDET bit 11, `AC_PosControl::NE_set_ground_contact()`, the demand for a landing (`AC_LandingDemand`), the armed ground hold `GUID_LAND_HOLD` |
+| 3.11 [Remote ID](03-11-remote-id.md) | O6: the three setups, the DroneCAN module, what the station sends, the texts, no permanent ID, the image option |
 | 4. [Tests](04-tests.md) | The Vortex autotests, unit tests, ROS 2 tests, the fw-e2e job and its verdict, the CI workflows, the release image workflow, how to read a CI failure |
 | 5. [How to make a change](05-change-workflow.md) | Branch, commit, CI, evidence, the gate rule, the gate record tool, the merge gate, the merge, both remotes, documents |
 | 6. [The docs check](06-docs-check.md) | What `vortex_check_docs.py` checks and how to write a page that passes |

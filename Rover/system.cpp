@@ -261,6 +261,10 @@ bool Rover::set_mode(Mode &new_mode, ModeReason reason)
         if (mode_reason_is_companion(control_mode_reason)) {
             control_mode_reason = reason;
         }
+#if AP_EXTERNAL_CONTROL_ENABLED
+        // Vortex: a person is there (AP_ExternalControl_LossWait)
+        external_control.note_same_mode(reason);
+#endif
         // Vortex CR-0022: a more serious failsafe can select the same mode
         mode_status_note(reason);
         return true;
@@ -303,6 +307,9 @@ bool Rover::set_mode(Mode &new_mode, ModeReason reason)
     old_mode.exit();
 
     control_mode_reason = reason;
+#if AP_EXTERNAL_CONTROL_ENABLED
+    external_control.note_mode_entry();
+#endif
 #if HAL_LOGGING_ENABLED
     logger.Write_Mode((uint8_t)control_mode->mode_number(), control_mode_reason);
 #endif

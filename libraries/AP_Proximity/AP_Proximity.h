@@ -23,6 +23,7 @@
 #include <AP_Math/AP_Math.h>
 #include <GCS_MAVLink/GCS_MAVLink.h>
 #include "AP_Proximity_Params.h"
+#include "AP_Proximity_MAV_Setup.h"
 #include "AP_Proximity_Boundary_3D.h"
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 
@@ -125,11 +126,27 @@ public:
     Status get_status() const;
 
     // prearm checks
-    bool prearm_healthy(char *failure_msg, const uint8_t failure_msg_len) const;
+    // Vortex: with mavlink_optional, a sensor of the type MAV can have no data. A directly connected sensor cannot
+    bool prearm_healthy(char *failure_msg, const uint8_t failure_msg_len, bool mavlink_optional = false) const;
 
     // get maximum and minimum distances (in meters)
     float distance_max_m() const;
     float distance_min_m() const;
+
+    // Vortex: the range in which each good sensor sees an obstacle: the shortest one, and not more than PRXn_MAX.
+    // Returns false if no good sensor gives a range
+    bool get_range_m(float &range_m) const;
+
+#if AP_PROXIMITY_MAV_ENABLED
+    // Vortex: the setup of the sensor that takes OBSTACLE_DISTANCE (type 2): its mount, its range and its ignore zones.
+    // Returns false if no instance has this type
+    bool get_mavlink_setup(AP_Proximity_MAV_Setup &setup) const;
+#endif
+
+    // Vortex: a distance below the range in OBSTACLE_DISTANCE is an obstacle at the smallest distance. The default is
+    // the behaviour of ArduPilot: it is no data
+    void set_near_is_obstacle(bool on) { near_is_obstacle = on; }
+    bool get_near_is_obstacle() const { return near_is_obstacle; }
 
     //
     // 3D boundary related methods
@@ -220,6 +237,8 @@ protected:
     AP_Proximity_Params params[AP_PROXIMITY_MAX_INSTANCES];
 
 private:
+    bool near_is_obstacle = false;
+
     static AP_Proximity *_singleton;
     Proximity_State state[AP_PROXIMITY_MAX_INSTANCES];
     AP_Proximity_Backend *drivers[AP_PROXIMITY_MAX_INSTANCES];

@@ -2738,9 +2738,37 @@ class TestSuite(abc.ABC):
         self.detect_and_handle_reboot(old_bootcount, required_bootcount=required_bootcount)
 
     def detect_and_handle_reboot(self, old_bootcount, required_bootcount=None, timeout=10):
-        tstart = time.time()
         if required_bootcount is None:
             required_bootcount = old_bootcount + 1
+
+        # Vortex: ask the new process at the moment of the reconnect. The
+        # vehicle sends a STATUSTEXT only on a link from which it received
+        # a message, or which has streams. The request in the loop can go
+        # to the old process, and the next one comes after 1 s of wall
+        # time. That was up to 53 s of vehicle time, and the texts of the
+        # start were lost
+        do_connect = self.mav.do_connect
+
+        def connect_and_ask():
+            do_connect()
+            self.send_get_parameter_direct('STAT_BOOTCNT')
+
+        self.mav.do_connect = connect_and_ask
+        try:
+            self.wait_bootcount(required_bootcount, timeout)
+        finally:
+            # the method of the class again
+            del self.mav.do_connect
+
+        # empty mav to avoid getting old timestamps:
+        self.do_timesync_roundtrip(timeout_in_wallclock=True)
+
+        self.progress("Calling initialise-after-reboot")
+        self.initialise_after_reboot_sitl()
+
+    def wait_bootcount(self, required_bootcount, timeout):
+        '''wait until STAT_BOOTCNT has the value. The timeout is in wall time'''
+        tstart = time.time()
         while True:
             if time.time() - tstart > timeout:
                 raise AutoTestTimeoutException("Did not detect reboot")
@@ -2765,12 +2793,6 @@ class TestSuite(abc.ABC):
             except Exception as e:
                 self.progress("Got unexpected exception (%s)" % str(type(e)))
                 pass
-
-        # empty mav to avoid getting old timestamps:
-        self.do_timesync_roundtrip(timeout_in_wallclock=True)
-
-        self.progress("Calling initialise-after-reboot")
-        self.initialise_after_reboot_sitl()
 
     def scripting_restart(self):
         '''restart scripting subsystem'''
@@ -9652,7 +9674,9 @@ Also, ignores heartbeats not from our target system'''
                 self.zero_throttle()
                 self.reboot_sitl(startup_location_dist_max=1000000) # that'll learn it
             passed = False
-        elif ardupilot_alive and not passed:  # implicit reboot after a failed test:
+        elif ardupilot_alive and not passed and not reset_needed:  # implicit reboot after a failed test:
+            # with reset_needed, reset_SITL_commandline() below starts SITL again. A reboot would keep the customised
+            # start location, and the check of the location would then stop all tests that follow
             self.progress("Test failed but ArduPilot process alive; rebooting")
             self.reboot_sitl() # that'll learn it
 
@@ -16001,6 +16025,10 @@ switch value'''
                 sample("FS_GCS_ENABLE", 3, 0),
                 sample("FS_THR_ENABLE", 2, 1),
                 sample("FENCE_BRK_WAIT", 0, 300),
+                # the limits of the landing pad: the companion sends the data of the pad
+                sample("PLND_ENABLED", 1, 0),
+                sample("PLND_LIM_DIST", 10, 9),
+                sample("PLND_LIM_TIME", 60, 50),
                 sample("MOT_SPIN_ARM", 0.3, 0.2),
                 sample("MOT_SPIN_MIN", 0.4, 0.3),
                 sample("ATC_ANGLE_MAX", 60, 70),
@@ -16028,6 +16056,7 @@ switch value'''
         if self.vortex_parameter_exists("DDS_HB_TIMEOUT"):
             samples.extend([
                 sample("DDS_HB_TIMEOUT", 6000, 7000),
+                sample("DDS_LOSS_WAIT", 300, 0),
                 sample("DDS_OPTIONS", 4, 0),
                 sample("DDS_ALT_MIN", -1, 2),
                 sample("DDS_SERVO_MASK", 256, 0),
@@ -16171,12 +16200,21 @@ switch value'''
                 second.close()
             self.context_pop()
 
+    # the longest update lease in s (AP_ExternalControl::UPDATE_LOCK_MAX_S)
+    VORTEX_LEASE_MAX_S = 1800
+
     def vortex_write_update_lock(self, conn, value):
         """the companion's link conn writes the update lease DDS_UPD_LOCK
         (S-150). The vehicle must answer with the value. The vehicle saves a
         lease two times (the write, then the start of the count), and each
         save sends a PARAM_VALUE. So an answer to the write before this one
-        can still be in the link: the wait is for the value of this write"""
+        can still be in the link: the wait is for the value of this write.
+
+        A larger value than 1800 becomes 1800 (contract, 4.7). The vehicle
+        limits it 20 times each second, and its answer has the value at the
+        time of the save. So an answer with the larger value can come first,
+        but only the one with 1800 always comes"""
+        used = max(0, min(value, self.VORTEX_LEASE_MAX_S))
         conn.mav.param_set_send(self.sysid_thismav(), 1, b"DDS_UPD_LOCK", value,
                                 mavutil.mavlink.MAV_PARAM_TYPE_INT16)
         seen = []
@@ -16185,10 +16223,10 @@ switch value'''
             if m.param_id != "DDS_UPD_LOCK":
                 return False
             seen.append(m.param_value)
-            return abs(m.param_value - value) < 0.001
+            return abs(m.param_value - used) < 0.001
         if self.vortex_wait_on(conn, "PARAM_VALUE", 5, is_answer) is None:
-            raise NotAchievedException("the write of DDS_UPD_LOCK %s got no answer with this value, only %s" %
-                                       (value, seen))
+            raise NotAchievedException("the write of DDS_UPD_LOCK %s got no answer with %s, only %s" %
+                                       (value, used, seen))
 
     # owner rulings R1 and "no tuning by the companion" (2026-12-24): the
     # parameters that the companion can write, over MAVLink and DDS. A copy
@@ -16466,8 +16504,8 @@ switch value'''
         rally points (also while the vehicle is armed), downloads the mission, the fence and the rally points, reads
         files, writes a file in the scripts folder and restarts the vehicle. It cannot write a tuning parameter, any
         other parameter that is not on the list or a parameter file, upload or clear the fence, change the signing
-        key, arm, or send a fence, home, reset, switch or motor command. The station's signed link writes the fence
-        and changes the key"""
+        key, arm, or send a fence, home, reset, switch or motor command. The stored parameters stay after the reboot.
+        The station's signed link writes the fence and changes the key"""
         mav = mavutil.mavlink
         DENIED = mav.MAV_RESULT_DENIED
         ACCEPTED = mav.MAV_RESULT_ACCEPTED
@@ -16598,7 +16636,10 @@ switch value'''
             self.vortex_assert_no_tuning(companion, "companion link")
 
             self.progress("(4) R1: the companion cannot write a parameter that is not on the list")
-            for name, value in (("FENCE_ENABLE", 1), ("MAV3_OPTIONS", 1), ("SERIAL2_BAUD", baud),
+            # a boot with a FORMAT_VERSION that is not correct erases each
+            # stored parameter. The check after the reboot is below
+            format_version = self.get_parameter("FORMAT_VERSION")
+            for name, value in (("FENCE_ENABLE", 1), ("MAV3_OPTIONS", 1), ("SERIAL2_BAUD", baud), ("FORMAT_VERSION", 0),
                                 ("MAV_CC_PORT", -1), ("GUID_TIMEOUT", self.get_parameter("GUID_TIMEOUT") + 2)):
                 self.vortex_assert_param_write_refused(companion, name, value, "companion link")
 
@@ -16757,6 +16798,9 @@ switch value'''
             boot_ms_after = self.assert_receive_message("SYSTEM_TIME", timeout=5).time_boot_ms
             if boot_ms_after >= boot_ms:
                 raise NotAchievedException("no reboot: time_boot_ms went from %u to %u" % (boot_ms, boot_ms_after))
+            # the test stored these two values. Their defaults are different
+            for name, value in (("FORMAT_VERSION", format_version), ("MAV_CC_PORT", 2), ("MAV3_OPTIONS", 16385)):
+                self.assert_parameter_value(name, value)
 
             self.progress("the station's signed link may rotate the key")
             # the old key works before the rotation, so its refusal after
@@ -20028,6 +20072,8 @@ SERIAL5_BAUD 128
         self.assert_altitude(expected_breach_alt, accuracy=10)
         self.disarm_vehicle(force=True)
         self.set_home(original_home)
+        # the vehicle is in the air: do not let it hit the ground in the next test
+        self.reboot_sitl()
 
     def FenceRelativeToHomeMinAlt(self):
         '''fence min-alt threshold is measured relative to home, not EKF origin'''
@@ -20052,6 +20098,8 @@ SERIAL5_BAUD 128
         self.assert_altitude(expected_breach_alt, accuracy=10)
         self.disarm_vehicle(force=True)
         self.set_home(original_home)
+        # the vehicle is in the air: do not let it hit the ground in the next test
+        self.reboot_sitl()
 
     def FenceRelativeToHomeMaxAltOriginAbove(self):
         '''fence max-alt relative to home when origin is above home'''
@@ -20202,6 +20250,8 @@ SERIAL5_BAUD 128
         self.assert_altitude(expected_breach_alt, accuracy=10)
         self.disarm_vehicle(force=True)
         self.set_home(ground_loc)
+        # the vehicle is in the air: do not let it hit the ground in the next test
+        self.reboot_sitl()
 
     def FenceRelativeToOriginMinAltHomeAbove(self):
         '''fence min-alt relative to origin when home is above origin'''
@@ -20234,6 +20284,8 @@ SERIAL5_BAUD 128
         self.assert_altitude(expected_breach_alt, accuracy=10)
         self.disarm_vehicle(force=True)
         self.set_home(ground_loc)
+        # the vehicle is in the air: do not let it hit the ground in the next test
+        self.reboot_sitl()
 
     def FenceRelativeToAMSLMaxAlt(self):
         '''fence max-alt threshold is interpreted as AMSL, not home-relative'''

@@ -1,6 +1,7 @@
 #include "Copter.h"
 
 #include <AP_Stats/AP_Stats.h>              // statistics library
+#include <AP_RangeFinder/AP_RangeFinder_Backend.h>
 
 // Code to detect a crash main ArduCopter code
 #define LAND_CHECK_ANGLE_ERROR_DEG  30.0f       // maximum angle error to be considered landing
@@ -8,12 +9,26 @@
 #define LAND_CHECK_ACCEL_MOVING     3.0f        // maximum acceleration after subtracting gravity
 
 
-// counter to verify landings
+// counter of the landing signs, for land_complete_maybe. Vortex: landing_demand has the count for the landing
 static uint32_t land_detector_count = 0;
 // Vortex: count of loops with the ground-contact signs (see update_land_detector())
 static uint32_t ground_contact_count = 0;
-// Vortex F-20: time of the last real descent demand (see update_land_detector())
-static uint32_t ground_contact_descent_ms = 0;
+
+// Vortex: a flight mode calls this in each loop in which it goes down and can land there: a landing, the stick of
+// the pilot, a velocity target. The landing then needs only the usual landing time. A mode that holds a height, or
+// flies to one, does not call it. Its controller can demand a descent also in an updraft, so without the call a
+// landing needs a constant height for a longer time, or a rangefinder that shows the ground (AC_LandingDemand)
+void Copter::descends_to_land()
+{
+    landing_descent = {true, false, 0.0f};
+}
+
+// Vortex: the same for a height target that can be below the ground. At this height the descent has its end.
+// target_d_m: down is positive, with no offset and no terrain altitude, as the desired position of AC_PosControl
+void Copter::descends_to_land(float target_d_m)
+{
+    landing_descent = {true, true, target_d_m};
+}
 
 // run land and crash detectors
 // called at MAIN_LOOP_RATE
@@ -39,6 +54,33 @@ void Copter::update_land_and_crash_detectors()
     yaw_imbalance_check();
 }
 
+// Vortex: returns true if the downward rangefinders show that the vehicle is on
+// the ground. AC_GroundReading has the rules. Call it in each loop, also after a
+// landing: the reading before the takeoff is part of the rules
+bool Copter::update_ground_reading(bool landed)
+{
+    ground_reading.start(landed, millis());
+#if AP_RANGEFINDER_ENABLED
+    static_assert(RANGEFINDER_MAX_INSTANCES <= AC_GroundReading::SENSORS, "the rangefinders of the ground reading");
+    // as for a healthy rangefinder in AP_SurfaceDistance
+    const uint8_t valid_count_min = 3;
+    for (uint8_t i = 0; i < rangefinder.num_sensors(); i++) {
+        const AP_RangeFinder_Backend *sensor = rangefinder.get_backend(i);
+        if (sensor == nullptr || sensor->orientation() != ROTATION_PITCH_270) {
+            continue;
+        }
+        AC_GroundReading::Reading reading = AC_GroundReading::Reading::NONE;
+        if (sensor->status() == RangeFinder::Status::OutOfRangeHigh) {
+            reading = AC_GroundReading::Reading::ABOVE_RANGE;
+        } else if (sensor->status() == RangeFinder::Status::Good && sensor->range_valid_count() >= valid_count_min) {
+            reading = AC_GroundReading::Reading::VALID;
+        }
+        ground_reading.add(i, reading, sensor->distance(), sensor->ground_clearance());
+    }
+#endif
+    return ground_reading.shows_ground();
+}
+
 // update_land_detector - checks if we have landed and updates the ap.land_complete flag
 // called at MAIN_LOOP_RATE
 void Copter::update_land_detector()
@@ -61,6 +103,9 @@ void Copter::update_land_detector()
     // Vortex: the ground-contact signs are counted only in the last branch
     bool ground_contact_signs = false;
 
+    const bool ground_shown = update_ground_reading(!motors->armed() || ap.land_complete);
+    SET_LOG_FLAG(ground_shown, LandDetectorLoggingFlag::GROUND_READING);
+
     if (!motors->armed()) {
         // if disarmed, always landed.
         set_land_complete(true);
@@ -80,6 +125,7 @@ void Copter::update_land_detector()
     } else if (standby_active) {
         // land detector will not run in standby mode
         land_detector_count = 0;
+        landing_demand.reset();
     } else {
 
         float land_trigger_sec = LAND_DETECTOR_TRIGGER_SEC;
@@ -183,36 +229,95 @@ void Copter::update_land_detector()
         //
         // The demand can end on the ground, for example when a position
         // target below the ground is reached by the shaped path. A contact
-        // that started continues then for GROUND_CONTACT_HOLD_MS, so that the
-        // checks have the time to detect the landing. The time is short,
-        // because the vehicle can also be in the air.
+        // that started continues then for 3 s, so that the checks have the
+        // time to detect the landing. The time is short, because the vehicle
+        // can also be in the air. AC_LandingDemand has these rules.
         //
         // The desired speed is valid only while the vertical controller
         // runs, and the relax acts only in the horizontal controller.
-        const uint32_t now_ms = millis();
-        const bool descent_demanded = pos_control->get_vel_desired_U_ms() < -GROUND_CONTACT_DESCENT_MIN_MS;
-        if (descent_demanded) {
-            ground_contact_descent_ms = now_ms;
-        }
-        const bool contact_continues = ground_contact_maybe && (now_ms - ground_contact_descent_ms < GROUND_CONTACT_HOLD_MS);
-        ground_contact_signs = motor_at_lower_limit && accel_stationary && descent_rate_low && rangefinder_check && WoW_check &&
-                               pos_control->NE_is_active() && pos_control->D_is_active() &&
-                               (descent_demanded || contact_continues);
+        //
+        // The landing needs the demand too. The signs with the minimum mix can
+        // also stay true in the updraft: the maximum mix has the ratio of the
+        // vertical controller as its value, and this ratio decreases while the
+        // motors are at the lower limit. So land_detector_count, which has no
+        // demand, gives only land_complete_maybe. AC_LandingDemand has its own
+        // count for the landing. The demand counts only if the flight mode
+        // states that it goes down to land, see descends_to_land(). With no
+        // demand a landing needs 10 s with the
+        // signs and a constant height. If the downward rangefinders show the
+        // ground, it needs only the usual landing time. These two landings
+        // accept short absences of the lower limit of the motors. There is no
+        // exception for a mode that lands, because such a mode can hold its
+        // altitude.
+        //
+        // In a mode with no vertical controller the signs are sufficient.
+        //
+        // A landing on a target that moves climbs or holds its height with no
+        // target (AC_PrecLand_Lost). Then there are no signs. Each of these
+        // steps has a time limit.
+#if AC_PRECLAND_ENABLED
+        const bool stays_up = flightmode->is_landing() && precland_lost.stays_up();
+#else
+        const bool stays_up = false;
+#endif
+        const bool other_signs = !stays_up && accel_stationary && descent_rate_low && rangefinder_check && WoW_check;
+        const bool contact_signs = other_signs && motor_at_lower_limit;
+        const bool level = !large_angle_request && !large_angle_error;
+        const bool landing_signs = contact_signs && level;
 
-        if (motor_at_lower_limit && throttle_mix_at_min && !large_angle_request && !large_angle_error && accel_stationary && descent_rate_low && rangefinder_check && WoW_check) {
-            // landed criteria met - increment the counter and check if we've triggered
-            if( land_detector_count < land_trigger_sec*scheduler.get_loop_rate_hz()) {
+        AC_LandingDemand::Input demand {};
+        demand.now_ms = millis();
+        demand.count_limit = uint32_t(land_trigger_sec*scheduler.get_loop_rate_hz());
+        demand.landing_ms = uint32_t(land_trigger_sec*1000.0f);
+#if FRAME_CONFIG != HELI_FRAME
+        // a helicopter has the demand in motor_at_lower_limit
+        demand.controller_active = pos_control->D_is_active();
+#endif
+        demand.vel_desired_ms = pos_control->get_vel_desired_U_ms();
+        demand.height_m = pos_control->get_pos_estimate_U_m();
+        demand.landing_stated = landing_descent.stated;
+        if (landing_descent.has_target) {
+            demand.has_target = true;
+            demand.target_m = -landing_descent.target_d_m;
+            // the target has no offset and no terrain altitude
+            demand.above_target_m = demand.height_m - demand.target_m - pos_control->get_pos_offset_U_m() + pos_control->get_pos_terrain_D_m();
+        }
+        demand.signs = other_signs && level;
+        demand.motors_low = motor_at_lower_limit;
+        demand.mix_at_min = throttle_mix_at_min;
+#if MODE_AUTO_ENABLED
+        // a payload place holds its altitude on the ground while it releases
+        // its load. A landing there stops the mission after a good release
+        demand.slow_permitted = !mode_auto.in_payload_release();
+#else
+        demand.slow_permitted = true;
+#endif
+        demand.ground_shown = ground_shown;
+        const bool landed = landing_demand.update(demand);
+        SET_LOG_FLAG(landing_demand.landing_permitted(), LandDetectorLoggingFlag::LANDING_PERMITTED);
+        SET_LOG_FLAG(landing_demand.slow_runs(), LandDetectorLoggingFlag::SLOW_LANDING);
+
+        ground_contact_signs = contact_signs && pos_control->NE_is_active() && pos_control->D_is_active() &&
+                               landing_demand.contact_permitted(ground_contact_maybe);
+
+        if (landing_signs && throttle_mix_at_min) {
+            // landed criteria met - increment the counter for land_complete_maybe
+            if (land_detector_count < land_trigger_sec*scheduler.get_loop_rate_hz()) {
                 land_detector_count++;
-            } else {
-                // Vortex F-20: before set_land_complete(), which can disarm
-                guided_ground_hold_start();
-                set_land_complete(true);
             }
         } else {
             // we've sensed movement up or down so reset land_detector
             land_detector_count = 0;
         }
+        if (landed) {
+            // Vortex F-20: before set_land_complete(), which can disarm
+            guided_ground_hold_start();
+            set_land_complete(true);
+        }
     }
+
+    // Vortex: the flight mode states it again in the next loop
+    landing_descent = {};
 
     set_land_complete_maybe(ap.land_complete || (land_detector_count >= LAND_DETECTOR_MAYBE_TRIGGER_SEC*scheduler.get_loop_rate_hz()));
 
@@ -227,8 +332,16 @@ void Copter::update_land_detector()
     ground_contact_maybe = !ap.land_complete && (ground_contact_count >= LAND_DETECTOR_MAYBE_TRIGGER_SEC*scheduler.get_loop_rate_hz());
 
     // Vortex F-20: the one place that relaxes the horizontal controller, for
-    // each mode
-    pos_control->NE_set_ground_contact(ground_contact_maybe);
+    // each mode. The deck of a ship moves: the vehicle must not brake against
+    // it. In the last part of a landing on a target that moves, the ground has
+    // the velocity of the target. In all other cases it is the earth
+    Vector2f ground_vel_ne_ms;
+#if AC_PRECLAND_ENABLED
+    if (flightmode->is_landing() && precland_lost.in_last_part()) {
+        ground_vel_ne_ms = precland_limit.target_velocity();
+    }
+#endif
+    pos_control->NE_set_ground_contact(ground_contact_maybe, ground_vel_ne_ms);
 
 #if HAL_LOGGING_ENABLED
 // @LoggerMessage: LDET
@@ -237,17 +350,18 @@ void Copter::update_land_detector()
 // @Field: Flags: boolean state flags
 // @FieldBitmaskEnum: Flags: Copter::LandDetectorLoggingFlag
 // @Field: Count: landing_detector pass count
+// @Field: HChg: change of height since the start of the landing time, up is positive
     SET_LOG_FLAG(ap.land_complete, LandDetectorLoggingFlag::LANDED);
     SET_LOG_FLAG(ap.land_complete_maybe, LandDetectorLoggingFlag::LANDED_MAYBE);
     SET_LOG_FLAG(standby_active, LandDetectorLoggingFlag::STANDBY_ACTIVE);
     SET_LOG_FLAG(ground_contact_maybe, LandDetectorLoggingFlag::GROUND_CONTACT_MAYBE);
-    Log_LDET(logging_flags, land_detector_count);
+    Log_LDET(logging_flags, land_detector_count, landing_demand.get_height_change_m());
 #undef SET_LOG_FLAG
 #endif
 }
 
 #if HAL_LOGGING_ENABLED
-void Copter::Log_LDET(uint16_t logging_flags, uint32_t detector_count)
+void Copter::Log_LDET(uint16_t logging_flags, uint32_t detector_count, float height_change_m)
 {
     // do not log if no change:
     if (logging_flags == land_detector.last_logged_flags &&
@@ -266,13 +380,14 @@ void Copter::Log_LDET(uint16_t logging_flags, uint32_t detector_count)
 
     AP::logger().WriteStreaming(
         "LDET",
-        "TimeUS," "Flags," "Count",
-        "s"       "-"      "-",
-        "F"       "-"      "-",
-        "Q"       "H"      "I",
+        "TimeUS," "Flags," "Count," "HChg",
+        "s"       "-"      "-"      "m",
+        "F"       "-"      "-"      "0",
+        "Q"       "H"      "I"      "f",
         AP_HAL::micros64(),
         logging_flags,
-        land_detector_count
+        land_detector_count,
+        height_change_m
     );
 }
 #endif
@@ -285,6 +400,7 @@ void Copter::set_land_complete(bool b)
         return;
 
     land_detector_count = 0;
+    landing_demand.reset();
 
 #if HAL_LOGGING_ENABLED
     if(b){

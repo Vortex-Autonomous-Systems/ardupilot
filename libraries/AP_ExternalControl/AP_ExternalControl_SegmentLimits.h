@@ -142,6 +142,12 @@ public:
         running = false;
     }
 
+    // false for an item that the vehicle skipped at its start
+    bool active() const
+    {
+        return running;
+    }
+
 private:
     bool running = false;
     Item last {};

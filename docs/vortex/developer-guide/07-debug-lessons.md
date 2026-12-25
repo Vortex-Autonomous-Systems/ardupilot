@@ -159,6 +159,13 @@ explanations were wrong before that: a hold that is too short, and log
 records that the logger dropped. The output "time without each contact sign"
 showed the cause. The test now measures the updraft that it uses.
 
+**Keep a margin from an edge, also when you measure.** The same test failed
+again with a measured updraft. Its first try was a climb of 0.5 m/s, which is
+the edge. The climb at 15.95 m/s was 0.57 m/s, and the test accepted it. In
+the next three holds the motors came to the lower limit two times, and in the
+LAND part they did not. The test now aims at 0.7 m/s and accepts 0.6 m/s to
+0.8 m/s.
+
 A log can also lose a record: the logger drops a record when its buffer is
 full, and the vehicle writes LDET only on a change. The two tests that read
 LDET run at speedup 8, and they fail when `DSF.Dp` shows a dropped record. Do
@@ -515,3 +522,47 @@ answer the link is lost, as with the pings.
 **Rule.** Prove a link with the data that it must carry. A loss longer than
 the time limit of a session hides this fault, because a new session starts.
 So test a loss below each time limit also.
+
+## 7.24 A test before changed the simulated rangefinder
+
+**Symptom.** `VortexLandDetectorEndOfDemand` failed in the full list with "LDET
+flags 0x0003 at the landing: want a ground reading".
+
+**Two causes in the test.** The first one stopped the ground reading. The
+second one hid the signs of the landing.
+
+1. The simulated rangefinder uses the terrain data if the vehicle has it. A test
+   before (`MaxAltFence`) loaded it. The terrain data has steps of 1 m, and at
+   home its height is 583.54 m. The vehicle stands at 584.1 m, so the
+   rangefinder shows 0.56 m on the ground. This is more than
+   `RNGFND1_GNDCLR` plus 0.25 m, and the vehicle correctly refuses the ground
+   reading. With no terrain data the reading is 0 m to 0.1 m. The two numbers
+   come from a calculation with the elevation file, and not from a log.
+2. The vehicle writes LDET one time in 20 ms at most. The loop of the landing
+   can have no record. The next loop has only LANDED and LANDED_MAYBE, because
+   the signs are not calculated after the landing.
+
+**Fix.** The test sets `SIM_TERRAIN` to 0, and it examines the reading before the
+takeoff. It uses the last LDET record before the event LAND_COMPLETE.
+
+**Rule.** Prove first that the sensor of a test shows the correct value. A test
+that is green alone can be red after a different test.
+
+## 7.25 The motor vibration of SITL is a constant error on the ground
+
+**Symptom.** A touchdown with `SIM_VIB_MOT_MAX` 350, `SIM_ACC1_RND` 3 and
+`SIM_GYR1_RND` 10 had no landing in 20 s. The texts were "EKF3 lane switch 1", "GPS
+Glitch or Compass error", "EKF variance" and "Vibration compensation ON". The
+vehicle left the ground again, and it hit the ground a second time.
+
+**Cause.** The simulator adds one sine for each motor to the IMU, with the
+frequency of the motor. With the motors at the lower limit this frequency is 0, so
+each sine stops at its present value. The noise stays on, because the output of the
+motors (0.15) is more than `SIM_INS_THR_MIN` (0.1). So the IMU has a constant error.
+In a calculation it is 4 m/s/s (RMS) and 12 m/s/s at most on each axis, and 2 deg/s for
+the gyros. No real vibration does this.
+
+**Fix.** Use `SIM_VIB_FREQ_X`, `_Y` and `_Z` for a vibration on the ground. Their
+frequency does not depend on the motors.
+
+**Rule.** Read the texts of the EKF before you examine the land detector.

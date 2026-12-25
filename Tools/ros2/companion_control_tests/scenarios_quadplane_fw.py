@@ -21,6 +21,7 @@ import time
 import scenarios_quadplane as quadplane
 from harness import check, stays_true, wait_until
 from helpers import (
+    check_loss_wait_returns,
     check_mode_block,
     ensure_control,
     expect_refused,
@@ -175,8 +176,8 @@ def _fence_returns_the_aircraft(flight):
     The mode stays GUIDED, but it belongs to the fence now (R2). The companion has no control: a hold and a
     position target are refused with NOT_READY, and the aircraft returns.
 
-    The companion flies more than 450 m from home. The operator then sets a
-    circle of 200 m and enables the fence. A hold that the vehicle accepts
+    The companion flies more than 450 m from home. The operator then makes
+    the circle fence smaller, to 200 m. A hold that the vehicle accepts
     would keep the aircraft there, outside the fence. Source:
     `Plane::fence_check()` and `AP_ExternalControl::mode_permits_control()`."""
     companion = flight.companion
@@ -193,13 +194,11 @@ def _fence_returns_the_aircraft(flight):
         time.sleep(0.05)
     wait_until(lambda: distance() > 450, 120, "the aircraft 450 m from home")
     check(flight.gcs.ground_speed() > 8.0, "aircraft is not in forward flight")
-    old = {name: flight.gcs.param_get(name) for name in ("FENCE_TYPE", "FENCE_RADIUS", "FENCE_ACTION")}
+    old = {name: flight.gcs.param_get(name) for name in ("FENCE_RADIUS", "FENCE_ACTION")}
     try:
-        flight.gcs.param_set("FENCE_TYPE", 2)
-        flight.gcs.param_set("FENCE_RADIUS", radius)
         flight.gcs.param_set("FENCE_ACTION", 6)
         since = time.monotonic()
-        flight.gcs.fence_enable(True)
+        flight.gcs.param_set("FENCE_RADIUS", radius)
         flight.gcs.wait_text("fence breached", since, "no text for the breach", timeout=5)
         companion.wait_control(False, 3, ControlStatus.REASON_FAILSAFE)
         # a target inside the fence, away from the return point: only the control rule can refuse it
@@ -242,9 +241,16 @@ def _fence_returns_the_aircraft(flight):
             f"hold after the end of the fence action gave result {response.result}, expected NOT_READY",
         )
     finally:
-        flight.gcs.fence_enable(False)
         for name, value in old.items():
             flight.gcs.param_set(name, value)
+        flight.gcs.fence_enable(True)
+    # the fence is on again, so the fence rule does not refuse the control now. This GUIDED still gives no control
+    wait_until(lambda: flight.gcs.fence_enabled(), 5, "fences reported as enabled")
+    stays_true(
+        lambda: flight.gcs.mode() == GUIDED and not status(flight).in_control,
+        2,
+        "GUIDED of the fence action gives no control with the fence on",
+    )
     # S-123: the station selects GUIDED while the mode is GUIDED already, and that gives the control
     station_gives_control(flight, GUIDED)
     return f"back inside the fence {took:.0f}s after the breach; {asked} holds and targets refused"
@@ -279,6 +285,14 @@ def _companion_dies_in_forward_flight(flight):
     took = time.monotonic() - died
     companion.wait_control(False, 2, ControlStatus.REASON_HEARTBEAT_LOST)
     return took
+
+
+def lost_companion_circles_and_then_returns(flight):
+    """The action hold with DDS_LOSS_WAIT in forward flight: the aircraft circles, and then it returns as a fixed
+    wing."""
+    _ensure_forward_flight(flight)
+    took = check_loss_wait_returns(flight, GUIDED, (RTL,), holds=lambda: flight.gcs.ground_speed() > 8.0)
+    return f"returning {took:.1f}s after the start of the wait"
 
 
 def lost_companion_in_forward_flight_returns(flight):
@@ -344,6 +358,7 @@ SCENARIOS = [
     position_target_takes_the_aircraft_into_forward_flight,
     hold_in_forward_flight_circles,
     fence_return_wins_over_the_guided_of_the_companion,
+    lost_companion_circles_and_then_returns,
     lost_companion_in_forward_flight_returns,
     companion_stays_locked_out_in_forward_flight,
     fence_return_wins_over_the_guided_of_the_station,

@@ -127,6 +127,11 @@ protected:
     };
     bool loiter_option_is_set(LoiterOption option) const;
 
+    // Vortex: the speed limit from the range of the obstacle data
+#if AP_AVOIDANCE_ENABLED
+    AC_Avoid_RangeLimit _range_limit;
+#endif
+
     // loiter controller internal variables
     Vector2f    _desired_accel_ne_mss;      // Pilot-requested horizontal acceleration in m/s² (after smoothing), in the NE (horizontal) frame.
     Vector2f    _predicted_accel_ne_mss;    // Predicted acceleration in m/s² based on internal rate shaping of pilot input.

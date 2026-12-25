@@ -153,6 +153,11 @@ public:
     /// Read the battery voltage and current for all batteries.  Should be called at 10hz
     void read();
 
+    // Vortex: true if the critical level of this monitor can come, and if it has an action
+    bool critical_failsafe_ready(uint8_t instance) const;
+    // Vortex: true if this monitor is at the critical level, and if that level has an action
+    bool critical_failsafe_active(uint8_t instance) const;
+
     // healthy - returns true if monitor is functioning
     bool healthy(uint8_t instance) const;
 

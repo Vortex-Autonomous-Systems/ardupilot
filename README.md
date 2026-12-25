@@ -195,6 +195,7 @@ ArduPilot 4.7: see the
 | `DDS_SP_TIMEOUT` | 500 ms | Hold when no setpoint arrives for this long. 0 disables |
 | `DDS_HB_TIMEOUT` | 5000 ms | Run `DDS_LOSS_ACT` when no companion heartbeat arrives for this long. 0 disables |
 | `DDS_LOSS_ACT` | 0 | 0 Hold, 1 RTL (SmartRTL first where available), 2 Land |
+| `DDS_LOSS_WAIT` | 0 s | With `DDS_LOSS_ACT` 0, hold for this long and then return. 0: no return |
 | `DDS_RC_CUT_CH` | 0 | RC channel of the pilot's companion cut-off switch (high locks the companion out). With 0 and companion control on, the vehicle does not arm |
 | `DDS_SERVO_MASK` | 0 | Output channels the companion may drive |
 | `DDS_IMU_MS` | 100 | Period of the DDS IMU topic in ms, never shorter than 5 |

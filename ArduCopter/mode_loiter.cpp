@@ -50,6 +50,9 @@ bool ModeLoiter::do_precision_loiter()
     if (!copter.precland.target_acquired()) {
         return false; // we don't have a good vector
     }
+    if (landing_target_cut_off()) {
+        return false; // Vortex O4: the cut-off of the pilot stops the use of the target
+    }
     return true;
 }
 

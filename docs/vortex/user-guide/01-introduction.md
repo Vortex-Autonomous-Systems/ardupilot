@@ -9,7 +9,7 @@ aircraft. It is ArduPilot `Copter-4.7.3` plus the Vortex commits. The branch
 is `vortex/fleet-4.7`. GitHub and GitLab always show the same commit of this
 branch.
 
-This book describes the next version after fleet commit 67859ab324 of the
+This book describes the next version after fleet commit f22d5ac267 of the
 branch `vortex/fleet-4.7`. The fleet has steps 2 and 3 since commit
 0ecdbdd169: the items F-18 to F-22, F-26 and the fault tests of F-24. Step 1
 (fleet commit abf4282edf) is fleet commit 810072ac39 plus F-17, F-23, F-11,
@@ -69,6 +69,9 @@ The Vortex commits add these functions to ArduPilot `Copter-4.7.3`:
 - **Signing exemptions only on declared ports.** With a MAVLink signing key,
   a port that accepts unsigned MAVLink must be a declared port. If not, the
   autopilot does not arm. Refer to [chapter 4](04-arming.md).
+- **Remote ID.** The image can give its data to a separate module that sends the
+  Remote ID signal. It is off by default. Refer to
+  [chapter 3](03-from-build-to-aircraft.md#set-up-remote-id).
 - **Rules for restricted MAVLink links** (item F-18). The companion has a
   list of permitted items. The autopilot refuses each other item. The
   companion cannot fly the vehicle over MAVLink. The signed ground station

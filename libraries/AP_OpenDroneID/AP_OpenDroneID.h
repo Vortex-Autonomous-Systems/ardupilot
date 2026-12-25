@@ -35,6 +35,7 @@
 #include <AP_Param/AP_Param.h>
 #include <GCS_MAVLink/GCS_MAVLink.h>
 #include <AP_Common/Location.h>
+#include "AP_OpenDroneID_Rules.h"
 
 #define ODID_ID_SIZE 20
 #define ODID_STR_SIZE 23
@@ -88,8 +89,6 @@ public:
 
     void set_basic_id();
 
-    void get_persistent_params(ExpandingString &str) const;
-
     void load_UAS_ID_from_persistent_memory();
 
     // get singleton instance
@@ -111,11 +110,10 @@ private:
     char id_type[3];
     size_t id_len;
     char id_str[21];
-    bool bootloader_flashed;
     enum Options : int16_t {
         EnforcePreArmChecks = (1U << 0U),
         AllowNonGPSPosition = (1U << 1U),
-        LockUASIDOnFirstBasicIDRx = (1U << 2U),
+        LockUASIDOnFirstBasicIDRx = (1U << 2U), // Vortex: refused, see send_text()
     };
 
     // check if an option is set
@@ -154,12 +152,11 @@ private:
     mavlink_open_drone_id_arm_status_t arm_status;
     uint32_t last_arm_status_ms;
 
-    // last time we sent a lost transmitter message
-    uint32_t last_lost_tx_ms;
+    // Vortex: the texts, and the arm after a restart in flight
+    AP_OpenDroneID_Rules _rules;
+    void send_text(bool armed);
+    bool vehicle_position_good() const;
 
-    // last time we sent a lost operator location notice
-    uint32_t last_lost_operator_msg_ms;
-    
     // transmit functions to manually send a static MAVLink message
     void send_dynamic_out();
     void send_static_out();

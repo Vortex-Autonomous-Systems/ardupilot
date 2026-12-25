@@ -160,6 +160,41 @@ For a telemetry radio, do the
 [radio signing bench checklist](../../../Tools/ros2/companion_setup/radio_signing_bench.md)
 one time for each radio model and radio firmware version.
 
+## Set up Remote ID
+
+Remote ID sends the identity and the position of the aircraft by radio. A
+separate module on the CAN bus sends the signal. It is off by default.
+
+CAUTION: This book does not give the law of a country. The owner names the
+countries. Ask a person who knows the rules before you select a setup.
+
+| Setup | `DID_ENABLE` | `DID_CANDRIVER` | `DID_OPTIONS` |
+|---|---|---|---|
+| Off | 0 | 0 | 0 |
+| On, with a warning only | 1 | 1 | 0 |
+| On, and a missing part refuses the arm | 1 | 1 | 1 |
+
+CAUTION: Do not connect a Remote ID module to a serial port. On this aircraft the
+autopilot refuses its messages.
+
+To set it up, do these steps. Remove the propellers first.
+
+1. Connect the DroneCAN module to the CAN bus of the aircraft.
+2. Write the parameters of the setup from the ground station.
+3. Reboot the aircraft.
+4. Enter the ID of the aircraft in the ground station. The ground station sends it
+   to the aircraft all the time, because the aircraft does not keep it.
+5. Make sure that the text `ODID: all data OK` comes, or that no `ODID:` text
+   comes for 1 minute.
+6. With a receiver, make sure that the signal has the correct ID and position.
+7. Disconnect the module. Make sure that the text `ODID: lost transmitter` comes.
+8. Connect the module again.
+
+Do not set bit 2 (value 4) of `DID_OPTIONS`. It has no effect in this firmware.
+
+This setup did not operate with a real module yet. The bench test comes first
+([chapter 10](10-limits-and-pending-changes.md#items-not-measured-on-hardware)).
+
 ## The limits of a restricted link
 
 The autopilot gives each link a class. A link that does not check
@@ -193,7 +228,9 @@ list. The companion link cannot do these things:
 - give RC input.
 
 The companion flies the aircraft through DDS only
-([chapter 5](05-companion-control.md)).
+([chapter 5](05-companion-control.md)). It gets control only while a fence
+that limits the distance is on. A person sets the fence and switches it on
+([chapter 5](05-companion-control.md#the-fence-that-the-companion-needs)).
 
 Obey these rules:
 

@@ -102,6 +102,9 @@ On Copter, Rover and Plane, the companion has no control in a mission that a
 safety reason flies. A segment there ends with
 `Guided segment: ended, failsafe`, and the mission continues.
 
+With no fence that limits the distance, the vehicle skips a segment at its
+start ([section 3.1](03-1-companion-control.md#the-fence-that-control-needs)).
+
 ## A limit without position data (F-22, S-92)
 
 `Plane::nav_guided_limit_tripped()` reads the height and the horizontal
@@ -294,6 +297,7 @@ not give the condition with the default `AHRS_OPTIONS`. It can occur when
 | `Guided segment started (fixed wing)`, `Guided segment started (VTOL)` | `do_nav_guided_enable()` | INFO |
 | `Guided segment continues (fixed wing)`, `Guided segment continues (VTOL)` | `do_nav_guided_enable()`, restart | INFO |
 | `Guided segment: no position, skipped` | `do_nav_guided_enable()` | WARNING |
+| `Guided segment: fence off, skipped` | `companion_segment_skipped()` | WARNING |
 | `Guided segment: default time limit 60 s` | `verify_nav_guided_enable()` | INFO |
 | `Guided segment: new time limit <n> s` | `verify_nav_guided_enable()` | INFO |
 | `Guided segment: ended by companion` | `verify_nav_guided_enable()` | INFO |

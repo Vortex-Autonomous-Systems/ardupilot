@@ -30,7 +30,7 @@ this build, the log list starts at the oldest log that exists.
 | Message | Contents | More information |
 |---|---|---|
 | `VBLD` | The build identity: dirty flag, hash state, image size, full commit, image SHA-256 | [Chapter 2](02-versions-and-build-identity.md#the-vbld-log-message) |
-| `LDET` | The upstream land detector message. This build adds the flag GROUND_CONTACT_MAYBE, bit 11 (2048) of the field `Flags`. It is set while the autopilot relaxes the horizontal controller after a ground contact | [Chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16) |
+| `LDET` | The upstream land detector message. This build adds the flag GROUND_CONTACT_MAYBE, bit 11 (2048) of the field `Flags`. It is set while the autopilot relaxes the horizontal controller after a ground contact. Bit 12 (4096): the descent demand permits a landing. Bit 13 (8192): the 10 s of a landing with no demand run. Bit 14 (16384): the downward rangefinders show the ground. `HChg`: the change of height (m) in the landing time | [Chapter 7](07-safety-and-operating-rules.md#the-land-detector-after-a-fast-touchdown-f-16) |
 
 In upstream 4.7, bit 8 of `LDET` `Flags` has two uses: a large angle error
 or a large lean demand. This build does not change bit 8.
@@ -97,6 +97,37 @@ If a station reports these answers, it still has the steps of the old lock:
 | `Fence Failsafe - Continuing Landing` | A fence breach came in a landing, and `FS_OPTIONS` bit 3 is set. The aircraft continues to land | Examine the landing place. Take control if it is not safe |
 | `Dead Reckoning Failsafe - Continuing Landing` | The aircraft has no GPS position in a landing. It continues to land in LAND | Take control. The aircraft can drift with the wind |
 | `Terrain Failsafe - Continuing Landing` | Terrain data is missing in a landing. The aircraft continues to land in LAND | Monitor the landing |
+
+### The landing pad
+
+These texts come only with `PLND_ENABLED` 1. After each text with "straight
+down" the aircraft lands straight down, and it does not use the pad again in
+this landing. In a payload place the texts end with "planned point": the
+aircraft climbs, flies back to the planned drop point and releases there. Only
+the text of the cut-off switch stays the same.
+[Chapter 7](07-safety-and-operating-rules.md#the-landing-pad) gives the rule.
+
+| Message | Cause | Remedy |
+|---|---|---|
+| `PrecLand: no downward rangefinder, pad not used` | It comes at the arm. The aircraft has no downward rangefinder, or it is switched off. Each landing goes straight down | Examine the rangefinder and its parameters before the flight |
+| `PrecLand: pad cut off, straight down` | The cut-off switch is on | None. This is your choice |
+| `PrecLand: pad too far, straight down` | The pad is farther than `PLND_LIM_DIST` (5 m by default) from the start of the landing | Start the landing nearer to the pad |
+| `PrecLand: pad not in fence, straight down` | The pad, or the way to it, is outside the fence, or the pad is nearer to its edge than the margin of the fence (`FENCE_MARGIN`, 2 m by default) | Move the pad or the fence |
+| `PrecLand: pad jumped, straight down` | The position of the pad changed by more than 1 m | Examine the detection of the companion. Look for a second pad |
+| `PrecLand: pad time limit, straight down` | The pad stopped the descent for `PLND_LIM_TIME` (20 s by default) | Examine the wind and the pad data |
+| `PrecLand: pad lost, straight down` | No pad data came for 2 s | Examine the camera and the companion link |
+| `PrecLand: pad not reached, straight down` | The last part of the descent started farther than `PLND_LIM_ERR` (0.5 m by default) from the pad | Examine the landing place |
+| `PrecLand: pad data not valid, straight down` | The calculated position is not a number | Tell the engineers |
+| `PrecLand: no rangefinder, straight down` | The downward rangefinder operated in this landing, and then it gave no data for 1 s | Examine the rangefinder and its parameters |
+| `PrecLand: stick moved, landing with no pad` | Only for a pad that moves (`PLND_OPTIONS` bit 0). The stick was moved in the landing. The aircraft goes straight down at the place that the stick selects | Over water, select a different mode at once |
+| `PrecLand: no deck below, take control` | Only for a pad that moves. In the last part of the descent, the rangefinder shows 2 m more than `PLND_LIM_ALT` for 0.5 s. The aircraft continues to go down | Select a different mode at once and climb |
+| `PrecLand: no touchdown, take control` | Only for a pad that moves. The last part takes too long: 1.5 times its usual time plus 5 s, 20 s or more. The aircraft misses the deck, or it is on a deck that moves too much | On the deck: disarm. In flight: select a different mode |
+| `PayloadPlace: release failed, point not reached` | After a refused pad the aircraft did not reach its start height (20 s to 300 s) or the planned drop point (20 s to 60 s) in its time. It did not release the load | Examine the wind. Land with the load, or start the mission item again |
+
+If the companion sends pad data and no text comes, but the aircraft does not
+use the pad, look for `MAV<n>: restricted source, <count> refused`. The
+autopilot then refuses the messages: the time is wrong, the values are wrong
+or the cut-off switch is on.
 
 ### The wait at a fence
 
@@ -165,13 +196,22 @@ and again. Change the setup of that program.
 | Message | Cause | Remedy |
 |---|---|---|
 | `Companion requests control` | The companion asks for control | To give control, select GUIDED. To refuse, do nothing |
+| `Companion: switch the fence on` | The companion has no control, because no fence limits the distance | To let the companion fly, set the fence to on ([chapter 5](05-companion-control.md#the-fence-that-the-companion-needs)) |
 | `ExtCtrl: setpoint timeout, holding` | Setpoints stopped. The vehicle holds. The companion stays in control | Monitor. Take control if necessary |
 | `ExtCtrl: setpoint timeout, hold failed` | Setpoints stopped and the hold did not start | Take control at once |
 | `ExtCtrl: companion lost, holding` | The heartbeat or the DDS link stopped. The vehicle holds | Take control |
+| `ExtCtrl: companion lost, holding, home in <n> s` | The heartbeat or the DDS link stopped. The vehicle holds, and it returns after this time (`DDS_LOSS_WAIT`) | Select a mode, or let the vehicle return |
+| `ExtCtrl: fence off, holding, home in <n> s` | The same after the fence went off in a companion segment with no time limit | The same |
+| `ExtCtrl: home in <n> s, select a mode` | The wait continues, and nobody acted | The same |
+| `ExtCtrl: wait ended, no return` | A person or the companion acted, `DDS_LOSS_WAIT` is 0 now, or the vehicle landed. No return comes | Monitor the vehicle |
+| `ExtCtrl: battery low, returning` or `ExtCtrl: battery low, landing` | The battery failsafe came in the wait. The vehicle does not wait | Monitor the return or the landing |
 | `ExtCtrl: companion lost, returning` | The heartbeat or the DDS link stopped. The vehicle returns | Monitor the return |
 | `ExtCtrl: companion lost, landing` | The heartbeat or the DDS link stopped. The vehicle lands | Monitor the landing |
 | `ExtCtrl: companion lost, hold failed` | The heartbeat or the DDS link stopped. No action started | Take control at once |
-| `ExtCtrl: hold failed` | The cut-off switch ended the control and the vehicle could not hold | Take control at once |
+| `Guided segment: fence off, skipped` | The fence was off at the start of a companion segment. The mission continues with the next item | Monitor the aircraft |
+| `ExtCtrl: fence off, returning` or `ExtCtrl: fence off, landing` | The fence went off in a companion segment with no time limit. The vehicle did `DDS_LOSS_ACT` | Monitor the return or the landing |
+| `ExtCtrl: fence off, holding` or `ExtCtrl: fence off, hold failed` | The same, but the return and the landing were not possible | Take control at once |
+| `ExtCtrl: hold failed` | The cut-off switch or the fence ended the control and the vehicle could not hold | Take control at once |
 | `PreArm: Companion cut-off not set (DDS_RC_CUT_CH)` | Companion control is on and no RC channel is the cut-off switch | Set `DDS_RC_CUT_CH` to the channel of the cut-off switch |
 | `PreArm: Update in progress (<n> s)` | The companion installs an update (S-150). `DDS_UPD_LOCK` is above 0 | Wait for the end of the install. If no install runs, set `DDS_UPD_LOCK` to 0 |
 | `Update lock expired` | The time of the update lock ended. The aircraft can arm | Make sure that the install is complete before the flight |
@@ -222,10 +262,31 @@ control ended ([chapter 5](05-companion-control.md#what-ends-the-control)).
 
 Refer to [chapter 6](06-payload-and-plane-guided.md#segment-messages).
 
+### Remote ID
+
+These texts come only with `DID_ENABLE` 1. A fault of Remote ID in flight gives a
+text only: the aircraft continues its flight. A fault that stays gives its text
+again after 30 seconds. The rules of the country tell the pilot what to do then.
+
+| Message | Cause | Remedy |
+|---|---|---|
+| `ODID: lost transmitter` | No status from the module for 5 seconds | After the flight, examine the module and the CAN bus |
+| `ODID: transmitter: <text>` | The module reports an error | Refer to the manual of the module |
+| `ODID: lost operator location` | No position from the ground station for 5 seconds | Examine the ground station and its link |
+| `ODID: operator location is zero` | The ground station has no position | Give the ground station a position |
+| `ODID: no aircraft ID` | The ground station did not send the ID | Enter the ID in the ground station |
+| `ODID: no GPS position` | The aircraft has no good GPS position in flight | Refer to the GPS and EKF messages |
+| `ODID: all data OK` | Each fault ended | Nothing |
+| `ODID: reboot to start Remote ID` | `DID_ENABLE` changed after the boot | Reboot the aircraft on the ground |
+| `ODID: DID_OPTIONS bit 2 has no effect` | A person set bit 2 | Clear bit 2 |
+
 ### Other
 
 | Message | Cause | Remedy |
 |---|---|---|
+| `Disarm to allow command <number>` | The aircraft is armed. The write of the bootloader (42650), the reset of all parameters (245), the DFU mode (246), the compass calibration from a yaw (42006) and the bind of the RC receiver (500) are only for a disarmed aircraft | Land and disarm. Then send the command again |
+| `Disarm to allow SERIAL_CONTROL with a wait` | The aircraft is armed. A tool of the ground station uses a serial port of the autopilot and waits for its data | Land and disarm. Then use the tool |
+| `Disarm to allow the ESC test` | A person set `SERVO_BLH_TEST` while the aircraft is armed. The test does not start | Land and disarm. Then set the parameter again |
 | `VectorNav: invalid position rejected` | A VectorNav external AHRS sent a bad position. The autopilot ignored it. The message comes at most one time in 5 seconds | Examine the VectorNav unit and its wiring |
 | `Aeron: invalid data rejected` | An Aeron external AHRS sent a frame with a correct checksum and a value that is not finite or is out of range. The autopilot dropped the full frame. The message comes at most one time in 5 seconds | Examine the Aeron unit and its wiring |
 | `Min Alt fence enabled (auto enable)` | A fence floor is set. The aircraft climbed above it | Do not descend below the floor by hand. Land with LAND or RTL. Then remove the floor. Refer to [chapter 7](07-safety-and-operating-rules.md#the-fence-floor-rule) |

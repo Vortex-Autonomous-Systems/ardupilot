@@ -6,7 +6,7 @@
 
 - A fleet release has a tag `vortex-fleet-<version>-r<n>`. At the date of
   this book, no release tag exists.
-- This build is the next version after fleet commit 67859ab324. The fleet has
+- This build is the next version after fleet commit f22d5ac267. The fleet has
   steps 1 to 3.
 - The fleet branch takes this build only after its gate record is GREEN and
   the owner approves.
@@ -53,10 +53,12 @@ The gate record of step 1 (fleet commit abf4282edf) is GREEN. It was made on
 `fwe2e-gate-abf-items-20261221T190513Z`. That record is for step 1, not for
 this build.
 
-The gate records of fleet commits 0ecdbdd169 and 67859ab324 (2026-12-24) are
-GREEN. For 67859ab324, 27 GitHub workflows were green, and AWS gave 303 of 303
+The gate records of fleet commits 0ecdbdd169, 67859ab324 and f22d5ac267
+(2026-12-24) are GREEN. For f22d5ac267, the present fleet head, 27 GitHub
+workflows were green on attempt 1, and AWS gave 303 of 303 results. The
+SENTINEL and Ranger runs passed. For 67859ab324, 27 GitHub workflows were green, and AWS gave 303 of 303
 results. For 0ecdbdd169, AWS gave 360 of 360 results. The SENTINEL and Ranger
-runs passed for both. A green gate is a proof in simulation. No aircraft flew
+runs passed for the two older commits. A green gate is a proof in simulation. No aircraft flew
 this firmware.
 
 The evidence of the topics, from before the gates:
@@ -138,6 +140,9 @@ parameter files do not change.
 - The PPP link of this firmware with a real cable on a Cube Orange+. The
   SENTINEL record shows the topic rates measured over PPP on the aircraft,
   with the earlier build 410680d9.
+- Remote ID with a real DroneCAN module: the messages, the radio signal, a module
+  that disconnects, the load of the CAN bus and the loop time. The simulator has no
+  module.
 - Signed MAVLink through each real telemetry radio. Do the
   [radio signing bench checklist](../../../Tools/ros2/companion_setup/radio_signing_bench.md)
   for each radio model and firmware version.
@@ -188,20 +193,35 @@ in this build:
 | F-20, the touchdown | After a touchdown in each position mode, the land detector detects the landing. The new parameter `GUID_LAND_HOLD` can keep the aircraft armed on the ground in GUIDED for a set time. Its default is 0 (off) | [Chapter 7](07-safety-and-operating-rules.md) |
 | F-21, the gripper | Each grab and each release goes to the payload board. A payload place with no confirmed release in 5 s stops the mission. In the air it climbs and holds. After a landing it stays on the ground | [Chapter 6](06-payload-and-plane-guided.md) |
 | The wait at a fence (owner ruling of 2026-12-24) | With `FENCE_ACTION` 4 the aircraft waits 5 minutes in BRAKE for a mode of the pilot. Then it returns. With a low battery it returns at once. In the fleet since `67859ab324` (gate GREEN, 2026-12-24) | [Chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence) |
+| The fence rules of CR-0026 | After a stop at the fence, each RTL that the aircraft starts goes to home. A polygon breach stays while the position is not valid. `FENCE_OPTIONS` bit 0 does not lock the mode while the position is not good. The fence action waits for the position, 2 s or less. In the fleet since `f22d5ac267` (gate GREEN, 2026-12-24) | [Chapter 7](07-safety-and-operating-rules.md#the-wait-in-brake-at-a-fence) |
 | F-26, the mode button | The aircraft does not arm while an RC button that selects a flight mode is high | [Chapter 4](04-arming.md) |
 | One normal arm (owner ruling of 2026-12-24) | The cloud arming lock is gone, with its parameters and messages. The ground station arms on its signed link, also for a cloud flight. In the fleet since `67859ab324` | [Chapter 4](04-arming.md#the-normal-arm) |
 | F-18, F-19 and F-22 (step 2) | The flight mode decides who flies (S-122 to S-126, R2). The companion has a list of permitted items (R1). Only a person arms, and only a person selects GUIDED or AUTO in flight. The other restricted links keep their allow lists. The Plane segment faults are closed | [Chapter 3](03-from-build-to-aircraft.md#the-limits-of-a-restricted-link), [chapter 5](05-companion-control.md), [chapter 6](06-payload-and-plane-guided.md) |
 
 ## New in this build
 
-These points are built, gate pending:
+These points are built, gate pending. The simulator tests of the stop at
+obstacles, the Return, the landing pad, the moving pad, Remote ID, the status
+values, the land detector and the access rules ran on 2026-12-25 and were
+green. No aircraft flew these functions.
 
-- After a stop at the fence, the straight return always goes to home
-  (CR-0026).
-- A polygon fence breach stays while the position is not valid.
-- `FENCE_OPTIONS` bit 0 does not lock the mode while the position is not good.
-- The fence action waits for the position, 2 s or less.
-- More flight tests of the wait at a fence.
+- The rule for commands that are only for a disarmed aircraft
+  ([chapter 8](08-logs-and-troubleshooting.md#other)).
+- Remote ID is in the image, off by default
+  ([chapter 3](03-from-build-to-aircraft.md#set-up-remote-id)).
+- The companion has control only while a fence that limits the distance is
+  on (owner ruling of 2026-12-24)
+  ([chapter 5](05-companion-control.md#the-fence-that-the-companion-needs)).
+- A mission skips a companion segment while no such fence is on.
+- The landing pad: the companion can move a landing 5 m at most by default. The function
+  is off ([chapter 7](07-safety-and-operating-rules.md#the-landing-pad)).
+- The stop at obstacles in LOITER. The function is off
+  ([chapter 7](07-safety-and-operating-rules.md#the-stop-at-obstacles)).
+- The Return around obstacles. The function is off
+  ([chapter 7](07-safety-and-operating-rules.md#the-return-around-obstacles)).
+- A landing needs a descent demand, a constant height for 10 s, or a
+  rangefinder that shows the ground
+  ([chapter 7](07-safety-and-operating-rules.md#when-the-autopilot-detects-a-landing)).
 
 ## Work not in this build
 

@@ -2,7 +2,7 @@
 
 [Back to the contents](README.md)
 
-This chapter gives the state of each Vortex work item on 2026-12-24. The
+This chapter gives the state of each Vortex work item on 2026-12-25. The
 state is from the commit messages, the CI runs, the gate records and the
 vortex-sim coordination log.
 
@@ -17,7 +17,7 @@ fleet branch before a candidate head has a green gate.
 Steps 2 and 3 and the access model of section 8.16 are in the fleet since
 `0ecdbdd169`. Step 2 has the items F-18, F-19 and F-22. Chapters 3.2, 3.1 and
 3.6 give their rules. Step 3 has the items F-20, F-21, F-26 and the fault
-tests of F-24. The fleet head is `67859ab324`.
+tests of F-24. The fleet head is `f22d5ac267`.
 
 This tree is the next version. The fleet branch takes it only after its gate
 record is GREEN and the owner approves. Its gate record is not in this book.
@@ -44,9 +44,17 @@ that stays open after them.
 
 ## 8.1 Summary
 
-Still open on 2026-12-24:
+Still open on 2026-12-25:
 
 - the gate of the new points of this tree;
+- the stop at obstacles in LOITER
+  ([section 3.7](03-7-other-changes.md#the-stop-at-obstacles-copter)): the
+  gate, and a flight that confirms the speeds. Its tests ran in SITL on
+  2026-12-25 and were green. No aircraft flew it;
+- the return around obstacles (owner ruling of 2026-12-24,
+  [section 3.7](03-7-other-changes.md#the-return-around-obstacles-copter)): the
+  gate, and flights with a real sensor. Its tests ran in SITL on 2026-12-25
+  and were green. No aircraft flew it;
 - F-25, the drone-setup corrections;
 - the flight measurement of F-24;
 - the open parts in sections 8.13 and 8.15 to 8.17.
@@ -60,23 +68,44 @@ record (GitHub and AWS) and the approval of the owner.
 |---|---|---|---|
 | `abf4282edf` | 2026-12-21 | Step 1 | GREEN |
 | `0ecdbdd169` | 2026-12-24 | Steps 2 and 3, the access model R1 to R7 of 2026-12-23, and the flight corrections | GREEN. AWS 360 of 360. The SENTINEL and Ranger runs passed |
-| `67859ab324` (the present head) | 2026-12-24 | The wait at a fence (`FENCE_BRK_WAIT`), one normal arm with no cloud arming lock, no tuning by the companion, the stamp check of late setpoints (CR-0023, `DDS_IF_VER` 4), VX_MODE, VX_FSAFE and VX_FWAIT (CR-0022), F-15 | GREEN. 27 GitHub workflows green. AWS 303 of 303 (companion 203, ppp 100). The SENTINEL and Ranger runs passed |
+| `67859ab324` | 2026-12-24 | The wait at a fence (`FENCE_BRK_WAIT`), one normal arm with no cloud arming lock, no tuning by the companion, the stamp check of late setpoints (CR-0023, `DDS_IF_VER` 4), VX_MODE, VX_FSAFE and VX_FWAIT (CR-0022), F-15 | GREEN. 27 GitHub workflows green. AWS 303 of 303 (companion 203, ppp 100). The SENTINEL and Ranger runs passed |
+| `f22d5ac267` (the present head) | 2026-12-24 | The fence rules of CR-0026: after a stop at the fence, each RTL of the autopilot goes to home and uses no rally point. A polygon breach stays while the position is not valid. `FENCE_OPTIONS` bit 0 does not lock the mode while the position is not good. A fence action that needs a position waits for it, 2 s or less. More flight tests of the wait at a fence | GREEN. 27 GitHub workflows green on attempt 1. AWS 303 of 303 (companion 203, ppp 100). The SENTINEL and Ranger runs passed |
 
 A green gate is a proof in simulation. No aircraft flew this firmware. A gated
 head is not a release.
 
 ### New in this tree
 
-These points are built, gate pending:
+These points are built, gate pending. The simulator tests of the stop at
+obstacles, the Return, the landing pad, the moving pad, Remote ID, the status
+values, the land detector and the access rules ran on 2026-12-25 and were
+green. No aircraft flew these functions.
 
-- After a stop at the fence, the straight return always goes to home
-  (CR-0026).
-- A polygon breach stays while the position is not valid.
-- `FENCE_OPTIONS` bit 0 does not lock the mode while the position is not good.
-- The fence action waits for the position, 2 s or less.
-- More flight tests of the wait at a fence.
+- The rule for commands that are only for a disarmed vehicle
+  ([section 3.2](03-2-mavlink-rules.md#commands-only-for-a-disarmed-vehicle)).
+- Remote ID is in the aircraft image, off by default (O6,
+  [section 3.11](03-11-remote-id.md)).
+- The companion has control only while a fence that limits the distance is
+  on (owner ruling of 2026-12-24)
+  ([section 3.1](03-1-companion-control.md#the-fence-that-control-needs)).
+- A mission skips a companion segment while no such fence is on.
+- After a companion loss with the action "hold" the vehicle can return after a
+  wait (`DDS_LOSS_WAIT`, off by default, owner ruling of 2026-12-24)
+  ([section 3.1](03-1-companion-control.md#the-wait-after-a-loss)).
+- The landing pad (O3, O4): LANDING_TARGET from the companion and its limits
+  ([section 3.7](03-7-other-changes.md#the-limits-of-the-landing-pad-copter)).
+  `DDS_IF_VER` is 5 (MAVLink profile 0.8.x). A payload place goes to its
+  planned point after a refused pad
+  ([section 3.7](03-7-other-changes.md#the-payload-place)).
+- MISSION_CURRENT gives "paused" only in AUTO.
+- The stop at obstacles in LOITER, off by default
+  ([section 3.7](03-7-other-changes.md#the-stop-at-obstacles-copter)).
+- The Return around obstacles, off by default
+  ([section 3.7](03-7-other-changes.md#the-return-around-obstacles-copter)).
+- The demand for a landing ([section 8.18](#818-the-demand-for-a-landing)).
 
-The suite total stays 303.
+The suite total is 333 (companion 222, ppp 111). It was 303 before the fence
+rule (27 more) and the landing pad (3 more).
 
 ### Step 1
 
@@ -736,7 +765,7 @@ upstream ArduPilot, PX4 and DJI. Step 2 has these rules.
 | S-114 | A MAVLink link class changes only at boot, with a pre-arm failure until the reboot |
 | S-115 | Upstream tests keep their upstream internal attempts. Each Vortex test has attempts=1 ([chapter 4](04-tests.md)) |
 | S-116 | A mission of the pilot or the station permits its companion segments, one mission item at a time |
-| S-120 | `DDS_IF_VER`, the companion interface version. 3 since 2026-12-23, 4 since the stamp check (CR-0023) |
+| S-120 | `DDS_IF_VER`, the companion interface version. 3 since 2026-12-23, 4 since the stamp check (CR-0023), 5 since the landing pad (O4) |
 | S-121 | The companion's MAVLink link is trusted like a station. Replaced by R1 on 2026-12-23. Kept: no RC input, flight only over DDS, no station heartbeat credit |
 | S-122 | DDS: the mode is the authority. Kept: the RC cut-off, the setpoint checks, the setpoint timeout, one loss action. Gone: the request, the grant, the session, the waiting request, the latch |
 | S-123 | The companion never selects GUIDED or AUTO in flight. Each takeover needs a mode choice of the station or the pilot |
@@ -786,31 +815,39 @@ rule of 2026-12-22 and S-107 (F-27) are replaced. The other arm rules stay.
 `67859ab324`.
 
 **The fence.** The owner gave this ruling for `FENCE_ACTION` 4. The wait is in
-the fleet since `67859ab324`. The rally point rule is built, gate pending
+the fleet since `67859ab324`. The rally point rule is in the fleet since
+`f22d5ac267`
 ([section 3.7](03-7-other-changes.md#the-wait-in-brake-at-a-fence-copter)).
 
 | Part | Rule |
 |---|---|
 | Wait | At a fence the vehicle waits 5 minutes in BRAKE for the choice of the pilot (`FENCE_BRK_WAIT`). With a good battery the wait always applies, also when the RC link and the station are lost |
 | Way home | The same way back (SmartRTL), else the straight line (RTL), else LAND |
-| Rally points | The station and the companion write rally points, as before. After a stop at the fence, each RTL that the autopilot starts goes to home and uses no rally point (CR-0026). Built, gate pending |
+| Rally points | The station and the companion write rally points, as before. After a stop at the fence, each RTL that the autopilot starts goes to home and uses no rally point (CR-0026). In the fleet since `f22d5ac267` |
 | Low battery | The straight line home at once, with no wait, also across the zone. The reason: SENTINEL has 1950 mAh between the low and the critical level, which is about 3 minutes in hover |
 
 These parts are open:
 
 | Part | State |
 |---|---|
-| A battery monitor with no data in the wait | It ends the wait, as a low battery does. `VortexFenceWaitBatteryMissing` shows it. That test is new in this tree: gate pending |
+| A battery monitor with no data in the wait | It ends the wait, as a low battery does. `VortexFenceWaitBatteryMissing` shows it. That test is in the fleet since `f22d5ac267` |
 | Low battery before the fence | The vehicle does not stop, so its RTL can go to a rally point. The ruling is about the return after a stop |
 | `FENCE_ACTION` 4 on the aircraft | The parameter files of the aircraft do not set it. The fence is off there |
+
+**Remote ID (O6).** The owner said: "seperate module for remote ID,
+configurable". The model or variant decides if a missing signal refuses an arm. A
+failure in flight gives a warning only. [Section 3.11](03-11-remote-id.md) gives the
+rules. These points are open: the countries and the setup for each of them, the
+module, the station software and the bench test.
 
 ## 8.14 Limits that stay
 
 These limits apply to each gated head:
 
-- An upstream limit of the land detector: in a very strong updraft (a
-  calculation gives about 17 m/s), a level hold directly after a descent
-  can look like a landing. F-20 does not change this upstream rule.
+- A limit of the land detector: in a very strong updraft (a design model
+  gives 15.4 m/s to 17.2 m/s for the SITL quad), a vehicle with a descent
+  demand can look like a landed vehicle
+  ([section 8.18](#818-the-demand-for-a-landing)).
 - A green gate is not a release. A gated head is not released, and it is
   not certified.
 - SITL evidence is for a generic quad only (S-77). No frame model of an
@@ -828,13 +865,14 @@ The code of the rulings is in the fleet since `0ecdbdd169`: the MAVLink commit
 `da78b6122a` and the DDS change of F-19, both from step 2. The unit tests, the fw-e2e
 scenarios, `test_parameter_service.py` and the documents of the new model
 are also in the fleet. The scenario total was 333 in step 2. It is 303 in
-`67859ab324` and in this tree. These parts stay open:
+`67859ab324` and `f22d5ac267`, and 333 in this tree. These parts stay open:
 
 | Part | State |
 |---|---|
-| The companion software and the ground station | They must move to `DDS_IF_VER` 4 (DDS control 0.4.x, MAVLink profile 0.7.x). The companion must write the vehicle time into the stamp of each setpoint (CR-0023). The station shows "Companion requests control" to the pilot |
+| The companion software and the ground station | They must move to `DDS_IF_VER` 5 (DDS control 0.5.x, MAVLink profile 0.8.x). The companion must write the vehicle time into `time_usec` of each LANDING_TARGET, OBSTACLE_DISTANCE and TRAJECTORY_REPRESENTATION_WAYPOINTS. The companion must write the vehicle time into the stamp of each setpoint (CR-0023). The station shows "Companion requests control" to the pilot |
 | A late service request | A request has no stamp. After a short loss of the link, a take-off request can run up to 2.4 s late. The companion has the rule in the contract |
 | The contracts | The repository vortex-system holds the contracts of each interface. The firmware is the producer of `autopilot-companion-dds-control` and `autopilot-mavlink-profile`. `VortexOperatorOnlyList` compares the writable parameters with the permitted list of the test |
+| The climb of a failed release | After a failed release in the air the aircraft climbs to the start height of the payload place. This climb has no time limit. If the aircraft cannot climb, the pilot or the battery failsafe ends it. This is the behaviour of the fleet. The landing pad did not change it |
 | The gate of this tree | Pending. The fleet branch takes it only after a GREEN gate record and the approval of the owner |
 
 The SITL default parameter files of the upstream DDS examples set
@@ -877,3 +915,16 @@ the station, is in the fleet since `67859ab324` (gate GREEN, 2026-12-24,
 | The loss of the companion | Its class is companion, with the ModeReason FAILSAFE (25). There is no class of its own |
 | VX_CRASH for the station | Not in CR-0022. The station reads the text of a crash |
 | Sub, Blimp and AntennaTracker | They send no VX_MODE and no VX_FSAFE |
+
+## 8.18 The demand for a landing
+
+`AC_LandingDemand` gives the rules
+([chapter 3.10](03-10-land-detector.md#the-demand-for-a-landing)). The gate of
+this change is pending. These parts are open:
+
+| Part | State |
+|---|---|
+| A descent demand in a strong updraft | Open. A longer landing time with a limit of the height change decreases the range of the updraft. It needs the numbers of real landings: `HChg` of the message `LDET` |
+| The release of a payload in an updraft | Open. The payload place releases its load on `land_complete_maybe` in its descent, as in upstream |
+| The speed limits in `AC_PosControl::D_set_correction_speed_accel_m()` | Open. The function gives the limits for up and down to the position controller in the exchanged order. A correction down then uses the limit for up. It is not in this change |
+| The check "motor output while landed" | No change. Upstream commit 1182f7eeea makes it less sensitive |

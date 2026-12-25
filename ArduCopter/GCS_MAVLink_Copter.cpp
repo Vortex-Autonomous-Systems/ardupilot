@@ -505,6 +505,18 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_command_int_packet(const mavlink_command_i
     case MAV_CMD_CONDITION_YAW:
         return handle_MAV_CMD_CONDITION_YAW(packet);
 
+#if AP_AVOIDANCE_ENABLED && AP_RC_CHANNEL_ENABLED
+    case MAV_CMD_DO_AUX_FUNCTION: {
+        const bool obstacles = RC_Channel::AUX_FUNC(packet.param1) == RC_Channel::AUX_FUNC::AVOID_PROXIMITY;
+        if (obstacles && (isnan(packet.param2) || is_negative(packet.param2))) {
+            return MAV_RESULT_DENIED;
+        }
+        const MAV_RESULT result = GCS_MAVLINK::handle_command_int_packet(packet, msg);
+        // Vortex: only the rule of Copter::obstacle_switch_command() makes this function fail
+        return obstacles && result == MAV_RESULT_FAILED ? MAV_RESULT_DENIED : result;
+    }
+#endif
+
     case MAV_CMD_DO_CHANGE_SPEED:
         return handle_MAV_CMD_DO_CHANGE_SPEED(packet);
 
@@ -1219,6 +1231,20 @@ void GCS_MAVLINK_Copter::handle_message(const mavlink_message_t &msg)
         break;
     case MAVLINK_MSG_ID_SET_POSITION_TARGET_GLOBAL_INT:
         handle_message_set_position_target_global_int(msg);
+        break;
+#endif
+
+#if AP_COPTER_RETURN_OBSTACLES_ENABLED
+    case MAVLINK_MSG_ID_OBSTACLE_DISTANCE:
+        // Vortex: the Return keeps the distances with "not known". AP_Proximity gets them too
+        copter.mode_rtl.handle_obstacle_distance(msg);
+        GCS_MAVLINK::handle_message(msg);
+        break;
+    case MAVLINK_MSG_ID_TRAJECTORY_REPRESENTATION_WAYPOINTS:
+        // Vortex: only the companion proposes a way
+        if (source_class(msg) == SourceClass::COMPANION) {
+            copter.mode_rtl.handle_way(msg);
+        }
         break;
 #endif
 

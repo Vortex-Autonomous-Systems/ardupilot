@@ -10,8 +10,9 @@ The model is simple, as in upstream ArduPilot, PX4 and DJI: **the flight
 mode is the authority.** There is no grant, session number, latch or
 request state. The control request is only a text to the station (S-126).
 The owner rulings are S-122 to S-129 and the rulings of 2026-12-23. The
-interface version is `DDS_IF_VER` 4 (DDS control 0.4.x and MAVLink profile
-0.7.x). The rules of 2026-12-23 and the stamp check (CR-0023) are in the fleet
+interface version is `DDS_IF_VER` 5 (DDS control 0.5.x and MAVLink profile
+0.8.x: the landing pad and the obstacle data over MAVLink, and the fence that
+control needs. Built, gate pending). The rules of 2026-12-23 and the stamp check (CR-0023) are in the fleet
 since `67859ab324` (gate GREEN, 2026-12-24).
 
 History: the maintenance window (S-100, S-111, S-118, S-119), the parameter
@@ -34,6 +35,8 @@ conditions are true:
 - no failsafe or fence action selected that mode, and no failsafe flies that
   mission (R2);
 - the pilot's RC cut-off switch is off;
+- a fence limits the distance (refer to
+  [The fence that control needs](#the-fence-that-control-needs));
 - the companion is not "lost" (refer to [The watchdog](#the-watchdog)).
 
 On a Plane or a QuadPlane, `FENCE_ACTION` 6 or 7 returns the aircraft in
@@ -76,9 +79,71 @@ Control ends when one condition above stops. The field `reason` of
 | `REASON_COMPANION_MODE_CHANGE` | 8 | The companion selected a different mode (land, return) |
 | `REASON_SEGMENT_END` | 9 | The companion segment of the mission ended |
 | `REASON_OTHER_MODE_CHANGE` | 10 | The autopilot or a script selected a different mode |
+| `REASON_FENCE_OFF` | 11 | No fence that limits the distance is on. The status gives it also when only this condition refused the control. The vehicle holds if it obeyed the companion |
 
 Control does not come back by itself after a mode change. The station or
-the pilot selects GUIDED again.
+the pilot selects GUIDED again. After `REASON_CUT_OFF` and
+`REASON_FENCE_OFF` control comes back when the condition ends and the
+vehicle is still in GUIDED or in the segment.
+
+### The fence that control needs
+
+Owner ruling of 2026-12-24: the companion gets control only while a fence
+limits the distance. No parameter switches this rule off. The fence must
+have these three properties:
+
+1. It is enabled now, with the parameter `FENCE_ENABLE`, the fence command,
+   an RC switch or `FENCE_AUTOENABLE`.
+2. Its `FENCE_ACTION` acts on this vehicle:
+
+   | Vehicle | Values that act | Values that do not act |
+   |---|---|---|
+   | Copter | Each value but 0 | 0 |
+   | Plane, QuadPlane | 1, 6, 7, 8 | 0, 2, 3, 4, 5 and each unknown value |
+   | Rover | 1 to 6 | 0, 7, 8 and each unknown value |
+
+3. It has an outer limit: the circle fence with a radius above 0, or a
+   polygon fence with an inclusion polygon or an inclusion circle. Its type
+   is on in `FENCE_TYPE`. A ceiling, a floor or an exclusion zone alone is
+   no outer limit.
+
+What occurs with no such fence:
+
+- The arm, the pilot, the station and the scripts do not change.
+- The companion is not in control. Each setpoint, the take-off and
+  `CMD_END_SEGMENT` get `RESULT_NOT_READY`.
+- `CMD_HOLD`, `CMD_LAND`, `CMD_RTL` and the safety modes operate as with a
+  fence.
+- The station gets one text for each refusal state. With no companion there
+  is no text.
+- In GUIDED the watchdog does not act, because the companion is not in
+  control. The vehicle holds until a person acts.
+- A companion segment of a mission always has an end. Refer to the table.
+
+| Companion segment with companion control on | Copter and Rover | Plane and QuadPlane |
+|---|---|---|
+| The fence is off at the start of the item, also when AUTO continues at this item | The vehicle skips the item: "Guided segment: fence off, skipped". The mission continues | The same |
+| The fence goes off in the segment. The segment has a time limit | The vehicle holds. The limits end the segment, and the mission continues | The same. Each segment has a time limit: 60 s if the mission gives none |
+| The fence goes off in the segment. The segment has no time limit | The vehicle holds. After `DDS_HB_TIMEOUT` it does `DDS_LOSS_ACT` one time, also when the companion sends its heartbeat | Not possible |
+| The same, with `DDS_LOSS_ACT` 0 | The vehicle holds. With `DDS_LOSS_WAIT` not 0 it returns after this time. With 0 it holds until a person acts | Not possible |
+| The same, with `DDS_HB_TIMEOUT` 0 | The vehicle holds until a person acts. Give each segment a time limit | Not possible |
+| The fence is on again before the end | The companion is in control in the same segment | The same |
+
+The text of a skip comes at most one time in 5 s. With companion control off
+(`DDS_ENABLE` 0) a segment does not change.
+
+When the fence goes off in flight, control ends after 0.5 s, and the
+vehicle holds if it obeyed the companion. A shorter gap has no effect. When
+the fence is on again, the companion is in control at once. The old target
+does not start again: send a new setpoint.
+
+An upload of a new polygon by the station replaces the zones in one step.
+Control does not end. If the station first removes the polygon, and there is
+no circle fence, control ends until the new polygon is loaded.
+
+`FENCE_AUTOENABLE` 1 and 2 with `FENCE_ENABLE` 0 start the fence only after
+a take-off, so a take-off of the companion is refused. With
+`FENCE_AUTOENABLE` 3 the arm starts the fence, and the take-off is possible.
 
 The companion is never RC input (owner decision S-64). The firmware has no
 subscription to a joystick topic (`AP_DDS_JOY_SUB_ENABLED` is 0). The
@@ -181,13 +246,35 @@ time:
 
 | `DDS_LOSS_ACT` | Action |
 |---|---|
-| 0 (default) | Hold the position and wait for the pilot |
+| 0 (default) | Hold the position and wait for the pilot. With `DDS_LOSS_WAIT` not 0, return after this time |
 | 1 | Return to launch (SmartRTL first where the vehicle has it). If that fails: land. If that fails: hold |
 | 2 | Land. If that fails: hold |
 
 The companion is then "lost": it is not in control. The lost state ends at
 the next heartbeat, at a disarm, or at a new entry into GUIDED or into a
-companion segment.
+companion segment. Thus the next heartbeat gives the control back, if the
+vehicle is still in GUIDED or in its segment.
+
+**The wait before the return.** With `DDS_LOSS_ACT` 0 and `DDS_LOSS_WAIT` not
+0, the vehicle holds for this time. A Plane in forward flight circles, and a
+Rover stops. Then the vehicle returns as with `DDS_LOSS_ACT` 1.
+
+| Event in the wait | Effect |
+|---|---|
+| The heartbeat comes back | The companion has control. **The time continues** |
+| The vehicle accepts a setpoint, a hold or a take-off of the companion in control | The wait ends with no return |
+| The companion is lost again | The vehicle holds again. The time does not start again |
+| A person acts: a different mode, GUIDED again, a new target, a take-off or a pause of the station, or a stick that turns or moves the vehicle | The wait ends with no return |
+| A fence action, or a failsafe that selects a mode | That action flies the vehicle, and the wait ends. After a fence stop in BRAKE, only the wait of the fence applies (`FENCE_BRK_WAIT`) |
+| A failsafe with no change of the mode | The time continues |
+| A battery failsafe, also with no action | The vehicle returns at once on the straight line. After a critical battery with the action land it lands |
+| The segment ends at a limit | The mission continues, and the wait ends. In the next segment a companion that stays lost gives a new wait with its full time |
+| The vehicle lands or disarms | The wait ends. No return starts on the ground |
+| `DDS_LOSS_WAIT` changes | The new value applies to this wait, from its start. If this time is over, the return comes at once. 0 ends the wait with no return |
+| `DDS_LOSS_ACT` changes | The new value applies to the next loss |
+
+A companion that comes back must send a setpoint or a command. With its
+heartbeat only, the vehicle returns at the end of the time.
 
 **Messages from before a loss of the link.** After a loss of the DDS link the
 vehicle makes a new session. A topic message or a service request that the
@@ -213,15 +300,31 @@ The autopilot sends these texts:
 ExtCtrl: setpoint timeout, holding
 ExtCtrl: setpoint timeout, hold failed
 ExtCtrl: companion lost, holding
+ExtCtrl: companion lost, holding, home in <n> s
 ExtCtrl: companion lost, returning
 ExtCtrl: companion lost, landing
 ExtCtrl: companion lost, hold failed
 ExtCtrl: hold failed
 Companion requests control
+Companion: switch the fence on
+Guided segment: fence off, skipped
+ExtCtrl: fence off, returning
+ExtCtrl: fence off, landing
+ExtCtrl: fence off, holding
+ExtCtrl: fence off, hold failed
+ExtCtrl: fence off, holding, home in <n> s
+ExtCtrl: home in <n> s, select a mode
+ExtCtrl: wait ended, no return
+ExtCtrl: battery low, returning
+ExtCtrl: battery low, landing
 ```
 
-`ExtCtrl: hold failed` comes when the RC cut-off ended control and the
-hold did not start.
+`ExtCtrl: hold failed` comes when the RC cut-off or the fence ended control
+and the hold did not start. The texts `ExtCtrl: fence off, ...` tell the
+result of `DDS_LOSS_ACT` in a segment with no time limit. "holding" comes
+when the return and the landing are not possible. The texts with
+"home in" come with `DDS_LOSS_WAIT`: at the start of the wait, at each full
+minute before the return, and 10 s before it.
 
 ## Topics
 
@@ -404,7 +507,7 @@ The result codes (field `result` of the vehicle command response, and
 |---|---|---|
 | `RESULT_ACCEPTED` | 0 | Done |
 | `RESULT_CUT_OFF` | 1 | The pilot's RC cut-off switch is on |
-| `RESULT_NOT_READY` | 2 | Not in control now: not armed, not in GUIDED or its segment, a script item, or the companion was lost. Try again when the state changes |
+| `RESULT_NOT_READY` | 2 | Not in control now: not armed, not in GUIDED or its segment, a script item, no fence that limits the distance, or the companion was lost. Try again when the state changes |
 | `RESULT_INVALID` | 3 | A value is not finite, out of range, above a limit of the vehicle or below the altitude floor. Or the stamp is not the vehicle time |
 | `RESULT_UNSUPPORTED` | 4 | This vehicle or this firmware does not have the function |
 | `RESULT_DENIED` | 5 | The vehicle refused: the arm, a mode that the mode rule refuses, a fence, a late setpoint, or a rule of the vehicle |
@@ -464,6 +567,19 @@ point in each case.
 A command number that is not in this table gives `RESULT_UNSUPPORTED`. A
 parameter that is not finite gives `RESULT_INVALID`. The checks of the
 request come before the checks of the state.
+
+### A landing in GUIDED
+
+Copter detects a usual landing only while the vehicle has a real demand to go
+down. Three demands of the companion operate:
+
+- `CMD_LAND`
+- A velocity target that goes down, until the vehicle detects the landing
+- A position target 2 m or more below the ground
+
+With a position target nearer to the ground, the vehicle can detect the landing
+late or not at all. The rules are in
+[section 3.10](../../docs/vortex/developer-guide/03-10-land-detector.md).
 
 ### Parameters over DDS
 
@@ -529,6 +645,7 @@ uint8 REASON_FAILSAFE = 7
 uint8 REASON_COMPANION_MODE_CHANGE = 8
 uint8 REASON_SEGMENT_END = 9
 uint8 REASON_OTHER_MODE_CHANGE = 10
+uint8 REASON_FENCE_OFF = 11
 uint8 reason
 uint8 SETPOINT_NONE = 0
 uint8 SETPOINT_VELOCITY = 1
@@ -607,10 +724,11 @@ Notes on the fields:
 | `DDS_SP_TIMEOUT` | 500 ms | 0 to 10000 | Setpoint timeout. 0 disables it |
 | `DDS_HB_TIMEOUT` | 5000 ms | 0 to 30000 | Heartbeat time limit. 0 disables it |
 | `DDS_LOSS_ACT` | 0 | 0 to 2 | Loss action: 0 hold, 1 return, 2 land |
+| `DDS_LOSS_WAIT` | 0 s | 0 to 900 | The hold before the return with `DDS_LOSS_ACT` 0. 0: no return. Values from 1 to 9 give 10 s. A negative value gives 900 s |
 | `DDS_RC_CUT_CH` | 0 | 0 to 16 | RC channel of the pilot's cut-off switch. 0: no switch, and the vehicle does not arm while companion control is on |
 | `DDS_ALT_MIN` | 2 m | -1 to 1000 | Altitude floor of the companion's position targets, above home. A negative value disables it |
 | `DDS_SERVO_MASK` | 0 | bit mask | Output channels that the companion can drive |
-| `DDS_IF_VER` | 4 | read only | The companion interface version (S-120). 4 = DDS control 0.4.x and MAVLink profile 0.7.x. The firmware sets it at each boot. The companion does not fly the vehicle with a value that it does not know |
+| `DDS_IF_VER` | 5 | read only | The companion interface version (S-120). 5 = DDS control 0.5.x and MAVLink profile 0.8.x. The firmware sets it at each boot. The companion does not fly the vehicle with a value that it does not know |
 | `DDS_UPD_LOCK` | 0 s | 0 to 1800 | The update lock (S-150): the lease of an update install. Above 0, the vehicle does not arm, with each method of arming, the RC included. Refer to "The update lock" below |
 | `DDS_IMU_MS` | 100 ms | | Period of `/ap/imu/experimental/data` (upstream 5 ms). Never shorter than 5 ms |
 | `DDS_TIME_MS` | 100 ms | | Period of `/ap/time` (upstream 10 ms). Never shorter than 10 ms |

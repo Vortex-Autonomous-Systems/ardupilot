@@ -18,8 +18,9 @@ The commits:
 
 Change request CR-0022 (2026-12-24) adds VX_MODE, VX_FSAFE and VX_FWAIT for
 the ground station and the companion. It also gives VX_FENCE to the signed
-link of the station. The sections about VX_MODE and the next ones tell the
-rules. The contract is `autopilot-mavlink-profile` 0.7.0 in vortex-system.
+link of the station. VX_RETURN (2026-12-24) is the state of the Return around
+obstacles. The sections about VX_MODE and the next ones tell the
+rules. The contract is `autopilot-mavlink-profile` 0.8.0 in vortex-system.
 
 ## Where the code is
 
@@ -42,7 +43,7 @@ rules. The contract is `autopilot-mavlink-profile` 0.7.0 in vortex-system.
 
 ## Which link gets the values
 
-| Link | VX_FENCE, VX_MODE, VX_FSAFE, VX_FWAIT | VX_CRASH |
+| Link | VX_FENCE, VX_MODE, VX_FSAFE, VX_FWAIT, VX_RETURN | VX_CRASH |
 |---|---|---|
 | The link of the companion | Yes | Yes |
 | A signed link of the station | Yes | No |
@@ -81,8 +82,8 @@ Each link keeps its own send state.
 - A send needs payload space on the link (the macro HAVE_PAYLOAD_SPACE). If
   there is no space, the send waits for a later call.
 
-`AP_Vehicle_ModeStatus::Repeat` has this send rule. VX_MODE, VX_FSAFE and
-VX_FWAIT use it too.
+`AP_Vehicle_ModeStatus::Repeat` has this send rule. VX_MODE, VX_FSAFE,
+VX_FWAIT and VX_RETURN use it too.
 
 ## VX_MODE
 
@@ -115,7 +116,7 @@ start is a change for the send rule.
 | 11 | mission | MISSION_END, MISSION_CMD, AUTO_RTL_EXIT |
 | 12 | script | SCRIPTING |
 | 13 | terrain | TERRAIN_FAILSAFE |
-| 14 | other | The autopilot itself: each other reason. A mode that comes back after a failsafe is here |
+| 14 | other | The autopilot itself: each other reason. A mode that comes back after a failsafe is here. Also FAILSAFE, if the RTL started after a lost landing target that moves (`Vehicle::landing_target_lost`) |
 | 15 | avoidance | AVOIDANCE: the ADS-B avoidance |
 | 255 | unknown | UNKNOWN, and a number with no row |
 
@@ -194,6 +195,27 @@ is no VX_FWAIT. `time_boot_ms` is the time of the send.
 The value 0 does not tell what comes next: a return, or the choice of a
 person. VX_MODE tells it.
 
+## VX_RETURN
+
+VX_RETURN is the state of the Return around obstacles
+([section 3.7](03-7-other-changes.md#the-return-around-obstacles-copter)). Only
+Copter sends it, and only in the return leg of RTL with `RTL_OBS_ENABLE` 1. At
+the end of the leg the link gets the value 0 one time.
+
+| Bits | Content |
+|---|---|
+| 0-3 | The state, 1 to 11 |
+| 4-7 | The cause: 0 none, 1 obstacle, 2 no data, 3 a direction with no data, 4 data that is not plausible, 5 the switch or "straight home", 6 the time limit, 7 the battery |
+| 8-11 | The result of the last way of the companion, 0 to 7 |
+| 12-19 | The number of tries, 255 at most |
+| 20-28 | The seconds to the time limit, 0 for no limit |
+| 29-31 | 0 |
+
+`time_boot_ms` is the start of the state, and not the time of the send. A way of
+the companion must be newer than this time. The state 3 can have the causes 1 to
+4, and a new cause does not change its start.
+`AC_Avoid_Return::value()` makes the value.
+
 ## The bandwidth
 
 A NAMED_VALUE_INT has 18 bytes, and MAVLink 2 removes the zero bytes at its
@@ -206,8 +228,12 @@ bytes less.
 | Signed station | 122 bytes/s | 163 bytes/s | 1.1 % and 1.4 % | 2.1 % and 2.8 % |
 | Companion, with no crash event | 83 bytes/s | 111 bytes/s | 0.7 % and 1.0 % | 1.4 % and 1.9 % |
 
+VX_RETURN has 42 bytes with the signature and 29 bytes without it. A Return
+around obstacles has the rate of a wait: 164 bytes/s and 112 bytes/s. The two do
+not come at the same time.
+
 The numbers are a calculation: 10 bits for each byte. The largest rate of the
-four values, with a change each 100 ms, is 1630 bytes/s on the station link.
+five values, with a change each 100 ms, is 2050 bytes/s on the station link.
 The slowest station link of the fleet has 115200 baud at the autopilot. The
 rate of the radio itself is not in this calculation.
 

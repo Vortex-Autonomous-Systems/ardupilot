@@ -242,16 +242,32 @@ to each onboard-computer component id (191 to 194).
 - SET_MODE, under the mode rule, with a custom mode only;
 - the mission protocol for the mission and the rally points. The fence is
   download only;
+- OBSTACLE_DISTANCE, with correct values and a new time only (ruling of
+  2026-12-24). While the cut-off is on, the vehicle drops it with no refusal
+  count. It is not forwarded
+  ([section 3.7](03-7-other-changes.md#the-data-of-the-companion));
+- TRAJECTORY_REPRESENTATION_WAYPOINTS, with a new time only: a way for the Return
+  around obstacles. The cut-off drops it in the same way. RTL examines each
+  point ([section 3.7](03-7-other-changes.md#a-way-of-the-companion));
 - CAMERA_INFORMATION and the GIMBAL_* messages. GIMBAL_MANAGER_INFORMATION,
-  GIMBAL_MANAGER_STATUS and TUNNEL are forward only.
+  GIMBAL_MANAGER_STATUS and TUNNEL are forward only;
+- LANDING_TARGET, with its own rule (O4, built, gate pending). The vehicle
+  limits its use (only Copter: `GCS::landing_target_limited()`). The cut-off is
+  off, the frame is MAV_FRAME_BODY_FRD or MAV_FRAME_LOCAL_FRD, the values are
+  correct, and `time_usec` is the time of the vehicle, at most 0.5 s old
+  ([section 3.7](03-7-other-changes.md#the-limits-of-the-landing-pad-copter)).
 
-Each other message is refused. Thus RC input, setpoints, FENCE_POINT,
+Each other message is refused. The OPEN_DRONE_ID messages are also refused
+([section 3.11](03-11-remote-id.md#which-source-can-send)). Thus RC input, setpoints, FENCE_POINT,
 SETUP_SIGNING, raw serial, device and CAN access, GPS and vision input,
-LOG_ERASE, SYSTEM_TIME and ADS-B data are refused. A mission item with
+LOG_ERASE, SYSTEM_TIME and ADS-B data are refused. DISTANCE_SENSOR,
+OBSTACLE_DISTANCE_3D, ODOMETRY, GLOBAL_POSITION_INT and Remote ID data (the
+OPEN_DRONE_ID_* messages) are refused too. A mission item with
 "current" 2 or 3 is a guided target, and it is refused (S-104).
 
 **Commands** (`companion_commands`), COMMAND_LONG and COMMAND_INT. A command
-with no row gets MAV_RESULT_DENIED.
+with no row gets MAV_RESULT_DENIED. DO_AUX_FUNCTION has no row: the companion
+cannot select "straight home".
 
 | Commands | Rule |
 |---|---|
@@ -596,6 +612,33 @@ computer link (companion rules)". A link with this bit has the class
 COMPANION, whatever the system id of a message. The port in `MAV_CC_PORT`
 has the same class with or without the bit.
 
+## Commands only for a disarmed vehicle
+
+These commands get MAV_RESULT_FAILED while the vehicle is armed, from each
+source. The text is "Disarm to allow command <number>". The rule is
+`GCS_MAVLINK::command_needs_disarm()` in `libraries/GCS_MAVLink/GCS_Common.cpp`.
+
+| Command | Values |
+|---|---|
+| MAV_CMD_FLASH_BOOTLOADER (42650) | Each value |
+| MAV_CMD_PREFLIGHT_STORAGE (245) | Param1 2, the reset of all parameters |
+| MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN (246) | The four values of the DFU mode |
+| MAV_CMD_FIXED_MAG_CAL_YAW (42006) | Each value |
+| MAV_CMD_START_RX_PAIR (500) | Each value |
+
+Two more items have the same rule:
+
+| Item | While armed | Code |
+|---|---|---|
+| A SERIAL_CONTROL message with a time above 0, or with the blocking flag | It has no effect. The text is "Disarm to allow SERIAL_CONTROL with a wait", at most one each 5 s. A message with no wait operates, for a diagnosis | `libraries/GCS_MAVLink/GCS_serial_control.cpp`, `serial_control_waits()` |
+| `SERVO_BLH_TEST`, the test of an ESC | The test does not start, and the value goes to 0. Thus it also does not start after the disarm. The text is "Disarm to allow the ESC test" | `libraries/AP_BLHeli/AP_BLHeli.cpp`, `update()` |
+
+These items operate while armed: the commands of the safety switch, because they
+can be an emergency stop, and the stop and the restart of the scripts.
+
+The calibrations, the format of the microSD card, the log commands and the
+usual reboot have a check in their own code.
+
 ## No developer failure creation on flight controllers
 
 `AP_MAVLINK_FAILURE_CREATION_ENABLED` in
@@ -607,7 +650,8 @@ flight. SITL keeps them for fault tests.
 `Tools/scripts/vortex_check_cube_image.sh` proves it. It looks for each
 failure-creation text in the Cube image and fails if it finds one. It also
 looks for "Signing setup refused on MAV", a text the image must contain,
-so the check cannot pass when it is broken. The `dds-cube` target in
+so the check cannot pass when it is broken. The same script makes sure that
+Remote ID is in the image ([section 3.11](03-11-remote-id.md#in-the-image)). The `dds-cube` target in
 `Tools/scripts/build_ci.sh` and the workflow `vortex release image` call
 this script ([chapter 4](04-tests.md)).
 
@@ -631,6 +675,8 @@ gate record of a commit gives their result. The rules are in the fleet since
 | Test | What it proves |
 |---|---|
 | `VortexCompanionIsNeverRCInput` | S-64 |
+| `VortexAccessArmedCommands` | The commands that are only for a disarmed vehicle |
+| `VortexAccessArmedSerialControl` | While armed, only a SERIAL_CONTROL message with no wait operates |
 | `VortexSigningExemption` | F-5 |
 | `VortexCompanionLinkRestricted` | S-125, S-127, R1, R3, R5: the permitted list on the companion's link and on each onboard-computer component id. The signed station writes the fence and changes the key |
 | `VortexCompanionProtectedParameters` | R1 (Copter and Plane): a dangerous parameter and a tuning parameter are refused and stay, disarmed and armed |
@@ -647,7 +693,7 @@ gate record of a commit gives their result. The rules are in the fleet since
 | `VortexPayloadPortSigning` | F-9 with signing |
 
 The cut-off belongs to DDS. Only the DDS build of `test dds` runs
-`VortexAccessCutOff`. The fw-e2e flights also test the S-101 refusal ([chapter 4](04-tests.md)).
+`VortexAccessCutOff` and `VortexObstacleCutOff`. The fw-e2e flights also test the S-101 refusal ([chapter 4](04-tests.md)).
 
 For a real telemetry radio, use the bench checklist
 [radio_signing_bench.md](../../../Tools/ros2/companion_setup/radio_signing_bench.md).

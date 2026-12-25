@@ -39,7 +39,7 @@ Rules that follow from this model:
 - The firmware does not decide if a build is trusted. It reports its build
   identity, and Vortex staff admit it.
 
-## 3.1 to 3.10: the sections
+## 3.1 to 3.11: the sections
 
 | Section | Subsystem | Main files |
 |---|---|---|
@@ -49,10 +49,11 @@ Rules that follow from this model:
 | [3.4](03-4-arming.md) | Arming: one normal arm and its rules | `libraries/AP_Arming/AP_Arming.cpp` |
 | [3.5](03-5-payload-and-gripper.md) | Payload port and MAVLink gripper | `libraries/GCS_MAVLink/GCS_Payload.cpp`, `libraries/AP_Gripper/AP_Gripper_MAVLink.cpp` |
 | [3.6](03-6-plane-nav-guided.md) | Plane companion segments in AUTO | `ArduPlane/commands_logic.cpp` |
-| [3.7](03-7-other-changes.md) | Boot tune, SITL, F-14 fixes, F-12 Aeron frame checks, build system | `libraries/AP_Notify/ToneAlarm.cpp`, `libraries/SITL`, `libraries/AP_HAL_SITL`, `libraries/AP_ExternalAHRS/AP_ExternalAHRS_Aeron_plx.cpp`, `Tools/ardupilotwaf` |
+| [3.7](03-7-other-changes.md) | Boot tune, SITL, F-14 fixes, F-12 Aeron frame checks, the limits of the landing pad, build system | `libraries/AP_Notify/ToneAlarm.cpp`, `libraries/SITL`, `libraries/AP_HAL_SITL`, `libraries/AP_ExternalAHRS/AP_ExternalAHRS_Aeron_plx.cpp`, `Tools/ardupilotwaf` |
 | [3.8](03-8-ros2-packages.md) | ROS 2 packages | `Tools/ros2` |
 | [3.9](03-9-companion-events.md) | Companion events (F-13) and the status values (CR-0022) | `libraries/GCS_MAVLink/GCS_Companion.cpp`, `libraries/AP_Vehicle/AP_Vehicle_ModeStatus.h`, `ArduCopter/crash_check.cpp`, `libraries/AP_Parachute/AP_Parachute.cpp` |
 | [3.10](03-10-land-detector.md) | Land detector ground contact and the armed ground hold (F-16, F-20) | `ArduCopter/land_detector.cpp`, `ArduCopter/motors.cpp`, `libraries/AC_AttitudeControl/AC_PosControl.cpp` |
+| [3.11](03-11-remote-id.md) | Remote ID: the setups, the data of the station, the texts, the arm after a restart in flight | `libraries/AP_OpenDroneID/AP_OpenDroneID.cpp`, `libraries/AP_OpenDroneID/AP_OpenDroneID_Rules.h` |
 
 ## Compile-time switches
 
@@ -61,11 +62,13 @@ Most Vortex features have a compile-time switch, as upstream features do.
 | Define | Where | Vortex value |
 |---|---|---|
 | `AP_DDS_COMPANION_CONTROL_ENABLED` | `libraries/AP_DDS/AP_DDS_config.h` | Same as `AP_EXTERNAL_CONTROL_ENABLED` |
+| `AP_EXTERNAL_CONTROL_WATCHDOG_ENABLED` | `libraries/AP_ExternalControl/AP_ExternalControl_config.h` | 1 with AP_DDS, and on each board with more than 1 MB of flash. 0 removes the watchdogs, the wait after a loss and the fence rule of the control. Only AP_DDS uses them. The rules for the MAVLink link stay. Copter also keeps `fence_limits_distance()`: the Return around obstacles and the landing on a pad that moves use it |
 | `AP_DDS_JOY_SUB_ENABLED` | `libraries/AP_DDS/AP_DDS_config.h` | 0: `/ap/joy` is not built (S-64) |
 | `AP_DDS_DELAY_IMU_TOPIC_MS`, `AP_DDS_DELAY_TIME_TOPIC_MS`, `AP_DDS_DELAY_CLOCK_TOPIC_MS` | `libraries/AP_DDS/AP_DDS_config.h` | 100 (D-50) |
 | `AP_MAVLINK_FAILURE_CREATION_ENABLED` | `libraries/GCS_MAVLink/GCS_config.h` | 0 on ChibiOS boards, 1 on others |
 | `AP_BUILD_IDENTITY_ENABLED` | `libraries/AP_BuildIdentity/AP_BuildIdentity_config.h` | 1 on SITL, and on ChibiOS boards with more than 1 MB of flash and no external flash. 0 on AP_Periph and the bootloader |
 | `AP_GRIPPER_MAVLINK_ENABLED` | `libraries/AP_Gripper/AP_Gripper_config.h` | 1 where the default gripper backends and MAVLink are built and the board has more than 1 MB of flash |
+| `AP_OPENDRONEID_ENABLED` | `libraries/AP_OpenDroneID/AP_OpenDroneID_config.h` | 0. The option `--enable-opendroneid` sets it to 1 for the aircraft image. 1 on SITL |
 
-DDS itself is off by default in ArduPilot. The flown build enables it at
-configure time: `./waf configure --board CubeOrangePlus --enable-DDS`.
+DDS and Remote ID are off by default in ArduPilot. The flown build enables them at
+configure time: `./waf configure --board CubeOrangePlus --enable-DDS --enable-opendroneid`.

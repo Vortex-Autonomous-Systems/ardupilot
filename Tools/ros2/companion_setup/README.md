@@ -76,10 +76,10 @@ link up without flow control.
 
 ## Autopilot
 
-Build the firmware with DDS and load `cube_orange_plus_ppp.parm`:
+Build the firmware with DDS and Remote ID and load `cube_orange_plus_ppp.parm`:
 
 ```bash
-./waf configure --board CubeOrangePlus --enable-DDS
+./waf configure --board CubeOrangePlus --enable-DDS --enable-opendroneid
 ./waf copter        # or plane, rover
 ```
 

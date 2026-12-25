@@ -20,7 +20,8 @@ on 2026-12-21.
 
 The flight mode is the authority (S-122). The companion is in control
 while the vehicle is armed, in GUIDED or in a companion segment of a
-mission (S-116), the RC cut-off is off, and the companion is not "lost".
+mission (S-116), the RC cut-off is off, a fence limits the distance, and
+the companion is not "lost".
 There is no request, grant, session or latch. The research for the owner
 direction examined DJI OSDK and PSDK, PX4 offboard and external modes,
 upstream ArduPilot, Auterion and VOXL. No system has a time window or a
@@ -34,7 +35,7 @@ long protected list. The pilot always wins, and the mode is the authority.
 | R2 (2026-12-23) | The companion selects a safety mode in flight only with control, or from a safety mode that it selected. It never replaces a mode of the pilot, the station or a failsafe |
 | S-125 | Only the pilot or the station arms. On the ground the companion selects GUIDED or a safety mode (R2) |
 | S-126 | One DDS call sends "Companion requests control" to the station, at most one time in 10 s, with no state |
-| S-120 | `DDS_IF_VER` is the interface version. 3 since the rulings of 2026-12-23, 4 since the stamp check (CR-0023) |
+| S-120 | `DDS_IF_VER` is the interface version. 3 since the rulings of 2026-12-23, 4 since the stamp check (CR-0023), 5 since the landing pad (O4) |
 
 ## Code map
 
@@ -65,20 +66,26 @@ This function reads the vehicle and gives the control state. The main
 loop, each front door function and each mode change of the companion call
 it.
 
-1. It reads the mode, the RC cut-off, the armed state,
+1. It reads the mode, the RC cut-off, the fence (`sample_fence()`), the armed
+   state,
    `in_external_control_mode()`, `in_companion_segment()` and
    `companion_segment_id()`.
 2. It ends the "lost" state at a disarm, at a new entry into GUIDED or a
-   segment, or at a new segment id.
-3. In control = armed, in the mode, cut-off off, not lost, and no safety
+   segment, or at a new segment id. Each `set_mode()` calls
+   `note_mode_entry()` after the change, and `armed_change_ms()` shows each
+   arm. The function thus uses each entry and each arm, and not only the
+   state at its run. A new entry starts the watchdogs again and ends the wait
+   after a loss. GUIDED again in GUIDED is not an entry.
+3. In control = armed, in the mode, cut-off off, fence on, not lost, and no safety
    reason selected the mode or the mission (`mode_permits_control()`, R2).
    A GUIDED of a failsafe or the fence, and a mission that a failsafe flies,
    give no control. The reason is then FAILSAFE. A companion segment in such
    a mission ends with "Guided segment: ended, failsafe", and the mission
    continues.
 4. At the end of control it sets the reason (`end_reason()`). When the
-   cut-off ends control while the vehicle obeys the companion, it calls
-   `hold()`.
+   cut-off or the fence ends control while the vehicle obeys the companion,
+   it calls `hold()`. When only the fence refuses the control, the reason is
+   FENCE_OFF, also if there was no control before.
 5. At a start of control (also a new segment) the watchdog starts from
    now and forgets the old stream.
 
@@ -89,6 +96,95 @@ PILOT_MODE_CHANGE; DDS_COMMAND and COMPANION_COMMAND give
 COMPANION_MODE_CHANGE; each other
 reason gives OTHER_MODE_CHANGE. A disarm and the cut-off come first. A
 segment that ended in the same mode gives SEGMENT_END.
+
+### The fence that control needs
+
+Owner ruling of 2026-12-24: the companion has control only while a fence
+limits the distance. It is a rule and not a setting: there is no parameter
+for it. It changes no fence default, and it assumes no radius, no type and no
+action. [COMPANION_CONTROL.md](../../../libraries/AP_DDS/COMPANION_CONTROL.md#the-fence-that-control-needs)
+gives the rule for the user of the interface.
+
+| Part | Where |
+|---|---|
+| The rule and the table of `FENCE_ACTION` for each vehicle | `libraries/AP_ExternalControl/AP_ExternalControl_FenceRule.h`: `limits_distance()`, `action_acts()` |
+| The state of the fence | `AP_ExternalControl::get_fence()`. It uses `get_enabled_fences()`, `get_inclusion_polygon_count()` and `get_inclusion_circle_count()`. `AC_Fence::present()` alone is true for a polygon fence that has only exclusion zones |
+| The filter: on at once, off after 0.5 s | `sample_fence()` with `cutoff_filter()` |
+| The text for the station | `refresh_control()` and `note_fence_refusal()` |
+
+Why the filter is necessary: a new `FENCE_TYPE` is active at the next run of
+`AC_Fence::update()` (10 Hz). Such a gap must not end the control.
+
+`AC_Fence` loads new zones in the main thread, in one call. The main thread
+and the DDS thread with the scheduler semaphore never see a fence with a part
+of its zones. The new zones are active 0.1 s or less after the upload.
+
+These functions switch a fence off by themselves:
+
+| Function | Effect on the control |
+|---|---|
+| The disarm with `FENCE_AUTOENABLE` 3 | The disarm ends the control first (reason DISARMED) |
+| `FENCE_AUTOENABLE` 1 on the ground and in a landing | No control on the ground. The fence starts after a take-off |
+| `FENCE_AUTOENABLE` 2 in a landing | It stops only the floor. The control does not change |
+| The manual recovery after a breach (10 s) | The fence stays enabled and ignores a breach. The control does not change |
+| The fence command, the RC switch, a parameter | The control ends after 0.5 s |
+
+If `FENCE_ACTION` gets a new value, add it to `action_acts()`.
+
+A segment of a mission with no fence must have an end, also with no person
+and no radio link:
+
+| Case | Where |
+|---|---|
+| The fence is off at the start of the item: skip the item | `companion_segment_skipped()`. `do_nav_guided_enable()` of each vehicle calls it, and `verify_nav_guided_enable()` then completes the item (`AP_ExternalControl_SegmentRun::active()`) |
+| The fence goes off in the segment: hold. The limits of the segment continue | `refresh_control()`, and the limit check of the vehicle |
+| No time limit: the loss action after `DDS_HB_TIMEOUT` | `segment_must_end()`, `segment_has_time_limit()`, `update()` |
+
+`companion_segment_skipped()` reads the fence again. A mission can thus
+switch the fence on (`MAV_CMD_DO_FENCE_ENABLE`) in the item before the
+segment. A resume of AUTO at the segment item is a start of the item too.
+
+LIMIT: with `DDS_LOSS_ACT` 0 (hold) and `DDS_LOSS_WAIT` 0, a segment of
+Copter and Rover with no time limit has no end when the fence goes off in it.
+The same applies to a lost companion. Set a wait, or give each segment a time
+limit.
+
+### The wait after a loss
+
+Owner ruling of 2026-12-24: after a companion loss with the action "hold" the
+vehicle waits for a person, and then it returns. The time is a setting of
+each model (`DDS_LOSS_WAIT`), and it is off by default.
+
+`AP_ExternalControl_LossWait` has the rules, with explicit arguments.
+`start_loss_action()` starts the wait, and `update_loss_wait()` does its steps
+in the main thread. The interface document
+(`libraries/AP_DDS/COMPANION_CONTROL.md`, "The wait before the return") has
+the table of the events.
+
+- **The time belongs to the first loss.** A heartbeat ends the state "lost",
+  but not the wait. Else a companion that starts again and again gives a hold
+  with no end.
+- **An act of the companion** is a setpoint or a command that the vehicle
+  accepted (`note_setpoint()`).
+- **An act of a person** in the same mode comes from `note_guided_target()`,
+  `note_person()` and `note_same_mode()`. Each hold and each target of this
+  class also calls `note_guided_target()`. `OwnCall` takes that back.
+- A guided target of a script counts as an act of a person.
+- **Sticks:** `pilot_moves_vehicle()` of each vehicle. Copter: the yaw stick,
+  if `GUID_OPTIONS` does not ignore it. Plane: the stick mixing, and the yaw of
+  a hovering QuadPlane. Rover: none. The stick must be out of its dead zone
+  for 0.5 s.
+- **The wait belongs to a mode** and to a segment item. A fence action or a
+  failsafe with an action selects a mode, or it gives the mode a safety
+  reason. The wait then ends, and it does not act on that flight.
+- **Battery:** `loss_wait_battery()` reads the battery failsafe, also with no
+  action. A monitor that gives no data counts as a low battery, as in the wait
+  at a fence.
+- **Ground:** `flies()` stops a return on the ground. The wait also runs when
+  the loss comes before the vehicle finds its flight.
+
+A new command of a person that flies the vehicle in GUIDED, with no call of
+`note_guided_target()`, must call `note_person()`.
 
 ### The front door
 
@@ -105,7 +201,8 @@ steps in this order:
 
 A request that the value check refuses goes to `companion_malformed()`.
 LAND and RTL use the mode rule, not the control check: they are safety
-modes. Thus they need control, or a safety mode of the companion (R2). HOLD, TAKEOFF and END_SEGMENT need control. The other DDS commands
+modes. Thus they need control, or a safety mode of the companion (R2). HOLD, TAKEOFF and END_SEGMENT need control.
+A HOLD also operates when only the fence refuses the control (`only_fence_refuses()`). The other DDS commands
 (home, fence, servo) use `companion_command_check()`: CUT_OFF, or
 NOT_READY in a script item while armed.
 
@@ -126,7 +223,7 @@ check.
 
 | Function | Thread | Lock |
 |---|---|---|
-| `update()`, `do_loss_action()`, `run_arm_request()`, `companion_arm()` | main | `sem` for each access to the state. No lock during a call of the vehicle |
+| `update()`, `do_loss_action()`, `start_loss_action()`, `update_loss_wait()`, `run_arm_request()`, `companion_arm()` | main | `sem` for each access to the state. No lock during a call of the vehicle |
 | Front door functions | DDS, with the scheduler semaphore | `sem` for the state |
 | `heartbeat()`, `request_control()`, `note_link_lost()`, `note_rejected()` | DDS | `sem`. They set values only |
 | `arm_from_thread()` | DDS, with no scheduler semaphore | `sem` for the request record. The main thread does the disarm |
@@ -186,6 +283,11 @@ contract has [the rule and the limits](../../../libraries/AP_DDS/COMPANION_CONTR
   message thus gives DENIED also while the cut-off is on or with no control.
 - **Service requests.** They have no stamp. The vehicle cannot know that a
   request is late.
+- **LANDING_TARGET, OBSTACLE_DISTANCE and a way for the Return.** The message
+  gate of the companion's MAVLink link uses the same class for `time_usec`
+  (`time_usec_fresh()` in `GCS_Companion.cpp`,
+  [section 3.7](03-7-other-changes.md#the-age-of-the-pad-data-cr-0023)). A
+  time of 0 is refused there: it gives no age. A way can be 1 s old.
 
 ### Time limits
 
@@ -193,9 +295,12 @@ contract has [the rule and the limits](../../../libraries/AP_DDS/COMPANION_CONTR
 |---|---|---|
 | Setpoint stream | `DDS_SP_TIMEOUT`, default 500 ms | `update()` |
 | Heartbeat | `DDS_HB_TIMEOUT`, default 5000 ms, from the start of control, the first accepted setpoint or the last heartbeat. In GUIDED only if the companion showed itself (`ctrl.present`), in a segment always | `heartbeat_expired_locked()`, `update()` |
+| Hold after a companion loss | `DDS_LOSS_WAIT`, default 0 (no return). 10 s to 900 s. Constants: a stick for 0.5 s, the ground for 2 s | `AP_ExternalControl_LossWait` |
 | Age of a setpoint with a stamp | 500 ms. Ahead of the vehicle: 500 ms. Older than 10 s: not the vehicle time | `AP_DDS_Stamp_Check` |
 | Link | 3 pings with no answer, one ping each 500 ms. Or 10 requests for an acknowledge with no answer, one each 200 ms (`AP_DDS_Stream_Watch`) | `AP_DDS_Client::main_loop()` |
 | Text "Companion requests control" | At most one in 10 s | `request_control()` |
+| Fence off | 0.5 s with no break (a constant, not a parameter) | `sample_fence()` |
+| Text "Companion: switch the fence on" | One for each refusal state. Only if the companion flew, or its last heartbeat is 5 s old or less, or it sent a setpoint or a command | `refresh_control()`, `note_fence_refusal()` |
 | Watchdog period | 50 ms (20 Hz) | `AP_Vehicle::update_external_control()` |
 | Control status | 200 ms, and at a change | `AP_DDS_DELAY_CONTROL_STATUS_TOPIC_MS` |
 
@@ -211,6 +316,7 @@ tests and the fw-e2e scenarios ([chapter 4](04-tests.md)) prove the rules.
 | EC-01 | The mode service accepted each mode in flight, also a mode with no position control | The mode rule (S-124, R2): in flight only a safety mode |
 | EC-02 | The take-off had no check of the vehicle state | Take-off only in control (armed, GUIDED), on the ground, with the point inside the fence |
 | EC-03 | The companion could move home in flight. Home is the centre of the fences and the return point | Set-home is always refused (owner ruling A-53, 2026-12-23) |
+| EC-04, EC-10 | The list of protected parameters for a write over DDS had gaps | The companion writes only the parameters of the permitted list (R1), with `GCS_MAVLINK::companion_parameter_permitted()` on the two links. For each other name DDS gives "Parameter is operator-only", and MAVLink answers with the value that did not change. Tests: the GTests of `libraries/GCS_MAVLink/tests/test_access_model.cpp`, the companion flight `operator_only_parameters_are_refused` (DDS), and `VortexOperatorOnlyList` and `VortexCompanionLinkRestricted` (MAVLink) |
 | EC-05 | The cut-off was off by default | The arming check of the cut-off channel (S-90, S-105) |
 | EC-06 | The companion's MAVLink link was outside the DDS rules | The same mode rule and cut-off on the two links |
 | EC-07 | Plane and Rover did not check a position target against the fence | Each vehicle checks the fence |
@@ -263,7 +369,8 @@ Open points:
 | `DDS_TIME_MS` | 100 | 17 | `/ap/time` period. Never shorter than 10 ms |
 | `DDS_CLK_MS` | 100 | 18 | `/ap/clock` period. Never shorter than 10 ms |
 | `DDS_ALT_MIN` | 2 m | 19 | Altitude floor of the companion's position targets (S-102) |
-| `DDS_IF_VER` | 4 | 40 | Interface version (S-120), flag `AP_PARAM_FLAG_INTERNAL_USE_ONLY`. 4 = DDS control 0.4.x and MAVLink profile 0.7.x. 3 was 0.3.x and 0.6.x. 2 was 0.2.x and 0.5.x |
+| `DDS_IF_VER` | 5 | 40 | Interface version (S-120), flag `AP_PARAM_FLAG_INTERNAL_USE_ONLY`. 5 = DDS control 0.5.x and MAVLink profile 0.8.x. 4 was 0.4.x and 0.7.x. 3 was 0.3.x and 0.6.x. 2 was 0.2.x and 0.5.x |
+| `DDS_LOSS_WAIT` | 0 s | 42 | The hold before the return with `DDS_LOSS_ACT` 0. 0 to 900. 0: no return. 1 to 9 give 10 s, and a negative value gives 900 s |
 | `DDS_UPD_LOCK` | 0 s | 41 | The update lock (S-150), 0 to 1800 s. Above 0, the mandatory pre-arm check fails with "Update in progress (<n> s)". The vehicle counts it down in RAM, 1 s at a time. A write starts the count again and saves the value. At 0 by time it saves 0 and sends "Update lock expired". A write of 0 sends "Update lock cleared". The companion writes a value above 0 only while the vehicle is disarmed, and it can write 0 at each time. After a watchdog reset in flight, the boot clears the lease, so that the station can arm (`update_lock_boot()`). The lease also stops the motor test, the motor compass calibration, the turtle mode and the ESC calibration at boot. `AP_ExternalControl::update_lock_update()` |
 
 Do not move an index: the stored parameters use it. Raise `DDS_IF_VER` by
@@ -289,6 +396,8 @@ The SITL default parameter files of the upstream DDS examples
 (`Tools/ros2/ardupilot_sitl/config/default_params`) set `DDS_OPTIONS` 5.
 Bit 0 has no effect now. Bit 2 tells the arming check that the simulation
 has no cut-off switch. Never use bit 2 on a vehicle with an RC receiver.
+These files set no fence. The examples `copter_takeoff.py` and
+`plane_waypoint_follower.py` fly only after a person switches a fence on.
 
 ## Cautions for a change
 

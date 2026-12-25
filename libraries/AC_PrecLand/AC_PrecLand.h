@@ -10,6 +10,8 @@
 #include "PosVelEKF.h"
 #include <AP_HAL/utility/RingBuffer.h>
 #include <AC_PrecLand/AC_PrecLand_StateMachine.h>
+#include <AC_PrecLand/AC_PrecLand_Limit.h>
+#include <AC_PrecLand/AC_PrecLand_Lost.h>
 
 // declare backend classes
 class AC_PrecLand_Backend;
@@ -117,6 +119,33 @@ public:
     bool allow_precland_after_reposition() const { return _options & PLND_OPTION_PRECLAND_AFTER_REPOSITION; }
     bool do_fast_descend() const { return _options & PLND_OPTION_FAST_DESCEND; }
 
+    // Vortex: the limits of the landing target, inside their ranges (Copter)
+    AC_PrecLand_Limit::Limits get_limits() const {
+        return AC_PrecLand_Limit::limits(_limit_distance_m, _limit_time_s, _limit_jump_m, _limit_speed_ms, _limit_height_m,
+                                         _limit_reached_m);
+    }
+
+    // Vortex: PLND_OPTIONS bit 0, a landing target that moves
+    bool moving_target() const { return (_options & PLND_OPTION_MOVING_TARGET) != 0; }
+
+    // Vortex: the limits of a landing target that moves. Its speed is 0 if a target that moves is not permitted
+    AC_PrecLand_Limit::MovingLimits get_moving_limits() const {
+        const bool permitted = get_lost_settings().action != AC_PrecLand_Lost::Action::NOT_SELECTED;
+        return AC_PrecLand_Limit::moving_limits(permitted ? _moving_speed_ms.get() : 0.0f, _moving_way_m, _moving_accel_mss,
+                                                _moving_relative_ms, get_limits());
+    }
+
+    // Vortex: what a landing on a target that moves does after it lost the target. Such a target is permitted only with a
+    // speed limit, with the Kalman filter (it estimates the velocity) and with a selected action
+    AC_PrecLand_Lost::Settings get_lost_settings() const {
+        const bool permitted = (EstimatorType)_estimator_type.get() == EstimatorType::KALMAN_FILTER &&
+                               isfinite(_moving_speed_ms.get()) && is_positive(_moving_speed_ms.get());
+        return AC_PrecLand_Lost::settings(permitted ? _moving_lost.get() : int8_t(0), _moving_hold_s, _moving_tries, _moving_battery, _limit_time_s);
+    }
+
+    // Vortex: the largest height at which the sensor can see a target, 0 for no limit
+    float get_sensor_max_alt_m() const { return _sensor_max_alt_m; }
+
     /*
       get target location lat/lon. Note that altitude in returned
       location is not reliable
@@ -213,6 +242,20 @@ private:
     AP_Float                    _sensor_max_alt_m;      // PrecLand maximum height the sensor can detect target
     AP_Int16                    _options;               // Bitmask for extra options
     AP_Enum<Rotation>           _orient;                // Orientation of camera/sensor
+    AP_Float                    _limit_distance_m;      // Vortex: largest distance from the start of the landing to the target
+    AP_Float                    _limit_time_s;          // Vortex: largest time in which the target stops or slows the descent
+    AP_Float                    _limit_jump_m;          // Vortex: largest step of the target
+    AP_Float                    _limit_speed_ms;        // Vortex: largest horizontal speed to the target
+    AP_Float                    _limit_height_m;        // Vortex: below this height the vehicle goes straight down
+    AP_Float                    _limit_reached_m;       // Vortex: nearer than this, the vehicle reached its point
+    AP_Float                    _moving_speed_ms;       // Vortex: largest speed of a target that moves, 0 for not permitted
+    AP_Float                    _moving_way_m;          // Vortex: largest way of a target that moves, 0 for _limit_distance_m
+    AP_Float                    _moving_accel_mss;      // Vortex: largest change of the velocity of a target that moves
+    AP_Float                    _moving_relative_ms;    // Vortex: largest relative speed at the start of the last part
+    AP_Int8                     _moving_lost;           // Vortex: action after a lost target that moves, 0 for not selected
+    AP_Float                    _moving_hold_s;         // Vortex: time of the hold after a lost target
+    AP_Int8                     _moving_tries;          // Vortex: new tries in one flight
+    AP_Int8                     _moving_battery;        // Vortex: action of a critical battery with no target
 
     uint32_t                    _last_update_ms;            // system time in millisecond when update was last called
     bool                        _target_acquired;           // true if target has been seen recently after estimator is initialized

@@ -19,6 +19,12 @@ name: vortex release image
 # commit. It does not use --consistent-builds, which replaces the commit by
 # a placeholder and sets the dirty flag.
 #
+# --enable-opendroneid puts Remote ID into the image. It is off until a person
+# sets DID_ENABLE. The option also adds the descriptor of AP_CheckFirmware (36
+# bytes with the CRC of the image). The bootloader of the Cube Orange+ does not
+# read it. The build writes it into the .bin before it makes the .apj and the
+# .abin, thus each file has the same image.
+#
 # The two builds use the same workspace path, because the build system
 # gives the source path to the image (AP_BUILD_ROOT in ap_version.h).
 # The image has no build date (no --build-dates).
@@ -113,7 +119,7 @@ jobs:
             echo "$changes"
             exit 1
           fi
-          ./waf configure --board CubeOrangePlus --enable-DDS
+          ./waf configure --board CubeOrangePlus --enable-DDS --enable-opendroneid
           ./waf copter
 
       - name: Check the image
@@ -150,7 +156,7 @@ jobs:
             echo "compiler: $(arm-none-eabi-gcc --version | sed -n 1p)"
             echo "generator: Micro-XRCE-DDS-Gen $GENERATOR_COMMIT ($GENERATOR_TAG)"
             echo "board: CubeOrangePlus"
-            echo "configure: ./waf configure --board CubeOrangePlus --enable-DDS"
+            echo "configure: ./waf configure --board CubeOrangePlus --enable-DDS --enable-opendroneid"
             echo "workspace: $GITHUB_WORKSPACE"
             echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"
           } | tee BUILD_INFO.txt

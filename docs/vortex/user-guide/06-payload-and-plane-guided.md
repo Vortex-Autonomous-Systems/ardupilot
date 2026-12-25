@@ -205,6 +205,16 @@ return to AUTO starts the place item again, from the beginning of the item
 (with `MIS_RESTART` 0). The ground station can also send the mission start
 command. If you do not want a new try, do not return to AUTO.
 
+### A payload place with a landing pad
+
+This applies only with `PLND_ENABLED` 1
+([chapter 7](07-safety-and-operating-rules.md#the-landing-pad)). The aircraft
+releases the load at the pad that the companion sees. If it does not see a pad,
+it releases at the planned drop point. If it cannot use the pad, it climbs to the
+height where the descent started, flies back to the planned drop point and
+releases there. If it does not reach that height or that point in its time, it
+does not release: it climbs with the load and the mission stops.
+
 ### Close the gripper before each payload place
 
 CAUTION: Close the gripper (LATCH or a grab command) after you attach the
@@ -346,6 +356,7 @@ last limits item, or the 60-second default.
 | `Guided segment started (fixed wing)` or `Guided segment started (VTOL)` | The segment started, with its flight type |
 | `Guided segment continues (fixed wing)` or `Guided segment continues (VTOL)` | A jump started the item of the active segment again. The segment continues with its first start time and start position |
 | `Guided segment: no position, skipped` | The aircraft had no position from the EKF origin. The segment did not start |
+| `Guided segment: fence off, skipped` | No fence that limits the distance was on. The segment did not start. AUTO continues |
 | `Guided segment: default time limit 60 s` | The mission gave no time limit. The segment ends after 60 seconds |
 | `Guided segment: new time limit <n> s` | A limits item changed the time limit after the start of the segment |
 | `Guided segment: time limit` | The time limit tripped. AUTO continues |

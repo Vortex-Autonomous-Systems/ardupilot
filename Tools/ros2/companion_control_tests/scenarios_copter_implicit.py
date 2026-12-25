@@ -311,10 +311,10 @@ def takeoff_with_a_rangefinder_stays_below_the_ceiling(flight):
         flight.gcs.set_home_below(ground_above_home)
         wait_until(lambda: abs(above_home() - ground_above_home) < 0.5, 5, "home 5 m below the vehicle")
         flight.gcs.param_set("WP_RFND_USE", 1)
-        flight.gcs.param_set("FENCE_TYPE", 1)
+        # the ceiling and the circle of the flight: a ceiling alone gives the client no control
         flight.gcs.param_set("FENCE_ALT_MAX", ceiling)
         flight.gcs.param_set("FENCE_ACTION", 1)
-        flight.gcs.fence_enable(True)
+        flight.gcs.param_set("FENCE_TYPE", 3)
         wait_until(lambda: flight.gcs.fence_enabled(), 5, "fences reported as enabled")
         flight.pilot.set(3, 1000)
         flight.gcs.set_mode(GUIDED)
@@ -343,7 +343,6 @@ def takeoff_with_a_rangefinder_stays_below_the_ceiling(flight):
         check(response.accepted, f"land refused with result {response.result}")
         wait_until(lambda: not flight.gcs.armed(), 90, "vehicle to land and disarm")
     finally:
-        flight.gcs.fence_enable(False)
         for name, value in old.items():
             flight.gcs.param_set(name, value)
     return f"12 m refused below a ceiling of 10 m above the ground; 7 m gave {reached:.1f} m"

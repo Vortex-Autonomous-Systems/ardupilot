@@ -15,10 +15,13 @@ selects only a safety mode (RTL, LOITER, QLAND, QRTL, QLOITER).
 import math
 import time
 
-from harness import check, critical, stays_true, wait_until
+from harness import SKIP_TEXT, check, critical, stays_true, wait_until
 from helpers import (
     check_arming_needs_the_cutoff,
+    check_fast_entry_ends_the_loss,
+    check_fence_off_ends_control,
     check_fence_refuses_a_far_target,
+    check_loss_wait_returns,
     check_mode_block,
     check_mode_rule_in_flight,
     companion_selects_guided_on_the_ground,
@@ -213,6 +216,13 @@ def mode_service_in_flight_accepts_only_safety_modes(flight):
     return f"{result}; QLOITER refused with FLTMODE_GCSBLOCK"
 
 
+def fence_off_ends_control(flight):
+    """Owner ruling 2026-12-24: the station switches the fence off on the way to a position target. The control
+    ends with the reason FENCE_OFF, and the vehicle stops. With the fence on the companion has control again."""
+    ended, again = check_fence_off_ends_control(flight, GUIDED, distance_m=150, moving=2.0, stopped=1.0)
+    return f"control ended {ended:.2f}s after the fence went off, and came back {again:.2f}s after it was on"
+
+
 def unsupported_setpoints_are_refused(flight):
     """Setpoints Plane's guided mode cannot follow are refused and reported."""
     companion = flight.companion
@@ -258,6 +268,15 @@ def pilot_mode_switch_takes_control(flight):
     check(not companion.set_mode(GUIDED), "companion could select GUIDED after the pilot took over")
     stays_true(lambda: flight.gcs.mode() == QLOITER, 2, "vehicle stays in the pilot's mode")
     return f"control ended {took:.2f}s after the switch"
+
+
+def lost_companion_returns_after_the_wait(flight):
+    """The action hold with DDS_LOSS_WAIT: a QuadPlane hovers, and then it returns as a VTOL. The station gives the
+    control back."""
+    took = check_loss_wait_returns(flight, GUIDED, (QRTL,))
+    station_gives_control(flight, GUIDED)
+    check_fast_entry_ends_the_loss(flight, QLOITER, GUIDED)
+    return f"returning {took:.1f}s after the start of the wait"
 
 
 def heartbeat_loss_returns_as_vtol(flight):
@@ -469,6 +488,60 @@ def companion_ends_a_mission_segment(flight):
     return f"the loiter item was current {took:.2f}s after the command"
 
 
+def segments_with_no_fence_always_end(flight):
+    """Owner ruling 2026-12-24: a companion segment has an end when the fence is off. On a Plane each segment has a time
+    limit (S-106), and this limit continues with the fence off.
+
+    The mission has two segments with a limit of 20 s. The fence goes off in
+    the first segment, and the companion stops: the control ends, the
+    aircraft hovers until the time limit, and no loss action comes
+    (DDS_LOSS_ACT 1 and DDS_HB_TIMEOUT 3 s would return in that time). The
+    aircraft skips the second segment at its start. The mission continues to
+    its loiter item."""
+    companion, gcs = flight.companion, flight.gcs
+    limit_s = 20
+    _start_disarmed(flight)
+    companion.heartbeat_enabled = True
+    old = {name: gcs.param_get(name) for name in ("DDS_LOSS_ACT", "DDS_HB_TIMEOUT", "MIS_RESTART")}
+    try:
+        # AUTO starts the mission at its first item, also after the mission of the scenario before
+        gcs.param_set("MIS_RESTART", 1)
+        gcs.param_set("DDS_LOSS_ACT", 1)
+        gcs.param_set("DDS_HB_TIMEOUT", 3000)
+        result = gcs.mission_upload(_mission_with_two_segments(flight, 20.0, limit_s))
+        check(result == mavutil.mavlink.MAV_MISSION_ACCEPTED, f"the mission upload gave the result {result}")
+        flight.pilot.set(3, 1000)
+        gcs.set_mode(AUTO)
+        wait_until(lambda: gcs.mode() == AUTO, 5, "AUTO mode from the station")
+        since = time.monotonic()
+        gcs.arm(180)
+        gcs.wait_text("Guided segment started (VTOL)", since, "the segment did not start", timeout=180)
+        started = time.monotonic()
+        flight.pilot.set(3, 1500)
+        companion.wait_control(True, 3)
+
+        gcs.fence_enable(False)
+        companion.wait_control(False, 3, ControlStatus.REASON_FENCE_OFF)
+        check(status(flight).segment, f"the control status gives no segment; {companion.describe()}")
+        companion.heartbeat_enabled = False
+        gcs.wait_text("Guided segment: time limit", since, "no end of the first segment", timeout=limit_s + 5)
+        held = time.monotonic() - started
+        gcs.wait_text(SKIP_TEXT, since, "no text for the second segment", timeout=5)
+        wait_until(lambda: gcs.mission_current() == LOITER_ITEM, 3, "the loiter item after the segments")
+        check(gcs.mode() == AUTO, f"the mode is {gcs.mode()} after the segments, expected AUTO")
+        check(not gcs.saw_text("ExtCtrl:", since), "a loss action came in a segment with a time limit")
+        texts = gcs.count_text(SKIP_TEXT, since)
+        check(texts == 1, f"the stations got the text of the skip {texts} times")
+    finally:
+        companion.heartbeat_enabled = True
+        gcs.fence_enable(True)
+        for name, value in old.items():
+            gcs.param_set(name, value)
+    gcs.set_mode(QLAND)
+    wait_until(lambda: not gcs.armed(), 150, "vehicle to land and disarm")
+    return f"the first segment ended {held:.0f}s after its start, the second one was skipped"
+
+
 SCENARIOS = [
     not_in_control_on_the_ground,
     arming_needs_the_cutoff_switch,
@@ -476,11 +549,14 @@ SCENARIOS = [
     position_target_is_flown,
     position_target_below_the_floor_is_refused,
     position_target_outside_the_fence_is_refused,
+    fence_off_ends_control,
     unsupported_setpoints_are_refused,
     mode_service_in_flight_accepts_only_safety_modes,
     hold_command_stops_the_transit,
     pilot_mode_switch_takes_control,
+    lost_companion_returns_after_the_wait,
     heartbeat_loss_returns_as_vtol,
     heartbeat_loss_lands,
     companion_ends_a_mission_segment,
+    segments_with_no_fence_always_end,
 ]

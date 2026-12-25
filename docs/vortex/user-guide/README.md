@@ -34,12 +34,12 @@ without the approval of the owner.
 
 ## Scope of this book
 
-- Firmware: the next version after fleet commit `67859ab324` of the branch
+- Firmware: the next version after fleet commit `f22d5ac267` of the branch
   `vortex/fleet-4.7`. Its new points are built, gate pending
   ([chapter 10](10-limits-and-pending-changes.md#new-in-this-build)).
 - Fleet commit `0ecdbdd169` added steps 2 and 3: the items F-18 to F-22, F-26
-  and the fault tests of F-24. Fleet commit `67859ab324` (gate GREEN,
-  2026-12-24) is the present fleet head.
+  and the fault tests of F-24. Fleet commit `f22d5ac267` (gate GREEN,
+  2026-12-24) is the present fleet head. `67859ab324` was the head before it.
 - Step 1 (fleet commit abf4282edf) is fleet commit 810072ac39 plus F-17 (head
   9c6f2106b5), F-23 (head 296394c934), the test part of F-26 (head
   9a923eea1d), F-11 (head 26000a6071), F-29 and F-30.

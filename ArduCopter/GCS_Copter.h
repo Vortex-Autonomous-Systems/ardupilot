@@ -28,6 +28,9 @@ public:
     bool simple_input_active() const override;
     bool supersimple_input_active() const override;
 
+    // Vortex O3: each landing asks AC_PrecLand_Limit
+    bool landing_target_limited() const override { return true; }
+
 protected:
 
 

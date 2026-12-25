@@ -24,6 +24,8 @@ from pymavlink import mavutil
 from vehicle_test_suite import NotAchievedException
 from vehicle_test_suite import Test
 from vehicle_test_suite import WaitModeTimeout
+from vortex_sensor_record import SENSOR_SPEEDUP
+from vortex_sensor_record import VortexSensorRecords
 
 # the commands that the companion can send with no condition, or only with
 # the condition "not with the RC cut-off on"
@@ -100,6 +102,8 @@ COMPANION_MESSAGES = (
     "MISSION_ITEM",
     "MISSION_ITEM_INT",
     "MISSION_SET_CURRENT",
+    "OBSTACLE_DISTANCE",
+    "TRAJECTORY_REPRESENTATION_WAYPOINTS",
     "CAMERA_INFORMATION",
     "GIMBAL_DEVICE_INFORMATION",
     "GIMBAL_DEVICE_ATTITUDE_STATUS",
@@ -108,10 +112,13 @@ COMPANION_MESSAGES = (
     "GIMBAL_MANAGER_INFORMATION",
     "GIMBAL_MANAGER_STATUS",
     "TUNNEL",
+    "LANDING_TARGET",
 )
 # the messages of that list for the positive control: with each field zero
 # the vehicle does not refuse them. The other ones have a rule for their
-# values, or the zero values change the link (REQUEST_DATA_STREAM stops the
+# values (LANDING_TARGET, OBSTACLE_DISTANCE and
+# TRAJECTORY_REPRESENTATION_WAYPOINTS need the time of the vehicle), or the zero values
+# change the link (REQUEST_DATA_STREAM stops the
 # streams, a HEARTBEAT of 1/191 is forwarded to the autotest)
 COMPANION_MESSAGES_WITH_ZEROS = (
     "COMMAND_ACK",
@@ -200,7 +207,7 @@ def command_id(name):
     return getattr(mavutil.mavlink, "MAV_CMD_" + name)
 
 
-class VortexAccessTests:
+class VortexAccessTests(VortexSensorRecords):
     '''mixin for a vehicle test suite'''
 
     # ---- helpers ----
@@ -229,6 +236,7 @@ class VortexAccessTests:
         '''the end of a test, for a finally block: the vehicle is disarmed, the parameters are restored. With mission
         the mission is removed'''
         try:
+            self.vortex_sensor_report()
             for link in links:
                 if link is not None:
                     link.close()
@@ -312,6 +320,8 @@ class VortexAccessTests:
             ("home", mav.MAV_CMD_DO_SET_HOME, (0, 0, 0, 0, away[0], away[1], alt), True),
             ("EKF origin", mav.MAV_CMD_DO_SET_GLOBAL_ORIGIN, (0, 0, 0, 0, away[0], away[1], alt), True),
             ("aux function: arm", mav.MAV_CMD_DO_AUX_FUNCTION, (AUX_ARM_DISARM, 2, 0, 0, 0, 0, 0), False),
+            ("aux function: straight home", mav.MAV_CMD_DO_AUX_FUNCTION, (40, 0, 0, 0, 0, 0, 0), False),
+            ("aux function: around obstacles", mav.MAV_CMD_DO_AUX_FUNCTION, (40, 2, 0, 0, 0, 0, 0), False),
             ("aux function: motor stop", mav.MAV_CMD_DO_AUX_FUNCTION, (31, 2, 0, 0, 0, 0, 0), False),
             ("parachute", mav.MAV_CMD_DO_PARACHUTE, (2, 0, 0, 0, 0, 0, 0), False),
             ("fence off", mav.MAV_CMD_DO_FENCE_ENABLE, (0, 0, 0, 0, 0, 0, 0), False),
@@ -588,6 +598,110 @@ class VortexAccessTests:
         finally:
             self.vortex_access_close(companion)
 
+    def VortexAccessArmedCommands(self):
+        '''the station cannot write the bootloader, reset the parameters, start the DFU mode, set the compass from a yaw or
+        bind the RC receiver while the vehicle is armed: FAILED and one text for each command, as COMMAND_LONG and as
+        COMMAND_INT. The vehicle stays armed, and a
+        saved parameter is there after a reboot. Disarmed, SITL has no code for the bootloader: the same command
+        gives UNSUPPORTED (control: the refusal comes from the armed state)'''
+        mav = mavutil.mavlink
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            # the value 0 is not the default: it shows that no reset came
+            self.set_parameter("DISARM_DELAY", 0)
+            self.wait_ready_to_arm()
+            flash = (mav.MAV_CMD_FLASH_BOOTLOADER, (0, 0, 0, 0, 290876))
+            commands = (
+                flash,
+                (mav.MAV_CMD_PREFLIGHT_STORAGE, (2, 0, 0, 0, 0)),
+                (mav.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, (42, 24, 71, 99, 0)),
+                (mav.MAV_CMD_FIXED_MAG_CAL_YAW, (90, 0, 0, 0, 0)),
+                (mav.MAV_CMD_START_RX_PAIR, (0, 0, 0, 0, 0)),
+            )
+            self.start_subtest("disarmed")
+            self.run_cmd(flash[0], *flash[1], want_result=mav.MAV_RESULT_UNSUPPORTED)
+
+            self.start_subtest("armed")
+            self.arm_vehicle()
+            for (command, values) in commands:
+                for run in (self.run_cmd, self.run_cmd_int):
+                    self.context_clear_collection("STATUSTEXT")
+                    run(command, *values, want_result=mav.MAV_RESULT_FAILED)
+                    self.wait_statustext("Disarm to allow command %u" % command, timeout=5, check_context=True)
+            if not self.armed():
+                raise NotAchievedException("the vehicle disarmed")
+            self.disarm_vehicle()
+
+            self.start_subtest("the saved parameters stay")
+            self.reboot_sitl()
+            self.assert_parameter_value("DISARM_DELAY", 0)
+        finally:
+            self.vortex_access_close()
+
+    def VortexAccessArmedSerialControl(self):
+        '''while the vehicle is armed, a SERIAL_CONTROL message with a time or with the blocking flag has no effect and gives
+        a text. A message with no wait operates, for a diagnosis. The lock of the port of a second station link (SERIAL1)
+        shows the effect. Disarmed, the message with a time also operates (control)'''
+        mav = mavutil.mavlink
+        target = self.sysid_thismav()
+        EXCLUSIVE = mav.SERIAL_CONTROL_FLAG_EXCLUSIVE
+        TEXT = "Disarm to allow SERIAL_CONTROL with a wait"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        station = None
+        try:
+            self.set_parameters({
+                "DISARM_DELAY": 0,
+                "MAV2_OPTIONS": 0,
+            })
+            self.reboot_sitl()
+            self.wait_ready_to_arm()
+            station = self.vortex_station_link(signed=False)
+            self.vortex_assert_answers(station, "the link of the station at the start")
+
+            def serial_control(flags, timeout):
+                self.mav.mav.serial_control_send(mav.SERIAL_CONTROL_SERIAL0 + 1, flags, timeout, 0, 0, [0] * 70)
+                self.vortex_assert_answers(self.mav, "after SERIAL_CONTROL")
+
+            def assert_locks(what, flags, timeout):
+                '''the message locks the port: the link has no answer. The lock ends here'''
+                self.vortex_drain(station)
+                serial_control(flags, timeout)
+                try:
+                    station.mav.command_long_send(target, 1, mav.MAV_CMD_REQUEST_MESSAGE, 0,
+                                                  mav.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0)
+                    answer = self.vortex_wait_on(station, "COMMAND_ACK", 2)
+                finally:
+                    serial_control(0, 0)
+                if answer is not None:
+                    raise NotAchievedException("%s did not lock the port" % what)
+                self.vortex_assert_answers(station, "the link after the end of the lock")
+
+            self.start_subtest("disarmed: a message with a time operates")
+            assert_locks("disarmed, a message with a time", EXCLUSIVE, 10)
+            self.vortex_fault_assert_no_text(TEXT)
+
+            self.start_subtest("armed: no wait")
+            self.arm_vehicle()
+            for (what, flags, timeout) in (("a time", EXCLUSIVE, 10),
+                                           ("the blocking flag", EXCLUSIVE | mav.SERIAL_CONTROL_FLAG_BLOCKING, 0)):
+                self.context_clear_collection("STATUSTEXT")
+                serial_control(flags, timeout)
+                self.wait_statustext(TEXT, timeout=5, check_context=True)
+                self.vortex_assert_answers(station, "the link after a refused message with %s" % what)
+                # one text at most each 5 s
+                self.delay_sim_time(6)
+
+            self.start_subtest("armed: a message with no wait operates")
+            self.context_clear_collection("STATUSTEXT")
+            assert_locks("armed, a message with no wait", EXCLUSIVE, 0)
+            self.vortex_fault_assert_no_text(TEXT)
+            if not self.armed():
+                raise NotAchievedException("the vehicle disarmed")
+        finally:
+            self.vortex_access_close(station)
+
     # ---- messages ----
 
     def vortex_access_zero_message(self, name):
@@ -608,6 +722,27 @@ class VortexAccessTests:
             else:
                 values.append(0)
         return cls(*values)
+
+    def vortex_access_landing_target_refused(self, companion):
+        '''O3: this vehicle has no limits for a landing pad, so it refuses a correct LANDING_TARGET of the companion. The
+        positive control is VortexPrecLandUsed: Copter uses the same message'''
+        refusals = self.vortex_collect_refusal_texts()
+        # an old text and its count must not come into this check: one text comes each 5 s at most
+        self.delay_sim_time(6)
+        before = refusals.count(3)
+        # The time must also be correct, else the message has a second reason for the refusal. The vehicle permits 0.5 s
+        # before and after its time. With 0.2 s ahead the message has 0.7 s: that is 0.35 s of the computer at speedup 2
+        speedup = self.get_parameter("SIM_SPEEDUP")
+        self.set_parameter("SIM_SPEEDUP", SENSOR_SPEEDUP)
+        now_ms = self.assert_receive_message("SYSTEM_TIME", timeout=10).time_boot_ms
+        companion.mav.landing_target_send(
+            (now_ms + 200) * 1000, 0, mavutil.mavlink.MAV_FRAME_LOCAL_FRD, 0, 0, 10.2, 0, 0,
+            2, 0, 10, [1, 0, 0, 0], mavutil.mavlink.LANDING_TARGET_TYPE_VISION_OTHER, 1)
+        self.vortex_assert_answers(companion, "after LANDING_TARGET")
+        self.set_parameter("SIM_SPEEDUP", speedup)
+        self.delay_sim_time(6)
+        if refusals.count(3) - before != 1:
+            raise NotAchievedException("LANDING_TARGET gave %u refusals, want 1" % (refusals.count(3) - before))
 
     def VortexAccessMessageList(self):
         '''F-18 (R1): the messages that the vehicle takes from the companion are exactly the permitted list. Each other
@@ -1517,12 +1652,13 @@ class VortexAccessTests:
         self.vortex_access_need_dds()
         ARM_CHANNEL = 10
         REFUSAL = "Update in progress"
-        # the script tries one arm each time that SCR_USER1 becomes 1
+        # the script tries one arm each time that SCR_USER1 becomes 1. It saves the 0: with only set() the 1 of the station
+        # stays in the storage, and the script then tries an arm in the start of the vehicle after the power cycle
         script = """
 local request = Parameter('SCR_USER1')
 local function update()
     if request:get() == 1 then
-        request:set(0)
+        request:set_and_save(0)
         arming:arm()
         gcs:send_text(6, "vx arm script done")
     end
@@ -1551,7 +1687,9 @@ return update, 1000
 
             def script_arm():
                 self.context_clear_collection("STATUSTEXT")
-                self.set_parameter("SCR_USER1", 1)
+                # one message, and no read of the value: the script sets it back to 0 at once, and set_parameter() then
+                # sends it again and again
+                self.send_set_parameter("SCR_USER1", 1)
                 self.wait_statustext("vx arm script done", timeout=20, check_context=True)
             sources = (
                 ("the station", arm_command(0)),
@@ -1575,6 +1713,7 @@ return update, 1000
 
             idle = self.vortex_access_largest_output(range(1, 5), 1)
             self.start_subtest("in the lease no source starts a motor")
+            # a value above the limit becomes 1800
             self.vortex_write_update_lock(companion, 3600)
             for (what, attempt) in sources:
                 self.progress("in the lease: %s" % what)
@@ -1651,8 +1790,9 @@ return update, 1000
             # power cycle starts the calibration. With no lock the vehicle
             # stays in the calibration and this test does not get its
             # messages. The text of the refusal can come before the
-            # autotest listens: no check of it
-            self.vortex_write_update_lock(companion, 3600)
+            # autotest listens: no check of it. No lease before had this
+            # value: an answer to a write before this one does not count
+            self.vortex_write_update_lock(companion, 1200)
             before = self.vortex_access_saved_int8(3)
             self.set_parameter("ESC_CALIBRATION", 3)
             # a power cycle does not wait for the save of a parameter. With
@@ -1998,6 +2138,90 @@ return update, 1000
             self.set_rc(self.VORTEX_CUTOFF_CHANNEL, 1500)
             self.vortex_access_close(companion, mission=True)
 
+    def VortexAccessFenceRule(self):
+        '''owner ruling 2026-12-24: the companion has control only while a fence limits the distance. With the fence off the
+        station arms, takes off and flies in GUIDED as before, and it gets no text about the companion.
+
+        A companion segment of a mission with no time limit always has an end. No companion sends a heartbeat here.
+        - The fence is off at the start of the segment: the vehicle skips the item, and the mission goes to its end. The
+          station sends nothing after the arm.
+        - The fence goes off in the segment, and DDS_LOSS_ACT is RTL: the return comes after DDS_HB_TIMEOUT.
+        - The same with DDS_LOSS_ACT "hold": the vehicle holds. The station switches the fence on: the control starts, and
+          the watchdog of the companion operates (positive control). This test needs a build with DDS'''
+        self.vortex_access_need_dds()
+        # the time for the station to switch the fence off at speedup 20
+        HB_TIMEOUT_S = 20
+        SKIPPED = "Guided segment: fence off, skipped"
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        try:
+            self.set_parameters({
+                "AUTO_OPTIONS": 3,
+                "FS_GCS_ENABLE": 0,
+                "FENCE_TYPE": 2,
+                "FENCE_ACTION": 1,
+                "FENCE_RADIUS": 300,
+            })
+            self.vortex_set_dds_cutoff_channel()
+
+            def start(fence, loss_action):
+                self.set_parameters({
+                    "FENCE_ENABLE": 1 if fence else 0,
+                    "DDS_LOSS_ACT": loss_action,
+                    "DDS_HB_TIMEOUT": HB_TIMEOUT_S * 1000,
+                })
+                self.reboot_sitl()
+                self.wait_ready_to_arm()
+                self.vortex_fault_mark()
+
+            self.start_subtest("the fence is off: the station flies in GUIDED")
+            start(False, 1)
+            self.change_mode("GUIDED")
+            self.arm_vehicle()
+            self.user_takeoff(alt_min=10)
+            self.fly_guided_move_local(40, 0, 10)
+            self.assert_mode_is("GUIDED")
+            self.vortex_fault_assert_no_text("Companion:", "ExtCtrl")
+            self.change_mode("LAND")
+            self.wait_disarmed(timeout=60)
+
+            self.start_subtest("the fence is off at the start of the segment: the mission goes to its end")
+            start(False, 1)
+            self.vortex_fault_segment(wait=False)
+            self.set_heartbeat_rate(0)
+            self.vortex_fault_wait_text(SKIPPED, 60)
+            self.wait_disarmed(timeout=120)
+            self.set_heartbeat_rate(1)
+            self.vortex_fault_assert_no_text("ExtCtrl", "Companion:")
+            count = len([text for text in self.vortex_fault_texts() if SKIPPED in text])
+            if count != 1:
+                raise NotAchievedException("the station got the text of the skip %u times, want 1" % count)
+
+            self.start_subtest("the fence goes off in the segment, with the action RTL")
+            start(True, 1)
+            self.vortex_fault_segment()
+            self.do_fence_disable()
+            self.set_heartbeat_rate(0)
+            self.vortex_fault_wait_text("ExtCtrl: fence off, returning", HB_TIMEOUT_S + 5)
+            self.wait_disarmed(timeout=120)
+            self.set_heartbeat_rate(1)
+            self.vortex_fault_assert_no_text("companion lost", SKIPPED)
+
+            self.start_subtest("the fence goes off in the segment, with the action hold")
+            start(True, 0)
+            self.vortex_fault_segment()
+            self.do_fence_disable()
+            self.vortex_fault_hold(HB_TIMEOUT_S + 5, "AUTO", alt_ref=self.vortex_fault_true_alt(), alt_limit=2, dist_limit=3)
+            self.assert_current_waypoint(2)
+            self.vortex_fault_assert_no_text("ExtCtrl")
+            self.progress("positive control: the fence is on again, and the watchdog operates")
+            self.do_fence_enable()
+            self.vortex_fault_wait_text("ExtCtrl: companion lost, holding", HB_TIMEOUT_S + 5)
+        finally:
+            self.set_heartbeat_rate(1)
+            self.set_rc(3, 1000)
+            self.vortex_access_close(mission=True)
+
     # ---- files ----
 
     def vortex_access_ftp_error(self, conn, opcode, path):
@@ -2320,16 +2544,40 @@ return update, 1000
     # ---- scripts ----
 
     def vortex_access_assert_sd_refused(self, found, pin, marker):
-        '''after a reboot: the vehicle refuses the scripts of the SD card, and no script sends the marker in the 10 s after
-        that. A script sends its text each second. The texts from before the refusal do not count: the approved script
-        runs until the reboot, also after the test cleared the texts'''
+        '''after a reboot: the vehicle refuses the scripts of the SD card. No script sends the marker in 10 s (a script sends
+        its text each second), and the arm check gives the checksum. After a restart of the scripts the result is the same,
+        and the text of the refusal comes.
+
+        The vehicle sends this text one time at each start of the scripts. The text of the boot is not a certain proof: the
+        vehicle sends no text on a link from which it received no message since the boot. At the restart the link is ready'''
         refused = "Lua: SD scripts refused: %u want %u" % (found, pin)
+
+        def assert_no_marker(first):
+            self.delay_sim_time(10)
+            texts = [m.text for m in self.context_collection("STATUSTEXT")]
+            after = texts[texts.index(first):] if first is not None else texts
+            if any(marker in text for text in after):
+                raise NotAchievedException("a script of a refused set runs: %s" % after)
+
+        self.progress("the scripts of the boot")
+        # reboot_sitl() received answers of the new process, so each text after this point is from it
+        self.context_clear_collection("STATUSTEXT")
+        assert_no_marker(None)
+        # the text has more than 50 characters with "PreArm: ", so it
+        # comes in two parts. The vehicle writes the number with capitals
+        texts = self.vortex_collect_timed_texts()
+        self.assert_prearm_failure("Scripting: loaded CRC incorrect want: 0x", other_prearm_failures_fatal=False)
+        want = "PreArm: Scripting: loaded CRC incorrect want: 0x%X" % found
+        tstart = self.get_sim_time()
+        while want not in [text for (_, text) in texts]:
+            if self.get_sim_time() - tstart > 5:
+                raise NotAchievedException("no text '%s', only %s" % (want, [text for (_, text) in texts]))
+
+        self.progress("the scripts after a restart")
+        self.context_clear_collection("STATUSTEXT")
+        self.scripting_restart()
         self.wait_statustext(refused, timeout=30, check_context=True)
-        self.delay_sim_time(10)
-        texts = [m.text for m in self.context_collection("STATUSTEXT")]
-        after = texts[texts.index(refused):]
-        if any(marker in text for text in after):
-            raise NotAchievedException("a script of a refused set runs: %s" % after)
+        assert_no_marker(refused)
 
     def VortexAccessScriptPin(self):
         '''R5: with the pin SCR_LD_CHECKSUM, a script of the SD card that somebody changed does not run, and the vehicle
@@ -2379,18 +2627,8 @@ return update, 1000
             pin_b = self.vortex_script_checksum([path])
             if pin_a == pin_b:
                 raise NotAchievedException("test error: the two scripts have the same checksum")
-            self.context_clear_collection("STATUSTEXT")
             self.reboot_sitl()
             self.vortex_access_assert_sd_refused(pin_b, pin_a, "vx pin marker")
-            # the text has more than 50 characters with "PreArm: ", so it
-            # comes in two parts. The vehicle writes the number with capitals
-            texts = self.vortex_collect_timed_texts()
-            self.assert_prearm_failure("Scripting: loaded CRC incorrect want: 0x", other_prearm_failures_fatal=False)
-            want = "PreArm: Scripting: loaded CRC incorrect want: 0x%X" % pin_b
-            tstart = self.get_sim_time()
-            while want not in [text for (_, text) in texts]:
-                if self.get_sim_time() - tstart > 5:
-                    raise NotAchievedException("no text '%s', only %s" % (want, [text for (_, text) in texts]))
             self.try_arm(result=False, expect_msg="loaded CRC incorrect")
 
             self.start_subtest("positive control: the station writes the new pin and restarts the scripts")
@@ -2401,7 +2639,17 @@ return update, 1000
                 self.progress("restart %u" % number)
                 self.context_clear_collection("STATUSTEXT")
                 self.scripting_restart()
-                self.wait_statustext("vx pin marker B", timeout=30, check_context=True)
+                # the old scripts send the marker until they stop. The vehicle sends this text between their stop and
+                # the start of the new ones, so only a marker after it is a proof
+                restarted = "Scripting: restarted"
+                self.wait_statustext(restarted, timeout=30, check_context=True)
+                tstart = self.get_sim_time()
+                while True:
+                    texts = [m.text for m in self.context_collection("STATUSTEXT")]
+                    if "vx pin marker B" in texts[texts.index(restarted):]:
+                        break
+                    if self.get_sim_time() - tstart > 30:
+                        raise NotAchievedException("restart %u: the script does not run, only %s" % (number, texts))
                 self.wait_ready_to_arm()
                 self.arm_vehicle()
                 self.disarm_vehicle()
@@ -2419,7 +2667,6 @@ return update, 1000
             self.start_subtest("one more script on the card: no script of the card runs, and no arm")
             self.install_script_content_context(EXTRA, script("extra"))
             found = self.vortex_script_checksum([path, self.installed_script_path(EXTRA)])
-            self.context_clear_collection("STATUSTEXT")
             self.reboot_sitl()
             self.vortex_access_assert_sd_refused(found, pin_b, "vx pin marker")
             self.try_arm(result=False, expect_msg="loaded CRC incorrect")
@@ -2467,11 +2714,12 @@ end
 return update, 1000
 """)
             wrong = self.vortex_script_checksum([applet, self.installed_script_path(SD_NAME)])
-            self.context_clear_collection("STATUSTEXT")
             self.reboot_sitl()
-            self.vortex_access_assert_sd_refused(wrong, pin, "vx sd marker")
+            # before the restart of the scripts: the parameter stays until the next boot
+            self.delay_sim_time(10)
             if not self.vortex_parameter_exists(APPLET_PARAMETER):
                 raise NotAchievedException("with a wrong pin the script of ROMFS does not run")
+            self.vortex_access_assert_sd_refused(wrong, pin, "vx sd marker")
             self.try_arm(result=False, expect_msg="loaded CRC incorrect")
         finally:
             self.disarm_vehicle(force=True)
@@ -2499,6 +2747,7 @@ return update, 1000
             self.change_mode("MANUAL")
             self.vortex_access_assert_commands_refused(companion, "disarmed")
             self.vortex_access_assert_ground_modes(companion, ("HOLD", "RTL", "GUIDED"), 16)
+            self.vortex_access_landing_target_refused(companion)
 
             self.start_subtest("armed, in GUIDED: a safety mode, and then a different one")
             self.change_mode("GUIDED")
@@ -2556,6 +2805,7 @@ return update, 1000
             self.vortex_access_assert_modes_refused(companion, other, "disarmed", commands=())
             for mode in ("LOITER", "RTL", "GUIDED"):
                 self.vortex_access_assert_mode_accepted(companion, mode, "disarmed")
+            self.vortex_access_landing_target_refused(companion)
 
             self.start_subtest("in flight, in GUIDED: a safety mode, and then a different one")
             self.takeoff(60, mode="TAKEOFF", timeout=60)
@@ -2616,6 +2866,7 @@ return update, 1000
         "VortexAccessLeaseInFlight": "runs in test dds (needs --enable-DDS)",
         "VortexAccessLeaseWatchdog": "runs in test dds (needs --enable-DDS)",
         "VortexAccessCutOff": "runs in test dds (needs --enable-DDS)",
+        "VortexAccessFenceRule": "runs in test dds (needs --enable-DDS)",
         "VortexAccessScriptPinRomfs": "runs in test dds (needs --embed-copter_terrain_brake)",
     }
 
@@ -2640,6 +2891,8 @@ return update, 1000
         return [
             self.VortexAccessCommands,
             self.VortexAccessReboot,
+            self.VortexAccessArmedCommands,
+            Test(self.VortexAccessArmedSerialControl, speedup=10),
             self.VortexAccessMessageList,
             self.VortexAccessMissionItems,
             Test(self.VortexAccessMissionFlight, speedup=10),
@@ -2657,6 +2910,7 @@ return update, 1000
             Test(self.VortexAccessLeaseInFlight, speedup=20),
             Test(self.VortexAccessLeaseWatchdog, speedup=10),
             Test(self.VortexAccessCutOff, speedup=20),
+            Test(self.VortexAccessFenceRule, speedup=20),
             # the last one: it erases the logs of the tests before it
             self.VortexAccessMessageEffects,
         ]

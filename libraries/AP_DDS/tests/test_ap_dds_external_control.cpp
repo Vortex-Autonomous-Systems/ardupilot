@@ -167,6 +167,13 @@ protected:
     {
         return true;
     }
+    // a circle fence that acts: the companion has control only with a fence
+    void get_fence(AP_ExternalControl_FenceRule::Fence &fence) const override
+    {
+        fence.action_acts = true;
+        fence.circle_on = true;
+        fence.circle_radius_m = 300.0f;
+    }
 };
 
 class Converters : public ::testing::Test

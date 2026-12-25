@@ -55,6 +55,7 @@
 #if HAL_GCS_ENABLED
 
 #include "GCS.h"
+#include "GCS_Message_Time.h"
 #include "GCS_Companion_Tables.h"
 
 #include <string.h>
@@ -62,6 +63,12 @@
 #include <AP_Math/AP_Math.h>
 #include <AP_Param/AP_Param.h>
 #include <AP_Logger/AP_Logger.h>
+#include <AP_RTC/AP_RTC.h>
+#include <AP_DDS/AP_DDS_Stamp_Check.h>  // does not depend on DDS
+#include <AC_PrecLand/AC_PrecLand_config.h>
+#include <AC_PrecLand/AC_PrecLand_Message.h>
+#include <AP_Proximity/AP_Proximity_config.h>
+#include <AP_Vehicle/AP_Vehicle_Type.h>
 #include <AC_Fence/AC_Fence_config.h>
 #if AP_FENCE_ENABLED
 #include <AC_Fence/AC_Fence.h>
@@ -88,6 +95,11 @@
 #else
 #define GCS_COMPANION_UPDATE_LOCK_ENABLED 0
 #endif
+
+// Vortex: a build that has no user of these messages refuses them, as a message
+// with no row. Only Copter limits the use of the landing target
+#define GCS_COMPANION_OBSTACLES_ENABLED (HAL_PROXIMITY_ENABLED)
+#define GCS_COMPANION_LANDING_TARGET_ENABLED (AC_PRECLAND_ENABLED && ((HAL_PROGRAM_SIZE_LIMIT_KB > 1024) || APM_BUILD_COPTER_OR_HELI))
 
 extern const AP_HAL::HAL& hal;
 
@@ -346,6 +358,14 @@ GCS_MAVLINK::CompanionState GCS_MAVLINK::companion_state()
 {
     CompanionState state {};
     state.armed = hal.util->get_soft_armed();
+    state.landing_target_limited = gcs().landing_target_limited();
+    state.boot_us = AP_HAL::micros64();
+#if AP_RTC_ENABLED
+    const AP_RTC *rtc = AP_RTC::get_singleton();
+    if (rtc == nullptr || !rtc->get_utc_usec(state.utc_us)) {
+        state.utc_us = 0;
+    }
+#endif
 #if GCS_COMPANION_UPDATE_LOCK_ENABLED
     state.bootloader_permitted = false;
 #else
@@ -403,6 +423,113 @@ static uint8_t message_mission_type(const mavlink_message_t &msg)
     // no protocol has this type
     return UINT8_MAX;
 }
+
+#if GCS_COMPANION_OBSTACLES_ENABLED || GCS_COMPANION_LANDING_TARGET_ENABLED
+/*
+  Vortex CR-0023: true if time_usec of a message is the time of the vehicle, at
+  most 0.5 s old and at most 0.5 s ahead. A link can keep messages while it is
+  interrupted. A time of 0 is refused too, because then the age is not known.
+ */
+static bool time_usec_fresh(uint64_t time_usec, uint64_t boot_us, uint64_t utc_us)
+{
+    const uint64_t seconds = time_usec / 1000000ULL;
+    if (seconds > UINT32_MAX) {
+        return false;
+    }
+    return AP_DDS_Stamp_Check::check(int32_t(uint32_t(seconds)), uint32_t(time_usec % 1000000ULL) * 1000U,
+                                     boot_us, utc_us) == AP_DDS_Stamp_Check::Verdict::FRESH;
+}
+#endif
+
+#if GCS_COMPANION_OBSTACLES_ENABLED
+/*
+  Vortex: the time of a way for the Return: at most 1 s old and at most 0.5 s
+  ahead. The companion calculates a way for some time, so it can be older than
+  the obstacle distances. The second check has clocks that are 0.5 s earlier.
+ */
+static bool way_time_correct(uint64_t time_usec, uint64_t boot_us, uint64_t utc_us)
+{
+    const uint64_t half_s = 500000ULL;
+    return time_usec_fresh(time_usec, boot_us, utc_us) ||
+           (boot_us > half_s && time_usec_fresh(time_usec, boot_us - half_s, utc_us > half_s ? utc_us - half_s : 0));
+}
+
+/*
+  Vortex: true if the obstacle distances of a companion are correct (owner
+  ruling of 2026-12-24). The handler (AP_Proximity_MAV) makes few checks: it
+  ignores the frame. min_distance 0 is refused: it is the value of a field
+  that nobody filled, and the distance 0 of an obstacle that touches the sensor
+  would then be "no data". A distance from 0 to min_distance is correct: it is an
+  obstacle at min_distance. The refusal of such a message would leave the
+  vehicle with no data near an obstacle. A refused message leaves the
+  distances of the message before it, for at most 1.75 s.
+ */
+static bool obstacle_distance_correct(const mavlink_message_t &msg)
+{
+    mavlink_obstacle_distance_t packet;
+    mavlink_msg_obstacle_distance_decode(&msg, &packet);
+
+    // angles from the nose of the vehicle. The default of the message (0) is
+    // north, and the handler would turn such data with the vehicle
+    if (packet.frame != MAV_FRAME_BODY_FRD) {
+        return false;
+    }
+    if (!isfinite(packet.increment_f) || !isfinite(packet.angle_offset) ||
+        fabsf(packet.angle_offset) > 360.0f) {
+        return false;
+    }
+    // more than 45 degrees would leave a sector of AP_Proximity with no data
+    const float width_deg = is_zero(packet.increment_f) ? float(packet.increment) : packet.increment_f;
+    if (width_deg < 1.0f || width_deg > 45.0f) {
+        return false;
+    }
+    // The range is a property of the sensor. A short range makes the vehicle
+    // slow, and it sends a text at the arm
+    if (packet.min_distance == 0 || packet.min_distance >= packet.max_distance) {
+        return false;
+    }
+    // the handler reads this number of distances
+    const uint8_t num = MIN((360.0f / width_deg) + 0.5f, MAVLINK_MSG_OBSTACLE_DISTANCE_FIELD_DISTANCES_LEN);
+    bool known = false;
+    for (uint8_t i = 0; i < num; i++) {
+        if (packet.distances[i] != UINT16_MAX) {
+            known = true;
+        }
+    }
+    // a message that knows no direction must not look like good data
+    return known;
+}
+#endif  // GCS_COMPANION_OBSTACLES_ENABLED
+
+#if GCS_COMPANION_LANDING_TARGET_ENABLED
+/*
+  Vortex O4, CR-0023: can the vehicle use this position of the landing pad?
+  The cut-off of the pilot stops it. The values must be a position or a
+  direction, in a frame that the backend knows.
+
+  time_usec must be the time of the vehicle, as the stamp of a setpoint. A
+  message that is older than 0.5 s is refused: a link can keep messages while
+  it is interrupted. A time of 0 is refused too, because then the age is not
+  known. The time correction of MAVLink (JitterCorrection) cannot find an old
+  message: it takes the message with the smallest delay as the reference, and
+  it limits each delay to 0.5 s.
+ */
+static bool landing_target_permitted(const mavlink_message_t &msg, bool cut_off, uint64_t boot_us, uint64_t utc_us)
+{
+    if (cut_off) {
+        return false;
+    }
+    mavlink_landing_target_t packet;
+    mavlink_msg_landing_target_decode(&msg, &packet);
+    if (packet.frame != MAV_FRAME_BODY_FRD && packet.frame != MAV_FRAME_LOCAL_FRD) {
+        return false;
+    }
+    if (!AC_PrecLand_Message::values_valid(packet)) {
+        return false;
+    }
+    return time_usec_fresh(packet.time_usec, boot_us, utc_us);
+}
+#endif
 
 /*
   Vortex F-18 (R1, S-79): the message gate of a restricted source. Each
@@ -513,6 +640,45 @@ GCS_MAVLINK::GateResult GCS_MAVLINK::restricted_message_gate(SourceClass source,
         // forward rules do not forward a command of a payload board
         return mavlink_msg_command_long_get_command(&msg) == MAV_CMD_SET_MESSAGE_INTERVAL ?
                GateResult::FORWARD_ONLY : GateResult::REFUSE_SILENT;
+
+#if GCS_COMPANION_OBSTACLES_ENABLED
+    case MessageRule::OBSTACLES:
+        if (!obstacle_distance_correct(msg)) {
+            return GateResult::REFUSE_SILENT;
+        }
+        // an old "no obstacle" is dangerous
+        if (!time_usec_fresh(mavlink_message_time_usec(msg), state.boot_us, state.utc_us)) {
+            return GateResult::REFUSE_SILENT;
+        }
+        // The cut-off of the pilot also stops the obstacle data: one switch
+        // ends each effect of a wrong companion. The companion makes no
+        // fault, so the message is dropped with no refusal count and no
+        // refusal text. The forward rules do not forward it
+        return state.cut_off ? GateResult::FORWARD_ONLY : GateResult::ALLOW;
+
+    case MessageRule::RETURN_WAY:
+        if (!way_time_correct(mavlink_message_time_usec(msg), state.boot_us, state.utc_us)) {
+            return GateResult::REFUSE_SILENT;
+        }
+        // only a proposal: RTL examines each point. VX_RETURN has the result,
+        // also for a wrong number. The cut-off acts as for the distances
+        return state.cut_off ? GateResult::FORWARD_ONLY : GateResult::ALLOW;
+#else
+    case MessageRule::OBSTACLES:
+    case MessageRule::RETURN_WAY:
+        break;
+#endif
+
+    case MessageRule::LANDING_TARGET:
+#if GCS_COMPANION_LANDING_TARGET_ENABLED
+        // Rover and Plane also have users of the target, but no limits
+        if (!state.landing_target_limited) {
+            return GateResult::REFUSE_SILENT;
+        }
+        return landing_target_permitted(msg, state.cut_off, state.boot_us, state.utc_us) ? GateResult::ALLOW : GateResult::REFUSE_SILENT;
+#else
+        break;
+#endif
     }
     return GateResult::REFUSE_SILENT;
 }
@@ -889,6 +1055,9 @@ bool GCS_MAVLINK::signing_setup_allowed(const mavlink_message_t &msg) const
     of VX_FENCE. A vehicle with no such status sends none of them.
   - VX_FWAIT: the seconds to the return after a fence stop (Copter), only
     while the vehicle waits, then the value 0 one time.
+  - VX_RETURN: the state of the Return around obstacles (Copter), only in
+    that part of the return, then the value 0 one time. AC_Avoid_Return.h has
+    the numbers and the bits. time_boot_ms is the start of the state.
   - VX_CRASH: (cause << 24) | count, see GCS::VortexCrashCause. The count
     is 0 at boot and goes up by one at each event, so the first event has
     count 1. time_boot_ms is the time of the event. Each event is sent
@@ -965,6 +1134,10 @@ void GCS_MAVLINK::send_vortex_events()
         const int32_t wait_s = status.fence_wait_value();
         if (wait_s != 0 || vortex_events.fence_wait.sent_nonzero()) {
             send_vortex_state(vortex_events.fence_wait, "VX_FWAIT", now_ms, now_ms, wait_s, 0);
+        }
+        const int32_t return_value = status.return_value();
+        if (return_value != 0 || vortex_events.return_state.sent_nonzero()) {
+            send_vortex_state(vortex_events.return_state, "VX_RETURN", now_ms, status.return_start_ms(), return_value, status.return_start_ms());
         }
     }
 #endif

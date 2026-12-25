@@ -270,6 +270,11 @@ __bin_names = {
     "CopterTests1c": "arducopter",
     "CopterTests1d": "arducopter",
     "CopterTests1e": "arducopter",
+    "CopterTests1f": "arducopter",
+    "CopterTests1g": "arducopter",
+    "CopterTests1h": "arducopter",
+    "CopterTests1i": "arducopter",
+    "CopterTests1j": "arducopter",
 
     "CopterTests2a": "arducopter",
     "CopterTests2b": "arducopter",
@@ -351,6 +356,11 @@ tester_class_map = {
     "test.CopterTests1c": arducopter.AutoTestCopterTests1c, # 5m17s
     "test.CopterTests1d": arducopter.AutoTestCopterTests1d, # 8m20s
     "test.CopterTests1e": arducopter.AutoTestCopterTests1e, # 8m32s
+    "test.CopterTests1f": arducopter.AutoTestCopterTests1f, # Vortex tests of candidate 5, about 14 minutes
+    "test.CopterTests1g": arducopter.AutoTestCopterTests1g, # Vortex tests of the landing pad, first half
+    "test.CopterTests1h": arducopter.AutoTestCopterTests1h, # Vortex tests of the stop at obstacles
+    "test.CopterTests1i": arducopter.AutoTestCopterTests1i, # Vortex tests of the Return around obstacles, second half
+    "test.CopterTests1j": arducopter.AutoTestCopterTests1j, # Vortex tests of the landing pad, second half
     "test.CopterTests2a": arducopter.AutoTestCopterTests2a, # 8m23s
     "test.CopterTests2b": arducopter.AutoTestCopterTests2b, # 8m18s
     "test.CopterTests3a": arducopter.AutoTestCopterTests3a, # Vortex fault tests (F-24), not timed yet
@@ -1133,6 +1143,11 @@ if __name__ == "__main__":
         'test.CopterTests1c',
         'test.CopterTests1d',
         'test.CopterTests1e',
+        'test.CopterTests1f',
+        'test.CopterTests1g',
+        'test.CopterTests1h',
+        'test.CopterTests1i',
+        'test.CopterTests1j',
 
         'test.CopterTests2a',
         'test.CopterTests2b',
@@ -1169,6 +1184,11 @@ if __name__ == "__main__":
         "fly.ArduCopterTests1c": "test.CopterTests1c",
         "fly.ArduCopterTests1d": "test.CopterTests1d",
         "fly.ArduCopterTests1e": "test.CopterTests1e",
+        "fly.ArduCopterTests1f": "test.CopterTests1f",
+        "fly.ArduCopterTests1g": "test.CopterTests1g",
+        "fly.ArduCopterTests1h": "test.CopterTests1h",
+        "fly.ArduCopterTests1i": "test.CopterTests1i",
+        "fly.ArduCopterTests1j": "test.CopterTests1j",
 
         "fly.ArduCopterTests2a": "test.CopterTests2a",
         "fly.ArduCopterTests2b": "test.CopterTests2b",

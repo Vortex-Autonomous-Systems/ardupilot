@@ -183,6 +183,17 @@ TEST(SegmentRun, SameItemContinuesUntilTheEnd)
     EXPECT_TRUE(run.continues(item, true));
 }
 
+// an item that the vehicle skips is not active: its verify function ends it
+TEST(SegmentRun, ActiveFromTheStartToTheEnd)
+{
+    SegmentRun run;
+    EXPECT_FALSE(run.active());
+    run.start(SegmentRun::Item { 4, 1, 1000 });
+    EXPECT_TRUE(run.active());
+    run.end();
+    EXPECT_FALSE(run.active());
+}
+
 TEST(SegmentRun, DifferentItemOrFlightIsANewSegment)
 {
     const SegmentRun::Item item { 4, 1, 1000 };

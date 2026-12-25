@@ -8,6 +8,9 @@
 
 #if AP_EXTERNAL_CONTROL_ENABLED
 
+#include "AP_ExternalControl_FenceRule.h"
+#include "AP_ExternalControl_LossWait.h"
+
 #include <AP_Arming/AP_Arming.h>
 #include <AP_Common/Location.h>
 #include <AP_HAL/Semaphores.h>
@@ -168,8 +171,9 @@ public:
     //
     // The flight mode is the authority. The companion flies the vehicle
     // (it is "in control") while the vehicle is armed, in GUIDED or in a
-    // companion segment of a mission (NAV_GUIDED_ENABLE, S-116), and the
-    // pilot's RC cut-off is off. The station or the pilot gives control
+    // companion segment of a mission (NAV_GUIDED_ENABLE, S-116), the
+    // pilot's RC cut-off is off, and a fence limits the distance
+    // (AP_ExternalControl_FenceRule). The station or the pilot gives control
     // with a choice of GUIDED, and takes it back with a choice of a
     // different mode. There is no request, grant, session or latch.
     //
@@ -193,11 +197,12 @@ public:
         COMPANION_MODE_CHANGE = 8,  // the companion selected a different mode (land, return)
         SEGMENT_END           = 9,  // the companion segment of the mission ended
         OTHER_MODE_CHANGE     = 10, // the autopilot or a script selected a different mode
+        FENCE_OFF             = 11, // no fence that limits the distance is on
     };
 
     // action taken when the companion is lost while it flies the vehicle
     enum class LossAction : uint8_t {
-        HOLD = 0,   // hold position and wait for the pilot
+        HOLD = 0,   // hold position and wait for the pilot, with a return after Config::loss_wait_s
         RTL  = 1,   // return to launch, landing if that is not possible
         LAND = 2,   // land at the current position
     };
@@ -218,7 +223,7 @@ public:
     enum class Result : uint8_t {
         ACCEPTED     = 0,
         CUT_OFF      = 1,   // the pilot's RC cut-off switch is on
-        NOT_READY    = 2,   // not in control: not armed, not in GUIDED or its segment, a script item, or the companion was lost
+        NOT_READY    = 2,   // not in control: not armed, not in GUIDED or its segment, a script item, no fence, or the companion was lost
         INVALID      = 3,   // non-finite, out of range or malformed
         UNSUPPORTED  = 4,   // not supported by this vehicle
         DENIED       = 5,   // the vehicle refused the command
@@ -255,6 +260,7 @@ public:
         uint16_t setpoint_timeout_ms;   // the setpoint watchdog, 0 disables
         uint16_t heartbeat_timeout_ms;  // the heartbeat watchdog, 0 disables
         LossAction loss_action;
+        int16_t loss_wait_s;            // Vortex: the wait before the return with LossAction::HOLD, 0 for no return
         uint8_t rc_cutoff_channel;      // RC channel which locks the companion out when high, 0 disables
         bool companion_enabled;         // companion control is on (S-90). If not, there is no loss action in a segment
         bool companion_running;         // the DDS client runs: a companion can connect (S-101)
@@ -294,7 +300,7 @@ public:
 
     // true if the companion flies the vehicle now: armed, in GUIDED or in
     // its segment, no safety reason selected that mode, the RC cut-off is
-    // off, and the companion was not lost.
+    // off, a fence limits the distance, and the companion was not lost.
     // The value of the last watchdog run. May be called from any thread.
     bool in_control() const WARN_IF_UNUSED;
 
@@ -310,6 +316,20 @@ public:
     // target of the companion, note_setpoint() comes after it. May be
     // called from any thread.
     void note_guided_target();
+
+    // Vortex: a person acts on the vehicle in its present mode with no new
+    // target: a pause. The vehicle does not return by itself then
+    // (AP_ExternalControl_LossWait). May be called from any thread.
+    void note_person();
+
+    // Vortex: the vehicle calls this for each entry into a flight mode, in
+    // its set_mode() after the change. The control is a new control then.
+    // May be called from any thread.
+    void note_mode_entry();
+
+    // Vortex: a source selected the present mode again. If it is the pilot or
+    // the station, it is an act of a person
+    void note_same_mode(ModeReason reason);
 
     // record a refused command or setpoint. May be called from any thread.
     void note_rejected(Result why);
@@ -382,6 +402,11 @@ public:
     // off. Main thread
     bool companion_segment_refused() const WARN_IF_UNUSED;
 
+    // Vortex: true if the vehicle must skip a companion segment at its
+    // start, because no fence limits the distance. The station gets a text,
+    // at most one in 5 s. False while companion control is off. Main thread
+    bool companion_segment_skipped() WARN_IF_UNUSED;
+
     // Vortex F-19 (owner ruling 2026-12-23): in a GUIDED that the companion
     // selected, the sticks, an RC switch and each aux function do not arm.
     // The station can. A mode selection of the pilot or the station ends
@@ -422,7 +447,8 @@ public:
     // ------------------------------------------------------------------
 
     // a flight command. param: see Command. HOLD, TAKEOFF and END_SEGMENT
-    // need control. LAND and RTL select a safety mode: the mode rule
+    // need control. LAND and RTL select a safety mode: the mode rule. With no
+    // fence, HOLD, LAND and RTL operate as with a fence
     Result companion_command(Command command, float param = 0.0f) WARN_IF_UNUSED;
 
     // Vortex F-19: the check of a companion command that does not fly the
@@ -509,6 +535,11 @@ public:
     // true while the lease is above 0. May be called from any thread
     bool update_lock_active() const WARN_IF_UNUSED;
 
+    // Vortex: true while a fence limits the distance of the vehicle
+    // (AP_ExternalControl_FenceRule), as for the control of the companion.
+    // This is the state now, with no filter. Main thread only
+    bool fence_limits_distance() const WARN_IF_UNUSED;
+
     // turn a velocity in the heading frame (x forward, y right, z down)
     // into the earth frame NED with the yaw angle only
     static Vector3f heading_frame_to_ned(const Vector3f &velocity_frd_ms, float yaw_rad);
@@ -541,6 +572,26 @@ protected:
 
     // true if the vehicle is on the ground
     virtual bool landed() const WARN_IF_UNUSED;
+
+    // Vortex: a value that changes with each arm and each disarm
+    virtual uint32_t armed_change_ms() const WARN_IF_UNUSED;
+
+    // Vortex: false if the vehicle is on the ground after a landing. A
+    // vehicle that has no landing gives true
+    virtual bool flies() const
+    {
+        return !landed();
+    }
+
+    // Vortex: true while the pilot moves the vehicle with a stick in the
+    // present guided mode
+    virtual bool pilot_moves_vehicle() const
+    {
+        return false;
+    }
+
+    // Vortex: the state of the battery failsafe for the wait
+    virtual AP_ExternalControl_LossWait::Battery loss_wait_battery() const WARN_IF_UNUSED;
 
     // true if a failsafe of the vehicle is active now
     virtual bool failsafe_active() const WARN_IF_UNUSED;
@@ -586,6 +637,25 @@ protected:
     // true if a location is inside each fence that is on
     virtual bool inside_fence(const Location &loc) const WARN_IF_UNUSED;
 
+    // Vortex: the state of the fence now, for AP_ExternalControl_FenceRule.
+    // The caller gives a struct with no fence
+    virtual void get_fence(AP_ExternalControl_FenceRule::Fence &fence) const;
+
+    // Vortex: true if this vehicle does something at a breach with this
+    // FENCE_ACTION
+    virtual bool fence_action_acts(int16_t action) const WARN_IF_UNUSED
+    {
+        return false;
+    }
+
+    // Vortex: tell the stations that the companion has no control because no
+    // fence limits the distance
+    virtual void send_fence_text();
+
+    // Vortex: tell the stations that the vehicle skips a companion segment,
+    // because no fence limits the distance
+    virtual void send_segment_skip_text();
+
     // Vortex F-19 (S-126): tell the stations that the companion asks for
     // control. request_control() sends it at most one time in 10 s
     virtual void send_control_request_text();
@@ -604,6 +674,13 @@ protected:
     virtual uint32_t companion_segment_id() const WARN_IF_UNUSED
     {
         return 0;
+    }
+
+    // Vortex: true if the companion segment that runs now ends at a time
+    // limit
+    virtual bool segment_has_time_limit() const WARN_IF_UNUSED
+    {
+        return false;
     }
 
     // Vortex F-19 (script item fault): true in a NAV_SCRIPT_TIME item of a
@@ -638,6 +715,17 @@ private:
     // read the RC cut-off switch into ctrl.cutoff. Returns the new state
     bool sample_cutoff();
 
+    // Vortex: read the fence into ctrl.fence. Returns true while a fence
+    // limits the distance
+    bool sample_fence();
+
+    // Vortex: a setpoint or a command was refused. Tell it to the stations if
+    // the cause is the fence and there was no text
+    void note_fence_refusal();
+
+    // Vortex: true if only the fence refuses the control
+    bool only_fence_refuses() const WARN_IF_UNUSED;
+
     // the inputs of the mode rule from the state of the vehicle now. mode
     // and reason are the present mode. The inputs of the request are false
     ModeRule mode_rule_state(uint8_t mode, ModeReason reason) const WARN_IF_UNUSED;
@@ -656,7 +744,8 @@ private:
 
     // the start and the end of control. It reads the vehicle now and
     // returns true if the companion is in control. It calls hold() when
-    // the RC cut-off ends control while the vehicle follows the companion
+    // the RC cut-off or the fence ends control while the vehicle follows the
+    // companion
     bool refresh_control();
 
     // the reason of an end of control
@@ -668,7 +757,39 @@ private:
     void set_reason_locked(ControlReason reason);
 
     // carry out the configured loss action
-    void do_loss_action(LossAction action);
+    // smart: the return can use the way of before
+    void do_loss_action(LossAction action, const char *cause, bool smart = true);
+
+    // Vortex: the loss action, or the start of the wait before the return
+    void start_loss_action(LossAction action, bool fence);
+
+    // Vortex: must be called with the semaphore held
+    bool wait_mode_agrees_locked() const WARN_IF_UNUSED;
+
+    // Vortex: one step of the wait before the return. Main thread
+    void update_loss_wait();
+
+    // Vortex: a call of the vehicle by this class is not an act of a person.
+    // The target of a station cannot come between: the caller is the main
+    // thread, or it holds the scheduler semaphore
+    class OwnCall
+    {
+    public:
+        explicit OwnCall(AP_ExternalControl &_ext) : ext(_ext)
+        {
+            WITH_SEMAPHORE(ext.sem);
+            person = ext.ctrl.person;
+        }
+        ~OwnCall()
+        {
+            WITH_SEMAPHORE(ext.sem);
+            ext.ctrl.person = person;
+        }
+        CLASS_NO_COPY(OwnCall);
+    private:
+        AP_ExternalControl &ext;
+        bool person;
+    };
 
     // true if no valid heartbeat came in the heartbeat time limit since
     // the start of control. Must be called with the semaphore held
@@ -723,12 +844,16 @@ private:
         .setpoint_timeout_ms = 500,
         .heartbeat_timeout_ms = 5000,
         .loss_action = LossAction::HOLD,
+        .loss_wait_s = 0,
         .rc_cutoff_channel = 0,
         .companion_enabled = false,
         .companion_running = false,
         .no_rc_by_design = false,
         .alt_min_m = 2.0f,
     };
+
+    // Vortex: the wait before the return after a loss, guarded by sem
+    AP_ExternalControl_LossWait loss_wait;
 
     // an arming request from another thread, guarded by sem
     struct {
@@ -749,6 +874,9 @@ private:
         uint32_t segment_id;        // companion_segment_id() at the last refresh
         uint8_t mode;               // the flight mode at the last refresh
         ModeReason mode_reason;     // the reason of that flight mode
+        uint32_t mode_entries;      // Vortex: the entries into a flight mode since the boot
+        uint32_t seen_entries;      // Vortex: mode_entries at the last refresh
+        uint32_t armed_ms;          // Vortex: armed_change_ms() at the last refresh
         bool was_armed;             // the vehicle was armed at the last refresh
         bool mode_since_arm;        // that flight mode was selected after the arm
         ControlReason reason;
@@ -770,6 +898,18 @@ private:
         bool request_text_sent;
         uint32_t request_text_ms;
         CutoffFilter cutoff;        // the RC cut-off, with hysteresis and the clear time
+        CutoffFilter fence;         // Vortex: a fence limits the distance. On at once, off after FENCE_OFF_MS
+        bool fence_refuses;         // Vortex: at the last refresh only the fence refused the control
+        bool fence_text_due;        // Vortex: the stations did not get the text for it
+        uint32_t fence_refuse_ms;   // Vortex: since this time only the fence refuses the control. A new segment starts it again
+        bool fence_end_done;        // Vortex: the loss action for it ran
+        bool skip_text_sent;        // Vortex: the time below is valid
+        uint32_t skip_text_ms;      // Vortex: the last text about a skipped segment
+        bool person;                // Vortex: a person acted. Each run in a wait clears it
+        bool companion_acted;       // Vortex: the vehicle accepted a setpoint or a command of the companion. Each run in a wait clears it
+        uint32_t wait_entry;        // Vortex: mode_entries at the start of the wait
+        bool wait_segment;          // Vortex: the segment in which the wait started
+        uint32_t wait_segment_id;
     } ctrl {};
 
     // Vortex S-150: the lease parameter, from the DDS client
